@@ -40,6 +40,10 @@ The release includes the Rust CLI, workflow catalog, model roles and a shared pl
 
 3. Add the directory of the returned `launcher` to your user PATH. It defaults to `~/.zodchi/bin` and follows `ZODCHI_HOME` if set. Run `zodchi release current` and `zodchi flow list`. Configure provider sign-in and roles as needed. [Model roles](model-roles.md) · [Claude executor](flow-claude.md)
 
+## Git version
+
+Zodchi needs Git 2.39 or newer on PATH on every system. A launch checks the version and stops with a plain message when Git is older.
+
 ## Windows prerequisites
 
 Flow uses Git Bash for project checks. When building or checking Zodchi with Rust's

@@ -129,6 +129,40 @@ pub fn find_bash() -> PathBuf {
     PathBuf::from("bash")
 }
 
+const MIN_GIT_VERSION: (u64, u64) = (2, 39);
+
+pub fn git_version_supported(output: &str) -> Result<()> {
+    let Some(word) = output
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("git version "))
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return Ok(());
+    };
+    let mut parts = word.split('.');
+    let parse_part = |part: &str| {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            None
+        } else {
+            part.parse::<u64>().ok()
+        }
+    };
+    let Some(version) = parts
+        .next()
+        .and_then(parse_part)
+        .zip(parts.next().and_then(parse_part))
+    else {
+        return Ok(());
+    };
+    if version < MIN_GIT_VERSION {
+        return fail(format!(
+            "Git 2.39 or newer is required, found {word}. Update Git and run the command again."
+        ));
+    }
+    Ok(())
+}
+
 pub fn preflight() -> Result<()> {
     let program = find_bash();
     if cfg!(windows) && !program.is_file() {
@@ -141,14 +175,26 @@ pub fn preflight() -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let status = match command.status() {
-        Ok(status) if status.success() => return Ok(()),
-        Ok(status) => status.to_string(),
-        Err(error) => error.to_string(),
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(status.to_string()),
+        Err(error) => Some(error.to_string()),
     };
-    fail(format!(
-        "The configured checks require Bash, but {} could not run ({status}).",
-        program.display()
-    ))
+    if let Some(status) = status {
+        return fail(format!(
+            "The configured checks require Bash, but {} could not run ({status}).",
+            program.display()
+        ));
+    }
+    let output = command_without_window("git")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| GatewayError(format!("Git is required, but `git --version` could not run ({error}). Install Git 2.39 or newer.")))?;
+    if !output.status.success() {
+        return fail(format!("Git is required, but `git --version` could not run ({}). Install Git 2.39 or newer.", output.status));
+    }
+    git_version_supported(&String::from_utf8_lossy(&output.stdout))
 }
 
 pub fn preflight_tools(tools: &[String]) -> Result<()> {

@@ -29,8 +29,8 @@ pub use self::runner::browser_variable_cases;
 pub(crate) use self::runner::keep_environment;
 use self::runner::*;
 pub use self::runner::{
-    end_group, find_bash, preflight, preflight_tools, reap_unended, record_process, run_commands,
-    run_list, run_setup, valid_browser_variable,
+    end_group, find_bash, git_version_supported, preflight, preflight_tools, reap_unended,
+    record_process, run_commands, run_list, run_setup, valid_browser_variable,
 };
 pub use self::slot_workspaces::CheckWorkspace;
 #[cfg(test)]
