@@ -2624,6 +2624,10 @@ fn reply_to_question(
     exe: &Path,
     obs: &mut Observations,
 ) -> io::Result<String> {
+    fs::write(
+        w.zhome.join("private-words.txt"),
+        format!("{PRIVATE_WORD}\n"),
+    )?;
     f.answer("write", &blocked("Which boundary applies?"))?;
     let first = start(w, f, exe, "args-owner-question.json", json!({}), false, &[])?;
     let id = key(&first.value, "runId")?;
@@ -2668,10 +2672,6 @@ fn reply_to_question(
 
     let input = w.dir.join("input.txt");
     let input_arg = path_text(&input)?;
-    fs::write(
-        w.zhome.join("private-words.txt"),
-        format!("{PRIVATE_WORD}\n"),
-    )?;
     let payload = "LOCAL_FIXTURE_VALUE";
     let boundary = |tag| format!("-----{tag} TEST PRIVATE KEY-----");
     fs::write(
