@@ -1,5 +1,5 @@
 # Build and select the checked-out commit for local use.
-param([switch]$RegisterClients)
+param([switch]$RegisterClients, [switch]$Retest)
 
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -9,13 +9,25 @@ try {
   if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Commit the DEV revision before building it.' }
   $commit = git rev-parse HEAD
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-  & node scripts/check.mjs
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-  & cargo test --workspace --locked --manifest-path rust/Cargo.toml
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
   $packages = Join-Path $source '.agent-tmp/dev-builds'
   $output = Join-Path $packages $commit
+  $marker = Join-Path $packages ($commit + '.tests-passed')
+  if (-not $Retest -and ((Test-Path -LiteralPath $marker -PathType Leaf) -or (Test-Path -LiteralPath $output -PathType Container))) {
+    Write-Host 'Checks skipped: this commit already has a test marker or DEV bundle.'
+  } else {
+    & node scripts/check.mjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & cargo test --workspace --locked --manifest-path rust/Cargo.toml
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $null = New-Item -ItemType Directory -Path $packages -Force
+    $passed = @{
+      commit = $commit
+      timeUtc = [DateTime]::UtcNow.ToString('o')
+      commands = @('node scripts/check.mjs', 'cargo test --workspace --locked --manifest-path rust/Cargo.toml')
+    }
+    [System.IO.File]::WriteAllText($marker, ($passed | ConvertTo-Json))
+  }
+
   $null = New-Item -ItemType Directory -Path $packages -Force
   $staging = Join-Path $packages ('.prepare-' + [Guid]::NewGuid().ToString('N'))
   if (-not (Test-Path -LiteralPath $output)) {
