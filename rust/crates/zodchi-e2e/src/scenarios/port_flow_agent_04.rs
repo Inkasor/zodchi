@@ -384,7 +384,7 @@ fn protected_decision(
         &f,
         exe,
         observations,
-        json!({"files": [MATH, CHECK]}),
+        json!({"files": [MATH]}),
         &[],
     )?;
     equal(
