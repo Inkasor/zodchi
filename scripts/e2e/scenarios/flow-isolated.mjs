@@ -89,7 +89,10 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     const approve = async (file, before, after, label) => {
       f.answer("write", f.patch([f.modify(file, before, after)]));
       f.answer("review 1", f.review("approved"));
-      return f.flow(["--args", f.args({ isolated: true, label, files: [file] })]);
+      // Each candidate is built on the stub base, where test/math.test.mjs fails until clamp is fixed: only the
+      // math candidate runs it; the others check with the smoke command, which passes on their own trees.
+      const checks = file === math ? ["node test/math.test.mjs"] : ["node smoke.mjs"];
+      return f.flow(["--args", f.args({ isolated: true, label, files: [file], checks })]);
     };
     const first = await approve(math, original, FIXED, "integration-first");
     const second = await approve(other, otherOriginal, "// second candidate\n", "integration-second");
@@ -105,7 +108,9 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     t.eq(gitOut(f.r, ["rev-parse", `${firstTip}^{tree}`]), first.json.candidate.tree, "the first checked commit contains the approved tree");
     await cli(t, f, ["integrate", first.json.runId, "--onto", ref, "--check", "true"]);
     t.eq(gitOut(f.r, ["rev-parse", ref]), firstTip, "repeating an integrated candidate never moves the ref twice");
-    const combinedCheck = `node -e 'const f=require("node:fs"); if(f.readFileSync("${math}","utf8")!==${JSON.stringify(FIXED)} || f.readFileSync("${other}","utf8")!=="// second candidate\\n") process.exit(7)'`;
+    // The check checkout follows the global core.autocrlf (CRLF on a Windows host), so the check compares the
+    // contents with line endings normalized.
+    const combinedCheck = `node -e 'const f=require("node:fs"), r=(p)=>f.readFileSync(p,"utf8").replace(/\\r\\n/g,"\\n"); if(r("${math}")!==${JSON.stringify(FIXED)} || r("${other}")!=="// second candidate\\n") process.exit(7)'`;
     const cut = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck], { ZODCHI_FLOW_CUT: "integration check" });
     t.eq(cut.code, 75, "cut after checking before updating the ref");
     const beforeResume = gitOut(f.r, ["rev-parse", ref]);
@@ -155,6 +160,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
 
   scenario("flow-integration-empty-check-plan", "an empty check plan can be corrected without a stuck pending attempt", async (t) => {
     const f = flowWorld(t, "flow-integration-empty-check-plan");
+    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     fs.mkdirSync(path.join(f.r, ".zodchi"), { recursive: true });
     put(f, ".zodchi/verify.json", JSON.stringify({ checks: [] }));
     gitOut(f.r, ["add", "--", ".zodchi/verify.json"]);
