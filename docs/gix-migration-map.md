@@ -1,5 +1,34 @@
 # Moving the engine's Git operations in-process for 1.0.7
 
+## G1 implementation
+
+G1 pins `gix = 0.91.0` with default features disabled. `sha1` supplies the
+local object hash; `revision` enables object peeling for tree comparisons;
+`blob-diff` enables the tree-diff API. Transport, TLS and credentials features
+are not enabled. The `gix` crate nevertheless has unconditional
+`gix-protocol` and `gix-transport` dependencies; the latter's default feature
+set is empty, without a blocking, async, or HTTP client. The program remains
+the default and the oracle in `both`.
+The first tree-diff implementation accepts full SHA-1 IDs and flat ASCII
+paths only; other cases fall back to Git. Blob hashing remains read-only.
+
+### Measured in G1 / open items
+
+Windows, rustc 1.100.0, release profile (`lto = true`, `strip = true`):
+clean and incremental before/after timings and stripped executable sizes are
+to be measured by the lead outside the sandbox.
+Clean builds were started in fresh target directories; baseline archive extraction
+via `tar` twice failed at process startup with `0xC0000142`, and PowerShell
+extraction succeeded. Complete measurements before the rollout budget decision. Trace-based starts
+removed per round are also to be measured by the lead. The five named both-backend
+scenarios failed before completion; logs show Bash startup failure `0xC0000142`.
+
+`cargo tree --offline --locked -p gix` shows unconditional `gix-protocol`
+0.69.0 and `gix-transport` 0.63.0; the selected gix tree contains no TLS,
+HTTP client, or `cc` crate. This does not describe the whole workspace:
+`zodchi-core` already depends on `native-tls`. A completed clean build is still
+needed to confirm build steps on this machine.
+
 Start with reads of refs, object headers, raw blobs and immutable trees. These feed candidate identity, scope and review decisions and have small, directly comparable outputs. Leave publication, checkout and presentation of patches on the program until each has its own differential test. A local fetch is the slowest single trace row, but replacing it also takes responsibility for object connectivity and ref publication.
 
 ## How to read the inventory
