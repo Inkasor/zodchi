@@ -70,10 +70,49 @@ export default function ({ scenario, world, repo, prompt, zodchi, ZODCHI, ROOT }
       t.ok(delivery.code !== 0 && delivery.code !== 3, "delivery error precedes the pending result");
       const key = delivery.err.match(/Pending job: (\S+)/)?.[1];
       t.ok(Boolean(key) && key.endsWith("-astra"), "delivery error still reports the generated pending key");
+      const completedKey = delivery.err.match(/Undelivered job: (\S+)/)?.[1];
+      t.ok(Boolean(completedKey) && completedKey.endsWith("-fable"), "delivery error reports the completed key");
+      const recovered = path.join(w.dir, "recovered-opinion.md");
+      t.eq((await cli(["wait", "--key", completedKey, "--out", recovered, "--wait-sec", "60"])).code, 0, "wait delivers the completed answer after delivery error");
+      t.ok(fs.readFileSync(recovered, "utf8").length > 0, "recovered answer is written");
       fs.writeFileSync(path.join(w.codex, "fake-release-expert-delivery"), "");
       t.eq((await cli(["wait", "--key", key, "--wait-sec", "60"])).code, 0, "wait recovers the pending job after delivery error");
     } finally {
       fs.writeFileSync(path.join(w.codex, "fake-release-expert-delivery"), "");
+    }
+    const agentDeliveryPrompt = prompt(w, "agent-delivery.md", "Step: expert (fixture)\nHOLD:agent-delivery");
+    try {
+      w.env.ZODCHI_AGENT = "1";
+      const delivery = await cli(["expert", "--model", "fable", "--model", "astra", "--prompt", agentDeliveryPrompt, "--out", badOut, "--wait-sec", "5"]);
+      const error = JSON.parse(delivery.err).error;
+      t.ok(delivery.code !== 0 && error.kind === "infra", "agent delivery error is one JSON envelope");
+      t.ok(error.pendingJobs.length === 1 && error.pendingJobs[0].endsWith("-astra"), "agent delivery error carries the pending key");
+      t.ok(error.undeliveredJobs.length === 1 && error.undeliveredJobs[0].endsWith("-fable"), "agent delivery error carries the completed key");
+      delete w.env.ZODCHI_AGENT;
+      const recovered = path.join(w.dir, "agent-recovered-opinion.md");
+      t.eq((await cli(["wait", "--key", error.undeliveredJobs[0], "--out", recovered, "--wait-sec", "60"])).code, 0, "agent delivery key recovers the answer");
+      t.ok(fs.readFileSync(recovered, "utf8").length > 0, "agent recovered answer is written");
+      fs.writeFileSync(path.join(w.codex, "fake-release-agent-delivery"), "");
+      t.eq((await cli(["wait", "--key", error.pendingJobs[0], "--wait-sec", "60"])).code, 0, "agent pending key recovers the job");
+    } finally {
+      delete w.env.ZODCHI_AGENT;
+      fs.writeFileSync(path.join(w.codex, "fake-release-agent-delivery"), "");
+    }
+    const agentSignInPrompt = prompt(w, "agent-sign-in.md", "Step: expert (fixture)\nHOLD:agent-sign-in");
+    try {
+      fs.unlinkSync(path.join(home, "fake-auth.json"));
+      w.env.ZODCHI_AGENT = "1";
+      const signIn = await cli(["expert", "--model", "fable", "--model", "astra", "--prompt", agentSignInPrompt, "--wait-sec", "5"]);
+      const { error } = JSON.parse(signIn.err);
+      t.eq([signIn.code, error.kind, error.exitCode], [3, "sign-in", 3], "agent sign-in error is one JSON envelope with the existing exit code");
+      t.ok(error.pendingJobs.length === 1 && error.pendingJobs[0].endsWith("-astra"), "agent sign-in error carries the pending key");
+      delete w.env.ZODCHI_AGENT;
+      fs.writeFileSync(path.join(w.codex, "fake-release-agent-sign-in"), "");
+      t.eq((await cli(["wait", "--key", error.pendingJobs[0], "--wait-sec", "60"])).code, 0, "agent sign-in pending key recovers the job");
+    } finally {
+      delete w.env.ZODCHI_AGENT;
+      fs.writeFileSync(path.join(home, "fake-auth.json"), "{}");
+      fs.writeFileSync(path.join(w.codex, "fake-release-agent-sign-in"), "");
     }
     for (const detach of [false, true]) {
       const tag = detach ? "partial-detach" : "partial-attached";
@@ -89,6 +128,21 @@ export default function ({ scenario, world, repo, prompt, zodchi, ZODCHI, ROOT }
       } finally {
         fs.writeFileSync(path.join(w.codex, `fake-release-${tag}`), "");
       }
+    }
+    const agentPartialPrompt = prompt(w, "partial-agent.md", "HOLD:partial-agent");
+    try {
+      w.env.ZODCHI_AGENT = "1";
+      const partial = await cli(["expert", "--model", "astra", "--model", "fable", "--effort", "ultra", "--prompt", agentPartialPrompt]);
+      const error = JSON.parse(partial.err).error;
+      t.ok(partial.code !== 0 && error.kind === "wrong-call", "agent partial submission is one JSON error");
+      t.eq(partial.out, "", "agent partial submission has no stdout receipt");
+      t.ok(error.acceptedJobs.length === 1 && error.acceptedJobs[0].endsWith("-astra"), "agent error carries the accepted key");
+      delete w.env.ZODCHI_AGENT;
+      fs.writeFileSync(path.join(w.codex, "fake-release-partial-agent"), "");
+      t.eq((await cli(["wait", "--key", error.acceptedJobs[0], "--wait-sec", "60"])).code, 0, "agent accepted key recovers the job");
+    } finally {
+      delete w.env.ZODCHI_AGENT;
+      fs.writeFileSync(path.join(w.codex, "fake-release-partial-agent"), "");
     }
     const schema = path.join(w.dir, "schema.json");
     fs.writeFileSync(schema, JSON.stringify({ type: "object", properties: { codexHome: { type: "string" } }, required: ["codexHome"] }));

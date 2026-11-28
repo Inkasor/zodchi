@@ -16,6 +16,17 @@ fn model(name: &str) -> Result<(&'static str, &'static str)> {
         .ok_or_else(|| GatewayError(MODEL_DIAGNOSTIC.into()))
 }
 
+fn recovery_error(error: Failure, agent: bool, accepted: &[String], pending: &[String], undelivered: &[String]) -> CliResult<u8> {
+    if agent && (!accepted.is_empty() || !pending.is_empty() || !undelivered.is_empty()) {
+        let (kind, message, hint) = error.kind.details();
+        eprintln!("{}", json!({ "error": { "kind": kind, "message": message, "hint": hint, "exitCode": error.code,
+            "acceptedJobs": accepted, "pendingJobs": pending, "undeliveredJobs": undelivered } }));
+        Ok(error.code)
+    } else {
+        Err(error)
+    }
+}
+
 pub(super) fn run(cfg: &Config, o: &Options, agent: bool) -> CliResult<u8> {
     if o.models.is_empty() { return Err(GatewayError("--model is required".into()).into()); }
     let selected = o.models.iter().map(|name| model(name)).collect::<Result<Vec<_>>>()?;
@@ -47,10 +58,11 @@ pub(super) fn run(cfg: &Config, o: &Options, agent: bool) -> CliResult<u8> {
         let (current, created) = match job::submit_for(cfg, req, true, provider) {
             Ok(receipt) => receipt,
             Err(error) => {
-                for receipt in &submitted {
-                    eprintln!("Accepted job: {}", receipt["key"].as_str().unwrap_or(""));
+                let accepted = submitted.iter().filter_map(|receipt| receipt["key"].as_str().map(String::from)).collect::<Vec<_>>();
+                if !agent {
+                    for key in &accepted { eprintln!("Accepted job: {key}"); }
                 }
-                return Err(error.into());
+                return recovery_error(error.into(), agent, &accepted, &[], &[]);
             }
         };
         submitted.push(json!({ "key": req.key, "status": current["status"], "created": created }));
@@ -58,12 +70,12 @@ pub(super) fn run(cfg: &Config, o: &Options, agent: bool) -> CliResult<u8> {
     if o.has("detach") { print(&json!({ "jobs": submitted })); return Ok(0); }
     let keys = requests.iter().map(|(req, _)| req.key.clone()).collect::<Vec<_>>();
     let jobs = job::wait_many(cfg, &keys, true, Duration::from_secs(seconds))?;
-    let mut pending = false;
+    let mut pending = Vec::new();
     for (index, done) in jobs.iter().enumerate() {
         let status = done["status"].as_str().unwrap_or("");
         if !is_terminal(status) {
-            pending = true;
-            eprintln!("Pending job: {}", keys[index]);
+            pending.push(keys[index].clone());
+            if !agent { eprintln!("Pending job: {}", keys[index]); }
         }
     }
     let mut failed = false;
@@ -73,7 +85,10 @@ pub(super) fn run(cfg: &Config, o: &Options, agent: bool) -> CliResult<u8> {
         if status == "succeeded" {
             if let Some(out) = o.get("out") {
                 let path = if multiple { Path::new(out).join(format!("{}.{}", o.models[index], if schema.is_null() { "md" } else { "json" })) } else { PathBuf::from(out) };
-                deliver(done, &path)?;
+                if let Err(error) = deliver(done, &path) {
+                    if !agent { eprintln!("Undelivered job: {}", keys[index]); }
+                    return recovery_error(error.into(), agent, &[], &pending, &keys[index..=index]);
+                }
             } else {
                 if multiple && !schema.is_null() {
                     answers.insert(o.models[index].clone(), done["result"]["data"].clone());
@@ -85,10 +100,11 @@ pub(super) fn run(cfg: &Config, o: &Options, agent: bool) -> CliResult<u8> {
                 }
             }
         } else if is_terminal(status) { failed = true; }
-        if agent { if let Some(provider) = SignIn::for_job(done) { return Err(Failure::sign_in(provider)); } }
+        if agent { if let Some(provider) = SignIn::for_job(done) { return recovery_error(Failure::sign_in(provider), agent, &[], &pending, &[]); } }
     }
+    if agent { for key in &pending { eprintln!("Pending job: {key}"); } }
     if multiple && !schema.is_null() && o.get("out").is_none() { print(&Value::Object(answers)); }
-    Ok(if pending { STILL_RUNNING } else if failed { NOT_APPROVED } else { 0 })
+    Ok(if !pending.is_empty() { STILL_RUNNING } else if failed { NOT_APPROVED } else { 0 })
 }
 
 #[cfg(test)]
