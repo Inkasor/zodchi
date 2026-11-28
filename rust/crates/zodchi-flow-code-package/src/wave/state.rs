@@ -1,16 +1,45 @@
 use std::collections::HashMap;
 use super::plan::Plan;
 
+/// Each charged attempt after the first (a rework after a red integration or an
+/// owner retry) uses one unit. The count is derived from the launch intents in
+/// the wave journal, so no later decision can reset it.
+pub const WORK_BUDGET: u32 = 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome { Running, Waiting(String), Approved, Failed, Closed, Unknown }
 #[derive(Clone, Debug)]
 pub struct Attempt { pub run_id: String, pub outcome: Outcome }
+/// Facts of one node in the current integration generation. `integrated` is set
+/// only from a green integration receipt on the exact tree; `rework` when the
+/// last attempt needs a successor (a red integration or an owner retry).
 #[derive(Clone, Debug, Default)]
-pub struct NodeFacts { pub attempts: Vec<Attempt>, pub integrated: bool, pub held_by: Option<String>, pub infrastructure_used: u32, pub work_used: u32, pub budget_exhausted: bool }
+pub struct NodeFacts {
+    pub attempts: Vec<Attempt>, pub integrated: bool, pub held_by: Option<String>,
+    pub infrastructure_used: u32, pub work_used: u32, pub budget_exhausted: bool,
+    pub rework: bool, pub integrating: bool, pub skipped: bool,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeState { Pending, Ready, Running, Waiting(String), Held(String), Approved, Integrated, Failed, BlockedBy(String), Broken }
+pub enum NodeState { Pending, Ready, Running, Waiting(String), Held(String), Approved, Integrating, Integrated, Rework, Failed, BlockedBy(String), Broken, Skipped }
 #[derive(Clone, Debug)]
 pub struct WaveState { pub nodes: HashMap<String, NodeState>, pub frontier: Vec<String> }
+
+impl NodeState {
+    /// States from which the reconciler itself can still make progress.
+    pub fn active(&self) -> bool {
+        matches!(self, NodeState::Ready | NodeState::Running | NodeState::Held(_) | NodeState::Approved
+            | NodeState::Integrating | NodeState::Rework)
+    }
+    pub fn done(&self) -> bool { matches!(self, NodeState::Integrated | NodeState::Skipped) }
+}
+
+impl WaveState {
+    /// Every node is integrated or abandoned: the wave may run its final checks.
+    pub fn complete(&self) -> bool { self.nodes.values().all(NodeState::done) }
+    /// No node can change without the owner: every unfinished node is waiting,
+    /// failed, broken, or pending or blocked behind such a node.
+    pub fn quiescent(&self) -> bool { !self.complete() && !self.nodes.values().any(NodeState::active) }
+}
 
 /// Derive state in topological order. Inconsistent facts are broken, never runnable.
 pub fn derive(plan: &Plan, facts: &HashMap<String, NodeFacts>) -> WaveState {
@@ -19,18 +48,23 @@ pub fn derive(plan: &Plan, facts: &HashMap<String, NodeFacts>) -> WaveState {
         let node = plan.packages.iter().find(|n| &n.id == id).expect("validated layer");
         let empty = NodeFacts::default(); let f = facts.get(id).unwrap_or(&empty);
         let blocker = node.after.iter().find_map(|dep| match states.get(dep) {
-            Some(NodeState::Failed | NodeState::Broken) => Some(dep.clone()),
+            Some(NodeState::Failed | NodeState::Broken | NodeState::Skipped) => Some(dep.clone()),
             Some(NodeState::BlockedBy(root)) => Some(root.clone()), _ => None,
         });
         let ready = node.after.iter().all(|dep| states.get(dep) == Some(&NodeState::Integrated));
         let open = f.attempts.iter().filter(|a| matches!(a.outcome, Outcome::Running | Outcome::Waiting(_))).count();
         let last = f.attempts.last().map(|a| &a.outcome);
-        let state = if let Some(root) = blocker { NodeState::BlockedBy(root) }
-        else if open > 1 || (open > 0 && (!ready || f.integrated || !matches!(last, Some(Outcome::Running | Outcome::Waiting(_))))) { NodeState::Broken }
+        // A skip is recorded only for a node without an integration or open
+        // attempt; any other combination is inconsistent.
+        let state = if f.skipped { if f.integrated || open > 0 { NodeState::Broken } else { NodeState::Skipped } }
+        else if let Some(root) = blocker { NodeState::BlockedBy(root) }
+        else if open > 1 || (open > 0 && (!ready || f.integrated || f.rework || !matches!(last, Some(Outcome::Running | Outcome::Waiting(_))))) { NodeState::Broken }
         else if f.integrated { NodeState::Integrated }
         else if f.budget_exhausted { NodeState::Broken }
+        else if f.rework { if !ready { NodeState::Pending } else if let Some(holder) = &f.held_by { NodeState::Held(holder.clone()) } else { NodeState::Rework } }
         else if let Some(outcome) = last { match outcome {
             Outcome::Running => NodeState::Running, Outcome::Waiting(kind) => NodeState::Waiting(kind.clone()),
+            Outcome::Approved if f.integrating => NodeState::Integrating,
             Outcome::Approved => NodeState::Approved, Outcome::Failed | Outcome::Closed | Outcome::Unknown => NodeState::Failed,
         } } else if let Some(holder) = &f.held_by { NodeState::Held(holder.clone()) }
         else if ready { NodeState::Ready } else { NodeState::Pending };
@@ -104,5 +138,83 @@ mod tests {
         let approved = Attempt {run_id:"new".into(), outcome:Outcome::Approved};
         f.insert("a".into(),NodeFacts {attempts:vec![running.clone(), approved],..Default::default()}); assert_eq!(derive(&p,&f).nodes["a"],NodeState::Broken);
         f.insert("a".into(),NodeFacts {attempts:vec![running], integrated:true,..Default::default()}); assert_eq!(derive(&p,&f).nodes["a"],NodeState::Broken);
+    }
+
+    fn chain() -> Plan {
+        let node = |id: &str, after: Vec<String>| Node {id:id.into(), args:Default::default(), after, files:vec![], isolated_args:json!({})};
+        Plan {label:String::new(),repo:String::new(),max_parallel:2,check:vec![],derived:vec![],
+            packages:vec![node("a",vec![]),node("b",vec!["a".into()]),node("c",vec![])],
+            layers:vec![vec!["a".into(),"c".into()],vec!["b".into()]]}
+    }
+    fn approved(id: &str) -> Attempt { Attempt {run_id:id.into(), outcome:Outcome::Approved} }
+
+    #[test]
+    fn rework_and_exhausted_budget() {
+        let p = chain();
+        let mut f = HashMap::new();
+        // A red integration of an approved attempt asks for a successor; dependents wait.
+        f.insert("a".into(), NodeFacts {attempts:vec![approved("r1")], rework:true, work_used:0, ..Default::default()});
+        let s = derive(&p,&f);
+        assert_eq!((s.nodes["a"].clone(), s.nodes["b"].clone()), (NodeState::Rework, NodeState::Pending));
+        assert!(s.frontier.contains(&"c".to_string()) && !s.frontier.contains(&"a".to_string()));
+        // The successor runs; the earlier approved attempt is history, not a second open attempt.
+        f.get_mut("a").unwrap().rework = false;
+        f.get_mut("a").unwrap().attempts.push(Attempt {run_id:"r2".into(), outcome:Outcome::Running});
+        assert_eq!(derive(&p,&f).nodes["a"], NodeState::Running);
+        // A rework with no budget left is broken and blocks its dependents.
+        f.insert("a".into(), NodeFacts {attempts:vec![approved("r1"),approved("r2"),approved("r3")], rework:true, work_used:WORK_BUDGET, budget_exhausted:true, ..Default::default()});
+        let s = derive(&p,&f);
+        assert_eq!((s.nodes["a"].clone(), s.nodes["b"].clone()), (NodeState::Broken, NodeState::BlockedBy("a".into())));
+        // A rework flag on an open attempt is inconsistent.
+        f.insert("a".into(), NodeFacts {attempts:vec![Attempt {run_id:"r".into(), outcome:Outcome::Running}], rework:true, ..Default::default()});
+        assert_eq!(derive(&p,&f).nodes["a"], NodeState::Broken);
+        // An approved attempt with an integration intent and no result is integrating.
+        f.insert("a".into(), NodeFacts {attempts:vec![approved("r1")], integrating:true, ..Default::default()});
+        assert_eq!(derive(&p,&f).nodes["a"], NodeState::Integrating);
+    }
+
+    #[test]
+    fn skip_blocks_dependents_and_counts_as_done() {
+        let p = chain();
+        let mut f = HashMap::new();
+        f.insert("a".into(), NodeFacts {attempts:vec![Attempt {run_id:"r".into(), outcome:Outcome::Failed}], skipped:true, ..Default::default()});
+        f.insert("c".into(), NodeFacts {integrated:true, ..Default::default()});
+        let s = derive(&p,&f);
+        assert_eq!((s.nodes["a"].clone(), s.nodes["b"].clone()), (NodeState::Skipped, NodeState::BlockedBy("a".into())));
+        assert!(!s.complete() && s.quiescent(), "a blocked dependent needs the owner");
+        f.insert("b".into(), NodeFacts {skipped:true, ..Default::default()});
+        let s = derive(&p,&f);
+        assert!(s.complete() && !s.quiescent(), "integrated and skipped nodes complete the wave");
+        // A skip next to an open attempt or an integration is inconsistent.
+        f.insert("a".into(), NodeFacts {attempts:vec![Attempt {run_id:"r".into(), outcome:Outcome::Running}], skipped:true, ..Default::default()});
+        assert_eq!(derive(&p,&f).nodes["a"], NodeState::Broken);
+        f.insert("a".into(), NodeFacts {integrated:true, skipped:true, ..Default::default()});
+        assert_eq!(derive(&p,&f).nodes["a"], NodeState::Broken);
+    }
+
+    #[test]
+    fn quiescence_requires_every_unfinished_node_to_need_the_owner() {
+        let p = chain();
+        let mut f = HashMap::new();
+        let waiting = Attempt {run_id:"w".into(), outcome:Outcome::Waiting("scope".into())};
+        f.insert("a".into(), NodeFacts {attempts:vec![waiting.clone()], ..Default::default()});
+        f.insert("c".into(), NodeFacts {attempts:vec![Attempt {run_id:"c".into(), outcome:Outcome::Running}], ..Default::default()});
+        assert!(!derive(&p,&f).quiescent(), "a running node can still change");
+        f.insert("c".into(), NodeFacts {attempts:vec![approved("c")], ..Default::default()});
+        assert!(!derive(&p,&f).quiescent(), "an approved node still integrates");
+        f.insert("c".into(), NodeFacts {integrated:true, ..Default::default()});
+        let s = derive(&p,&f);
+        // b is pending behind the waiting a: nothing moves without the owner.
+        assert_eq!(s.nodes["b"], NodeState::Pending);
+        assert!(s.quiescent());
+        for outcome in [Outcome::Failed, Outcome::Unknown, Outcome::Closed] {
+            f.insert("a".into(), NodeFacts {attempts:vec![Attempt {run_id:"a".into(), outcome}], ..Default::default()});
+            assert!(derive(&p,&f).quiescent());
+        }
+        f.insert("a".into(), NodeFacts {attempts:vec![Attempt {run_id:"a".into(), outcome:Outcome::Failed}], rework:true, work_used:1, ..Default::default()});
+        assert!(!derive(&p,&f).quiescent(), "an owner retry makes the node launchable");
+        f.insert("a".into(), NodeFacts {held_by:Some("other run".into()), ..Default::default()});
+        assert!(!derive(&p,&f).quiescent(), "a held node waits for an outside claim, not for the owner");
+        assert!(!derive(&Plan {packages:vec![], layers:vec![], ..p.clone()}, &HashMap::new()).quiescent(), "an empty wave is complete");
     }
 }

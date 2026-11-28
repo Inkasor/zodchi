@@ -116,23 +116,31 @@ pub fn create(home: &Path, id: &str, frozen: Value) -> Result<Journal> {
     Journal::create(home, id, &json!({ "workflow": "wave", "version": 1, "inputs": frozen }))
 }
 
-/// The package label is a lookup key, not the authoritative identity. Store the
-/// entire tuple in the intent as well: concatenation alone is ambiguous.
+/// A short label key: `w<last 6 of the wave id>-<name>-<suffix>-<8 hex of the full key>`,
+/// at most 40 characters of the label alphabet. The name is cut to fit.
+pub(crate) fn short_label(wave: &str, name: &str, suffix: &str, key: &Value) -> String {
+    let clean = |text: &str| -> String { text.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') { b as char } else { '-' }).collect() };
+    let wave = clean(wave);
+    let tail = &wave[wave.len().saturating_sub(6)..];
+    let digest = sha256_hex(key.to_string().as_bytes());
+    let end = format!("-{suffix}-{}", &digest[..8]);
+    let room = 40usize.saturating_sub(1 + tail.len() + 1 + end.len()).min(20);
+    let name: String = clean(name).chars().take(room).collect();
+    format!("w{tail}-{name}{end}")
+}
+
+/// The package label is a lookup key that keeps the node readable, not the
+/// authoritative identity. The intent stores the entire tuple as well.
 pub fn launch_label(wave: &str, node: &str, attempt: u32) -> String {
-    let key = json!([wave, node, attempt]).to_string();
-    let digest = sha256_hex(key.as_bytes());
-    let suffix = format!("-a{attempt}-{}", &digest[..12]);
-    let prefix: String = format!("{wave}-{node}").bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') { b as char } else { '-' })
-        .take(40 - suffix.len()).collect();
-    format!("{prefix}{suffix}")
+    short_label(wave, node, &format!("a{attempt}"), &json!([wave, node, attempt]))
 }
 
 /// Call under the wave lock before invoking the package launcher. Reuse the
 /// recorded label after a crash, even if the label algorithm changes later.
 /// The boolean is true only when this call wrote the intent. An existing
 /// intent must be reconciled by lookup and must never launch another worker.
-pub fn launch_intent(journal: &mut Journal, wave: &str, node: &str, attempt: u32) -> Result<(String, bool)> {
+pub fn launch_intent(journal: &mut Journal, wave: &str, node: &str, attempt: u32, base: &str, deps: &Value) -> Result<(String, bool)> {
     if let Some(event) = journal.events().iter().find(|e| e["kind"] == "wave-launch-intent" && e["node"] == node && e["attempt"] == attempt) {
         if event["wave"] != wave {
             return Err(GatewayError("Wave launch intent has a mismatched identity".into()));
@@ -142,7 +150,7 @@ pub fn launch_intent(journal: &mut Journal, wave: &str, node: &str, attempt: u32
     }
     let label = launch_label(wave, node, attempt);
     journal.append(json!({"kind": "wave-launch-intent", "wave": wave, "node": node,
-        "attempt": attempt, "label": label}))?;
+        "attempt": attempt, "label": label, "base": base, "deps": deps}))?;
     Ok((label, true))
 }
 
@@ -206,25 +214,14 @@ pub fn reconcile_launch(home: &Path, journal: &mut Journal, wave: &str, node: &s
     Ok(found)
 }
 
-/// Package starts currently resolve HEAD and the checked-out branch themselves.
-/// Refuse to launch against a different tree until integration can supply the
-/// pinned base explicitly.
-pub fn verify_base(frozen: &Value) -> Result<()> {
-    let repo = frozen["repo"].as_str().ok_or_else(|| GatewayError("Invalid frozen repository".into()))?;
-    let base = frozen["baseCommit"].as_str().ok_or_else(|| GatewayError("Invalid frozen base commit".into()))?;
-    let branch = frozen["targetBranch"].as_str().ok_or_else(|| GatewayError("Invalid frozen target branch".into()))?;
-    let git = Git::new(Path::new(repo));
-    if git.run(&["rev-parse", "--verify", "HEAD"])?.trim() != base
-        || git.run(&["symbolic-ref", "--short", "HEAD"])?.trim() != branch {
-        return Err(GatewayError("Wave repository HEAD or branch changed since inputs were frozen".into()));
-    }
-    Ok(())
-}
-
 /// Prepare launch arguments from the snapshot, never from the original brief.
 /// The caller holds the wave lock. Existing files must match the snapshot: a
 /// resume must not silently replace bytes already handed to a package worker.
-pub fn launch_args(journal: &Journal, frozen: &Value, node: &str, label: &str) -> Result<Value> {
+/// Every attempt names its base explicitly (`args.base`): the frozen base for a
+/// root, the integration tip containing its dependencies otherwise. A rework
+/// attempt's brief is the frozen brief followed by `rework`, written once per
+/// attempt and verified on reuse.
+pub fn launch_args(journal: &Journal, frozen: &Value, node: &str, label: &str, base: &str, attempt: u32, rework: Option<&str>) -> Result<Value> {
     let packages = frozen["packages"].as_array()
         .ok_or_else(|| GatewayError("Invalid frozen wave packages".into()))?;
     let matches: Vec<_> = packages.iter().filter(|p| p["id"] == node).collect();
@@ -238,17 +235,21 @@ pub fn launch_args(journal: &Journal, frozen: &Value, node: &str, label: &str) -
     if package["briefSha256"] != sha256_hex(brief.as_bytes()) {
         return Err(GatewayError(format!("Frozen brief digest mismatch for node {node}")));
     }
-    let name = format!("wave-inputs/{index}/brief.md");
+    let (name, text) = match rework {
+        None => (format!("wave-inputs/{index}/brief.md"), brief.to_owned()),
+        Some(extra) => (format!("wave-inputs/{index}/brief-a{attempt}.md"), format!("{}\n\n{extra}", brief.trim_end())),
+    };
     let path = journal.file(&name);
     if path.exists() {
-        journal.read_verified(&name, &package["briefSha256"])?;
+        journal.read_verified(&name, &json!(sha256_hex(text.as_bytes())))?;
     } else {
-        journal.write_text(&name, brief)?;
+        journal.write_text(&name, &text)?;
     }
     let mut args = package["args"].clone();
     let object = args.as_object_mut().ok_or_else(|| GatewayError("Invalid frozen arguments".into()))?;
     object.insert("brief".into(), json!(path));
     object.insert("label".into(), json!(label));
+    object.insert("base".into(), json!(base));
     Ok(args)
 }
 
@@ -267,6 +268,13 @@ mod tests {
         assert_ne!(label, launch_label(wave, node, 2));
         assert_ne!(label, launch_label(wave, "a-very-long-node-name-with-other-suffix", 1));
         assert_ne!(launch_label("a-b", "c", 1), launch_label("a", "b-c", 1));
+        // The node stays readable: w<last 6 of the wave>-<node, up to 20>-a<attempt>-<8 hex>.
+        assert!(label.starts_with("w5d00bc-a-very-long-node-nam-a1-"), "{label}");
+        assert_eq!(launch_label(wave, "math", 2).len(), "w5d00bc-math-a2-".len() + 8);
+        assert!(launch_label(wave, "math", 2).starts_with("w5d00bc-math-a2-"));
+        assert!(launch_label(wave, "n", 12345).len() <= 40);
+        let long = launch_label(wave, "abcdefghijklmnopqrstuvwxyz", 123);
+        assert!(long.len() <= 40 && long.starts_with("w5d00bc-abcdefghijklmnopqr-a123-"), "{long}");
     }
 
     #[test]
@@ -301,10 +309,10 @@ mod tests {
         let wave = "20261128-181615-000010";
         let id = "20261128-181615-000011";
         let mut journal = Journal::create(&home, wave, &json!({"workflow": "wave"})).unwrap();
-        let (label, fresh) = launch_intent(&mut journal, wave, "node", 1).unwrap();
+        let (label, fresh) = launch_intent(&mut journal, wave, "node", 1, "base", &json!({})).unwrap();
         assert!(fresh);
         assert_eq!(reconcile_launch(&home, &mut journal, wave, "node", 1).unwrap(), None);
-        assert!(!launch_intent(&mut journal, wave, "node", 1).unwrap().1);
+        assert!(!launch_intent(&mut journal, wave, "node", 1, "base", &json!({})).unwrap().1);
         Journal::create(&home, id, &json!({"workflow": "code-package", "inputs": {"args": {"label": label}}})).unwrap();
         assert_eq!(reconcile_launch(&home, &mut journal, wave, "node", 1).unwrap().as_deref(), Some(id));
         assert_eq!(reconcile_launch(&home, &mut journal, wave, "node", 1).unwrap().as_deref(), Some(id));
