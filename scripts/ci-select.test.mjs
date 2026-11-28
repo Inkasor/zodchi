@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ciShardPlan, loadDurations, parseJobs, phasePlan, phaseShardLabel, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
+import { browserShardCount, ciShardPlan, loadDurations, parseJobs, phasePlan, phaseShardLabel, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
 
 const skip = { mode: "skip", scenarios: [] };
 const full = { mode: "full", scenarios: [] };
@@ -158,6 +158,20 @@ test("CI shard indices cover each selected name exactly once", () => {
     assert.deepEqual(shards, ciShardPlan([...names].reverse(), 3, {}));
     assert.ok(shards[0].every(name => /browser|acceptance/.test(name)));
   }
+});
+
+test("CI may split the browser group over several shards", () => {
+  const names = ["browser-a", "acceptance-b", "browser-c", "a", "b", "c"];
+  const seconds = { "browser-a": 50, "acceptance-b": 30, "browser-c": 20, a: 1, b: 1, c: 1 };
+  const shards = ciShardPlan(names, 3, seconds, 2);
+  assert.equal(shards.length, 5);
+  assert.deepEqual(shards.flat().sort(), [...names].sort());
+  assert.ok(shards.slice(0, 2).every(shard => shard.length && shard.every(name => /browser|acceptance/.test(name))));
+  assert.ok(shards.slice(2).every(shard => shard.every(name => !/browser|acceptance/.test(name))));
+  assert.equal(ciShardPlan(names, 3, seconds).length, 4, "one browser shard by default");
+  assert.equal(browserShardCount(undefined), 1);
+  assert.equal(browserShardCount("2"), 2);
+  for (const value of ["0", "5", "x"]) assert.throws(() => browserShardCount(value), /CI_E2E_BROWSER_SHARDS/);
 });
 
 test("shard count uses cores or validates the CI override", () => {

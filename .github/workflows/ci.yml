@@ -11,8 +11,10 @@ permissions:
   contents: read
 
 env:
-  # Number of non-browser shards; index 0 is reserved for browser/acceptance.
+  # Number of non-browser shards; the first CI_E2E_BROWSER_SHARDS indices are the browser/acceptance group, split
+  # over separate runners (macOS runs that group slowest).
   CI_E2E_SHARDS: '3'
+  CI_E2E_BROWSER_SHARDS: '2'
 
 jobs:
   select:
@@ -34,7 +36,7 @@ jobs:
         run: node scripts/ci-select.mjs select
       - name: Create shard matrix
         id: matrix
-        run: node -e 'require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "shards=" + JSON.stringify(Array.from({length:Number(process.env.CI_E2E_SHARDS)+1}, (_,i)=>i)) + "\n")'
+        run: node -e 'require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "shards=" + JSON.stringify(Array.from({length:Number(process.env.CI_E2E_SHARDS)+Number(process.env.CI_E2E_BROWSER_SHARDS)}, (_,i)=>i)) + "\n")'
 
   build-windows:
     needs: select

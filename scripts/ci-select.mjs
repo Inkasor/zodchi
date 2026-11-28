@@ -184,6 +184,21 @@ export function shardResult(counts, size, code) {
   return { counts: resultCounts, status };
 }
 
+/** Longest first, each to the currently lightest shard; no grouping rule. */
+function balance(names, count, seconds) {
+  const duration = durationLookup(seconds);
+  const sorted = [...names].sort((a, b) => duration(b) - duration(a) || (a < b ? -1 : a > b ? 1 : 0));
+  const shards = Array.from({ length: count }, () => []);
+  const totals = Array(count).fill(0);
+  for (const name of sorted) {
+    const lightest = totals.reduce((best, total, i) =>
+      total < totals[best] || (total === totals[best] && shards[i].length < shards[best].length) ? i : best, 0);
+    shards[lightest].push(name);
+    totals[lightest] += duration(name);
+  }
+  return shards;
+}
+
 export function shardScenarios(names, count, seconds) {
   const duration = durationLookup(seconds);
   const sorted = [...names].sort((a, b) => duration(b) - duration(a) || (a < b ? -1 : a > b ? 1 : 0));
@@ -207,14 +222,22 @@ export function shardPlan(mode, names, count, seconds) {
   return shardScenarios(unique, count, seconds);
 }
 
-export function ciShardPlan(names, count, seconds) {
+/** Browser/acceptance shards come first (indices 0 .. browserCount-1), then the other shards. On separate CI runners
+ *  the browser scenarios do not share a machine with anything, so their group may be split as well. */
+export function ciShardPlan(names, count, seconds, browserCount = 1) {
   const unique = [...new Set(names)];
   const browser = unique.filter(name => /browser|acceptance/.test(name));
   const rest = unique.filter(name => !/browser|acceptance/.test(name));
-  const browserShard = browser.length ? shardScenarios(browser, 1, seconds)[0] : [];
+  const browserShards = balance(browser, browserCount, seconds);
   const shards = shardScenarios(rest, count, seconds);
   while (shards.length < count) shards.push([]);
-  return [browserShard, ...shards];
+  return [...browserShards, ...shards];
+}
+
+export function browserShardCount(value) {
+  if (value === undefined || value === "") return 1;
+  if (!/^[1-4]$/.test(value)) throw new Error("CI_E2E_BROWSER_SHARDS must be an integer from 1 to 4");
+  return Number(value);
 }
 
 export function phasePlan(names, count, seconds) {
@@ -276,8 +299,11 @@ async function runE2e(plan, out) {
   }
   const index = process.env.CI_E2E_SHARD;
   if (index !== undefined) {
-    if (!/^(0|[1-8])$/.test(index) || Number(index) > count) throw new Error("CI_E2E_SHARD must be between 0 and CI_E2E_SHARDS");
-    const shard = ciShardPlan(names, count, seconds)[Number(index)];
+    const browserCount = browserShardCount(process.env.CI_E2E_BROWSER_SHARDS);
+    if (!/^(0|[1-9][0-9]?)$/.test(index) || Number(index) >= count + browserCount) {
+      throw new Error("CI_E2E_SHARD must be from 0 to CI_E2E_BROWSER_SHARDS + CI_E2E_SHARDS - 1");
+    }
+    const shard = ciShardPlan(names, count, seconds, browserCount)[Number(index)];
     console.log(`CI shard ${index}: ${shard.length} scenarios: ${shard.join(", ")}`);
     return shard.length ? await runShard(shard, path.join(out, `shard-${index}`)) : 0;
   }
