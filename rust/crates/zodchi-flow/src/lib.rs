@@ -111,6 +111,7 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow status <run-id>
        zodchi flow status <run-id> --handoff
        zodchi flow runs [--active]
+       zodchi flow attention [--json]
        zodchi flow wait <run-id>... | --all [--timeout-min N]
        zodchi flow cancel <run-id> --reason <text>
        zodchi flow close <run-id> --reason <text>
@@ -272,7 +273,7 @@ pub fn starts_run(args: &[String]) -> bool {
     if !name.starts_with(|c: char| c.is_ascii_lowercase())
         || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || matches!(name.as_str(),
-            "cleanup" | "runs" | "wait" | "cancel" | "close" | "list" | "status"
+            "cleanup" | "runs" | "attention" | "wait" | "cancel" | "close" | "list" | "status"
                 | "apply" | "budget" | "remark" | "reply")
     {
         return false;
@@ -326,6 +327,7 @@ pub fn cli(args: &[String]) -> Result<Exit> {
     match name.as_str() {
         "cleanup" => return cleanup::cli(&args[1..]),
         "runs" => return runs::list(&args[1..]),
+        "attention" => return runs::attention(&args[1..]),
         "wait" => return runs::wait(&args[1..]),
         "cancel" | "close" => {
             let [_, id, flag, reason] = args else { return fail(USAGE) };
