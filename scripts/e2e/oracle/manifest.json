@@ -910,6 +910,24 @@
    "source": "scripts/e2e/scenarios/gateway-cli-jobs.mjs",
    "rust": null,
    "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-rework",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-skip-retry",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-land-moved",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
   }
  ]
 }
