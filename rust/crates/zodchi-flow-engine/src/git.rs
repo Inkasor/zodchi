@@ -9,6 +9,21 @@ use std::process::{Command, Output, Stdio};
 use zodchi_core::process::command_without_window;
 use zodchi_core::util::{fail, GatewayError, Result};
 
+/// With `ZODCHI_GIT_TRACE=<file>`, every git start of the engine appends one JSON line: the zodchi process (pid and
+/// its first arguments), the git arguments, the time it took and the engine source line that asked. For measuring
+/// only; nothing reads the file.
+fn trace(args: &[&str], started: std::time::Instant, at: &std::panic::Location<'_>) {
+    let Some(file) = std::env::var_os("ZODCHI_GIT_TRACE") else { return };
+    let process: Vec<String> = std::env::args().skip(1).take(3).collect();
+    let line = serde_json::json!({
+        "pid": std::process::id(), "process": process, "git": args.iter().take(4).collect::<Vec<_>>(),
+        "ms": started.elapsed().as_millis() as u64, "at": format!("{}:{}", at.file(), at.line()),
+    });
+    if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
 pub struct Git {
     pub root: PathBuf,
 }
@@ -55,7 +70,15 @@ impl Git {
     }
 
     /// Runs git and returns its output, whatever the exit code.
+    #[track_caller]
     pub fn output(&self, args: &[&str], env: &[(&str, OsString)], stdin: Option<&[u8]>) -> Result<Output> {
+        let started = std::time::Instant::now();
+        let output = self.output_untraced(args, env, stdin);
+        trace(args, started, std::panic::Location::caller());
+        output
+    }
+
+    fn output_untraced(&self, args: &[&str], env: &[(&str, OsString)], stdin: Option<&[u8]>) -> Result<Output> {
         let mut c = self.command(env);
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -67,6 +90,7 @@ impl Git {
     }
 
     /// Runs git and returns its stdout; a non-zero exit is an error that quotes git.
+    #[track_caller]
     pub fn run_env(&self, args: &[&str], env: &[(&str, OsString)], stdin: Option<&[u8]>) -> Result<String> {
         let out = self.output(args, env, stdin)?;
         if !out.status.success() {
@@ -75,11 +99,13 @@ impl Git {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    #[track_caller]
     pub fn run(&self, args: &[&str]) -> Result<String> {
         self.run_env(args, &[], None)
     }
 
     /// Exit 0 is true, 1 is false, anything else an error.
+    #[track_caller]
     pub fn test(&self, args: &[&str]) -> Result<bool> {
         let out = self.output(args, &[], None)?;
         match out.status.code() {
@@ -89,11 +115,13 @@ impl Git {
         }
     }
 
+    #[track_caller]
     pub fn rev(&self, what: &str) -> Result<String> {
         Ok(self.run(&["rev-parse", "--verify", "--quiet", "--end-of-options", what])?.trim().to_string())
     }
 
     /// The branch HEAD names, or None when HEAD is detached.
+    #[track_caller]
     pub fn branch(&self) -> Result<Option<String>> {
         let out = self.output(&["symbolic-ref", "-q", "HEAD"], &[], None)?;
         let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -101,6 +129,7 @@ impl Git {
     }
 
     /// Every path `git status` lists (both sides of a rename), relative to the repository.
+    #[track_caller]
     pub fn dirty(&self) -> Result<Vec<String>> {
         let text = self.run(&["status", "--porcelain=v1", "-z", "-uall"])?;
         let mut out = Vec::new();
@@ -121,6 +150,7 @@ impl Git {
 
     /// The tree entry of a path in a commit: (mode, type, object id), or None when the commit has no such path. A
     /// commit Git cannot read is an error, never a missing path.
+    #[track_caller]
     pub fn entry_at(&self, commit: &str, path: &str) -> Result<Option<(String, String, String)>> {
         let out = self.run(&["ls-tree", "-z", commit, "--", path])?;
         for entry in out.split('\0') {
@@ -136,12 +166,14 @@ impl Git {
         Ok(None)
     }
 
+    #[track_caller]
     pub fn exists_at(&self, commit: &str, path: &str) -> Result<bool> {
         Ok(self.entry_at(commit, path)?.is_some())
     }
 
     /// The bytes of a regular file (mode 100644 or 100755) in a commit, or None when the commit has no regular file at
     /// that path. A tracked link (mode 120000) is a blob holding its target, never shown as a file.
+    #[track_caller]
     pub fn show(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
         let Some((mode, kind, id)) = self.entry_at(commit, path)? else { return Ok(None) };
         if kind != "blob" || !mode.starts_with("100") {
@@ -155,11 +187,13 @@ impl Git {
     }
 
     /// The mode of a path in the user's index ("100755", ...), or None when it is not there.
+    #[track_caller]
     pub fn index_mode(&self, path: &str) -> Result<Option<String>> {
         let out = self.run(&["ls-files", "-s", "-z", "--", path])?;
         Ok(out.split('\0').find(|e| e.split_once('\t').map(|(_, n)| n) == Some(path)).and_then(|e| e.split(' ').next()).map(String::from))
     }
 
+    #[track_caller]
     pub fn staged_paths(&self, base: &str, paths: &[String]) -> Result<Vec<String>> {
         if paths.is_empty() {
             return Ok(vec![]);
@@ -169,6 +203,7 @@ impl Git {
         Ok(self.run(&args)?.split('\0').filter(|path| !path.is_empty()).map(String::from).collect())
     }
 
+    #[track_caller]
     pub fn reset_index_paths(&self, base: &str, paths: &[String]) -> Result<()> {
         if !paths.is_empty() {
             let mut args = vec!["reset", "-q", "--no-refresh", base, "--"];
@@ -180,12 +215,14 @@ impl Git {
 
     /// Whether Git keeps the path as a link (mode 120000) in the commit or in the user's index: with core.symlinks
     /// false the work tree holds the link's target as a plain text file, which is no file of the package.
+    #[track_caller]
     pub fn tracked_link(&self, commit: &str, path: &str) -> Result<bool> {
         let in_commit = self.entry_at(commit, path)?.is_some_and(|(mode, _, _)| mode == "120000");
         Ok(in_commit || self.index_mode(path)?.as_deref() == Some("120000"))
     }
 
     /// The paths that differ between two tree-ishes, with their status letter (A, M, D, T), renames as add and delete.
+    #[track_caller]
     pub fn changes(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
         let out = self.run(&["diff-tree", "-r", "-z", "--name-status", "--no-renames", "--ignore-submodules=none", from, to])?;
         let mut parts = out.split('\0').filter(|s| !s.is_empty());
@@ -198,6 +235,7 @@ impl Git {
 
     /// Overlay exact candidate entries on the target tree through an alternate index.
     #[doc(hidden)]
+    #[track_caller]
     pub fn overlay_tree(&self, parent: &str, candidate: &str, paths: &[String], scratch: &Path) -> Result<String> {
         let mut entries = String::new();
         let zero = "0".repeat(parent.len());
@@ -230,6 +268,7 @@ impl Git {
 
     /// The pinned candidate is an unsigned, single-parent commit. Copy its metadata and message byte for byte.
     #[doc(hidden)]
+    #[track_caller]
     pub fn copy_commit(&self, candidate: &str, base: &str, candidate_tree: &str, parent: &str, tree: &str) -> Result<String> {
         let original = self.output(&["cat-file", "commit", candidate], &[], None)?;
         let prefix = format!("tree {candidate_tree}\nparent {base}\n");
@@ -245,11 +284,13 @@ impl Git {
     }
 
     /// The blob id of bytes as they are, without the filters of `git add` (the id a patch is written against).
+    #[track_caller]
     pub fn blob_of(&self, bytes: &[u8]) -> Result<String> {
         Ok(self.run_env(&["hash-object", "--no-filters", "--stdin"], &[], Some(bytes))?.trim().to_string())
     }
 
     /// The blob id of a file in the work tree as it is, or None when there is no such file.
+    #[track_caller]
     pub fn blob_of_file(&self, rel: &str) -> Result<Option<String>> {
         match std::fs::read(self.root.join(rel)) {
             Ok(bytes) => Ok(Some(self.blob_of(&bytes)?)),
@@ -262,6 +303,7 @@ impl Git {
     /// removed), written through an index of its own; the paths of `exec` keep their executable mode (a renamed
     /// script). The user's index and work tree stay as they are. A tree that differs from the parent anywhere but at
     /// the claimed paths themselves is refused.
+    #[track_caller]
     pub fn candidate_tree(&self, parent: &str, paths: &[String], exec: &[String], scratch: &Path) -> Result<String> {
         std::fs::create_dir_all(scratch)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
@@ -292,10 +334,12 @@ impl Git {
     }
 
     /// Writes the files of `tree` into `dir` (which must not exist yet), through an index of its own.
+    #[track_caller]
     pub fn export(&self, tree: &str, dir: &Path, scratch: &Path) -> Result<()> {
         self.export_paths(tree, dir, scratch, None)
     }
 
+    #[track_caller]
     pub fn export_paths(&self, tree: &str, dir: &Path, scratch: &Path, paths: Option<&[String]>) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
@@ -318,6 +362,7 @@ impl Git {
 
     /// Give checks their own index, HEAD, and work tree for the exact candidate. Only object reads borrow the
     /// source repository. The snapshot keeps the fork marker for the publish guard.
+    #[track_caller]
     pub fn checkout_for_checks(&self, tree: &str, dir: &Path) -> Result<()> {
         let snapshot = self.init_snapshot(dir)?;
         let head = snapshot.run(&[
@@ -330,6 +375,7 @@ impl Git {
         Ok(())
     }
 
+    #[track_caller]
     pub fn init_snapshot(&self, dir: &Path) -> Result<Git> {
         let format = self.run(&["rev-parse", "--show-object-format"])?;
         let objects = self.run(&["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
@@ -341,6 +387,7 @@ impl Git {
     }
 
     #[doc(hidden)]
+    #[track_caller]
     pub fn is_fork(&self) -> Result<bool> {
         Ok(self.run(&["remote"])?.lines().any(|name| name == "upstream"))
     }
