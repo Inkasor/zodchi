@@ -10,20 +10,17 @@ on:
 permissions:
   contents: read
 
+env:
+  # Number of non-browser shards; index 0 is reserved for browser/acceptance.
+  CI_E2E_SHARDS: '3'
+
 jobs:
-  # The job name and matrix give the check names the protection of main requires: test (<os>).
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    env:
-      # Integration tests invoke cargo build in dev. Use that profile throughout CI.
-      CARGO_PROFILE_DEV_DEBUG: '0'
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.coverage.outputs.mode }}
+      plan: ${{ steps.coverage.outputs.plan }}
+      shards: ${{ steps.matrix.outputs.shards }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -32,15 +29,34 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
+      - name: Select Rust and end-to-end coverage
+        id: coverage
+        run: node scripts/ci-select.mjs select
+      - name: Create shard matrix
+        id: matrix
+        run: node -e 'require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "shards=" + JSON.stringify(Array.from({length:Number(process.env.CI_E2E_SHARDS)+1}, (_,i)=>i)) + "\n")'
+
+  build-windows:
+    needs: select
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
       - name: Repository checks (workflows, agents, JSON, roles, publish guard)
         run: node scripts/check.mjs
       - name: CI selector tests
         run: node scripts/ci-select.test.mjs
-      - name: Select Rust and end-to-end coverage
-        id: coverage
-        run: node scripts/ci-select.mjs select
       - name: Cache Cargo dependencies and build artifacts
-        if: steps.coverage.outputs.mode != 'skip'
+        if: needs.select.outputs.mode != 'skip'
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
         with:
           workspaces: rust -> target
@@ -49,20 +65,250 @@ jobs:
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
       - name: Build the two gateway binaries in the test profile
-        if: steps.coverage.outputs.mode != 'skip'
+        if: needs.select.outputs.mode != 'skip'
         run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
       - name: Rust tests
-        if: steps.coverage.outputs.mode != 'skip'
+        if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
-      - name: End-to-end suite of the gateway (fake Codex, no model spend)
-        if: steps.coverage.outputs.mode != 'skip'
-        env:
-          CI_E2E_PLAN: ${{ steps.coverage.outputs.plan }}
-        run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
-      - name: Keep the traces of the end-to-end suite
-        if: always() && steps.coverage.outputs.mode != 'skip'
+      - name: Upload gateway binaries
+        if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: e2e-traces-${{ matrix.os }}
+          name: e2e-binaries-windows-latest
+          overwrite: true
+          path: |
+            rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+
+  e2e-windows:
+    needs: [select, build-windows]
+    if: needs.select.outputs.mode != 'skip'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.select.outputs.shards) }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: e2e-binaries-windows-latest
+          path: rust/target/debug
+      - name: Restore executable permissions
+        if: runner.os != 'Windows'
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+      - name: End-to-end suite of the gateway (fake Codex, no model spend)
+        env:
+          CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
+          CI_E2E_SHARD: ${{ matrix.shard }}
+        run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
+      - name: Keep the traces of the end-to-end suite
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-traces-windows-latest-${{ matrix.shard }}
           path: ${{ runner.temp }}/e2e-traces
           if-no-files-found: ignore
+
+  test-windows:
+    name: test (windows-latest)
+    needs: [select, build-windows, e2e-windows]
+    if: always()
+    runs-on: windows-latest
+    steps:
+      - name: Require build and e2e success
+        if: ${{ needs.select.result != 'success' || needs.build-windows.result != 'success' || (needs.e2e-windows.result != 'success' && !(needs.select.outputs.mode == 'skip' && needs.e2e-windows.result == 'skipped')) }}
+        run: exit 1
+  build-macos:
+    needs: select
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Repository checks (workflows, agents, JSON, roles, publish guard)
+        run: node scripts/check.mjs
+      - name: CI selector tests
+        run: node scripts/ci-select.test.mjs
+      - name: Cache Cargo dependencies and build artifacts
+        if: needs.select.outputs.mode != 'skip'
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: rust -> target
+          key: ${{ runner.os }}-dev-debug0-${{ hashFiles('rust/Cargo.lock') }}
+          cache-workspace-crates: true
+          cache-bin: false
+          save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
+      - name: Build the two gateway binaries in the test profile
+        if: needs.select.outputs.mode != 'skip'
+        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
+      - name: Rust tests
+        if: needs.select.outputs.mode != 'skip'
+        run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
+      - name: Upload gateway binaries
+        if: needs.select.outputs.mode != 'skip'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-binaries-macos-latest
+          overwrite: true
+          path: |
+            rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+
+  e2e-macos:
+    needs: [select, build-macos]
+    if: needs.select.outputs.mode != 'skip'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.select.outputs.shards) }}
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: e2e-binaries-macos-latest
+          path: rust/target/debug
+      - name: Restore executable permissions
+        if: runner.os != 'Windows'
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+      - name: End-to-end suite of the gateway (fake Codex, no model spend)
+        env:
+          CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
+          CI_E2E_SHARD: ${{ matrix.shard }}
+        run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
+      - name: Keep the traces of the end-to-end suite
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-traces-macos-latest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/e2e-traces
+          if-no-files-found: ignore
+
+  test-macos:
+    name: test (macos-latest)
+    needs: [select, build-macos, e2e-macos]
+    if: always()
+    runs-on: macos-latest
+    steps:
+      - name: Require build and e2e success
+        if: ${{ needs.select.result != 'success' || needs.build-macos.result != 'success' || (needs.e2e-macos.result != 'success' && !(needs.select.outputs.mode == 'skip' && needs.e2e-macos.result == 'skipped')) }}
+        run: exit 1
+  build-ubuntu:
+    needs: select
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Repository checks (workflows, agents, JSON, roles, publish guard)
+        run: node scripts/check.mjs
+      - name: CI selector tests
+        run: node scripts/ci-select.test.mjs
+      - name: Cache Cargo dependencies and build artifacts
+        if: needs.select.outputs.mode != 'skip'
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: rust -> target
+          key: ${{ runner.os }}-dev-debug0-${{ hashFiles('rust/Cargo.lock') }}
+          cache-workspace-crates: true
+          cache-bin: false
+          save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
+      - name: Build the two gateway binaries in the test profile
+        if: needs.select.outputs.mode != 'skip'
+        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
+      - name: Rust tests
+        if: needs.select.outputs.mode != 'skip'
+        run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
+      - name: Upload gateway binaries
+        if: needs.select.outputs.mode != 'skip'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-binaries-ubuntu-latest
+          overwrite: true
+          path: |
+            rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+
+  e2e-ubuntu:
+    needs: [select, build-ubuntu]
+    if: needs.select.outputs.mode != 'skip'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.select.outputs.shards) }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: e2e-binaries-ubuntu-latest
+          path: rust/target/debug
+      - name: Restore executable permissions
+        if: runner.os != 'Windows'
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+      - name: End-to-end suite of the gateway (fake Codex, no model spend)
+        env:
+          CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
+          CI_E2E_SHARD: ${{ matrix.shard }}
+        run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
+      - name: Keep the traces of the end-to-end suite
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-traces-ubuntu-latest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/e2e-traces
+          if-no-files-found: ignore
+
+  test-ubuntu:
+    name: test (ubuntu-latest)
+    needs: [select, build-ubuntu, e2e-ubuntu]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require build and e2e success
+        if: ${{ needs.select.result != 'success' || needs.build-ubuntu.result != 'success' || (needs.e2e-ubuntu.result != 'success' && !(needs.select.outputs.mode == 'skip' && needs.e2e-ubuntu.result == 'skipped')) }}
+        run: exit 1

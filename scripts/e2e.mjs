@@ -27,7 +27,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { durationLookup, loadDurations, parseJobs, shardResult, shardScenarios } from "./ci-select.mjs";
+import { durationLookup, loadDurations, parseJobs, phasePlan, phaseShardLabel, shardResult } from "./ci-select.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FAKE = path.join(ROOT, "scripts", "e2e", "fake-codex.mjs");
@@ -1385,14 +1385,15 @@ const selectedScenarios = scenarios.filter((x) => !wanted.length || wanted.inclu
 if (jobs > 1) {
   const seconds = loadDurations();
   const duration = durationLookup(seconds);
-  const shards = shardScenarios(selectedScenarios.map(s => s.name), jobs, seconds);
-  for (const [i, shard] of shards.entries()) {
+  const phases = phasePlan(selectedScenarios.map(s => s.name), jobs, seconds);
+  for (const { number, shards } of phases) for (const [i, shard] of shards.entries()) {
     const expected = shard.reduce((sum, name) => sum + duration(name), 0);
-    console.log(`Shard ${i + 1}: ${shard.length} scenarios, expected ${Number(expected.toFixed(1))} seconds`);
+    console.log(`${phaseShardLabel(number, i).display}: ${shard.length} scenarios, expected ${Number(expected.toFixed(1))} seconds: ${shard.join(", ")}`);
   }
-  const results = await Promise.all(shards.map((shard, i) => new Promise(resolve => {
+  const results = [];
+  for (const { number, shards } of phases) results.push(...await Promise.all(shards.map((shard, i) => new Promise(resolve => {
     const args = [fileURLToPath(import.meta.url), "--no-build", "--cargo-profile", profile,
-      "--out", path.join(traces, `shard-${i + 1}`)];
+      "--out", path.join(traces, phaseShardLabel(number, i).trace)];
     args.push("--bin-dir", binDir);
     if (keep) args.push("--keep");
     const child = spawn(process.execPath, [...args, ...shard], { cwd: ROOT, stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
@@ -1415,7 +1416,7 @@ if (jobs > 1) {
       if (pending) line(pending.replace(/\r$/, ""));
       resolve(shardResult(counts, shard.length, code));
     });
-  })));
+  }))));
   const sums = results.reduce((a, b) => a.map((n, i) => n + b.counts[i]), [0, 0, 0, 0, 0]);
   console.log(`\nscenarios ${((Date.now() - suiteStarted) / 1000).toFixed(1)} s: ${sums[0]} passed, ${sums[1]} failed, ${sums[2]} skipped, ${sums[3]} blocked, ${sums[4]} not run; traces in ${traces}`);
   if (!keep) {
