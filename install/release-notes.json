@@ -1,6 +1,6 @@
 {
   "highlights": [
     "Discover workflows with zodchi flow list and zodchi flow <workflow> --help. Use candidate-acceptance for a candidate build and release-acceptance for a deployed release.",
-    "1.0.8 (includes 1.0.7): zodchi flow wave runs a graph of packages in parallel, integrates each onto a private ref with checks, reworks red ones, reviews and lands the result; zodchi flow integrate/land and flow attention; zodchi expert for one-shot expert calls; review findings ledger; Zodchi copies take line endings from the repository; build caches of check copies stay bounded; gix git backend behind ZODCHI_GIT_BACKEND; first e2e scenarios ported to Rust."
+    "1.0.8: zodchi flow wave runs a graph of packages, integrates them with checks and lands the reviewed result; flow integrate/land, flow attention, zodchi expert; line endings follow the repository; check caches stay bounded."
   ]
 }
