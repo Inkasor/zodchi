@@ -113,7 +113,7 @@ class Trace {
     this.lines.push(redact(text));
   }
   ok(cond, message) {
-    if (record) record.assertions.push({ name: message.replace(/ \(got .*$/, "").replace(/ \(offset \d+ ms\)$/, "").replace(/: [\s\S]*$/, ""), passed: Boolean(cond) });
+    if (record) record.assertions.push({ name: message.replace(/ \(got .*$/, "").replace(/ \(offset -?\d+ ms\)$/, "").replace(/: [\s\S]*$/, ""), passed: Boolean(cond) });
     if (!cond) {
       this.log(`FAILED: ${message}`);
       throw new Failure(message);
@@ -1444,22 +1444,9 @@ function build() {
 // More scenarios live in scripts/e2e/scenarios/*.mjs, one file per area, so parallel packages each add their own file
 // instead of editing this one. Each file's default export receives the helpers and registers with scenario().
 if (record?.scenario === "cli-submit-pipe") {
-  const originalSpawn = childProcess.spawn;
-  childProcess.spawn = (program, args, options) => {
-    if (program !== ZODCHI || args[0] !== "submit" || options?.stdio?.[1] !== "pipe") return originalSpawn(program, args, options);
-    const child = originalSpawn(program, args, options);
-    const chunks = [];
-    const push = child.stdout.push;
-    child.stdout.push = function (chunk, ...rest) {
-      if (chunk !== null) chunks.push(Buffer.from(chunk));
-      return push.call(this, chunk, ...rest);
-    };
-    child.once("close", code => {
-      const stdout = Buffer.concat(chunks); const stderr = Buffer.alloc(0); // stderr is inherited by the scenario.
-      record.commands.push({ program, argv: args, cwd: options.cwd, code, stdout: stdout.toString("utf8"), stderr: stderr.toString("utf8"), stdoutBytes: [...stdout], stderrBytes: [...stderr], timedOut: false });
-    });
-    return child;
-  };
+  const { recordingSpawn } = await import(pathToFileURL(path.join(ROOT, "scripts", "e2e", "record-submit.mjs")).href);
+  fs.mkdirSync(path.join(scratch, "outputs"), { recursive: true });
+  childProcess.spawn = recordingSpawn(childProcess.spawn, { program: ZODCHI, record, stderrFile: path.join(scratch, "outputs", "direct-submit.err") });
   syncBuiltinESMExports();
 }
 {

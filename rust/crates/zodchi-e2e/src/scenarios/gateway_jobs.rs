@@ -3,13 +3,7 @@ use serde_json::{json, Value};
 use std::{fs, io, path::Path, time::Duration};
 
 pub fn pipe(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
-    use std::{
-        io::Read,
-        process::{Command, Stdio},
-        sync::{mpsc, Arc, Mutex},
-        thread,
-        time::Instant,
-    };
+    use std::thread;
     let mut w = World::for_scenario(out, scratch, "cli-submit-pipe")?;
     let result = (|| -> io::Result<()> {
         fs::create_dir_all(&w.repo)?;
@@ -37,113 +31,51 @@ pub fn pipe(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
             .prompt("pipe.md", "HOLD:pipe")?
             .to_string_lossy()
             .into_owned();
-        let args = ["--role", "ask", "--key", "pipe", "--prompt", &prompt];
-        let mut child = Command::new(&exe)
-            .arg("submit")
-            .args(args)
-            .current_dir(&repo)
-            .env("HOME", &w.home)
-            .env("USERPROFILE", &w.home)
-            .env("ZODCHI_HOME", &w.zhome)
-            .env("CODEX_HOME", &w.codex)
-            .env("ZODCHI_ROLES", &w.roles)
-            .env("ZODCHI_CHECK_SLOT_DIR", w.dir.join("check-slot"))
-            .env(
-                "ZODCHI_CODEX_BIN",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/e2e/fake-codex.mjs"),
-            )
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("ZODCHI_DENYLIST")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        let mut stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let capture = Arc::clone(&captured);
-        thread::spawn(move || {
-            let mut buf = [0; 4096];
-            let result = loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) => break Ok(()),
-                    Ok(n) => capture.lock().unwrap().extend_from_slice(&buf[..n]),
-                    Err(e) => break Err(e),
-                }
-            };
-            let _ = tx.send((result, Instant::now()));
-        });
-        let entered_result = w.wait_entered("pipe", Duration::from_secs(30));
-        let entered = Instant::now();
-        if entered_result.is_ok() {
-            let release = w.codex.join("fake-release-pipe");
-            thread::spawn(move || {
-                thread::sleep(Duration::from_secs(6));
-                let _ = fs::write(release, "");
-            });
-        }
-        let deadline = entered + Duration::from_secs(8);
-        let mut status = None;
-        let mut read = None;
-        let mut failure = entered_result.err();
-        while failure.is_none() && (status.is_none() || read.is_none()) {
-            match child.try_wait() {
-                Ok(Some(s)) => status = Some(s),
-                Ok(None) => {}
-                Err(e) => {
-                    failure = Some(e);
-                    break;
-                }
+        let args: Vec<String> = [
+            "submit", "--role", "ask", "--key", "pipe", "--prompt", &prompt,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Node: spawn with stdout piped and stderr inherited, wait for the hold marker, then release the turn
+        // after six seconds, await the exit and stdout EOF (EOF within eight seconds of the marker).
+        let release = w.codex.join("fake-release-pipe");
+        let marker = w.codex.join("fake-entered-pipe");
+        let piped = w.piped_command(
+            &exe,
+            &args,
+            &repo,
+            &marker,
+            Duration::from_secs(30),
+            Duration::from_secs(8),
+            move || {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(6));
+                    let _ = fs::write(release, "");
+                });
+            },
+        );
+        let piped = match piped {
+            Ok(piped) => piped,
+            Err(e) => {
+                let _ = w.release("pipe");
+                return Err(e);
             }
-            if read.is_none() {
-                match rx.try_recv() {
-                    Ok(v) => read = Some(v),
-                    Err(mpsc::TryRecvError::Empty) => {}
-                    Err(e) => {
-                        failure = Some(io::Error::other(e));
-                        break;
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                failure = Some(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "submit or stdout timed out",
-                ));
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let timed_out = failure
-            .as_ref()
-            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut);
-        if failure.is_some() {
-            let _ = w.release("pipe");
-            if status.is_none() {
-                let _ = child.kill();
-                status = child.wait().ok();
-            }
-        }
-        let bytes = captured.lock().unwrap().clone();
-        w.commands.push(json!({
-            "program": exe, "argv": ["submit", "--role", "ask", "--key", "pipe", "--prompt", &prompt],
-            "cwd": repo, "code": status.and_then(|s| s.code()), "stdout": String::from_utf8_lossy(&bytes),
-            "stderr": "", "stdoutBytes": bytes, "stderrBytes": [], "timedOut": timed_out
-        }));
-        if let Some(e) = failure {
-            return Err(e);
-        }
+        };
         w.assertion(
             "submit process exited successfully".into(),
-            status.and_then(|s| s.code()) == Some(0),
+            piped.code == Some(0),
         )?;
-        let (read_result, eof) = read.unwrap();
-        read_result?;
+        let (Some(entered), Some(eof)) = (piped.entered, piped.eof) else {
+            return Err(io::Error::other("stdout reached EOF"));
+        };
+        // Node rounds eofAt - enteredAt, which is negative when the submit closed stdout before the turn
+        // entered; a saturated zero gives the same verdict against the 3000 ms bound.
         w.assertion(
             "pipe closed well before the six-second turn ended".into(),
             (eof.saturating_duration_since(entered).as_secs_f64() * 1000.0).round() < 3000.0,
         )?;
-        let value: Value = serde_json::from_slice(&bytes)?;
+        let value: Value = serde_json::from_slice(&piped.stdout)?;
         w.assertion(
             "the pipe carries the usual JSON".into(),
             value["job"]["key"] == "pipe",
@@ -296,7 +228,8 @@ fn expect_queued(w: &mut World, exe: &Path, key: &str) -> io::Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let (_, out, _) = call(w, exe, &["job", "--key", key])?;
-        let job = serde_json::from_str::<Value>(&out)?["job"].clone();
+        // Node probes `result.json?.job.workerPid`: stdout that is not JSON is another probe, not a failure.
+        let job = serde_json::from_str::<Value>(&out).map_or(Value::Null, |v| v["job"].clone());
         if job["workerPid"].as_u64().is_some_and(|pid| pid != 0) {
             return w.assertion(format!("{key} is queued"), job["status"] == "queued");
         }
