@@ -43,6 +43,8 @@ const option = (name) => { const i = argv.indexOf(name); if (i < 0) return null;
 const noBuild = flag("--no-build");
 const keep = flag("--keep");
 const outOption = option("--out");
+const recordOption = option("--record");
+const scratchOption = option("--scratch-root");
 const binOption = option("--bin-dir");
 const cargoProfile = option("--cargo-profile");
 const jobsIndex = argv.indexOf("--jobs");
@@ -59,7 +61,11 @@ const binaries = ["zodchi" + EXE, "zodchi-server" + EXE];
 const wanted = argv;
 
 const tempDirectory = fs.realpathSync(os.tmpdir());
-const scratch = fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
+if (scratchOption && !recordOption) throw new Error("--scratch-root requires --record");
+const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
+if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
+const record = recordOption ? { scenario: "gateway-wait-keys-first-missing", root: scratch, commands: [], assertions: [], verdict: null } : null;
+if (record && (argv.length !== 1 || argv[0] !== record.scenario || jobs !== 1)) throw new Error("--record requires the single gateway-wait-keys-first-missing scenario and --jobs 1");
 // Windows keeps the executable of a detached worker locked until it exits. Keep candidate test workers off the
 // build artifacts so the next package can rebuild into the same Cargo target directory.
 const runBinDir = WIN && (binOption || profile === "check") ? path.join(scratch, "bin") : binDir;
@@ -105,6 +111,7 @@ class Trace {
     this.lines.push(redact(text));
   }
   ok(cond, message) {
+    if (record) record.assertions.push({ name: message.replace(/ \(got .*$/, "").replace(/: [\s\S]*$/, ""), passed: Boolean(cond) });
     if (!cond) {
       this.log(`FAILED: ${message}`);
       throw new Failure(message);
@@ -142,6 +149,7 @@ let outputs = 0;
  *  it starts may inherit them, and a pipe would then stay open until the worker ends. */
 function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = {}) {
   return new Promise((resolve, reject) => {
+    const inputBytes = record && args[0] === "wait" ? [...fs.readFileSync(args[args.indexOf("--list") + 1])] : undefined;
     const base = path.join(scratch, "outputs", String(++outputs));
     fs.mkdirSync(path.dirname(base), { recursive: true });
     const [outFd, errFd] = [fs.openSync(`${base}.out`, "w"), fs.openSync(`${base}.err`, "w")];
@@ -150,13 +158,17 @@ function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = 
     fs.closeSync(errFd);
     let spawnError = "";
     let ended = false;
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
     const end = (code) => {
       if (ended) return;
       ended = true;
       clearTimeout(timer);
       const out = fs.readFileSync(`${base}.out`, "utf8");
       const err = fs.readFileSync(`${base}.err`, "utf8") + spawnError;
+      if (record) {
+        record.commands.push({ program, argv: args, cwd: cwd || process.cwd(), code, stdout: out, stderr: err, stdoutBytes: [...fs.readFileSync(`${base}.out`)], stderrBytes: [...fs.readFileSync(`${base}.err`)], inputBytes, timedOut });
+      }
       let json = null;
       try { json = JSON.parse(out); } catch { /* not JSON */ }
       t.log(`$ ${label || path.basename(program)} ${args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}${cwd ? `   (in ${cwd})` : ""}`);
@@ -199,7 +211,8 @@ function world(name, { signedIn = true, maxParallelJobs } = {}) {
 function repo(t, w, name = "repo", { ignore = true } = {}) {
   const dir = path.join(w.dir, name);
   fs.mkdirSync(dir, { recursive: true });
-  const r = spawnSync("git", ["-c", "init.defaultBranch=main", "init", "-q", dir], { env: w.env, encoding: "utf8", windowsHide: true });
+  const r = spawnSync("git", ["-c", "init.defaultBranch=main", "init", "-q", dir], { env: w.env, ...(record ? { cwd: scratch } : {}), encoding: record ? "buffer" : "utf8", windowsHide: true });
+  if (record) record.commands.push({ program: "git", argv: ["-c", "init.defaultBranch=main", "init", "-q", dir], cwd: scratch, code: r.status, stdoutBytes: r.stdout && [...r.stdout], stderrBytes: r.stderr && [...r.stderr], timedOut: false });
   checkStartup(r.status, "git");
   t.ok(r.status === 0, `git init ${name}`);
   if (ignore) fs.writeFileSync(path.join(dir, ".gitignore"), ".agent-tmp/\n");
@@ -1530,6 +1543,10 @@ for (const s of selectedScenarios) {
   const ms = Date.now() - started;
   if (outcome.skip) t.log(`SKIP: ${outcome.skip}`);
   if (outcome.blocked) t.log(`BLOCKED: ${outcome.blocked}`);
+  if (record) {
+    record.verdict = outcome.error ? "fail" : outcome.blocked ? "blocked" : outcome.skip ? "skip" : "pass";
+    fs.writeFileSync(recordOption, JSON.stringify(record, null, 2));
+  }
   t.write();
   if (outcome.error) {
     failed++;
@@ -1549,7 +1566,7 @@ for (const s of selectedScenarios) {
 const total = Date.now() - suiteStarted;
 const notRun = selectedScenarios.length - passed - failed - skipped - blocked;
 console.log(`\nscenarios ${(total / 1000).toFixed(1)} s: ${passed} passed, ${failed} failed, ${skipped} skipped, ${blocked} blocked, ${notRun} not run; traces in ${traces}`);
-if (!failed && !blocked && !keep) {
+if (!failed && !blocked && !keep && !record) {
   // Workers may hold a file for a moment after their job ended; what stays behind is in the temp folder.
   try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }); } catch { /* left in the temp folder */ }
 } else if (failed || blocked) {

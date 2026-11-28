@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/zodchi-e2e",
     "crates/zodchi-core",
     "crates/zodchi-cli",
     "crates/zodchi-server",

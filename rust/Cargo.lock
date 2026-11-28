@@ -3392,6 +3392,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zodchi-e2e"
+version = "1.0.6"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "zodchi-flow"
 version = "1.0.6"
 dependencies = [
