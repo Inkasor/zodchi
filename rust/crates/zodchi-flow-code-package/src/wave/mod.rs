@@ -4,6 +4,9 @@ use zodchi_flow_engine::boundary::Exit;
 
 pub mod plan;
 pub mod state;
+mod journal;
+mod run;
+pub use run::{reconcile_locked, start, status, wait};
 
 pub fn validate_wave(path: &str) -> Result<Exit> {
     let plan = plan::load(Path::new(path)).map_err(GatewayError)?;

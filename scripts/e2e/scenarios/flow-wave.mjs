@@ -2,6 +2,22 @@
 import path from "node:path";
 
 export default function register({ scenario, flowWorld, zodchi }) {
+  scenario("flow-wave-empty", "an empty wave finishes and can be observed without changing it", async t => {
+    const f = flowWorld(t, "flow-wave-empty");
+    const planFile = path.join(f.w.dir, "wave-empty.json");
+    fs.writeFileSync(planFile, JSON.stringify({ label: "empty", repo: f.r, packages: [] }));
+    const wave = args => zodchi(t, f.w, ["flow", "wave", ...args], { cwd: f.r, env: f.w.env });
+    const started = await wave(["run", planFile, "--detach"]);
+    t.eq(started.code, 0, "empty wave starts");
+    const id = started.json?.runId;
+    t.ok(typeof id === "string" && id.length > 0, "the wave has a durable id");
+    const waited = await wave(["wait", id, "--timeout-min", "0.5"]);
+    t.eq(waited.code, 0, "waiting for a finished wave succeeds");
+    const status = await wave(["status", id, "--json"]);
+    t.eq(status.code, 0, "finished wave remains observable");
+    t.eq(status.json?.frontier, [], "finished empty wave has no frontier");
+  });
+
   scenario("flow-wave-validate", "validate wave layers, dependencies and parallel claims", async t => {
     const f = flowWorld(t, "flow-wave-validate");
     const planFile = path.join(f.w.dir, "wave.json");
