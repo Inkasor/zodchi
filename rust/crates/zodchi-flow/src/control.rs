@@ -423,6 +423,38 @@ pub(crate) fn launch_start(journal: &Journal, id: &str) -> Result<Exit> {
     launch(journal, id, None)
 }
 
+/// Start a wave's reconciler as a detached worker. It is never a paid worker: packages start their own.
+pub(crate) fn launch_wave(journal: &Journal, id: &str) -> Result<Exit> {
+    boundary::launch(journal, id, None, |_| false, zodchi_flow_code_package::wave::status)
+}
+
+/// Resume a wave's reconciler in the background unless it has finished or is still live.
+pub(crate) fn resume_wave(id: &str) -> Result<Exit> {
+    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if run["workflow"] != "wave" {
+        return fail(format!("{id} is not a wave"));
+    }
+    if journal.file("result.json").is_file() {
+        return zodchi_flow_code_package::wave::status(id);
+    }
+    launch_wave(&journal, id)
+}
+
+/// The wave's package resume: detached, so the reconciler never waits for a package.
+pub(crate) fn resume_wave_package(id: &str) -> Result<Exit> {
+    resume(crate::code_package::WORKFLOW, id, None, None, true)
+}
+
+fn wave_worker(journal: &Journal, id: &str) -> Result<Exit> {
+    let exit = zodchi_flow_code_package::wave::reconcile_locked(
+        id, crate::code_package::start_detached, resume_wave_package,
+    ).unwrap_or_else(|error| Exit {
+        result: json!({ "runId": id, "status": "stopped", "stoppedAt": "worker", "infra": error.0 }), code: 2,
+    });
+    journal.write_value("worker-result.json", &exit.result)?;
+    Ok(exit)
+}
+
 fn launch(journal: &Journal, id: &str, rerun: Option<&str>) -> Result<Exit> {
     boundary::launch(
         journal,
@@ -498,6 +530,9 @@ pub fn resume(workflow: &str, id: &str, given: Option<&Value>, rerun: Option<&st
 
 pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
     let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if run["workflow"] == "wave" && rerun.is_none() {
+        return wave_worker(&journal, id);
+    }
     if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
         return Ok(exit);
     }

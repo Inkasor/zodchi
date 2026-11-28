@@ -455,8 +455,16 @@ fn cli_catalog_controls_and_invalid_calls() {
 ",
             "       zodchi flow land <ref> [--expect <commit>]
 ",
-            // 1.0.8: the wave plan check.
+            // 1.0.8: the wave plan check and its reconciler.
             "       zodchi flow wave validate <plan>
+",
+            "       zodchi flow wave run <plan> [--detach]
+",
+            "       zodchi flow wave resume <wave-id> [--detach]
+",
+            "       zodchi flow wave status <wave-id> [--json]
+",
+            "       zodchi flow wave wait <wave-id> [--timeout-min N]
 ",
         ));
     assert_eq!(help["usage"], usage.as_str());

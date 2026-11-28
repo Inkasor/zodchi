@@ -120,6 +120,10 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow integrate --status <ref>
        zodchi flow land <ref> [--expect <commit>]
        zodchi flow wave validate <plan>
+       zodchi flow wave run <plan> [--detach]
+       zodchi flow wave resume <wave-id> [--detach]
+       zodchi flow wave status <wave-id> [--json]
+       zodchi flow wave wait <wave-id> [--timeout-min N]
        zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]
        zodchi flow budget <run-id> [--add-calls <n>] [--add-minutes <n>]
        zodchi flow remark <run-id> --file <text>
@@ -320,6 +324,30 @@ pub fn controlling_terminal() -> io::Result<fs::File> {
     Ok(terminal)
 }
 
+/// `zodchi flow wave ...`: the plan check and the reconciler of dependent packages (docs/wave-design.md).
+fn wave(args: &[String]) -> Result<Exit> {
+    use zodchi_flow_code_package::wave;
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["validate", plan] => zodchi_flow_code_package::validate_wave(plan),
+        ["run", plan] | ["run", plan, "--detach"] => wave::start(
+            plan, words.len() == 3, control::launch_wave, code_package::start_detached, control::resume_wave_package,
+        ),
+        ["resume", id] => wave::reconcile_locked(id, code_package::start_detached, control::resume_wave_package),
+        ["resume", id, "--detach"] => control::resume_wave(id),
+        ["status", id] | ["status", id, "--json"] => wave::status(id),
+        ["wait", id] => wave::wait(id, None),
+        ["wait", id, "--timeout-min", minutes] => {
+            let minutes = minutes.parse::<f64>().ok().filter(|m| m.is_finite() && *m >= 0.0).ok_or_else(|| {
+                GatewayError(format!("--timeout-min needs a finite, nonnegative duration in minutes.
+{USAGE}"))
+            })?;
+            wave::wait(id, Some(minutes))
+        }
+        _ => fail(USAGE),
+    }
+}
+
 /// `zodchi flow <workflow> ...`: the result of the run.
 pub fn cli(args: &[String]) -> Result<Exit> {
     let Some(name) = args.first() else { return fail(USAGE) };
@@ -356,7 +384,7 @@ pub fn cli(args: &[String]) -> Result<Exit> {
         [command, id] if command == "status" => return control::status(id),
         [command, id, flag] if command == "status" && flag == "--handoff" => return control::handoff(id),
         [command, id] if command == "apply" => return zodchi_flow_code_package::apply(id),
-        [command, subcommand, plan] if command == "wave" && subcommand == "validate" => return zodchi_flow_code_package::validate_wave(plan),
+        [command, rest @ ..] if command == "wave" => return wave(rest),
         [command, rest @ ..] if command == "integrate" => return zodchi_flow_code_package::integrate(rest),
         [command, rest @ ..] if command == "land" => return zodchi_flow_code_package::land(rest),
         [command, id, rest @ ..] if command == "budget" => return control::extend_budget(id, rest),
