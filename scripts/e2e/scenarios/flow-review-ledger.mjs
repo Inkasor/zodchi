@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export default function register({ scenario, flowWorld, zodchi, FIXED }) {
+export default function register({ scenario, flowWorld: baseWorld, gitOut, zodchi, FIXED }) {
   const math = "src/math.mjs";
+  // Every scenario here runs an isolated candidate: its worktree must check out the same LF bytes the fake patches
+  // hash, as in flow-isolated.mjs, so a global core.autocrlf=true on Windows cannot turn them into stale patches.
+  const flowWorld = (t, name) => { const f = baseWorld(t, name); gitOut(f.r, ["config", "core.autocrlf", "false"]); return f; };
   const cli = (t, f, args) => zodchi(t, f.w, ["flow", ...args], { cwd: f.r, env: f.w.env });
   const original = f => fs.readFileSync(path.join(f.r, math), "utf8");
 
