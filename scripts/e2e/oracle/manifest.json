@@ -765,7 +765,10 @@
   {
    "id": "gateway-wait-keys-first-missing",
    "source": "scripts/e2e/scenarios/gateway-wait-keys-order.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_wait_keys.rs",
+    "parity": "2026-11-28 e2e-pair parity, negative controls order/omit/diagnostic/cwd/executable fail"
+   }
   },
   {
    "id": "oracle-compare",
