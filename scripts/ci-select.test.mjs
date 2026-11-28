@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadDurations, selectChanges, shardCount, shardPlan, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
+import { loadDurations, parseJobs, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
 
 const skip = { mode: "skip", scenarios: [] };
 const full = { mode: "full", scenarios: [] };
@@ -90,6 +90,19 @@ test("duration sharding is deterministic, complete and balanced", () => {
   assert.deepEqual(shardScenarios(["d", "c", "b", "a"], 2, { a: 1, b: 1, c: 1, d: 1 }), [["a", "c"], ["b", "d"]]);
 });
 
+test("browser and acceptance scenarios share a dedicated serial shard", () => {
+  const names = ["a", "browser-one", "b", "acceptance-two", "browser-three", "c"];
+  const seconds = Object.fromEntries(names.map(name => [name, 1]));
+  const shards = shardScenarios(names, 3, seconds);
+  assert.deepEqual(shards, shardScenarios([...names].reverse(), 3, seconds));
+  assert.deepEqual(shards.flat().sort(), [...names].sort());
+  assert.deepEqual(shards[0], ["acceptance-two", "browser-one", "browser-three"]);
+  assert.ok(shards.slice(1).every(shard => shard.every(name => !/browser|acceptance/.test(name))));
+  assert.deepEqual(shardScenarios(names, 1, seconds).flat().sort(), [...names].sort());
+  assert.deepEqual(shardScenarios(["browser-one", "acceptance-two"], 4, seconds), [["acceptance-two", "browser-one"]]);
+  assert.deepEqual(shardScenarios(names, 8, seconds).flat().sort(), [...names].sort());
+});
+
 test("committed durations provide the numeric map used by the CLI", () => {
   const seconds = loadDurations();
   assert.ok(seconds && typeof seconds === "object" && !Array.isArray(seconds));
@@ -131,4 +144,21 @@ test("shard count uses cores or validates the CI override", () => {
   for (const value of ["", "0", "9", "-1", "1.5", " 2", "2x"]) {
     assert.throws(() => shardCount(value, 4), /CI_E2E_SHARDS/);
   }
+});
+
+test("jobs accepts only integers from one to eight", () => {
+  assert.equal(parseJobs(undefined), 1);
+  for (const value of ["1", "3", "8"]) assert.equal(parseJobs(value), Number(value));
+  for (const value of ["", "0", "9", "-1", "1.5", " 2", "2x"]) {
+    assert.throws(() => parseJobs(value), /--jobs/);
+  }
+});
+
+test("shard process status stays separate from scenario counts", () => {
+  assert.deepEqual(shardResult(null, 3, 1), { counts: [0, 0, 0, 0, 3], status: 1 });
+  assert.deepEqual(shardResult(null, 3, 2), { counts: [0, 0, 0, 0, 3], status: 2 });
+  assert.deepEqual(shardResult(null, 3, 0), { counts: [0, 0, 0, 0, 3], status: 1 });
+  assert.deepEqual(shardResult(null, 3, null), { counts: [0, 0, 0, 0, 3], status: 1 });
+  assert.deepEqual(shardResult([2, 0, 0, 0, 1], 3, 2), { counts: [2, 0, 0, 0, 1], status: 2 });
+  assert.deepEqual(shardResult([1, 1, 0, 1, 0], 3, 2), { counts: [1, 1, 0, 1, 0], status: 1 });
 });

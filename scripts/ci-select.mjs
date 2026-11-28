@@ -151,7 +151,7 @@ async function selectPullRequest() {
   }
 }
 
-function durationLookup(seconds) {
+export function durationLookup(seconds) {
   const values = Object.values(seconds).sort((a, b) => a - b);
   const middle = Math.floor(values.length / 2);
   const median = values.length ? (values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2) : 0;
@@ -170,16 +170,34 @@ export function shardCount(override, cores) {
   return Math.max(2, Math.min(4, cores - 1));
 }
 
+export function parseJobs(value) {
+  if (value === undefined) return 1;
+  if (!/^[1-8]$/.test(value)) throw new Error("--jobs must be an integer from 1 to 8");
+  return Number(value);
+}
+
+// A shard can fail before it reports any scenario results; keep that status out of the counts.
+export function shardResult(counts, size, code) {
+  const resultCounts = counts ?? [0, 0, 0, 0, size];
+  const status = resultCounts[1] || (code !== 0 && code !== 2) || (!counts && code === 0)
+    ? 1 : resultCounts[3] || code === 2 ? 2 : 0;
+  return { counts: resultCounts, status };
+}
+
 export function shardScenarios(names, count, seconds) {
   const duration = durationLookup(seconds);
-  const shards = Array.from({ length: count }, () => []);
-  const totals = Array(count).fill(0);
-  for (const name of [...names].sort((a, b) => duration(b) - duration(a) || (a < b ? -1 : a > b ? 1 : 0))) {
+  const sorted = [...names].sort((a, b) => duration(b) - duration(a) || (a < b ? -1 : a > b ? 1 : 0));
+  const browser = count > 1 ? sorted.filter(name => /browser|acceptance/.test(name)) : [];
+  const remaining = browser.length ? sorted.filter(name => !/browser|acceptance/.test(name)) : sorted;
+  const slots = count - (browser.length ? 1 : 0);
+  const shards = Array.from({ length: slots }, () => []);
+  const totals = Array(slots).fill(0);
+  for (const name of remaining) {
     const lightest = totals.indexOf(Math.min(...totals));
     shards[lightest].push(name);
     totals[lightest] += duration(name);
   }
-  return shards.filter(shard => shard.length);
+  return [...(browser.length ? [browser] : []), ...shards.filter(shard => shard.length)];
 }
 
 export function shardPlan(mode, names, count, seconds) {
