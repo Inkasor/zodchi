@@ -455,6 +455,9 @@ fn cli_catalog_controls_and_invalid_calls() {
 ",
             "       zodchi flow land <ref> [--expect <commit>]
 ",
+            // 1.0.8: the wave plan check.
+            "       zodchi flow wave validate <plan>
+",
         ));
     assert_eq!(help["usage"], usage.as_str());
     let mut prior_catalog = list.clone();
@@ -1168,6 +1171,8 @@ fn worker_and_resume_reuse_the_interrupted_local_write() {
     let review_request = dir.join(review_events[0]["request"].as_str().unwrap());
     let mut schema = read_json(&review_request)["role"]["outputSchema"].clone();
     schema.sort_all_objects();
+    // 1.0.8: the review schema gained the `blocker` field of the findings ledger, so its hash is the 1.0.8 one,
+    // recorded in the baseline in place of the 1.0.4 value.
     assert_eq!(
         sha256_hex(schema.to_string()),
         baseline()["codePackageReviewSchemaSha256"].as_str().unwrap()
