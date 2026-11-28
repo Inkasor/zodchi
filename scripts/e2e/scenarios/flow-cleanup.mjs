@@ -18,6 +18,47 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
     return f;
   };
 
+  scenario("flow-cleanup-build-cache", "preview and sweep old build artifacts", async (t) => {
+    const f = cleanupWorld(t, "flow-cleanup-build-cache");
+    const root = path.join(f.w.zhome, "flow-cache", "fixture", "writer");
+    write(path.join(f.w.zhome, "flow-checks", "fixture", "repository.json"), JSON.stringify({ path: f.r }));
+    const oldFile = path.join(root, "target", "debug", "deps", "old");
+    const fresh = path.join(root, "target", "debug", "deps", "fresh");
+    write(oldFile, "old artifact");
+    write(fresh, "fresh artifact");
+    const old = new Date(Date.now() - 48 * 3600_000);
+    fs.utimesSync(oldFile, old, old);
+    const preview = await flow(t, f, ["cleanup"]);
+    const item = preview.json?.items.find(entry => entry.kind === "build-cache" && samePath(entry.path, root));
+    t.eq(item?.sizeBytes, Buffer.byteLength("old artifact"), "preview counts only the old artifact");
+    const applied = await flow(t, f, ["cleanup", "--apply"]);
+    t.eq(applied.code, 0, "sweep succeeds");
+    t.ok(!fs.existsSync(oldFile) && fs.existsSync(fresh), "sweep keeps fresh artifacts");
+  });
+
+  scenario("flow-cleanup-under-limit", "leave old artifacts when the cache is under its limit", async (t) => {
+    const f = cleanupWorld(t, "flow-cleanup-under-limit");
+    const ready = path.join(f.w.dir, "artifact-path.txt");
+    write(path.join(f.r, "make-old.mjs"), `
+import fs from "node:fs";
+import path from "node:path";
+const file = path.join(process.cwd(), "target", "debug", "deps", "old");
+fs.mkdirSync(path.dirname(file), { recursive: true });
+fs.writeFileSync(file, "old artifact");
+const old = new Date(Date.now() - 48 * 3600_000);
+fs.utimesSync(file, old, old);
+fs.writeFileSync(${JSON.stringify(ready)}, file);
+`);
+    gitOut(f.r, ["add", "--", "make-old.mjs"]);
+    gitOut(f.r, ["commit", "-qm", "Add cache fixture"]);
+    f.answer("write", f.patch([f.modify(math, STUB, FIXED)]));
+    f.answer("review 1", f.review("approved"));
+    const result = await f.flow(["--args", f.args({ checks: ["node make-old.mjs"], verify: [] })]);
+    t.eq(result.code, 0, "the check completes");
+    t.ok(fs.existsSync(fs.readFileSync(ready, "utf8")), "the under-limit cache retains its old artifact");
+    t.ok(!readEvents(result.json.journal).some(event => event.action === "build-cache sweep"), "no automatic sweep is journaled");
+  });
+
   scenario("flow-cleanup-command", "preview and reclaim disk space while preserving an interrupted application", async (t) => {
     const f = cleanupWorld(t, "flow-cleanup-command");
     gitOut(f.r, ["config", "core.autocrlf", "false"]);
@@ -192,7 +233,9 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
     gitOut(busy.r, ["commit", "-qm", "Add waiting check"]);
     busy.answer("write", busy.patch([busy.modify(math, STUB, FIXED)]));
     busy.answer("review 1", busy.review("approved"));
+    write(path.join(busy.w.zhome, "flow.json"), JSON.stringify({ cacheLimitGb: 0 }));
     const running = busy.flow(["--args", busy.args({ checks: ["node wait-check.mjs"], verify: [] })]);
+    let oldBuild;
     try {
       await t.until("the check holds its slot", () => fs.existsSync(ready));
       const busyRoot = path.join(busy.w.zhome, "flow-checks");
@@ -207,10 +250,19 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
       const protectedResult = await flow(t, busy, ["cleanup", "--apply"]);
       t.eq(protectedResult.code, 0, "cleanup runs while the check slot is busy");
       t.ok(fs.existsSync(busyCheck) && fs.existsSync(busyCache), "cleanup keeps both directories of a busy cache");
+      oldBuild = path.join(busyCache, "writer", "target", "debug", "deps", "old");
+      write(oldBuild, "old build");
+      const oldTime = new Date(Date.now() - 48 * 3600_000);
+      fs.utimesSync(oldBuild, oldTime, oldTime);
+      await flow(t, busy, ["cleanup", "--apply"]);
+      t.ok(fs.existsSync(oldBuild), "the busy slot protects build artifacts");
       write(record, saved);
     } finally {
       write(release, "release");
-      await running;
+      const completed = await running;
+      t.ok(!fs.existsSync(oldBuild), "the over-limit cache is swept after the check");
+      t.ok(readEvents(completed.json.journal).some(event => event.action === "build-cache sweep" && event.bytesBefore > event.bytesAfter),
+        "the automatic sweep records its byte counts");
     }
   });
 

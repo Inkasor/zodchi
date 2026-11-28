@@ -211,6 +211,24 @@ pub(crate) fn live_slot_owners() -> Result<Vec<Value>> {
     Ok(owners)
 }
 
+/// Run maintenance only while every check lock is held and no orphaned child is pending.
+pub(crate) fn with_idle_slot<T>(home: &Path, work: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    let mut files = open_check_slot()?;
+    let legacy = open_slot_in(&home.join("locks"))?;
+    if !files.iter().any(|file| file.receipt == legacy.receipt) { files.push(legacy); }
+    for file in &files {
+        match file.lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        if read_slot_receipt(&file.receipt)?.is_some_and(|owner| !owner["child"].is_null()) {
+            return Ok(None);
+        }
+    }
+    work().map(Some)
+}
+
 /// The kernel lock is the authority. The adjacent receipt can be read while a Windows file lock is held.
 /// It names the holder and, until a command is settled, the child to stop before any other run can use the slot.
 pub struct CheckSlot {
@@ -342,6 +360,49 @@ impl CheckSlot {
         write_json_atomic(&files.receipt, &self.owner)?;
         self.files.push(files);
         Ok(())
+    }
+
+    fn release_and_sweep(&mut self, journal: &mut Journal, paths: &ProjectPaths) {
+        if !self.owner["child"].is_null() { return; }
+        for files in &self.files { let _ = fs::remove_file(&files.receipt); }
+        #[cfg(unix)]
+        for files in &self.files { let _ = files.lock.unlock(); }
+        self.files.clear();
+        let Some(home) = self.owner["home"].as_str().map(PathBuf::from) else { return };
+        let limit = read_stored(&home.join("flow.json"))
+            .and_then(|v| v["cacheLimitGb"].as_f64())
+            .filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(8.0);
+        let limit = (limit * 1024.0 * 1024.0 * 1024.0) as u64;
+        let result = with_idle_slot(&home, || {
+            for root in [paths.parent.join("checkout"), paths.cache.join("writer")] {
+                let mut before = None;
+                let mut removed = 0u64;
+                let maintenance = (|| -> Result<()> {
+                    let scan = crate::cleanup::scan_build_cache(&root)?;
+                    before = Some(scan.before);
+                    if scan.before > limit {
+                        scan.remove(Duration::from_secs(24 * 3600), &mut removed)?;
+                        if scan.before.saturating_sub(removed) > limit {
+                            scan.remove(Duration::from_secs(6 * 3600), &mut removed)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                if before.is_none() || before.is_some_and(|bytes| bytes > limit) || maintenance.is_err() {
+                    let error = maintenance.err().map(|e| e.to_string());
+                    if let Err(e) = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep", "path": root,
+                        "bytesBefore": before, "bytesAfter": before.map(|n| n.saturating_sub(removed)), "error": error })) {
+                        eprintln!("Cannot journal build-cache maintenance: {e}");
+                    }
+                }
+            }
+            Ok(())
+        });
+        match result {
+            Ok(Some(())) => {},
+            Ok(None) => { let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep skipped", "reason": "check slot busy" })); },
+            Err(error) => { let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep failed", "error": error.to_string() })); },
+        }
     }
 }
 
@@ -1348,6 +1409,7 @@ impl CheckBatch<'_> {
                 evidence.push(result);
             }
         }
+        slot.release_and_sweep(journal, paths);
         Ok(CheckOutcome::Finished { checkout, evidence })
     }
 
