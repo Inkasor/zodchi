@@ -175,7 +175,7 @@ pub fn apply(id: &str) -> Result<Exit> {
 
 // Only accept the batch when every answer matches. Otherwise replay the original
 // lookups in order, including their short-circuiting and error messages.
-fn retained_candidate_matches(git: &Git, reference: &str, commit: &str, tree: &str, base: &str) -> Result<bool> {
+pub(crate) fn retained_candidate_matches(git: &Git, reference: &str, commit: &str, tree: &str, base: &str) -> Result<bool> {
     let plain_ref = reference.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c));
     let full_oid = matches!(commit.len(), 40 | 64)
         && commit.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
@@ -197,6 +197,34 @@ fn retained_candidate_matches(git: &Git, reference: &str, commit: &str, tree: &s
         && (commit == base || git.rev(&format!("{commit}^1"))? == base))
 }
 
+/// Resolve the reviewed candidate and repeat the same range and retained-ref checks
+/// before any operation uses it.
+pub(crate) struct ApprovedCandidate {
+    pub(crate) base: String,
+    pub(crate) commit: String,
+    pub(crate) tree: String,
+    pub(crate) paths: Vec<String>,
+}
+
+pub(crate) fn approved_candidate(source: &Source, git: &Git, id: &str) -> Result<ApprovedCandidate> {
+    if !source.args.isolated || source.result["approved"] != true {
+        return fail("Only an approved isolated package can be applied.");
+    }
+    let base = source.base()?;
+    let candidate = &source.result["candidate"];
+    let commit = text(candidate, "commit")?;
+    let tree = text(candidate, "tree")?;
+    let reference = text(candidate, "ref")?;
+    let paths: Vec<_> = git.changes(base, commit)?.into_iter().map(|(_, path)| path).collect();
+    source.check_range(git, commit, &paths)?;
+    if !reference.starts_with(&format!("refs/zodchi/candidates/{id}/"))
+        || !retained_candidate_matches(git, reference, commit, tree, base)?
+    {
+        return fail("The retained candidate differs from the approved commit, tree or base.");
+    }
+    Ok(ApprovedCandidate { base: base.into(), commit: commit.into(), tree: tree.into(), paths })
+}
+
 fn apply_approved(id: &str) -> Result<Value> {
     let home = Config::new(None)?.home;
     let (mut journal, run) = Journal::open(&home, id)?;
@@ -211,21 +239,13 @@ fn apply_approved(id: &str) -> Result<Value> {
         return fail("Only an approved isolated package can be applied.");
     }
     source.args.allow_owner_check_changes(journal.events());
-    let base = source.base()?;
-    let candidate = &source.result["candidate"];
-    let commit = text(candidate, "commit")?;
-    let tree = text(candidate, "tree")?;
-    let reference = text(candidate, "ref")?;
     let branch = text(&run, "branch")?;
     let git = Git::new(repo);
-    let changes = git.changes(base, commit)?;
-    let paths: Vec<_> = changes.into_iter().map(|(_, p)| p).collect();
-    source.check_range(&git, commit, &paths)?;
-    if !reference.starts_with(&format!("refs/zodchi/candidates/{id}/"))
-        || !retained_candidate_matches(&git, reference, commit, tree, base)?
-    {
-        return fail("The retained candidate differs from the approved commit, tree or base.");
-    }
+    let approved = approved_candidate(&source, &git, id)?;
+    let base = approved.base.as_str();
+    let commit = approved.commit.as_str();
+    let tree = approved.tree.as_str();
+    let paths = approved.paths;
     let claims_dir = claims::claims_dir(&source.args.repo_norm);
     let applications = claims_dir.join("applications");
     fs::create_dir_all(&applications)?;
@@ -359,14 +379,14 @@ fn apply_approved(id: &str) -> Result<Value> {
     Ok(result)
 }
 
-struct Application {
-    parent: String,
-    commit: String,
-    tree: String,
+pub(crate) struct Application {
+    pub(crate) parent: String,
+    pub(crate) commit: String,
+    pub(crate) tree: String,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn moved_application(git: &Git, repo: &str, base: &str, tip: &str, commit: &str, tree: &str, paths: &[String], scratch: &Path) -> Result<Application> {
+pub(crate) fn moved_application(git: &Git, repo: &str, base: &str, tip: &str, commit: &str, tree: &str, paths: &[String], scratch: &Path) -> Result<Application> {
     let folded = |path: &str| claims::fold(repo, path);
     let changed: Vec<_> = git.changes(base, tip)?.into_iter().map(|(_, path)| folded(&path)).collect();
     let within = |path: &str, prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));

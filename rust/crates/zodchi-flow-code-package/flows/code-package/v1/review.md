@@ -18,6 +18,14 @@ Every finding has a severity: "important" (a real defect the change brings in; i
 fixing, does not block) or "pre-existing" (it was there before the change; does not block). verdict "approved"
 only when no important finding is open; "blocked" when the change cannot be judged from what the request holds.
 
+In later rounds, reuse each open finding's id and omit it only when it is closed. IDs in used-finding-ids.json
+remain reserved even after closure; use an unused ID for every distinct new finding. For a new finding, give an exact
+file:line location so the package can compare it with the latest fix. A new important finding outside those changed
+lines is deferred unless it blocks against the brief's review boundary: in that case include blocker.reason with a
+short explanation tied to the boundary. Set blocker to null otherwise. Assess all open findings in
+open-findings.json when attached, including after a review blocked on evidence gaps. Keep deferred findings visible
+for follow-up; they do not block approval.
+
 Use findings for defects in the change. Use gaps for missing evidence when the verdict is "blocked" and there are
 no findings. For each gap, state what you could not establish and why. Set writerCloseable to true if the writer
 can supply a test or other evidence within the package. Set it to false if the owner must decide or supply

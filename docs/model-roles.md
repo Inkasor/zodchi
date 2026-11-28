@@ -1,5 +1,20 @@
 # Choosing models for a Flow run
 
+## One-shot expert
+
+Ask an independent expert without a role file. The request and attachments are the material for one tool-free turn;
+the gateway screens and journals it like `submit`. Aliases `astra`, `sol`, `terra`, `luna`, `fable`, `opus` and
+`sonnet` select the provider automatically. Claude experts require enabling `claudeExperts` in `flow.json`.
+
+```sh
+zodchi expert --model astra --prompt question.md --attach evidence.md --out opinion.md --key opinion
+```
+
+Use `--frame` to replace the neutral frame, `--schema` for JSON, and `--effort` to choose effort (default `high`).
+Repeat `--model` to submit multiple jobs before waiting; their keys are `<key>-<model>` and `--out` names a
+directory containing a file per model. Without `--out`, answers go to stdout. `--detach` prints the submitted keys;
+use `zodchi wait --key <key>` to collect a detached job. Omit `--key` to generate a fresh key.
+
 The same CLI runs from Codex, Claude Code and other terminals. The client that starts it supplies the arguments.
 The workflow reads its effective model table in this order, with each later source replacing the roles it lists.
 

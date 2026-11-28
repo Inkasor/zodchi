@@ -64,6 +64,9 @@ pub fn credits(_: &Value, events: &[Value], result: &mut Value) {
     if let Some(credits) = gateway::credits_report(events, None) {
         result["credits"] = credits;
     }
+    if events.iter().any(|event| event["kind"] == "findings ledger") {
+        result["findings"] = json!(findings_ledger(events));
+    }
 }
 
 pub struct PinnedClaim<'a> {
@@ -124,7 +127,95 @@ pub fn recorded_findings(events: &[Value]) -> Option<Vec<String>> {
         )).collect())
 }
 
+// Each ledger event is a complete snapshot. This makes replay independent of review files, which
+// are attachments rather than journal receipts, and lets a cut between reviews resume exactly.
+fn findings_ledger(events: &[Value]) -> Vec<Value> {
+    events.iter().rev().find(|event| event["kind"] == "findings ledger")
+        .and_then(|event| event["findings"].as_array()).cloned().unwrap_or_default()
+}
+
+// A zero-context Git diff reports the new-side range of each hunk. A deletion-only
+// hunk has length zero and therefore introduces no changed line in the candidate.
+fn changed_line_in_diff(diff: &str, line: u64) -> bool {
+    diff.lines().filter_map(|text| {
+        let hunk = text.strip_prefix("@@ ")?;
+        let new_range = hunk.split_ascii_whitespace().nth(1)?.strip_prefix('+')?;
+        let (start, count) = match new_range.split_once(',') {
+            Some((start, count)) => (start.parse::<u64>().ok()?, count.parse::<u64>().ok()?),
+            None => (new_range.parse::<u64>().ok()?, 1),
+        };
+        Some((start, count))
+    }).any(|(start, count)| line >= start && line - start < count)
+}
+
+fn finding_location(location: &str) -> Option<(&str, u64)> {
+    let (path, line) = location.rsplit_once(':')?;
+    let line = line.parse::<u64>().ok()?;
+    if path.is_empty() || line == 0 { return None; }
+    Some((path, line))
+}
+
+// `changed` identifies a location in the latest fix, not the cumulative package diff. A finding
+// once deferred stays deferred: repeating it in a later review must not turn it into a blocker.
+fn advance_findings_ledger(
+    previous: &[Value], round: u32, findings: &[Value], changed: impl Fn(&str) -> bool,
+) -> Vec<Value> {
+    let mut ledger = previous.to_vec();
+    for entry in &mut ledger {
+        let id = entry["id"].as_str().unwrap_or("");
+        let current = findings.iter().find(|finding| finding["id"].as_str() == Some(id));
+        let state = if current.is_some() { "open" } else { "closed" };
+        if let Some(finding) = current {
+            entry["finding"] = finding.clone();
+            entry["severity"] = finding["severity"].clone();
+        }
+        if let Some(history) = entry["history"].as_array_mut() {
+            history.push(json!({ "round": round, "state": state }));
+        }
+    }
+    for finding in findings {
+        let id = finding["id"].as_str().unwrap_or("");
+        if ledger.iter().any(|entry| entry["id"].as_str() == Some(id)) {
+            continue;
+        }
+        let blocker = finding["blocker"]["reason"].as_str().is_some_and(|reason| !reason.trim().is_empty());
+        let deferred = round > 1 && !blocker
+            && !changed(finding["location"].as_str().unwrap_or(""));
+        ledger.push(json!({
+            "id": id, "firstRound": round, "severity": finding["severity"],
+            "finding": finding, "deferred": deferred,
+            "history": [{ "round": round, "state": "new" }],
+        }));
+    }
+    ledger
+}
+
 const REVIEW_GAPS: &str = "review gaps";
+const NOT_CONVERGING: &str = "not-converging";
+
+fn open_important(ledger: &[Value]) -> Vec<Value> {
+    ledger.iter().filter(|entry| entry["deferred"] != true
+        && severity(entry["severity"].as_str().unwrap_or("")) == "important"
+        && entry["history"].as_array().and_then(|history| history.last())
+            .is_some_and(|item| item["state"] != "closed")).cloned().collect()
+}
+
+fn not_converging(events: &[Value], round: u32) -> bool {
+    if round < 3 { return false; }
+    let counts: Option<Vec<usize>> = (round - 2..=round).map(|n| {
+        events.iter().rev().find(|event| event["kind"] == "findings ledger" && event["round"] == n && event["assessed"] != false)
+            .and_then(|event| event["findings"].as_array()).map(|ledger| open_important(ledger).len())
+    }).collect();
+    counts.is_some_and(|counts| counts[2] > 0 && counts[1] >= counts[0] && counts[2] >= counts[1])
+}
+
+fn continued_before_round(events: &[Value], round: u32) -> bool {
+    events.iter().rev().find_map(|event| {
+        if event["kind"] != "rerun" { return None; }
+        let decision_round = event["step"].as_str()?.strip_prefix("not-converging ")?.parse::<u32>().ok()?;
+        (decision_round < round).then_some(event["ownerAnswer"] == "continue")
+    }).unwrap_or(false)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GapOption {
@@ -254,7 +345,8 @@ pub fn handle_reply(
     let ReplyInput { id, config, run, .. } = reply;
     let wait = journal::last_state_event(&journal.snapshot()?).filter(|event| event["kind"] == "waiting").cloned();
     let gap_wait = wait.as_ref().filter(|event| event["reason"] == REVIEW_GAPS);
-    if gap_wait.is_none() {
+    let convergence_wait = wait.as_ref().filter(|event| event["reason"] == NOT_CONVERGING);
+    if gap_wait.is_none() && convergence_wait.is_none() {
         journal.load()?;
     }
     (input.check_reply_open)(journal, id)?;
@@ -277,6 +369,22 @@ pub fn handle_reply(
         journal.append(approval)?;
         return Ok(Exit { result, code: 0 });
     };
+    if let Some(waiting) = convergence_wait {
+        if reply.answered.is_some() || reply.no_new_decisions {
+            return fail("--answered and --no-new-decisions apply only to design-brief.");
+        }
+        let answer = (input.read_input)(file, false)?.trim().to_ascii_lowercase();
+        if !["accept", "continue", "close"].contains(&answer.as_str()) {
+            return fail("Choose accept, continue, or close.");
+        }
+        if answer == "accept" && run["inputs"]["args"]["isolated"] != true {
+            return fail("Accepting open important findings is available only for isolated candidates.");
+        }
+        journal.load()?;
+        return (input.record_answer)(journal, id, json!({
+            "kind": "rerun", "step": waiting["step"], "attempt": waiting["attempt"], "ownerAnswer": answer,
+        }), approval);
+    }
     if let Some(waiting) = gap_wait {
         // Validate the entire gap reply before appending or repairing the journal.
         if reply.answered.is_some() || reply.no_new_decisions {
@@ -464,6 +572,7 @@ fn package_review_schema(reviewer: &Pick) -> Value {
         // The text executor validates locally before handing the answer to the package decoder.
         // Only the structured output request needs every property to be required.
         schema["required"].as_array_mut().expect("review schema required fields").retain(|field| field != "gaps");
+        schema["properties"]["findings"]["items"]["required"].as_array_mut().expect("finding required fields").retain(|field| field != "blocker");
     }
     schema
 }
@@ -1468,11 +1577,25 @@ impl Run {
             } else {
                 self.head.clone()
             };
-            let RoundVerdict { review, findings, important, verdict } = self.review_round(&ReviewRound {
+            let RoundVerdict { review, findings, important, mut verdict } = self.review_round(&ReviewRound {
                 n, candidate: &reviewed, summary: &summary, unverified: &unverified,
                 verification: &verification, checks: &checks, commit: &receipt,
             })?;
             let word = review["verdict"].as_str().unwrap_or("");
+            let mut accepted_open = false;
+            if word != "blocked" && self.gaps.iter().all(|gap| gap.state != GapState::Open)
+                && verdict == "changes_requested" && n < self.args.rounds
+                && (not_converging(self.journal.events(), n) || continued_before_round(self.journal.events(), n)) {
+                match self.convergence_reply(n)?.as_str() {
+                    "accept" => { verdict = "approved"; accepted_open = true; self.out.insert("verdict".into(), json!("approved")); self.out.insert("ownerDecision".into(), json!("accept")); }
+                    "close" => {
+                        self.out.insert("ownerDecision".into(), json!("close"));
+                        self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
+                        return Err(Halt);
+                    }
+                    _ => {}
+                }
+            }
             if verdict == "approved" {
                 if self.verify_plan.full_in_ci {
                     self.out.insert("fullVerification".into(), json!({ "status": "pending_ci" }));
@@ -1491,7 +1614,9 @@ impl Run {
                 }
                 self.out.insert("approved".into(), json!(true));
                 self.claim_status = "done";
-                if !findings.is_empty() {
+                if accepted_open {
+                    self.out.insert("next".into(), json!("The owner accepted the isolated candidate with its open important findings."));
+                } else if !findings.is_empty() {
                     self.out.insert("next".into(), json!(format!("Approved with {} open finding(s) in openFindings (none is important): read them and decide, or close them in a new package.", findings.len())));
                 }
                 if self.args.isolated {
@@ -1530,6 +1655,29 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    fn convergence_reply(&mut self, round: u32) -> Step<String> {
+        let step = format!("{NOT_CONVERGING} {round}");
+        if let Some(answer) = self.journal.events().iter().rev().find(|event| event["kind"] == "rerun" && event["step"] == step)
+            .and_then(|event| event["ownerAnswer"].as_str()).map(String::from) {
+            return Ok(answer);
+        }
+        let open = open_important(&findings_ledger(self.journal.events()));
+        let question = format!("Open important findings and history: {}. Reply with accept (isolated candidate only), continue (one more round), or close.", json!(open));
+        if !self.journal.last_event().is_some_and(|event| event["kind"] == "waiting" && event["step"] == step) {
+            let attempt = self.attempt(&step);
+            let record = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round,
+                "attempt": attempt, "reason": NOT_CONVERGING, "question": question,
+                "findings": open, "options": ["accept", "continue", "close"] }));
+            self.infra(&step, record)?;
+        }
+        self.out.insert("status".into(), json!("waiting"));
+        self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
+        self.out.insert("question".into(), json!(question));
+        self.out.insert("next".into(), json!(format!("Use zodchi flow reply {} --file <text>, then resume.", self.id)));
+        self.keep_claim = true;
+        Err(Halt)
     }
 
     fn stop_blocked<T>(&mut self, step: &str, round: u32, patch: &Patch) -> Step<T> {
@@ -2742,7 +2890,40 @@ impl Run {
             let step = format!("review {}", self.review_number);
             let (review, reported) = self.review(round, &step, previous_writer_review, reply.as_ref())?;
             let findings = strings(&review["findings"]);
-            let important = strings(&review["important"]);
+            let raw = self.journal.read_value(&format!("reviews/review-{}.json", self.review_number))
+                .ok_or_else(|| GatewayError("The recorded review is missing.".into()));
+            let raw = self.infra(&step, raw)?;
+            let saved = self.journal.events().iter().find(|event| event["kind"] == "findings ledger" && event["step"] == step).cloned();
+            let ledger = if let Some(event) = saved {
+                event["findings"].as_array().cloned().unwrap_or_default()
+            } else {
+                let previous = findings_ledger(self.journal.events());
+                let staging = if round.commit["staging"].is_object() { &round.commit["staging"] } else { round.commit };
+                let parent = staging["parent"].as_str().unwrap_or("");
+                let commit = staging["commit"].as_str().unwrap_or(parent);
+                let mut changed = HashSet::new();
+                for finding in raw["findings"].as_array().into_iter().flatten() {
+                    if let Some((path, line)) = finding_location(finding["location"].as_str().unwrap_or("")) {
+                        let diff = self.git.run(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0", "--inter-hunk-context=0", parent, commit, "--", path]);
+                        let diff = self.infra(&step, diff)?;
+                        if changed_line_in_diff(&diff, line) { changed.insert(finding["location"].as_str().unwrap_or("").to_string()); }
+                    }
+                }
+                let ledger = if raw["verdict"] == "blocked" && findings.is_empty() {
+                    previous
+                } else {
+                    advance_findings_ledger(&previous, round.n, raw["findings"].as_array().map(Vec::as_slice).unwrap_or(&[]), |location| changed.contains(location))
+                };
+                let assessed = !(raw["verdict"] == "blocked" && findings.is_empty());
+                let record = self.journal.append(json!({ "kind": "findings ledger", "step": step, "round": round.n, "assessed": assessed, "findings": ledger }));
+                self.infra(&step, record)?;
+                ledger
+            };
+            self.out.insert("findings".into(), json!(ledger));
+            let important: Vec<String> = ledger.iter().filter(|entry| {
+                entry["deferred"] != true && severity(entry["severity"].as_str().unwrap_or("")) == "important"
+                    && entry["history"].as_array().and_then(|h| h.last()).is_some_and(|h| h["state"] != "closed")
+            }).map(|entry| finding_text(&entry["finding"], "important")).collect();
             let word = review["verdict"].as_str().unwrap_or("");
             let blocked_on_gaps = word == "blocked" && findings.is_empty();
             let verdict = if word == "blocked" || (word == "changes_requested" && findings.is_empty()) {
@@ -2752,7 +2933,10 @@ impl Run {
             } else {
                 "approved"
             };
-            let mut outcome = RoundVerdict { review, findings, important, verdict };
+            let active_findings = ledger.iter().filter(|entry| entry["deferred"] != true
+                && entry["history"].as_array().and_then(|h| h.last()).is_some_and(|h| h["state"] != "closed"))
+                .map(|entry| finding_text(&entry["finding"], severity(entry["severity"].as_str().unwrap_or("")))).collect();
+            let mut outcome = RoundVerdict { review, findings: active_findings, important, verdict };
             let reported = blocked_on_gaps.then_some(reported);
             let writer_findings = self.track_gaps(round.n, &step, &outcome.review, reported)?;
             let mut waiting = false;
@@ -2764,7 +2948,7 @@ impl Run {
                 } else if self.gaps.iter().any(|gap| gap.state == GapState::Open) {
                     waiting = true;
                 } else {
-                    outcome.verdict = "approved";
+                    outcome.verdict = if outcome.important.is_empty() { "approved" } else { "changes_requested" };
                 }
             }
             self.show_review_round(round, &outcome);
@@ -2774,7 +2958,7 @@ impl Run {
                     reply = Some(answer);
                     continue;
                 }
-                outcome.verdict = "approved";
+                outcome.verdict = if outcome.important.is_empty() { "approved" } else { "changes_requested" };
                 self.show_review_round(round, &outcome);
             }
             return Ok(outcome);
@@ -3231,6 +3415,17 @@ impl Run {
         ]);
         let brief = input_attachment(&self.brief, &places);
         let mut required = vec![("change.diff".to_string(), diff.into_bytes()), ("brief".to_string(), brief)];
+        let ledger = findings_ledger(self.journal.events());
+        let used_ids: Vec<_> = ledger.iter().filter_map(|entry| entry["id"].as_str()).collect();
+        if !used_ids.is_empty() {
+            required.push(("used-finding-ids.json".into(), screen_attachment(&scrubber, json!(used_ids).to_string().into_bytes(), &places)));
+        }
+        let open: Vec<_> = ledger.into_iter().filter(|entry|
+            entry["history"].as_array().and_then(|history| history.last()).is_some_and(|item| item["state"] != "closed")
+        ).collect();
+        if !open.is_empty() {
+            required.push(("open-findings.json".into(), screen_attachment(&scrubber, json!(open).to_string().into_bytes(), &places)));
+        }
         if self.history.is_object() {
             required.push(("previous-package.json".into(), self.history.to_string().into_bytes()));
             let changes = self.git.changes(&self.seed, candidate)?;
@@ -3359,9 +3554,71 @@ fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::preview_server;
+    use super::{advance_findings_ledger, changed_line_in_diff, finding_location, findings_ledger, not_converging, open_important, package_review_schema, preview_server, Pick};
     use serde_json::{json, Value};
     use zodchi_core::claude::conforms;
+
+    #[test]
+    fn ledger_tracks_open_closed_and_deferred_findings() {
+        let finding = |id, location| json!({ "id": id, "severity": "important", "location": location });
+        let first = advance_findings_ledger(&[], 1, &[finding("F1", "a:1")], |_| false);
+        let second = advance_findings_ledger(&first, 2, &[
+            finding("F1", "a:1"), finding("F2", "b:2"), finding("F3", "a:3"),
+            json!({ "id": "F4", "severity": "important", "location": "b:4", "blocker": { "reason": "boundary" } }),
+        ], |location| location == "a:3");
+        assert_eq!(second[1]["deferred"], true);
+        assert_eq!(second[2]["deferred"], false);
+        assert_eq!(second[3]["deferred"], false);
+        let third = advance_findings_ledger(&second, 3, &[finding("F2", "b:2")], |_| true);
+        assert_eq!(third[0]["history"][2]["state"], "closed");
+        assert_eq!(third[1]["history"][1]["state"], "open");
+        assert_eq!(third[1]["deferred"], true);
+        assert_eq!(findings_ledger(&[json!({ "kind": "findings ledger", "findings": third })]), third);
+    }
+
+    #[test]
+    fn latest_fix_changed_lines_use_new_hunk_ranges() {
+        let diff = "@@ -1,2 +1,3 @@\n@@ -8 +9 @@\n@@ -12,2 +12,0 @@\n";
+        for line in [1, 2, 3, 9] { assert!(changed_line_in_diff(diff, line)); }
+        for line in [4, 8, 10, 12] { assert!(!changed_line_in_diff(diff, line)); }
+        assert_eq!(finding_location("src/a.rs:9"), Some(("src/a.rs", 9)));
+        assert_eq!(finding_location("a_symbol"), None);
+        assert_eq!(finding_location("src/a.rs:0"), None);
+    }
+
+    #[test]
+    fn convergence_requires_two_consecutive_non_decreases() {
+        let snapshot = |round, count| json!({ "kind": "findings ledger", "round": round,
+            "findings": (0..count).map(|id| json!({ "id": id, "severity": "important", "deferred": false,
+                "history": [{ "round": round, "state": "open" }] })).collect::<Vec<_>>() });
+        assert!(not_converging(&[snapshot(1, 1), snapshot(2, 1), snapshot(3, 2)], 3));
+        assert!(!not_converging(&[snapshot(1, 2), snapshot(2, 1), snapshot(3, 1)], 3));
+        assert!(!not_converging(&[snapshot(1, 1), snapshot(2, 1)], 3));
+        let mut gap = snapshot(3, 1);
+        gap["assessed"] = json!(false);
+        assert!(!not_converging(&[snapshot(1, 1), snapshot(2, 1), gap], 3));
+    }
+
+    #[test]
+    fn repeated_finding_uses_latest_severity() {
+        let first = advance_findings_ledger(&[], 1, &[json!({"id":"F1", "severity":"nit"})], |_| false);
+        let raised = advance_findings_ledger(&first, 2, &[json!({"id":"F1", "severity":"important"})], |_| false);
+        assert_eq!(open_important(&raised).len(), 1);
+        let lowered = advance_findings_ledger(&raised, 3, &[json!({"id":"F1", "severity":"nit"})], |_| false);
+        assert!(open_important(&lowered).is_empty());
+    }
+
+    #[test]
+    fn review_schema_requires_nullable_blocker_only_for_structured_output() {
+        let pick = |provider: &str| Pick { provider: provider.into(), model: String::new(), effort: String::new(), account: String::new() };
+        let strict = package_review_schema(&pick("codex"));
+        let text = package_review_schema(&pick("claude"));
+        let mut answer = json!({"verdict":"changes_requested", "summary":"s", "findings":[{"id":"F1", "severity":"important", "location":"a:1", "problem":"p", "consequence":"c", "fix":"f"}], "notVerified":[], "gaps":[]});
+        assert!(conforms(&answer, &strict, "answer").is_err());
+        assert!(conforms(&answer, &text, "answer").is_ok());
+        answer["findings"][0]["blocker"] = Value::Null;
+        assert!(conforms(&answer, &strict, "answer").is_ok());
+    }
 
     #[test]
     fn the_flow_schemas_are_checked() {

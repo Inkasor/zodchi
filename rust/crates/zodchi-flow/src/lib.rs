@@ -116,6 +116,9 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow cancel <run-id> --reason <text>
        zodchi flow close <run-id> --reason <text>
        zodchi flow apply <run-id>
+       zodchi flow integrate <run-id> --onto <ref> [--from <commit>] [--check <command> ...]
+       zodchi flow integrate --status <ref>
+       zodchi flow land <ref> [--expect <commit>]
        zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]
        zodchi flow budget <run-id> [--add-calls <n>] [--add-minutes <n>]
        zodchi flow remark <run-id> --file <text>
@@ -274,7 +277,7 @@ pub fn starts_run(args: &[String]) -> bool {
         || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || matches!(name.as_str(),
             "cleanup" | "runs" | "attention" | "wait" | "cancel" | "close" | "list" | "status"
-                | "apply" | "budget" | "remark" | "reply")
+                | "apply" | "integrate" | "land" | "budget" | "remark" | "reply")
     {
         return false;
     }
@@ -352,6 +355,8 @@ pub fn cli(args: &[String]) -> Result<Exit> {
         [command, id] if command == "status" => return control::status(id),
         [command, id, flag] if command == "status" && flag == "--handoff" => return control::handoff(id),
         [command, id] if command == "apply" => return zodchi_flow_code_package::apply(id),
+        [command, rest @ ..] if command == "integrate" => return zodchi_flow_code_package::integrate(rest),
+        [command, rest @ ..] if command == "land" => return zodchi_flow_code_package::land(rest),
         [command, id, rest @ ..] if command == "budget" => return control::extend_budget(id, rest),
         [command, id, flag, file] if command == "remark" && flag == "--file" => {
             return input::remark(id, file);

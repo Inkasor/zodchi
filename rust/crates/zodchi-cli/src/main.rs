@@ -2,6 +2,7 @@
 //! reference gateway, so workflows and skills do not notice the replacement.
 
 mod release;
+mod expert;
 
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -19,6 +20,7 @@ const USAGE: &str = "Usage: zodchi <command> [options]
 Run it inside the repository the call is for: jobs are stored in its .agent-tmp/gateway/<key>/.
 
   run      submit a job and wait for it        submit   submit and return at once
+  expert   ask one or more independent experts
   wait     wait for a submitted job            job      print a job as it is now
   status <key> [<key>...] [--json]             print status and elapsed time in seconds for each key
   roles    the roles a call from this repository can name
@@ -50,6 +52,8 @@ Result options (run, wait):
   --wait-sec <n>           how long this command waits, default 540; the job goes on after that
   wait (--any | --all) (--list <file.json> [--keys a,b] | --keys a,b) [--wait-sec <n>]
                            wait for any or all selected jobs to finish and deliver successes to their list outputs
+Expert options: --model <name> (repeatable) --prompt <file> [--effort <e>] [--attach <file> ...]
+  [--frame <file>] [--schema <file>] [--out <file|directory>] [--key <key>] [--wait-sec <n>] [--detach]
 Anywhere:
   --root <dir>             the repository, when the command is not run inside it
   --context <dir>          a non-Git project directory for local expert jobs, stored in the Zodchi home
@@ -68,6 +72,7 @@ status exits 0 when every key was read, 2 for an unknown key or a bad call.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Command {
     Run,
+    Expert,
     Submit,
     Wait,
     Job,
@@ -83,6 +88,7 @@ enum Command {
 
 const COMMANDS: &[(&str, Command)] = &[
     ("run", Command::Run),
+    ("expert", Command::Expert),
     ("submit", Command::Submit),
     ("wait", Command::Wait),
     ("job", Command::Job),
@@ -110,6 +116,7 @@ const JOB_FLAGS: Flags = &[
 ];
 const KEY_FLAG: Flags = &[("key", "job-key")];
 const RESULT_FLAGS: Flags = &[("out", "file"), ("wait-sec", "seconds")];
+const EXPERT_FLAGS: Flags = &[("model", "model"), ("effort", "effort"), ("prompt", "file"), ("attach", "file"), ("frame", "file"), ("schema", "file"), ("detach", "boolean")];
 const SUBMIT_FLAGS: Flags = &[("list", "json-file"), ("quiet", "boolean")];
 const WAIT_FLAGS: Flags = &[
     ("all", "boolean"), ("any", "boolean"), ("list", "json-file"), ("keys", "job-key-list"),
@@ -201,7 +208,10 @@ impl Failure {
     fn print(self, agent: bool) -> u8 {
         if agent {
             // Only these fixed strings enter the envelope. Errors and request arguments can contain private data.
-            let (kind, message, hint) = self.kind.details();
+            let (kind, message, mut hint) = self.kind.details();
+            if self.diagnostic.as_ref().is_some_and(|d| d.0 == expert::MODEL_DIAGNOSTIC) {
+                hint = expert::MODEL_DIAGNOSTIC;
+            }
             eprintln!("{}", json!({ "error": { "kind": kind, "message": message, "hint": hint, "exitCode": self.code } }));
         } else if let Some(diagnostic) = self.diagnostic {
             eprintln!("{diagnostic}");
@@ -227,6 +237,7 @@ impl Command {
     fn flag_groups(self) -> &'static [Flags] {
         match self {
             Self::Run => &[CONFIG_FLAGS, ROLE_FLAGS, KEY_FLAG, JOB_FLAGS, RESULT_FLAGS],
+            Self::Expert => &[CONFIG_FLAGS, EXPERT_FLAGS, KEY_FLAG, RESULT_FLAGS],
             Self::Submit => &[CONFIG_FLAGS, ROLE_FLAGS, KEY_FLAG, JOB_FLAGS, SUBMIT_FLAGS],
             Self::Wait => &[CONFIG_FLAGS, KEY_FLAG, RESULT_FLAGS, WAIT_FLAGS],
             Self::Job | Self::Work => &[CONFIG_FLAGS, KEY_FLAG],
@@ -253,7 +264,7 @@ fn usage() -> Value {
                 let flags: Vec<_> = command.flag_groups().iter().flat_map(|group| group.iter())
                     .map(|&(name, kind)| json!({
                         "name": format!("--{name}"), "valueKind": kind,
-                        "repeatable": matches!(name, "attach" | "image"),
+                        "repeatable": matches!(name, "attach" | "image") || (command == Command::Expert && name == "model"),
                     }))
                     .collect();
                 let mut entry = json!({ "name": name, "flags": flags, "subcommands": [] });
@@ -307,6 +318,7 @@ struct Options {
     values: std::collections::HashMap<String, String>,
     attach: Vec<String>,
     image: Vec<String>,
+    models: Vec<String>,
     switches: std::collections::HashSet<String>,
 }
 
@@ -325,6 +337,9 @@ fn parse(command: Option<Command>, args: &[String]) -> Result<Options> {
     while i < args.len() {
         let Some(name) = args[i].strip_prefix("--") else { return fail(format!("Unexpected argument: {}", args[i])) };
         let kind = command.and_then(|command| command.flag_kind(name));
+        if command == Some(Command::Expert) && kind.is_none() {
+            return fail(format!("Unexpected expert option: --{name}"));
+        }
         if command == Some(Command::Wait) && kind.is_none() {
             return fail(format!("Unexpected wait option: --{name}"));
         }
@@ -337,10 +352,11 @@ fn parse(command: Option<Command>, args: &[String]) -> Result<Options> {
             i += 1;
             continue;
         }
-        let Some(value) = args.get(i + 1) else { return fail(format!("Unexpected argument: {}", args[i])) };
+        let Some(value) = args.get(i + 1).filter(|v| command != Some(Command::Expert) || !v.starts_with("--")) else { return fail(format!("Unexpected argument: {}", args[i])) };
         match name {
             "attach" => o.attach.push(value.clone()),
             "image" => o.image.push(value.clone()),
+            "model" if command == Some(Command::Expert) => o.models.push(value.clone()),
             _ => {
                 o.values.insert(name.to_string(), value.clone());
             }
@@ -348,6 +364,18 @@ fn parse(command: Option<Command>, args: &[String]) -> Result<Options> {
         i += 2;
     }
     Ok(o)
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn option_looking_values_remain_valid_for_other_commands() {
+        let args = vec!["--prompt".to_string(), "--notes.md".to_string()];
+        assert_eq!(parse(Some(Command::Submit), &args).unwrap().get("prompt"), Some("--notes.md"));
+        assert!(parse(Some(Command::Expert), &args).is_err());
+    }
 }
 
 fn read_file(file: &str, what: &str) -> Result<Vec<u8>> {
@@ -790,6 +818,7 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
     let o = parse(command, &args[1..]).map_err(|error| Failure::wrong_call(error, COMMAND_FAILED))?;
     let cfg = Config::for_cli(o.get("root").map(Path::new), o.get("context").map(Path::new), agent)?;
     match command {
+        Some(Command::Expert) => expert::run(&cfg, &o, agent),
         Some(Command::Run) => {
             let req = request(&cfg, &o)?;
             let (_, created) = job::submit_for(&cfg, &req, true, provider(&o)?)?;

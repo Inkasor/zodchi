@@ -12,6 +12,7 @@ macro_rules! eprintln {
 }
 
 mod candidate;
+mod integrate;
 mod code_package;
 
 pub use code_package::{
@@ -21,6 +22,8 @@ pub use code_package::{
 
 #[doc(hidden)]
 pub use candidate::apply;
+#[doc(hidden)]
+pub use integrate::{integrate, land};
 #[doc(hidden)]
 pub use code_package::{
     credits, dry_run, handle_reply, queue_remark, recorded_findings, shutdown_candidate,
