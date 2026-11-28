@@ -109,9 +109,19 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     const cut = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck], { ZODCHI_FLOW_CUT: "integration check" });
     t.eq(cut.code, 75, "cut after checking before updating the ref");
     const beforeResume = gitOut(f.r, ["rev-parse", ref]);
+    const refCut = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck], { ZODCHI_FLOW_CUT: "integration ref" });
+    t.eq(refCut.code, 75, "cut after updating the ref before finalization");
+    const pendingTip = gitOut(f.r, ["rev-parse", ref]);
+    const pendingStatus = await cli(t, f, ["integrate", "--status", ref]);
+    t.eq([pendingStatus.code, pendingStatus.json?.status, pendingStatus.json?.tip, pendingStatus.json?.checkedTip, pendingStatus.json?.pending?.commit, pendingStatus.json?.pending?.receipt?.ok],
+      [0, "pending", pendingTip, pendingTip, pendingTip, true], "status reports the checked ref awaiting finalization");
+    t.ok(pendingStatus.json?.reason?.includes("finalization"), "status explains the pending finalization");
     const two = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck]);
     const tip = gitOut(f.r, ["rev-parse", ref]);
-    t.eq([two.code, gitOut(f.r, ["rev-parse", `${tip}^`])], [0, beforeResume], "resume advances exactly once from the checked parent");
+    t.eq([two.code, tip, gitOut(f.r, ["rev-parse", `${tip}^`])], [0, pendingTip, beforeResume], "resume advances exactly once from the checked parent");
+    const finalized = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck]);
+    t.eq([finalized.code, finalized.json?.pending, finalized.json?.integrated?.filter((item) => item.runId === second.json.runId).length],
+      [0, null, 1], "recovery records the checked integration once");
     t.eq(gitOut(f.r, ["rev-parse", `${tip}:${math}`]), gitOut(f.r, ["rev-parse", `${first.json.candidate.commit}:${math}`]), "the combined tree retains the first candidate's blob");
     t.eq(gitOut(f.r, ["rev-parse", `${tip}:${other}`]), gitOut(f.r, ["rev-parse", `${second.json.candidate.commit}:${other}`]), "the combined tree contains the second candidate's blob");
     t.eq((await cli(t, f, ["integrate", third.json.runId, "--onto", ref, "--check", "true"])).code, 2, "overlapping candidate is refused");

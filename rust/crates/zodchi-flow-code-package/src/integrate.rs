@@ -192,10 +192,16 @@ fn integrate_inner(args: &[String]) -> Result<Value> {
         let tip = git.rev(reference)?;
         let checked_tip = state["integrated"].as_array().and_then(|items| items.last()).and_then(|item| item["commit"].as_str()).unwrap_or(field(&state, "base")?).to_owned();
         state["tip"] = json!(tip);
-        state["checkedTip"] = json!(checked_tip);
-        if tip != checked_tip {
+        if state["pending"]["receipt"]["ok"] == true && state["pending"]["commit"].as_str() == Some(tip.as_str()) {
+            state["checkedTip"] = json!(tip);
+            state["status"] = json!("pending");
+            state["reason"] = json!("Checked integration ref is awaiting finalization.");
+        } else if tip != checked_tip {
+            state["checkedTip"] = json!(checked_tip);
             state["status"] = json!("drift");
             state["reason"] = json!("Integration ref differs from its last checked tip.");
+        } else {
+            state["checkedTip"] = json!(checked_tip);
         }
         return Ok(state);
     }
