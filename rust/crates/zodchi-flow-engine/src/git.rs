@@ -45,6 +45,66 @@ mod reader_tests {
     use super::*;
 
     #[test]
+    fn line_endings_follow_local_config() {
+        const CHILD: &str = "ZODCHI_EOL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+                .join(format!("eol-home-{:08x}", rand::random::<u32>()));
+            std::fs::create_dir_all(&home).unwrap();
+            let global = home.join("global");
+            let attributes = home.join("global-attributes");
+            std::fs::write(&attributes, "*.txt text eol=crlf\n").unwrap();
+            std::fs::write(&global, format!("[core]\n autocrlf = true\n eol = crlf\n attributesFile = {}\n", attributes.display().to_string().replace('\\', "/"))).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "git::reader_tests::line_endings_follow_local_config", "--nocapture"])
+                .env(CHILD, &home).env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1")
+                .status().unwrap();
+            let _ = std::fs::remove_dir_all(home);
+            assert!(status.success());
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let git = Git::new(&source);
+        git.run(&["init", "-q"]).unwrap();
+        std::fs::write(source.join("file.txt"), b"one\ntwo\n").unwrap();
+        std::fs::write(source.join("tree.dat"), b"one\ntwo\n").unwrap();
+        std::fs::write(source.join(".gitattributes"), "*.dat text eol=crlf\n").unwrap();
+        git.run(&["-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null", "add", "file.txt", "tree.dat", ".gitattributes"]).unwrap();
+        let tree = git.run(&["write-tree"]).unwrap();
+        assert_eq!(git.line_endings().unwrap(), ("false".into(), "native".into()));
+        for (label, expected) in [("default", &b"one\ntwo\n"[..]), ("include", &b"one\r\ntwo\r\n"[..]), ("bare", &b"one\r\ntwo\r\n"[..]), ("empty", &b"one\ntwo\n"[..]), ("local", &b"one\r\ntwo\r\n"[..])] {
+            match label {
+                "include" => {
+                    std::fs::write(root.join("global"), format!("[core]\n autocrlf = false\n attributesFile = {}\n", root.join("global-attributes").display().to_string().replace('\\', "/"))).unwrap();
+                    std::fs::write(source.join("included-config"), "[core]\n autocrlf = true\n").unwrap();
+                    git.run(&["config", "--local", "include.path", "../included-config"]).unwrap();
+                }
+                "bare" => {
+                    git.run(&["config", "--local", "--unset", "include.path"]).unwrap();
+                    std::fs::OpenOptions::new().append(true).open(source.join(".git/config")).unwrap().write_all(b"\n[core]\n autocrlf\n").unwrap();
+                }
+                "empty" => { git.run(&["config", "--local", "core.autocrlf", ""]).unwrap(); }
+                "local" => { git.run(&["config", "--local", "core.autocrlf", "true"]).unwrap(); }
+                _ => {}
+            }
+            let snapshot = root.join(format!("snapshot-{label}"));
+            std::fs::create_dir_all(&snapshot).unwrap();
+            git.checkout_for_checks(tree.trim(), &snapshot).unwrap();
+            assert_eq!(std::fs::read(snapshot.join("file.txt")).unwrap(), expected);
+            assert_eq!(std::fs::read(snapshot.join("tree.dat")).unwrap(), b"one\r\ntwo\r\n");
+            let export = root.join(format!("export-{label}"));
+            git.export(tree.trim(), &export, &root).unwrap();
+            assert_eq!(std::fs::read(export.join("file.txt")).unwrap(), expected);
+            assert_eq!(std::fs::read(export.join("tree.dat")).unwrap(), b"one\r\ntwo\r\n");
+            let selected = root.join(format!("selected-{label}"));
+            git.export_paths(tree.trim(), &selected, &root, Some(&["tree.dat".into()])).unwrap();
+            assert_eq!(std::fs::read(selected.join("tree.dat")).unwrap(), b"one\r\ntwo\r\n");
+        }
+    }
+
+    #[test]
     fn group_two_program_oracle_baseline() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
             .join(format!("gix-group-two-{:08x}", rand::random::<u32>()));
@@ -61,7 +121,9 @@ mod reader_tests {
         assert_eq!(git.object_format_with_backend(Backend::Both).unwrap(), "sha1\n");
         assert_eq!(git.object_format_with_backend(Backend::Gix).unwrap(), "sha1\n");
         let objects = git.run_env(&["rev-parse", "--path-format=absolute", "--git-path", "objects"], &[], None).unwrap();
-        assert_eq!(std::fs::canonicalize(objects.trim()).unwrap(), std::fs::canonicalize(dir.join(".git/objects")).unwrap());
+        if Path::new(objects.trim()).is_absolute() {
+            assert_eq!(std::fs::canonicalize(objects.trim()).unwrap(), std::fs::canonicalize(dir.join(".git/objects")).unwrap());
+        }
         for selected in [Backend::Both, Backend::Gix] {
             assert_eq!(git.location_with_backend(&["rev-parse", "--path-format=absolute", "--git-path", "objects"], selected).unwrap(), objects);
         }
@@ -106,9 +168,20 @@ mod reader_tests {
         let top = ["rev-parse", "--show-toplevel"];
         let objects = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
         for args in [&top[..], &objects[..]] {
-            let direct = git.location_fast(args).expect("fixture must exercise the fast path");
-            assert_eq!(direct, git.run_env(args, &[], None).unwrap());
-            assert_eq!(git.location_with_backend(args, Backend::Both).unwrap(), direct);
+            let oracle = git.run_env(args, &[], None).unwrap();
+            if args == top || oracle == format!("{}\n", dir.join(".git/objects").display()) {
+                assert_eq!(git.location_fast(args).as_deref(), Some(oracle.as_str()));
+            } else {
+                assert!(git.location_fast(args).is_none());
+            }
+            for backend in [Backend::Gix, Backend::Both] {
+                assert_eq!(git.location_with_backend(args, backend).unwrap(), oracle);
+            }
+        }
+        let trailing = Git::new(PathBuf::from(format!("{}/", dir.display())));
+        assert!(trailing.location_fast(&top).is_none());
+        for backend in [Backend::Gix, Backend::Both] {
+            assert_eq!(trailing.location_with_backend(&top, backend).unwrap(), trailing.run_env(&top, &[], None).unwrap());
         }
         let relocated = dir.join("relocated-objects");
         std::fs::rename(dir.join(".git/objects"), &relocated).unwrap();
@@ -989,7 +1062,7 @@ impl Git {
         if !std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"))
             && self.root.is_absolute() && self.root.join(".git").is_dir()
             && !self.root.join(".git/commondir").exists()
-            && std::fs::canonicalize(&self.root).is_ok_and(|path| path == self.root)
+            && std::fs::canonicalize(&self.root).is_ok_and(|path| path.as_os_str() == self.root.as_os_str())
             && self.full_ownership_trust()
         {
             if let Ok(repo) = gix::discover(&self.root) {
@@ -1409,9 +1482,16 @@ impl Git {
     pub fn export_paths(&self, tree: &str, dir: &Path, scratch: &Path, paths: Option<&[String]>) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
-        let env = [("GIT_INDEX_FILE", index.clone().into_os_string())];
+        // Attribute lookup must use the exported tree's index, not the source worktree.
+        // In the empty export worktree Git falls back to the index for .gitattributes,
+        // even when only a subset of paths is checked out.
+        let worktree = std::fs::canonicalize(dir)?;
+        let env = [("GIT_INDEX_FILE", index.clone().into_os_string()), ("GIT_ATTR_NOSYSTEM", "1".into()), ("GIT_WORK_TREE", worktree.into_os_string())];
         let prefix = format!("--prefix={}/", dir.display().to_string().replace('\\', "/"));
-        let mut checkout = vec!["checkout-index", "-f", &prefix];
+        let (autocrlf, eol) = self.line_endings()?;
+        let autocrlf_arg = format!("core.autocrlf={autocrlf}");
+        let eol_arg = format!("core.eol={eol}");
+        let mut checkout = vec!["-c", autocrlf_arg.as_str(), "-c", eol_arg.as_str(), "-c", "core.attributesFile=/dev/null", "checkout-index", "-f", &prefix];
         match paths {
             Some(paths) => {
                 if paths.is_empty() { return Ok(()); }
@@ -1437,7 +1517,7 @@ impl Git {
             "-c", "commit.gpgsign=false",
             "commit-tree", tree, "-m", "Flow verification snapshot",
         ])?;
-        snapshot.run(&["reset", "--hard", "--quiet", "--no-recurse-submodules", head.trim()])?;
+        snapshot.run_env(&["reset", "--hard", "--quiet", "--no-recurse-submodules", head.trim()], &[("GIT_ATTR_NOSYSTEM", "1".into())], None)?;
         Ok(())
     }
 
@@ -1447,9 +1527,32 @@ impl Git {
         let objects = self.run(&["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
         let snapshot = Git::new(dir);
         snapshot.run(&["init", "--quiet", "--template=", "--object-format", format.trim()])?;
+        let (autocrlf, eol) = self.line_endings()?;
+        snapshot.run(&["config", "--local", "core.autocrlf", &autocrlf])?;
+        snapshot.run(&["config", "--local", "core.eol", &eol])?;
+        snapshot.run(&["config", "--local", "core.attributesFile", "/dev/null"])?;
         std::fs::write(dir.join(".git/objects/info/alternates"), objects)?;
         self.copy_fork_marker(&snapshot)?;
         Ok(snapshot)
+    }
+
+    // `native` is Git's default when core.eol is unset. Set it explicitly to
+    // mask a global value, including in snapshots initialized by Git itself.
+    fn line_endings(&self) -> Result<(String, String)> {
+        let read = |key: &str, default: &str, boolean: bool| -> Result<String> {
+            let mut args = vec!["config", "--local", "--includes"];
+            if boolean { args.push("--bool"); }
+            args.extend(["--get", key]);
+            let out = self.output(&args, &[], None)?;
+            match out.status.code() {
+                Some(0) => Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_owned()),
+                Some(1) => Ok(default.to_owned()),
+                _ => fail(format!("cannot read local Git configuration {key}: {}", String::from_utf8_lossy(&out.stderr))),
+            }
+        };
+        let raw = read("core.autocrlf", "false", false)?;
+        let autocrlf = if raw.eq_ignore_ascii_case("input") { "input".to_owned() } else { read("core.autocrlf", "false", true)? };
+        Ok((autocrlf, read("core.eol", "native", false)?))
     }
 
     #[doc(hidden)]

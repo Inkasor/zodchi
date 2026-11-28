@@ -12,17 +12,81 @@ use std::{
 pub struct World {
     pub root: PathBuf,
     pub repo: PathBuf,
-    home: PathBuf,
-    zhome: PathBuf,
-    codex: PathBuf,
-    roles: PathBuf,
+    pub home: PathBuf,
+    pub zhome: PathBuf,
+    pub codex: PathBuf,
+    pub roles: PathBuf,
+    pub dir: PathBuf,
     pub out: PathBuf,
     pub commands: Vec<Value>,
     pub assertions: Vec<Value>,
 }
 
+// A command in flight is needed to observe waits while fake turns are held.
+// Its record is appended on completion, just as the Node recorder does.
+#[allow(dead_code)]
+pub struct PendingCommand {
+    thread: thread::JoinHandle<(io::Result<(i32, String, String)>, Value)>,
+}
+
+#[allow(dead_code)]
+impl PendingCommand {
+    pub fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    pub fn finish(self, world: &mut World) -> io::Result<(i32, String, String)> {
+        let (result, record) = self
+            .thread
+            .join()
+            .map_err(|_| io::Error::other("command thread panicked"))?;
+        world.commands.push(record);
+        result
+    }
+}
+
 impl World {
+    #[allow(dead_code)]
+    pub fn start_command(
+        &self,
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+    ) -> io::Result<PendingCommand> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out = self.out.join(format!("pending-{id}"));
+        fs::create_dir_all(&out)?;
+        let mut worker = Self {
+            root: self.root.clone(),
+            repo: self.repo.clone(),
+            home: self.home.clone(),
+            zhome: self.zhome.clone(),
+            codex: self.codex.clone(),
+            roles: self.roles.clone(),
+            dir: self.dir.clone(),
+            out,
+            commands: vec![Value::Null; self.commands.len()],
+            assertions: vec![],
+        };
+        let program = program.to_owned();
+        let args = args.to_owned();
+        let cwd = cwd.to_owned();
+        Ok(PendingCommand {
+            thread: thread::spawn(move || {
+                let result = worker.command(&program, &args, &cwd);
+                let record = worker
+                    .commands
+                    .pop()
+                    .expect("command always records its result");
+                (result, record)
+            }),
+        })
+    }
     pub fn new(out: &Path, scratch: Option<&Path>) -> io::Result<Self> {
+        Self::for_scenario(out, scratch, "gateway-wait-keys-first-missing")
+    }
+    pub fn for_scenario(out: &Path, scratch: Option<&Path>, name: &str) -> io::Result<Self> {
         let root = if let Some(root) = scratch {
             let root = fs::canonicalize(root)?;
             if fs::read_dir(&root)?.next().is_some() {
@@ -41,7 +105,7 @@ impl World {
                 }
             }
         };
-        let dir = root.join("gateway-wait-keys-first-missing");
+        let dir = root.join(name);
         let home = dir.join("home");
         let zhome = dir.join("zodchi-home");
         let codex = dir.join("codex-home");
@@ -85,6 +149,7 @@ impl World {
             zhome,
             codex,
             roles,
+            dir,
             out: out.to_owned(),
             commands: vec![],
             assertions: vec![],
@@ -101,15 +166,12 @@ impl World {
         let stderr = self.out.join(format!("{n}.stderr"));
         let mut entry = json!({"program": program.to_string_lossy(), "argv": args, "cwd": cwd.to_string_lossy(), "code": null, "stdout": null, "stderr": null, "timedOut": false});
         let result = (|| -> io::Result<(i32, String, String)> {
-            if args.first().is_some_and(|arg| arg == "wait") {
-                let index = args
-                    .iter()
-                    .position(|arg| arg == "--list")
-                    .ok_or_else(|| io::Error::other("missing --list"))?;
-                entry["inputBytes"] = json!(fs::read(
-                    args.get(index + 1)
-                        .ok_or_else(|| io::Error::other("missing list path"))?
-                )?);
+            if let Some(index) = args.iter().position(|arg| arg == "--list") {
+                if let Some(path) = args.get(index + 1) {
+                    if let Ok(bytes) = fs::read(cwd.join(path)) {
+                        entry["inputBytes"] = json!(bytes);
+                    }
+                }
             }
             let mut child = Command::new(program)
                 .args(args)
@@ -118,12 +180,7 @@ impl World {
                 .env("USERPROFILE", &self.home)
                 .env("ZODCHI_HOME", &self.zhome)
                 .env("CODEX_HOME", &self.codex)
-                .env(
-                    "ZODCHI_CHECK_SLOT_DIR",
-                    self.root
-                        .join("gateway-wait-keys-first-missing")
-                        .join("check-slot"),
-                )
+                .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
                 .env(
                     "ZODCHI_CODEX_BIN",
                     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -154,15 +211,13 @@ impl World {
             let err_bytes = fs::read(stderr)?;
             entry["stdoutBytes"] = json!(out_bytes);
             entry["stderrBytes"] = json!(err_bytes);
+            let out = String::from_utf8_lossy(&out_bytes).into_owned();
+            let err = String::from_utf8_lossy(&err_bytes).into_owned();
+            entry["stdout"] = json!(out);
+            entry["stderr"] = json!(err);
             if entry["timedOut"] == true {
                 return Err(io::Error::other("command timed out"));
             }
-            let out = String::from_utf8(out_bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let err = String::from_utf8(err_bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            entry["stdout"] = json!(out);
-            entry["stderr"] = json!(err);
             if code == -1073741502 {
                 return Err(io::Error::other("STATUS_DLL_INIT_FAILED"));
             }
@@ -182,5 +237,26 @@ impl World {
         } else {
             Err(io::Error::other(format!("assertion failed: {name}")))
         }
+    }
+    pub fn prompt(&self, name: &str, text: &str) -> io::Result<PathBuf> {
+        let path = self.dir.join("prompts").join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, text)?;
+        Ok(path)
+    }
+    pub fn release(&self, key: &str) -> io::Result<()> {
+        fs::write(self.codex.join(format!("fake-release-{key}")), "")
+    }
+    pub fn wait_entered(&self, key: &str, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        while !self.codex.join(format!("fake-entered-{key}")).exists() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(format!("timed out waiting for {key}")));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
     }
 }

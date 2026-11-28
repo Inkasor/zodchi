@@ -8,9 +8,25 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
   const put = (f, p, text) => fs.writeFileSync(path.join(f.r, p), text);
   const cli = (t, f, args, env = {}) => zodchi(t, f.w, ["flow", ...args], { cwd: f.r, env: { ...f.w.env, ...env } });
 
+  scenario("flow-isolated-line-endings", "private checkouts follow repository line endings instead of global Git config", async (t) => {
+    const f = flowWorld(t, "flow-isolated-line-endings");
+    fs.writeFileSync(path.join(f.w.home, ".gitconfig"), "[core]\n autocrlf = true\n");
+    const original = get(f, math);
+    f.answer("write", f.patch([f.modify(math, original, FIXED)]));
+    f.answer("review 1", f.review("approved"));
+    const check = (crlf) => `node -e 'const s=require("node:fs").readFileSync("${math}","utf8"); if (s !== ${JSON.stringify(crlf ? FIXED.replace(/\n/g, "\r\n") : FIXED)}) process.exit(7)'`;
+    const lf = await f.flow(["--args", f.args({ isolated: true, checks: [check(false)] })]);
+    t.eq(lf.code, 0, "global autocrlf does not change LF checkout or prevent patches");
+    fs.writeFileSync(path.join(f.w.home, ".gitconfig"), "[core]\n autocrlf = false\n");
+    gitOut(f.r, ["config", "--local", "core.autocrlf", "true"]);
+    f.answer("write", { status: "done", flowWrites: { [math]: FIXED }, summary: "update", criteria: [], questions: [], changedFiles: [], checks: [] });
+    f.answer("review 1", f.review("approved"));
+    const crlf = await f.flow(["--args", f.args({ mode: "agent", isolated: true, checks: [check(true)] })]);
+    t.eq(crlf.code, 0, "repository autocrlf produces CRLF in the check checkout");
+  });
+
   scenario("flow-isolated-apply", "a candidate keeps the live checkout unchanged and the approved commit is applied once after cuts", async (t) => {
     const f = flowWorld(t, "flow-isolated-apply");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     const original = get(f, math);
     put(f, other, "// staged user work\n");
     gitOut(f.r, ["add", "--", other]);
@@ -47,7 +63,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     t.eq((await cli(t, f, ["status", runId])).json?.result?.application?.status ?? null, "applied", "status records completion of application");
 
     const moved = flowWorld(t, "flow-isolated-apply-moved");
-    gitOut(moved.r, ["config", "core.autocrlf", "false"]);
     moved.answer("write", moved.patch([moved.modify(math, get(moved, math), FIXED)]));
     moved.answer("review 1", moved.review("approved"));
     const ready = await moved.flow(["--args", moved.args({ isolated: true })]);
@@ -83,7 +98,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
 
   scenario("flow-isolated-integration", "a private integration ref advances only after checks and lands by fast-forward", async (t) => {
     const f = flowWorld(t, "flow-isolated-integration");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     const original = get(f, math);
     const otherOriginal = get(f, other);
     const approve = async (file, before, after, label) => {
@@ -108,8 +122,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     t.eq(gitOut(f.r, ["rev-parse", `${firstTip}^{tree}`]), first.json.candidate.tree, "the first checked commit contains the approved tree");
     await cli(t, f, ["integrate", first.json.runId, "--onto", ref, "--check", "true"]);
     t.eq(gitOut(f.r, ["rev-parse", ref]), firstTip, "repeating an integrated candidate never moves the ref twice");
-    // The check checkout follows the global core.autocrlf (CRLF on a Windows host), so the check compares the
-    // contents with line endings normalized.
     const combinedCheck = `node -e 'const f=require("node:fs"), r=(p)=>f.readFileSync(p,"utf8").replace(/\\r\\n/g,"\\n"); if(r("${math}")!==${JSON.stringify(FIXED)} || r("${other}")!=="// second candidate\\n") process.exit(7)'`;
     const cut = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck], { ZODCHI_FLOW_CUT: "integration check" });
     t.eq(cut.code, 75, "cut after checking before updating the ref");
@@ -160,7 +172,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
 
   scenario("flow-integration-empty-check-plan", "an empty check plan can be corrected without a stuck pending attempt", async (t) => {
     const f = flowWorld(t, "flow-integration-empty-check-plan");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     fs.mkdirSync(path.join(f.r, ".zodchi"), { recursive: true });
     put(f, ".zodchi/verify.json", JSON.stringify({ checks: [] }));
     gitOut(f.r, ["add", "--", ".zodchi/verify.json"]);
@@ -178,7 +189,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
 
   scenario("flow-isolated-stops", "failed checks, a refusal and target drift leave the live checkout alone", async (t) => {
     const f = flowWorld(t, "flow-isolated-stops");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     const original = get(f, math);
     const sameCheckout = () => [gitOut(f.r, ["rev-parse", "HEAD"]), get(f, math), gitOut(f.r, ["status", "--porcelain"])];
     const before = sameCheckout();
@@ -205,7 +215,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
 
   scenario("flow-isolated-successor", "a correction begins at the retained candidate and reviews its entire inherited change", async (t) => {
     const f = flowWorld(t, "flow-isolated-successor");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     const original = get(f, math);
     const otherOriginal = get(f, other);
     f.answer("write", f.patch([f.modify(math, original, FIXED), f.modify(other, otherOriginal, "// inherited change\n")]));

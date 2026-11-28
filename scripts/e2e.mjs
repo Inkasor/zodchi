@@ -27,6 +27,8 @@ import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { durationLookup, loadDurations, parseJobs, phasePlan, phaseShardLabel, shardResult } from "./ci-select.mjs";
 
@@ -64,8 +66,8 @@ const tempDirectory = fs.realpathSync(os.tmpdir());
 if (scratchOption && !recordOption) throw new Error("--scratch-root requires --record");
 const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
 if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
-const record = recordOption ? { scenario: "gateway-wait-keys-first-missing", root: scratch, commands: [], assertions: [], verdict: null } : null;
-if (record && (argv.length !== 1 || argv[0] !== record.scenario || jobs !== 1)) throw new Error("--record requires the single gateway-wait-keys-first-missing scenario and --jobs 1");
+const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
+if (record && (argv.length !== 1 || !["gateway-wait-keys-first-missing", "cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
 // Windows keeps the executable of a detached worker locked until it exits. Keep candidate test workers off the
 // build artifacts so the next package can rebuild into the same Cargo target directory.
 const runBinDir = WIN && (binOption || profile === "check") ? path.join(scratch, "bin") : binDir;
@@ -111,7 +113,7 @@ class Trace {
     this.lines.push(redact(text));
   }
   ok(cond, message) {
-    if (record) record.assertions.push({ name: message.replace(/ \(got .*$/, "").replace(/: [\s\S]*$/, ""), passed: Boolean(cond) });
+    if (record) record.assertions.push({ name: message.replace(/ \(got .*$/, "").replace(/ \(offset \d+ ms\)$/, "").replace(/: [\s\S]*$/, ""), passed: Boolean(cond) });
     if (!cond) {
       this.log(`FAILED: ${message}`);
       throw new Failure(message);
@@ -149,7 +151,8 @@ let outputs = 0;
  *  it starts may inherit them, and a pipe would then stay open until the worker ends. */
 function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = {}) {
   return new Promise((resolve, reject) => {
-    const inputBytes = record && args[0] === "wait" ? [...fs.readFileSync(args[args.indexOf("--list") + 1])] : undefined;
+    const listIndex = args.indexOf("--list");
+    const inputBytes = record && listIndex >= 0 && args[listIndex + 1] && fs.existsSync(path.resolve(cwd || process.cwd(), args[listIndex + 1])) ? [...fs.readFileSync(path.resolve(cwd || process.cwd(), args[listIndex + 1]))] : undefined;
     const base = path.join(scratch, "outputs", String(++outputs));
     fs.mkdirSync(path.dirname(base), { recursive: true });
     const [outFd, errFd] = [fs.openSync(`${base}.out`, "w"), fs.openSync(`${base}.err`, "w")];
@@ -1440,6 +1443,25 @@ function build() {
 
 // More scenarios live in scripts/e2e/scenarios/*.mjs, one file per area, so parallel packages each add their own file
 // instead of editing this one. Each file's default export receives the helpers and registers with scenario().
+if (record?.scenario === "cli-submit-pipe") {
+  const originalSpawn = childProcess.spawn;
+  childProcess.spawn = (program, args, options) => {
+    if (program !== ZODCHI || args[0] !== "submit" || options?.stdio?.[1] !== "pipe") return originalSpawn(program, args, options);
+    const child = originalSpawn(program, args, options);
+    const chunks = [];
+    const push = child.stdout.push;
+    child.stdout.push = function (chunk, ...rest) {
+      if (chunk !== null) chunks.push(Buffer.from(chunk));
+      return push.call(this, chunk, ...rest);
+    };
+    child.once("close", code => {
+      const stdout = Buffer.concat(chunks); const stderr = Buffer.alloc(0); // stderr is inherited by the scenario.
+      record.commands.push({ program, argv: args, cwd: options.cwd, code, stdout: stdout.toString("utf8"), stderr: stderr.toString("utf8"), stdoutBytes: [...stdout], stderrBytes: [...stderr], timedOut: false });
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+}
 {
   const dir = path.join(ROOT, "scripts", "e2e", "scenarios");
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".mjs")).sort() : [];
