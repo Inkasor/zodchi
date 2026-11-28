@@ -160,6 +160,7 @@ pub(crate) fn reconcile(
             let exit = super::journal::verify_base(frozen)
                 .and_then(|()| super::journal::launch_args(journal, frozen, &node, &label))
                 .and_then(|args| start_package(&args));
+            zodchi_flow_engine::boundary::cut("wave launch run");
             if let Some(id) = exit.as_ref().ok().and_then(|exit| exit.result["runId"].as_str()).filter(|id| journal::is_run_id(id)) {
                 journal.append(json!({"kind": "wave-launch-run", "wave": wave, "node": node,
                     "attempt": 1, "runId": id}))?;
