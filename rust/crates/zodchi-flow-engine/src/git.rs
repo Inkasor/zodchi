@@ -178,7 +178,7 @@ mod reader_tests {
                 assert_eq!(git.location_with_backend(args, backend).unwrap(), oracle);
             }
         }
-        let trailing = Git::new(PathBuf::from(format!("{}/", dir.display())));
+        let trailing = Git::new(&PathBuf::from(format!("{}/", dir.display())));
         assert!(trailing.location_fast(&top).is_none());
         for backend in [Backend::Gix, Backend::Both] {
             assert_eq!(trailing.location_with_backend(&top, backend).unwrap(), trailing.run_env(&top, &[], None).unwrap());
