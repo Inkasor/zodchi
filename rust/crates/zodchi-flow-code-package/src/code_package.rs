@@ -1049,8 +1049,15 @@ pub(crate) fn start_run(
     if !same_canonical && top.as_deref().map(|t| claims::fold(&args.repo_norm, t)) != Some(claims::fold(&args.repo_norm, &args.repo_norm)) {
         return Ok(refused(&label, format!("{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.", args.repo)));
     }
-    let Ok(base) = git.rev("HEAD^{commit}") else {
-        return Ok(refused(&label, format!("{} has no commit yet: commit the current state first.", args.repo)));
+    let base = match &args.base {
+        Some(base) => match git.rev(&format!("{base}^{{commit}}")) {
+            Ok(base) => base,
+            Err(_) => return Ok(refused(&label, format!("args.base {base} is not a commit of {}.", args.repo))),
+        },
+        None => match git.rev("HEAD^{commit}") {
+            Ok(base) => base,
+            Err(_) => return Ok(refused(&label, format!("{} has no commit yet: commit the current state first.", args.repo))),
+        },
     };
     if let Err(error) = require_workflow(&git, &base, WORKFLOW) {
         return Ok(refused(&label, error.0));
