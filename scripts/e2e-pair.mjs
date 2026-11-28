@@ -12,12 +12,17 @@ const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, 'rust', 'target'));
 
+// The root is bound as a whole, so its form must be the one Node's fs.realpathSync gives: a verbatim or device
+// path (behind a \\?\ or \\.\ prefix) is a different stimulus to the product, not a value that differs between runs.
+const plainRoot = root => !/^[\\/]{2}[?.][\\/]/.test(root);
+
 export function compare(a, b, nodeExe, rustExe) {
   if (a.scenario !== id || b.scenario !== id) return compareJobs(a, b, nodeExe, rustExe);
   const fail = message => { throw new Error(message); };
   const equal = (x, y, field) => { if (!isDeepStrictEqual(x, y)) fail(field); };
   for (const [r, executable] of [[a, nodeExe], [b, rustExe]]) {
     if (r.scenario !== id || r.verdict !== 'pass' || !path.isAbsolute(r.root)) fail('scenario or verdict');
+    if (!plainRoot(r.root)) fail('root form');
     if (r.commands.length !== 25 || r.assertions.length !== 49) fail('step count');
     if (r.assertions.some(x => x.passed !== true)) fail('assertion failed');
     const repo = path.join(r.root, id, 'repo');
@@ -66,82 +71,109 @@ export function compare(a, b, nodeExe, rustExe) {
   }
 }
 
-// Bind only values which necessarily differ between separate invocations. Keep
-// all other bytes intact, including invalid UTF-8 and JSON whitespace.
+// A bound value in compared text. A raw NUL cannot occur in valid JSON output, so no output can forge it.
+const bound = kind => `"\u0000bound:${kind}\u0000"`;
+
+// Rewrites scalar tokens of a JSON text in place, keeping every other byte (whitespace and line endings
+// included). `visit(path, token)` returns the replacement or undefined. Returns null for text that is not JSON.
+function rewriteJson(text, visit) {
+  try { JSON.parse(text); } catch { return null; }
+  const tokens = [...text.matchAll(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}\[\]:,]/g)];
+  let i = 0; const replacements = [];
+  const parse = path => {
+    const t = tokens[i++];
+    if (t[0] === '{') {
+      while (tokens[i][0] !== '}') { const key = JSON.parse(tokens[i++][0]); i++; parse([...path, key]); if (tokens[i][0] === ',') i++; }
+      i++; return;
+    }
+    if (t[0] === '[') { let n = 0; while (tokens[i][0] !== ']') { parse([...path, n++]); if (tokens[i][0] === ',') i++; } i++; return; }
+    const replacement = visit(path, t[0]);
+    if (replacement !== undefined) replacements.push([t.index, t[0].length, replacement]);
+  };
+  parse([]);
+  for (const [at, length, replacement] of replacements.reverse()) text = text.slice(0, at) + replacement + text.slice(at + length);
+  return text;
+}
+
+// The generated fields of a job record and the raw token each must be before it is bound. A null token stays
+// raw (null against a value is a difference), and so does a zero pid (a job whose worker is not up yet). A
+// token of the wrong type or form fails the comparison instead of being bound: a number and a string never
+// become the same placeholder. Everything else in a record, result.durationMs of the fake included, is
+// compared as it is.
+const isoToken = t => /^"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z"$/.test(t) && Number.isFinite(Date.parse(JSON.parse(t)));
+const pidToken = t => /^[1-9]\d*$/.test(t) && Number.isSafeInteger(Number(t));
+const secondsToken = t => /^(0|[1-9]\d*)$/.test(t) && Number.isSafeInteger(Number(t));
+const jobFields = {
+  createdAt: isoToken, startedAt: isoToken, finishedAt: isoToken, turnRequestedAt: isoToken, turnStartedAt: isoToken, codexSpawnAt: isoToken,
+  workerPid: pidToken, codexPid: pidToken, providerPid: pidToken,
+  // The process start time of the Codex child, a decimal string the gateway uses to recognise a reused pid.
+  codexStart: t => /^"[0-9]+"$/.test(t),
+  // The digest covers the request, whose prompt path contains the run root; its equality pattern is checked apart.
+  requestSha256: t => /^"[0-9a-f]{64}"$/.test(t),
+};
+function bindToken(field, token, validate) {
+  if (token === 'null' || (field.endsWith('Pid') && token === '0')) return undefined;
+  if (!validate(token)) throw new Error(`invalid ${field}`);
+  return bound(field);
+}
+
+// Bind only values which necessarily differ between separate invocations, each at its declared location.
+// `fields` names the locations for this command (see outputFields). Non-JSON output keeps all its bytes,
+// except the elapsed column of status text lines.
 function bindBytes(bytes, root, fields = []) {
   let text = Buffer.from(bytes).toString('latin1');
   for (const value of [root, JSON.stringify(root).slice(1, -1)]) {
     text = text.split(Buffer.from(value).toString('latin1')).join('<root>');
   }
-  // Tokenize JSON while retaining the original bytes and whitespace. Only scalar
-  // values at declared response paths are replaced.
   if (fields.length) {
-    try {
-      JSON.parse(text);
-      const tokens = [...text.matchAll(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}\[\]:,]/g)];
-      let i = 0; const replacements = [];
-      const parse = path => {
-        const t = tokens[i++];
-        if (t[0] === '{') {
-          while (tokens[i][0] !== '}') { const key = JSON.parse(tokens[i++][0]); i++; parse([...path, key]); if (tokens[i][0] === ',') i++; }
-          i++; return;
-        }
-        if (t[0] === '[') { let n = 0; while (tokens[i][0] !== ']') { parse([...path, n++]); if (tokens[i][0] === ',') i++; } i++; return; }
-        const parent = path.slice(0, -1), field = path.at(-1);
-        const job = (fields.includes('job') && isDeepStrictEqual(parent, ['job'])) || (fields.includes('jobs') && parent.length === 2 && parent[0] === 'jobs' && Number.isInteger(parent[1]));
-        const elapsed = fields.includes('elapsed') && ((parent.length === 1 && Number.isInteger(parent[0])) || (parent.length === 2 && parent[0] === 'jobs' && Number.isInteger(parent[1])));
-        if ((job && /^(createdAt|startedAt|finishedAt|turnRequestedAt|turnStartedAt|codexSpawnAt|workerPid|codexPid|providerPid|durationMs|requestSha256)$/.test(field) && t[0] !== 'null' && t[0] !== '0') || (elapsed && field === 'elapsedSeconds')) replacements.push([t.index, t[0].length, '"<volatile>"']);
-      };
-      parse([]);
-      for (const [at, length, replacement] of replacements.reverse()) text = text.slice(0, at) + replacement + text.slice(at + length);
-    } catch { /* Non-JSON output is compared byte for byte. */ }
+    const rewritten = rewriteJson(text, (path, token) => {
+      const parent = path.slice(0, -1), field = path.at(-1);
+      // job.<field>: one job record (run, submit, job, wait --key).
+      if (fields.includes('job') && parent.length === 1 && parent[0] === 'job' && jobFields[field]) return bindToken(field, token, jobFields[field]);
+      // jobs[n].<field>: the records of submit --list.
+      if (fields.includes('jobs') && parent.length === 2 && parent[0] === 'jobs' && Number.isInteger(parent[1]) && jobFields[field]) return bindToken(field, token, jobFields[field]);
+      // jobs[n].elapsedSeconds: the report of a batched wait (wait --list or wait --keys).
+      if (fields.includes('batchElapsed') && parent.length === 2 && parent[0] === 'jobs' && Number.isInteger(parent[1]) && field === 'elapsedSeconds') return bindToken(field, token, secondsToken);
+      // [n].elapsedSeconds: the rows of status --json.
+      if (fields.includes('statusElapsed') && parent.length === 1 && Number.isInteger(parent[0]) && field === 'elapsedSeconds') return bindToken(field, token, secondsToken);
+      return undefined;
+    });
+    if (rewritten !== null) text = rewritten;
   }
   if (fields.includes('statusText')) {
-    text = text.replace(/(\b(?:live|done) (?:running|succeeded) )\d+(s\r?\n)/g, '$1<number>$2');
+    // One "<key> <status> <seconds>s" line per job of status: only the seconds are bound.
+    text = text.replace(/^(\S+ [a-z]+ )(0|[1-9]\d*)(s\r?)$/gm, '$1\u0000seconds\u0000$3');
   }
   return text;
 }
 
-// Only stdout of commands which return job records or elapsed reports may vary.
-function outputFields(scenario, c) {
-  const verb = c.argv[0];
-  const fields = [];
-  const jobCommands = {
-    'cli-status': ['run', 'submit', 'job', 'wait'],
-    'cli-submit-pipe': ['submit', 'wait'],
-    'gateway-batch-submit': ['submit', 'wait'],
-    'gateway-wait-many': ['submit', 'wait'],
-    'cli-parallel-jobs': ['submit', 'job', 'wait'],
-  };
-  if (jobCommands[scenario]?.includes(verb)) {
-    if (verb === 'submit' && c.argv.includes('--list')) fields.push('jobs');
-    else if (!(verb === 'wait' && c.argv.includes('--list'))) fields.push('job');
-  }
-  if (scenario === 'cli-status' && verb === 'status') fields.push('elapsed', 'statusText');
-  if (scenario === 'gateway-wait-many' && verb === 'wait' && (c.argv.includes('--list') || c.argv.includes('--keys'))) fields.push('elapsed');
-  return fields;
+// The binding locations of a command's stdout, chosen by the command's form, the same for every scenario.
+function outputFields(c) {
+  const [verb] = c.argv;
+  const batchedWait = verb === 'wait' && (c.argv.includes('--list') || c.argv.includes('--keys'));
+  if (verb === 'submit' && c.argv.includes('--list')) return ['jobs'];
+  if (batchedWait) return ['batchElapsed'];
+  if (['run', 'submit', 'job', 'wait'].includes(verb)) return ['job'];
+  if (verb === 'status') return c.argv.includes('--json') ? ['statusElapsed'] : ['statusText'];
+  return [];
 }
 
 function validateJobs(r) {
   const seen = new Map();
   for (const c of r.commands.slice(1)) {
-    const fields = outputFields(r.scenario, c);
+    const fields = outputFields(c);
     if (!fields.includes('job') && !fields.includes('jobs')) continue;
     let value;
     try { value = JSON.parse(Buffer.from(c.stdoutBytes).toString('utf8')); } catch { continue; }
     const visit = obj => {
-      if (!obj || typeof obj !== 'object') return;
-      if (typeof obj.key === 'string') {
-        for (const field of ['requestSha256', 'createdAt', 'startedAt', 'finishedAt', 'turnRequestedAt', 'turnStartedAt', 'codexSpawnAt', 'workerPid', 'codexPid', 'providerPid']) {
-          const v = obj[field];
-          if (v == null || (field.endsWith('Pid') && v === 0 && c.argv[0] === 'job')) continue;
-          if (field.endsWith('Pid') && (!Number.isSafeInteger(v) || v <= 0)) throw new Error(`invalid ${field}`);
-          if (field.endsWith('At') && (typeof v !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/.test(v) || !Number.isFinite(Date.parse(v)))) throw new Error(`invalid ${field}`);
-          if (field === 'requestSha256' && (typeof v !== 'string' || !/^[a-f0-9]{64}$/.test(v))) throw new Error('invalid requestSha256');
-          const k = `${obj.key}:${field}`;
-          if (seen.has(k) && seen.get(k) !== v) throw new Error(`changed ${k}`);
-          seen.set(k, v);
-        }
+      if (!obj || typeof obj !== 'object' || typeof obj.key !== 'string') return;
+      for (const field of Object.keys(jobFields)) {
+        const v = obj[field];
+        if (v == null || (field.endsWith('Pid') && v === 0)) continue;
+        // A generated value is fixed once seen: the same key never reports two creation times or workers.
+        const k = `${obj.key}:${field}`;
+        if (seen.has(k) && seen.get(k) !== v) throw new Error(`changed ${k}`);
+        seen.set(k, v);
       }
     };
     if (fields.includes('job')) visit(value?.job);
@@ -150,6 +182,9 @@ function validateJobs(r) {
   return seen;
 }
 
+// A queue probe repeats `job --key <key>` until the worker is up; how many probes that takes is timing. Only the
+// terminal probe (worker up) is compared across sides. Every earlier probe must equal it byte for byte, framing
+// included, except job.workerPid, which is null or 0 before the worker is up.
 function collapseProbes(r) {
   if (r.scenario !== 'cli-parallel-jobs') return r.commands;
   const commands = [];
@@ -157,24 +192,27 @@ function collapseProbes(r) {
     const c = r.commands[i];
     const key = c.argv[2];
     if (c.argv.length !== 3 || c.argv[0] !== 'job' || c.argv[1] !== '--key' || !['reader-4', 'writer-2'].includes(key)) { commands.push(c); continue; }
-    let last = c;
-    const validateProbe = probe => {
+    const probes = [c];
+    while (i + 1 < r.commands.length && isDeepStrictEqual(r.commands[i + 1].argv, c.argv)) probes.push(r.commands[++i]);
+    for (const probe of probes) {
       let job;
       try { job = JSON.parse(Buffer.from(probe.stdoutBytes).toString('utf8')).job; } catch { throw new Error('invalid queue probe'); }
-      if (probe.code !== 3 || job?.key !== key || job.status !== 'queued' || !(job.workerPid == null || (Number.isSafeInteger(job.workerPid) && job.workerPid >= 0))) throw new Error('invalid queue probe');
+      if (probe.code !== 3 || job?.key !== key || job.status !== 'queued') throw new Error('invalid queue probe');
+    }
+    const last = probes.at(-1);
+    const withoutPid = (probe, allowed, message) => {
+      const text = rewriteJson(Buffer.from(probe.stdoutBytes).toString('latin1'), (path, token) => {
+        if (!(path.length === 2 && path[0] === 'job' && path[1] === 'workerPid')) return undefined;
+        if (!allowed(token)) throw new Error(message);
+        return bound('workerPid');
+      });
+      if (text === null || !text.includes(bound('workerPid'))) throw new Error(message);
+      return text;
     };
-    validateProbe(last);
-    const earlier = [];
-    while (i + 1 < r.commands.length && isDeepStrictEqual(r.commands[i + 1].argv, c.argv)) { earlier.push(last); last = r.commands[++i]; validateProbe(last); }
-    let job;
-    try { job = JSON.parse(Buffer.from(last.stdoutBytes).toString('utf8')).job; } catch { throw new Error('invalid queue probe'); }
-    if (last.code !== 3 || job?.key !== key || job.status !== 'queued' || !Number.isSafeInteger(job.workerPid) || job.workerPid <= 0) throw new Error('invalid terminal queue probe');
-    for (const probe of earlier) {
-      const prior = JSON.parse(Buffer.from(probe.stdoutBytes).toString('utf8'));
-      if (!(prior.job.workerPid == null || prior.job.workerPid === 0)) throw new Error('invalid earlier queue probe');
-      const terminal = JSON.parse(Buffer.from(last.stdoutBytes).toString('utf8'));
-      delete prior.job.workerPid; delete terminal.job.workerPid;
-      if (!isDeepStrictEqual(prior, terminal) || !isDeepStrictEqual(probe.stderrBytes, last.stderrBytes)) throw new Error('changed earlier queue probe');
+    const terminal = withoutPid(last, pidToken, 'invalid terminal queue probe');
+    for (const probe of probes.slice(0, -1)) {
+      const earlier = withoutPid(probe, t => t === 'null' || t === '0', 'invalid earlier queue probe');
+      if (earlier !== terminal || !isDeepStrictEqual(probe.stderrBytes, last.stderrBytes) || probe.timedOut !== last.timedOut || probe.program !== last.program || probe.cwd !== last.cwd) throw new Error('changed earlier queue probe');
     }
     commands.push(last);
   }
@@ -188,6 +226,7 @@ function compareJobs(a, b, nodeExe, rustExe) {
   const observations = [];
   for (const [r, exe] of [[a, nodeExe], [b, rustExe]]) {
     if (r.verdict !== 'pass' || !path.isAbsolute(r.root) || !r.commands.length || !r.assertions.length) fail('record');
+    if (!plainRoot(r.root)) fail('root form');
     if (r.assertions.some(x => x.passed !== true)) fail('assertion failed');
     const repo = path.join(r.root, r.scenario, 'repo');
     equal(r.commands[0].program, 'git', 'git executable');
@@ -220,7 +259,7 @@ function compareJobs(a, b, nodeExe, rustExe) {
     for (const field of ['stdoutBytes', 'stderrBytes', 'inputBytes']) {
       if (x[field] === undefined || y[field] === undefined) equal(x[field], y[field], `step ${i} ${field}`);
       else {
-        const fields = field === 'stdoutBytes' ? outputFields(a.scenario, x) : [];
+        const fields = field === 'stdoutBytes' ? outputFields(x) : [];
         let left = bindBytes(x[field], a.root, fields), right = bindBytes(y[field], b.root, fields);
         if (a.scenario === 'gateway-batch-submit' && x.argv[0] === 'submit' && x.argv.includes('--quiet') && x.argv.includes('--list') && field === 'stdoutBytes') {
           const normalize = s => {
