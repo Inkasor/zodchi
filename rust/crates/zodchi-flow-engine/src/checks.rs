@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use zodchi_core::process::{command_without_window, process_start, stop_process};
-use zodchi_core::util::{fail, pause, read_stored, sha256_hex, write_json_atomic, GatewayError, Result};
+use zodchi_core::util::{fail, iso, now_ms, parse_iso_ms, pause, read_stored, sha256_hex, write_json_atomic, GatewayError, Result};
 
 /// What a check command may see of the caller's environment: where programs and the user's tool chains are, the
 /// temporary folder and the locale. Nothing else passes.
@@ -393,9 +393,26 @@ fn repo_slug(top: &str) -> Result<String> {
 impl ProjectPaths {
     pub fn new(home: &Path, git: &Git) -> Result<Self> {
         let top = git.run(&["rev-parse", "--show-toplevel"])?;
-        let slug = repo_slug(top.trim_end_matches(['\r', '\n']))?;
+        let top = top.trim_end_matches(['\r', '\n']);
+        let slug = repo_slug(top)?;
         let home = std::path::absolute(home)?;
-        Ok(Self { cache: home.join("flow-cache").join(&slug), parent: home.join(CHECKS_DIR).join(slug) })
+        let paths = Self { cache: home.join("flow-cache").join(&slug), parent: home.join(CHECKS_DIR).join(slug) };
+        let record = paths.parent.join("repository.json");
+        let absolute = std::path::absolute(top)?;
+        let stored = read_stored(&record);
+        let current = absolute.to_string_lossy();
+        if stored.as_ref().is_none_or(|value| {
+            value["path"].as_str() != Some(current.as_ref())
+                || value["lastUsed"].as_str().and_then(parse_iso_ms)
+                    .is_none_or(|at| now_ms() - at >= 86_400_000)
+        }) {
+            // The record only helps cleanup find caches of deleted repositories. Writing it is best effort, so an
+            // obstruction at the slug path is still repaired by `checkout` as before.
+            if fs::create_dir_all(&paths.parent).is_ok() {
+                let _ = write_json_atomic(&record, &json!({ "path": current.as_ref(), "lastUsed": iso() }));
+            }
+        }
+        Ok(paths)
     }
 
     pub fn private_places(&self) -> [(String, &'static str); 2] {
@@ -481,7 +498,7 @@ impl ProjectPaths {
         }
         for entry in fs::read_dir(&self.parent)? {
             let path = entry?.path();
-            if path != staging {
+            if path != staging && path != self.parent.join("repository.json") {
                 clear_export(&path)?;
             }
         }

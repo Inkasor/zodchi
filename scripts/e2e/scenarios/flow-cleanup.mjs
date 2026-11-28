@@ -57,6 +57,27 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
     const staleClaim = { run: "missing-run", label: "stale", status: "open", files: [math] };
     write(stale, JSON.stringify(staleClaim));
 
+    const checkRoot = path.join(f.w.zhome, "flow-checks");
+    const cacheRoot = path.join(f.w.zhome, "flow-cache");
+    const gone = "deleted-repository-fixture";
+    const goneCheck = path.join(checkRoot, gone);
+    const goneCache = path.join(cacheRoot, gone);
+    write(path.join(goneCheck, "repository.json"), JSON.stringify({ path: path.join(f.w.dir, "deleted-repository"), lastUsed: old }));
+    write(path.join(goneCheck, "checkout", "payload"), "check cache payload");
+    const stage = path.join(goneCheck, ".p-deadbeef");
+    const marker = path.join(checkRoot, `${gone}.stage-.p-deadbeef`);
+    write(path.join(stage, "payload"), "abandoned stage");
+    write(marker, "");
+    const readOnly = path.join(goneCheck, "checkout", "read-only");
+    write(readOnly, "read-only cache file");
+    if (process.platform === "win32") fs.chmodSync(readOnly, 0o444);
+    write(path.join(goneCache, "payload"), "writer cache payload");
+    const existing = "existing-repository-fixture";
+    const existingCheck = path.join(checkRoot, existing);
+    const existingCache = path.join(cacheRoot, existing);
+    write(path.join(existingCheck, "repository.json"), JSON.stringify({ path: f.r, lastUsed: old }));
+    write(path.join(existingCache, "payload"), "keep existing repository cache");
+
     const flags = ["cleanup", "--journals", "--retention-days", "1", "--claims"];
     const env = { TEMP: tempRoot, TMP: tempRoot, TMPDIR: tempRoot };
     const defaultCleanup = await flow(t, f, ["cleanup", "--claims", "--apply"], { ...env, ZODCHI_HOME: "" });
@@ -70,12 +91,26 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
     const preview = await flow(t, f, flags, env);
     t.eq([preview.code, preview.json?.bytesFreed], [0, 0], "the default invocation is a dry run");
     const lookup = (report, file) => report.items.find(item => samePath(item.path, file));
+    for (const file of [goneCheck, goneCache]) {
+      const item = lookup(preview.json, file);
+      t.ok(item?.kind === "check-cache" && item.sizeBytes > 0 && !item.removed && fs.existsSync(file),
+        "preview reports the deleted repository cache and its size");
+    }
+    t.ok(!lookup(preview.json, existingCheck) && !lookup(preview.json, existingCache), "the existing repository cache is kept");
+    t.ok(fs.existsSync(marker) && !lookup(preview.json, stage), "preview retains the marker and counts the stage only in its cache");
     for (const file of [writers, temp, unused, stale]) {
       t.ok(fs.existsSync(file) && lookup(preview.json, file)?.removed === false, `preview lists and keeps ${path.basename(file)}`);
     }
     t.ok(!lookup(preview.json, journal), "the journal referenced by pending.json is ineligible even past retention");
     const applied = await flow(t, f, [...flags, "--apply"], env);
     t.ok(applied.code === 0 && applied.json?.bytesFreed > 0, "cleanup reports the bytes it reclaimed");
+    for (const file of [goneCheck, goneCache]) {
+      t.ok(lookup(applied.json, file)?.removed && !fs.existsSync(file), "apply removes the deleted repository cache");
+    }
+    t.ok(!fs.existsSync(marker), "cache removal also removes the abandoned stage marker");
+    const repeated = await flow(t, f, ["cleanup"], env);
+    t.eq(repeated.code, 0, "cleanup can scan again after removing the stage marker");
+    t.ok(fs.existsSync(existingCheck) && fs.existsSync(existingCache), "apply keeps the existing repository cache");
     for (const file of [writers, temp, unused, stale]) {
       t.ok(!fs.existsSync(file) && lookup(applied.json, file)?.removed === true, `cleanup removes ${path.basename(file)}`);
     }
@@ -105,6 +140,77 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
       t.eq(path.relative(legacyPackages, item.movedTo).split(path.sep)[0], ".removed",
         "the shared record is archived in the default profile");
       t.eq(fs.readFileSync(item.movedTo, "utf8"), contents, "the archived record retains its contents");
+    }
+
+    // Exercise inspection failures only where this process is subject to Unix mode bits.
+    if (process.platform !== "win32") {
+      const errors = cleanupWorld(t, "flow-cleanup-cache-inspection-errors");
+      const checks = path.join(errors.w.zhome, "flow-checks");
+      const caches = path.join(errors.w.zhome, "flow-cache");
+      const blockedCheck = path.join(checks, "blocked-writer");
+      const blockedWriter = path.join(caches, "blocked-writer", "unreadable");
+      const unrelated = path.join(checks, "unrelated-unreadable");
+      const target = path.join(checks, "removable-cache");
+      for (const dir of [blockedCheck, target]) {
+        write(path.join(dir, "repository.json"), JSON.stringify({ path: path.join(errors.w.dir, "missing"), lastUsed: old }));
+      }
+      write(path.join(blockedWriter, "payload"), "unreadable writer cache");
+      write(path.join(unrelated, "payload"), "unreadable unrelated cache");
+      write(path.join(target, ".p-deadbeef", "payload"), "abandoned stage");
+      const targetMarker = path.join(checks, "removable-cache.stage-.p-deadbeef");
+      write(targetMarker, "");
+      fs.chmodSync(blockedWriter, 0);
+      fs.chmodSync(unrelated, 0);
+      try {
+        let denied = false;
+        try { fs.readdirSync(blockedWriter); } catch (error) { denied = error.code === "EACCES"; }
+        if (denied) {
+          const result = await flow(t, errors, ["cleanup", "--apply"]);
+          t.ok(result.json?.errors.length > 0, "inspection failures remain reported");
+          t.ok(fs.existsSync(path.join(blockedCheck, "repository.json")), "an unmeasurable writer cache retains its repository record");
+          t.ok(!fs.existsSync(target) && !fs.existsSync(targetMarker), "an unrelated unreadable cache does not block removal of a staged cache");
+        }
+      } finally {
+        fs.chmodSync(blockedWriter, 0o755);
+        fs.chmodSync(unrelated, 0o755);
+      }
+    }
+
+    const busy = cleanupWorld(t, "flow-cleanup-busy-cache");
+    const ready = path.join(busy.w.dir, "check-ready");
+    const release = path.join(busy.w.dir, "check-release");
+    write(path.join(busy.r, "wait-check.mjs"), `
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(ready)}, "ready");
+const deadline = Date.now() + 45000;
+while (!fs.existsSync(${JSON.stringify(release)})) {
+  if (Date.now() >= deadline) throw new Error("check timed out");
+  await new Promise(resolve => setTimeout(resolve, 25));
+}
+`);
+    gitOut(busy.r, ["add", "--", "wait-check.mjs"]);
+    gitOut(busy.r, ["commit", "-qm", "Add waiting check"]);
+    busy.answer("write", busy.patch([busy.modify(math, STUB, FIXED)]));
+    busy.answer("review 1", busy.review("approved"));
+    const running = busy.flow(["--args", busy.args({ checks: ["node wait-check.mjs"], verify: [] })]);
+    try {
+      await t.until("the check holds its slot", () => fs.existsSync(ready));
+      const busyRoot = path.join(busy.w.zhome, "flow-checks");
+      const busySlug = fs.readdirSync(busyRoot)[0];
+      const busyCheck = path.join(busyRoot, busySlug);
+      const busyCache = path.join(busy.w.zhome, "flow-cache", busySlug);
+      const record = path.join(busyCheck, "repository.json");
+      const saved = fs.readFileSync(record, "utf8");
+      t.ok(samePath(JSON.parse(saved).path, busy.r), "checkout publication preserves the repository record");
+      write(record, JSON.stringify({ path: path.join(busy.w.dir, "missing-repository"), lastUsed: old }));
+      write(path.join(busyCache, "payload"), "busy cache");
+      const protectedResult = await flow(t, busy, ["cleanup", "--apply"]);
+      t.eq(protectedResult.code, 0, "cleanup runs while the check slot is busy");
+      t.ok(fs.existsSync(busyCheck) && fs.existsSync(busyCache), "cleanup keeps both directories of a busy cache");
+      write(record, saved);
+    } finally {
+      write(release, "release");
+      await running;
     }
   });
 
