@@ -1,5 +1,5 @@
 {
- "about": "Protected coverage manifest of the e2e port to Rust (docs/e2e-rust-port-plan.md, part 4). Every listed scenario must reach parity before the Rust runner replaces Node. Only the release lead changes this file, in a separate commit.",
+ "about": "Protected coverage manifest of the e2e port to Rust (docs/e2e-rust-port-plan.md, part 4). Every listed scenario must reach parity before the Rust runner replaces Node. Only the release lead changes this file, in a separate commit. Scenarios added after the first pin carry their date; they must reach parity too.",
  "nodeRevision": "75ce606f0178dfb8f9f9ec23d1e4e59fe829a938",
  "scenarios": [
   {
@@ -799,6 +799,102 @@
    "id": "video-manifest-paths",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
    "rust": null
+  },
+  {
+   "id": "flow-isolated-integration",
+   "source": "scripts/e2e/scenarios/flow-isolated.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-integration-empty-check-plan",
+   "source": "scripts/e2e/scenarios/flow-isolated.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-review-ledger-deferred",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-review-ledger-continue-once",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-review-ledger-continue-accepted-gap",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-review-ledger-continue-writer-gap",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-review-ledger-unused-id",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-review-ledger-gap-after-flat-count",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-review-ledger-not-converging",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-parallel",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-escalation",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-failure",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-resume",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-empty",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "flow-wave-validate",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-28"
+  },
+  {
+   "id": "cli-expert",
+   "source": "scripts/e2e/scenarios/gateway-cli-jobs.mjs",
+   "rust": null,
+   "added": "2026-11-28"
   }
  ]
 }
