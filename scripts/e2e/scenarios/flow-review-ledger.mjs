@@ -55,6 +55,54 @@ export default function register({ scenario, flowWorld, zodchi, FIXED }) {
     t.ok(!f.steps().includes("close 4"), "no further writer turn runs without a decision");
   });
 
+  scenario("flow-review-ledger-continue-accepted-gap", "accepting a gap does not authorize another round", async (t) => {
+    const f = flowWorld(t, "flow-review-ledger-continue-accepted-gap");
+    const versions = [FIXED, ...[1, 2, 3].map(n => `// fix ${n}\n${FIXED}`)];
+    f.answer("write", f.patch([f.modify(math, original(f), versions[0])]));
+    for (let n = 1; n <= 3; n++) {
+      f.answer(`review ${n}`, f.review("changes_requested", [f.finding("F1")]));
+      f.answer(`close ${n}`, f.patch([f.modify(math, versions[n - 1], versions[n])]));
+    }
+    f.answer("review 4", { ...f.review("blocked"), gaps: [{ what: "Missing evidence", why: "Owner decision needed", writerCloseable: false }] });
+    const stopped = await f.flow(["--args", f.args({ isolated: true, rounds: 6 })]);
+    t.eq(stopped.json?.status, "waiting", "the first convergence decision is requested");
+    const id = f.claim().run;
+    const replyFile = path.join(f.w.dir, "continue-gap-answer.txt");
+    fs.writeFileSync(replyFile, "continue");
+    t.eq((await cli(t, f, ["reply", id, "--file", replyFile])).code, 0, "continue is recorded");
+    const gap = await f.flow(["--resume", id]);
+    t.eq(gap.json?.status, "waiting", "the owner is asked about the gap");
+    t.ok(JSON.stringify(gap.json).includes("g4-1"), "the gap is identified");
+    fs.writeFileSync(replyFile, "g4-1: accept");
+    t.eq((await cli(t, f, ["reply", id, "--file", replyFile])).code, 0, "the gap acceptance is recorded");
+    const resumed = await f.flow(["--resume", id]);
+    t.eq([resumed.json?.status, resumed.json?.stoppedAt], ["waiting", "not-converging"], "the owner is asked again after the authorized round");
+    t.ok(JSON.stringify(resumed.json).includes("F1"), "the earlier finding remains open");
+    t.ok(!f.steps().includes("close 4"), "no further writer turn runs without a decision");
+  });
+
+  scenario("flow-review-ledger-continue-writer-gap", "a writer-closeable gap after continue goes to the writer", async (t) => {
+    const f = flowWorld(t, "flow-review-ledger-continue-writer-gap");
+    const versions = [FIXED, ...[1, 2, 3, 4].map(n => `// fix ${n}\n${FIXED}`)];
+    f.answer("write", f.patch([f.modify(math, original(f), versions[0])]));
+    for (let n = 1; n <= 3; n++) {
+      f.answer(`review ${n}`, f.review("changes_requested", [f.finding("F1")]));
+      f.answer(`close ${n}`, f.patch([f.modify(math, versions[n - 1], versions[n])]));
+    }
+    f.answer("review 4", { ...f.review("blocked"), gaps: [{ what: "Missing evidence", why: "Supply a check", writerCloseable: true }] });
+    f.answer("close 4", f.patch([f.modify(math, versions[3], versions[4])]));
+    f.answer("review 5", f.review("approved"));
+    const stopped = await f.flow(["--args", f.args({ isolated: true, rounds: 6 })]);
+    t.eq([stopped.json?.status, stopped.json?.stoppedAt], ["waiting", "not-converging"], "the first convergence decision is requested");
+    const id = f.claim().run;
+    const replyFile = path.join(f.w.dir, "continue-writer-gap-answer.txt");
+    fs.writeFileSync(replyFile, "continue");
+    t.eq((await cli(t, f, ["reply", id, "--file", replyFile])).code, 0, "continue is recorded");
+    const resumed = await f.flow(["--resume", id]);
+    t.ok(f.steps().includes("close 4"), "the writer is asked to close the gap before another convergence decision");
+    t.eq([resumed.code, resumed.json?.approved], [0, true], "the candidate is approved after the writer closes the gap and review succeeds");
+  });
+
   scenario("flow-review-ledger-unused-id", "a new regression uses an ID beyond a closed deferred finding", async (t) => {
     const f = flowWorld(t, "flow-review-ledger-unused-id");
     const first = `// first fix\n${FIXED}`;

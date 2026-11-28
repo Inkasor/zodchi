@@ -1583,9 +1583,11 @@ impl Run {
             })?;
             let word = review["verdict"].as_str().unwrap_or("");
             let mut accepted_open = false;
-            if word != "blocked" && self.gaps.iter().all(|gap| gap.state != GapState::Open)
+            if self.gaps.iter().all(|gap| gap.state != GapState::Open)
+                && (word != "blocked" || self.gaps.iter().all(|gap| gap.state != GapState::Finding))
                 && verdict == "changes_requested" && n < self.args.rounds
-                && (not_converging(self.journal.events(), n) || continued_before_round(self.journal.events(), n)) {
+                && (continued_before_round(self.journal.events(), n)
+                    || (word != "blocked" && not_converging(self.journal.events(), n))) {
                 match self.convergence_reply(n)?.as_str() {
                     "accept" => { verdict = "approved"; accepted_open = true; self.out.insert("verdict".into(), json!("approved")); self.out.insert("ownerDecision".into(), json!("accept")); }
                     "close" => {
