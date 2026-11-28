@@ -5,7 +5,8 @@
 //
 //   node scripts/e2e.mjs [--cargo-profile <name>] [--no-build] [--bin-dir <dir>] [--keep] [--out <dir>] [--jobs <1-8>] [scenario ...]
 //
-//   --cargo-profile  Cargo profile and its rust/target subfolder, default release
+//   --cargo-profile  Cargo profile and its rust/target subfolder, default check (the flow-check profile: no LTO,
+//                    incremental; a one-crate change rebuilds in seconds). Use release to test release binaries.
 //   --no-build   use the binaries already built for that profile (CI builds them in the step before)
 //   --bin-dir    with --no-build, test a separate candidate without replacing the active release binaries
 //   --keep       keep the scratch folder (fixture repositories, data folders, Codex homes) after a pass too
@@ -46,12 +47,12 @@ const binOption = option("--bin-dir");
 const cargoProfile = option("--cargo-profile");
 const jobsIndex = argv.indexOf("--jobs");
 const jobs = parseJobs(jobsIndex < 0 ? undefined : (option("--jobs") ?? ""));
-const profile = cargoProfile === null ? "release" : cargoProfile;
+const profile = cargoProfile === null ? "check" : cargoProfile;
 if (!/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(profile ?? "")) throw new Error("--cargo-profile requires a Cargo profile name");
 if (binOption && !noBuild) throw new Error("--bin-dir requires --no-build");
 // Cargo reserves "check" as a profile name. Use it as the suite's name for the flow-check binaries.
 const buildProfile = profile === "check" ? "flow-check" : profile;
-const cargoDir = profile === "dev" || profile === "test" ? "debug" : profile === "bench" ? "release" : profile;
+const cargoDir = profile === "dev" || profile === "test" ? "debug" : profile === "bench" ? "release" : buildProfile;
 const targetDir = path.resolve(process.env.CARGO_TARGET_DIR || path.join(ROOT, "rust", "target"));
 const binDir = binOption ? path.resolve(binOption) : path.join(targetDir, cargoDir);
 const binaries = ["zodchi" + EXE, "zodchi-server" + EXE];
@@ -1417,7 +1418,8 @@ function build() {
     if (missing.length) throw new Error(`Cargo did not report executables for ${missing.join(", ")}; log ${log}`);
     fs.mkdirSync(binDir, { recursive: true });
     for (const name of binaries) {
-      fs.copyFileSync(executables.get(name), path.join(binDir, name));
+      // Cargo already wrote the profile's own folder; copying a file onto itself would truncate it.
+      if (path.resolve(executables.get(name)) !== path.resolve(binDir, name)) fs.copyFileSync(executables.get(name), path.join(binDir, name));
     }
   }
   console.log(`build ${(ms / 1000).toFixed(1)} s (log ${log})`);
