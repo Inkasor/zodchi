@@ -538,6 +538,7 @@ pub fn resume(workflow: &str, id: &str, given: Option<&Value>, rerun: Option<&st
 }
 
 pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
+    zodchi_core::job::mark_flow_worker();
     let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
     if run["workflow"] == "wave" && rerun.is_none() {
         return wave_worker(&journal, id);

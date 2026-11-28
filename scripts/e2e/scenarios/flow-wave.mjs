@@ -122,7 +122,24 @@ function registerRuns({ scenario, flowWorld, gitOut, zodchi, STUB, FIXED }) {
       stopReconciler(started.json.runId);
       return started.json.runId;
     };
-    const waitFor = (id, minutes = 4) => wave(["wait", id, "--timeout-min", String(minutes)], { timeoutMs: minutes * 60000 + 30000 });
+    // A failed or unknown node names its package run; that run's own status says where and why it stopped (a wave
+    // reports only its projection), so the trace keeps it for a failure seen only on another machine.
+    const diagnose = async (result) => {
+      for (const n of result?.nodes || []) {
+        if (!["failed", "unknown"].includes(n.state) || !n.runId) continue;
+        const own = await zodchi(t, f.w, ["flow", "status", n.runId], { cwd: f.r, env: f.w.env });
+        // A worker that stopped before its first step says why only in its receipt (lastResult).
+        const j = own.json || {}, last = j.lastResult || {};
+        t.log(`node ${n.id} (${n.state}) package ${n.runId}: ${JSON.stringify({ status: j.status, step: j.step ?? null,
+          stoppedAt: j.stoppedAt ?? last.stoppedAt ?? null, infra: j.infra ?? last.infra ?? null, what: j.what ?? last.what ?? null,
+          verdict: j.verdict ?? last.verdict ?? null })}`);
+      }
+    };
+    const waitFor = async (id, minutes = 4) => {
+      const waited = await wave(["wait", id, "--timeout-min", String(minutes)], { timeoutMs: minutes * 60000 + 30000 });
+      await diagnose(waited.json);
+      return waited;
+    };
     return { f, base, wave, node, plan, byMarker, write, runs, packages, events, stopReconciler, status, nodeStates, show, start, waitFor };
   }
 

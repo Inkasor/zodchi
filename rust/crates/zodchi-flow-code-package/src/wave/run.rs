@@ -1080,13 +1080,13 @@ pub(crate) fn package_fact(home: &Path, id: &str) -> Result<PackageFact> {
     let receipt = journal.read_value("worker-result.json");
     let events = journal.snapshot()?;
     let result = journal.read_value("result.json");
-    Ok(project_package(id, &events, result.as_ref(), active, receipt.is_some()))
+    Ok(project_package(id, &events, result.as_ref(), active, receipt.as_ref()))
 }
 
-fn project_package(id: &str, events: &[Value], result: Option<&Value>, active: bool, receipt: bool) -> PackageFact {
+fn project_package(id: &str, events: &[Value], result: Option<&Value>, active: bool, receipt: Option<&Value>) -> PackageFact {
     let finished = journal::finished_event(events, result);
     let last = journal::last_state_event(events).unwrap_or(&Value::Null);
-    let status = journal::status_outcome(last, finished.is_some(), active, receipt);
+    let status = journal::status_outcome(last, finished.is_some(), active, receipt.is_some());
     let mut fact = PackageFact { outcome: Outcome::Unknown, interrupted: false, cause: None, question: None, reply: None, approved_at: None };
     match status {
         "running" | "ready" => fact.outcome = Outcome::Running,
@@ -1126,7 +1126,17 @@ fn project_package(id: &str, events: &[Value], result: Option<&Value>, active: b
             }
         }
         _ => {
-            fact.cause = Some(last["stoppedAt"].as_str().unwrap_or("package stopped with an unknown outcome").to_owned());
+            // A worker that stopped before its machine journaled a stop (it could not start, or failed outside a
+            // step) says why only in its receipt.
+            let receipt = receipt.unwrap_or(&Value::Null);
+            fact.cause = Some(match (last["stoppedAt"].as_str(), receipt["stoppedAt"].as_str()) {
+                (Some(at), _) => at.to_owned(),
+                (None, Some(at)) => match receipt["infra"].as_str() {
+                    Some(why) => format!("package stopped at {at}: {why}"),
+                    None => format!("package stopped at {at}"),
+                },
+                (None, None) => "package stopped with an unknown outcome".to_owned(),
+            });
         }
     }
     fact
@@ -1434,30 +1444,35 @@ mod tests {
 
     #[test]
     fn package_projection_does_not_resume_unknown_effects() {
-        let safe = project_package("run", &[], None, false, false);
+        let safe = project_package("run", &[], None, false, None);
         assert!(safe.interrupted);
         let events = vec![json!({"kind":"intent", "step":"write", "attempt":1, "effect":"gateway job"})];
-        let unknown = project_package("run", &events, None, false, false);
+        let unknown = project_package("run", &events, None, false, None);
         assert!(!unknown.interrupted);
         assert_eq!(unknown.outcome, Outcome::Unknown);
-        let stopped = project_package("run", &[json!({"kind":"stop", "stoppedAt":"infrastructure at write"})], None, false, false);
+        let stopped = project_package("run", &[json!({"kind":"stop", "stoppedAt":"infrastructure at write"})], None, false, None);
         assert!(!stopped.interrupted);
         assert_eq!(stopped.outcome, Outcome::Unknown);
+        // A worker that never started says why only in its receipt.
+        let receipt = json!({"status":"stopped", "stoppedAt":"start worker", "infra":"breakaway refused"});
+        let unstarted = project_package("run", &[], None, false, Some(&receipt));
+        assert_eq!(unstarted.outcome, Outcome::Unknown);
+        assert_eq!(unstarted.cause.as_deref(), Some("package stopped at start worker: breakaway refused"));
     }
 
     #[test]
     fn package_projection_keeps_owner_question_and_scope_reply() {
         let events = vec![json!({"kind":"waiting", "step":"review", "question":"Continue?"})];
-        let fact = project_package("run", &events, None, false, false);
+        let fact = project_package("run", &events, None, false, None);
         assert_eq!(fact.outcome, Outcome::Waiting("review".into()));
         assert_eq!(fact.question.as_deref(), Some("Continue?"));
         assert_eq!(fact.reply.as_deref(), Some("zodchi flow reply run --file <text>"));
         let events = vec![json!({"kind":"waiting", "step":"apply write", "question":"Allow?", "scope":["smoke.mjs"]})];
-        let fact = project_package("run", &events, None, false, false);
+        let fact = project_package("run", &events, None, false, None);
         assert_eq!(fact.outcome, Outcome::Waiting("scope".into()));
         assert_eq!(fact.reply.as_deref(), Some("zodchi flow reply run --allow-files <file.json>"));
         let finished = vec![json!({"kind":"finished", "verdict":"approved", "at":"2026-11-28T10:00:00Z"})];
-        let fact = project_package("run", &finished, Some(&json!({"verdict":"approved"})), false, false);
+        let fact = project_package("run", &finished, Some(&json!({"verdict":"approved"})), false, None);
         assert_eq!((fact.outcome, fact.approved_at.as_deref()), (Outcome::Approved, Some("2026-11-28T10:00:00Z")));
     }
 
