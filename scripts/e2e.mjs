@@ -1115,6 +1115,46 @@ const FIXED = "export const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x))
 const CLOSED = "// clamp keeps x between lo and hi.\nexport const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));\n";
 const blobOf = (r, text) => gitOut(r, ["hash-object", "--no-filters", "--stdin"], text);
 
+let flowSeed;
+function copyFlowFiles(source, destination, relative = "") {
+  let resolved;
+  try {
+    resolved = fs.realpathSync(source);
+  } catch (error) {
+    if (error.code === "ENOENT" && path.dirname(relative) === path.join(".git", "hooks") && fs.lstatSync(source).isSymbolicLink()) return;
+    throw error;
+  }
+  const stat = fs.statSync(resolved);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(destination, { recursive: true, mode: stat.mode });
+    for (const entry of fs.readdirSync(resolved)) copyFlowFiles(path.join(resolved, entry), path.join(destination, entry), path.join(relative, entry));
+  } else {
+    fs.copyFileSync(resolved, destination);
+    fs.chmodSync(destination, stat.mode);
+  }
+}
+
+function copyFlowRepo(t, w) {
+  if (!flowSeed) {
+    const r = repo(t, { dir: path.join(scratch, "flow-seed"), env: w.env });
+    const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(r, rel)), { recursive: true }); fs.writeFileSync(path.join(r, rel), text); };
+    put("src/math.mjs", STUB);
+    put("src/other.mjs", "export const other = 1;\n");
+    put("test/math.test.mjs", 'import { clamp } from "../src/math.mjs";\nif (clamp(5, 0, 3) !== 3 || clamp(-1, 0, 3) !== 0) { console.error("clamp is wrong"); process.exit(1); }\nconsole.log("clamp ok");\n');
+    put("smoke.mjs", 'import { clamp } from "./src/math.mjs";\nconsole.log("smoke", clamp(9, 1, 4));\nprocess.exit(process.argv.includes("--fail") ? 1 : 0);\n');
+    put("REVIEW.md", "# Review focus\n\nFlag:\n- A clamp that lets a value out of its range (REVIEW-BASE-MARKER).\n");
+    for (const args of [["config", "user.name", "Fixture"], ["config", "user.email", "fixture" + "@" + "example.org"], ["add", "-A"], ["commit", "-q", "-m", "baseline"]]) gitOut(r, args);
+    const base = gitOut(r, ["rev-parse", "HEAD"]);
+    t.ok(/^[0-9a-f]{40}$/.test(base), `the fixture has its baseline commit ${base}`);
+    flowSeed = { r, base };
+  }
+  const r = path.join(w.dir, "repo");
+  copyFlowFiles(flowSeed.r, r);
+  const base = gitOut(r, ["rev-parse", "HEAD"]);
+  t.eq(base, flowSeed.base, "the fixture copy has the seed baseline commit");
+  return { r, base };
+}
+
 function flowWorld(t, name) {
   const w = world(name);
   w.env = { ...w.env, ZODCHI_CODEX_BIN: FAKE_FLOW, ZODCHI_ROLES: path.join(ROOT, "roles") };
@@ -1126,16 +1166,7 @@ function flowWorld(t, name) {
     writer: { candidates: [{ provider: "claude", model: "sonnet", effort: "high" }, { provider: "codex", model: "fake-writer", effort: "xhigh" }] },
     reviewer: { candidates: [{ provider: "codex", model: "fake-writer", effort: "medium" }, { provider: "codex", model: "fake-reviewer", effort: "high" }] },
   } }));
-  const r = repo(t, w);
-  const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(r, rel)), { recursive: true }); fs.writeFileSync(path.join(r, rel), text); };
-  put("src/math.mjs", STUB);
-  put("src/other.mjs", "export const other = 1;\n");
-  put("test/math.test.mjs", 'import { clamp } from "../src/math.mjs";\nif (clamp(5, 0, 3) !== 3 || clamp(-1, 0, 3) !== 0) { console.error("clamp is wrong"); process.exit(1); }\nconsole.log("clamp ok");\n');
-  put("smoke.mjs", 'import { clamp } from "./src/math.mjs";\nconsole.log("smoke", clamp(9, 1, 4));\nprocess.exit(process.argv.includes("--fail") ? 1 : 0);\n');
-  put("REVIEW.md", "# Review focus\n\nFlag:\n- A clamp that lets a value out of its range (REVIEW-BASE-MARKER).\n");
-  for (const args of [["config", "user.name", "Fixture"], ["config", "user.email", "fixture" + "@" + "example.org"], ["add", "-A"], ["commit", "-q", "-m", "baseline"]]) gitOut(r, args);
-  const base = gitOut(r, ["rev-parse", "HEAD"]);
-  t.ok(/^[0-9a-f]{40}$/.test(base), `the fixture has its baseline commit ${base}`);
+  const { r, base } = copyFlowRepo(t, w);
   const brief = path.join(w.dir, "brief.md");
   fs.writeFileSync(brief, "# Brief: clamp\n\nMake clamp(x, lo, hi) keep x between lo and hi. Done: node test/math.test.mjs passes.\n");
   const answer = (step, value) => {
@@ -1164,6 +1195,53 @@ function flowWorld(t, name) {
   const commits = () => gitOut(r, ["rev-list", `${base}..HEAD`]).split("\n").filter(Boolean);
   return { w, r, base, brief, answer, patch, modify, review, finding, args, flow, steps, claim, commits };
 }
+
+scenario("flow-seed-independence", "copied flow repositories have independent worktrees, indexes and refs", async (t) => {
+  // Git templates may contain relative symlinks. Exercise the same copy operation on a small fixture
+  // without modifying the closed flow seed or relying on the host's Git template configuration.
+  const linkFixture = path.join(scratch, "flow-copy-link-fixture");
+  const source = path.join(linkFixture, "source");
+  fs.mkdirSync(source, { recursive: true });
+  fs.writeFileSync(path.join(source, "target"), "original\n");
+  const hooks = path.join(source, ".git", "hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  let linkSupported = true;
+  try {
+    fs.symlinkSync("target", path.join(source, "link"), "file");
+    fs.symlinkSync("missing-optional-hook", path.join(hooks, "pre-commit"), "file");
+  } catch (error) {
+    if (!["EPERM", "EACCES", "ENOSYS"].includes(error.code)) throw error;
+    linkSupported = false;
+    t.log(`relative symlink check unavailable: ${error.code}`);
+  }
+  if (linkSupported) {
+    const first = path.join(linkFixture, "first");
+    const second = path.join(linkFixture, "second");
+    copyFlowFiles(source, first);
+    copyFlowFiles(source, second);
+    t.ok(!fs.existsSync(path.join(first, ".git", "hooks", "pre-commit")), "dangling optional hook is omitted");
+    t.ok(!fs.lstatSync(path.join(first, "link")).isSymbolicLink(), "copied template link is dereferenced");
+    fs.writeFileSync(path.join(first, "link"), "changed\n");
+    t.eq(fs.readFileSync(path.join(second, "link"), "utf8"), "original\n", "another copy does not share the link target");
+    t.eq(fs.readFileSync(path.join(source, "target"), "utf8"), "original\n", "the seed link target remains unchanged");
+    fs.symlinkSync("missing", path.join(source, "broken"), "file");
+    let copyError;
+    try { copyFlowFiles(source, path.join(linkFixture, "broken-copy")); } catch (error) { copyError = error; }
+    t.eq(copyError?.code, "ENOENT", "a dangling link outside hooks still fails the copy");
+  }
+  const a = flowWorld(t, "flow-seed-independence-a");
+  const b = flowWorld(t, "flow-seed-independence-b");
+  fs.writeFileSync(path.join(a.r, "src/math.mjs"), "first\n");
+  fs.writeFileSync(path.join(b.r, "src/math.mjs"), "second\n");
+  gitOut(a.r, ["add", "src/math.mjs"]);
+  gitOut(b.r, ["add", "src/math.mjs"]);
+  t.eq(gitOut(a.r, ["show", ":src/math.mjs"]), "first", "first index retains its own content");
+  t.eq(gitOut(b.r, ["show", ":src/math.mjs"]), "second", "second index retains its own content");
+  t.ok(gitOut(a.r, ["write-tree"]) !== gitOut(b.r, ["write-tree"]), "staged trees differ");
+  gitOut(a.r, ["commit", "-q", "-m", "first"]);
+  t.eq(gitOut(b.r, ["rev-parse", "HEAD"]), b.base, "committing first leaves second HEAD unchanged");
+  t.eq(fs.readFileSync(path.join(b.r, "src/math.mjs"), "utf8"), "second\n", "second worktree stays independent");
+});
 
 scenario("flow-round-exhaustion", "important findings in every review: the run stops by the rounds rule, the findings stay open, the claim is closed as stopped", async (t) => {
   const f = flowWorld(t, "flow-round-exhaustion");
