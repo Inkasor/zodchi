@@ -971,11 +971,27 @@ impl Call {
 }
 
 /// Waits for the final status. Returning a job that is still running is not a failure: the worker goes on.
+/// Polls start at 50 ms and double up to one second: a quick job is seen at once, a long one costs one read a second.
+struct Backoff(u64);
+
+impl Backoff {
+    fn new() -> Self {
+        Self(50)
+    }
+
+    fn pause(&mut self, deadline: std::time::Instant) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+        pause(self.0.min(left.max(1)));
+        self.0 = (self.0 * 2).min(1000);
+    }
+}
+
 pub fn wait(cfg: &Config, key: &str, timeout: Duration) -> Result<Value> {
     let deadline = std::time::Instant::now() + timeout;
+    let mut backoff = Backoff::new();
     let mut current = job(cfg, key)?;
     while !is_terminal(status_of(&current)) && std::time::Instant::now() < deadline {
-        pause(1000);
+        backoff.pause(deadline);
         current = job(cfg, key)?;
     }
     Ok(current)
@@ -984,13 +1000,14 @@ pub fn wait(cfg: &Config, key: &str, timeout: Duration) -> Result<Value> {
 /// Reads all keys before the first pause and returns the ordered snapshot that met the condition or deadline.
 pub fn wait_many(cfg: &Config, keys: &[String], all: bool, timeout: Duration) -> Result<Vec<Value>> {
     let started = std::time::Instant::now();
+    let mut backoff = Backoff::new();
     loop {
         let jobs = keys.iter().map(|key| job(cfg, key)).collect::<Result<Vec<_>>>()?;
         let finished = jobs.iter().filter(|job| is_terminal(status_of(job))).count();
         if (all && finished == jobs.len()) || (!all && finished > 0) || started.elapsed() >= timeout {
             return Ok(jobs);
         }
-        pause(1000);
+        backoff.pause(started + timeout);
     }
 }
 

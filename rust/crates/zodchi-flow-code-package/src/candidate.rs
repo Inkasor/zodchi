@@ -21,6 +21,29 @@ use zodchi_flow_engine::{
 
 pub const BRANCH: &str = "refs/heads/flow-candidate";
 
+fn snapshot_config(output: &str) -> BTreeMap<&str, &str> {
+    let mut values = BTreeMap::new();
+    for entry in output.split('\0').filter(|entry| !entry.is_empty()) {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        values.insert(key, value.trim());
+    }
+    values
+}
+
+#[cfg(test)]
+mod snapshot_config_tests {
+    use super::snapshot_config;
+
+    #[test]
+    fn last_value_wins_and_empty_values_remain_present() {
+        let values = snapshot_config("user.name\n first \0core.eol\0user.name\n last\nline \0core.autocrlf\nfalse\0");
+        assert_eq!(values.get("user.name"), Some(&"last\nline"));
+        assert_eq!(values.get("core.eol"), Some(&""));
+        assert_eq!(values.get("core.autocrlf"), Some(&"false"));
+        assert_eq!(values.get("user.email"), None);
+    }
+}
+
 pub(crate) fn latest(project: &Git, id: &str) -> Result<Option<Value>> {
     let prefix = format!("refs/zodchi/candidates/{id}/");
     let refs = project.run(&["for-each-ref", "--format=%(refname)", &prefix])?;
@@ -50,8 +73,13 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
     fs::create_dir(&tmp)?;
     let create = || -> Result<()> {
         let snapshot = project.init_snapshot(&tmp)?;
+        let config = project.run(&[
+            "config", "--null", "--get-regexp",
+            r"^(user\.(name|email)|core\.(autocrlf|eol))$",
+        ]).unwrap_or_default();
+        let config = snapshot_config(&config);
         for (key, fallback) in [("user.name", "Zodchi"), ("user.email", "flow@localhost")] {
-            let value = project.run(&["config", "--get", key]).unwrap_or_default();
+            let value = config.get(key).copied().unwrap_or_default();
             snapshot.run(&[
                 "config",
                 key,
@@ -63,7 +91,7 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
             ])?;
         }
         for key in ["core.autocrlf", "core.eol"] {
-            if let Ok(value) = project.run(&["config", "--get", key]) {
+            if let Some(value) = config.get(key) {
                 snapshot.run(&["config", key, value.trim()])?;
             }
         }
@@ -145,6 +173,30 @@ pub fn apply(id: &str) -> Result<Exit> {
     }
 }
 
+// Only accept the batch when every answer matches. Otherwise replay the original
+// lookups in order, including their short-circuiting and error messages.
+fn retained_candidate_matches(git: &Git, reference: &str, commit: &str, tree: &str, base: &str) -> Result<bool> {
+    let plain_ref = reference.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c));
+    let full_oid = matches!(commit.len(), 40 | 64)
+        && commit.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    if plain_ref && full_oid {
+        let tree_rev = format!("{commit}^{{tree}}");
+        let parent_rev = format!("{commit}^1");
+        let mut args = vec!["rev-parse", "--revs-only", "--end-of-options", reference, tree_rev.as_str()];
+        let mut expected = vec![commit, tree];
+        if commit != base {
+            args.push(&parent_rev);
+            expected.push(base);
+        }
+        if git.run(&args).is_ok_and(|output| output.lines().eq(expected.iter().copied())) {
+            return Ok(true);
+        }
+    }
+    Ok(git.rev(reference)? == commit
+        && git.rev(&format!("{commit}^{{tree}}"))? == tree
+        && (commit == base || git.rev(&format!("{commit}^1"))? == base))
+}
+
 fn apply_approved(id: &str) -> Result<Value> {
     let home = Config::new(None)?.home;
     let (mut journal, run) = Journal::open(&home, id)?;
@@ -170,9 +222,7 @@ fn apply_approved(id: &str) -> Result<Value> {
     let paths: Vec<_> = changes.into_iter().map(|(_, p)| p).collect();
     source.check_range(&git, commit, &paths)?;
     if !reference.starts_with(&format!("refs/zodchi/candidates/{id}/"))
-        || git.rev(reference)? != commit
-        || git.rev(&format!("{commit}^{{tree}}"))? != tree
-        || (commit != base && git.rev(&format!("{commit}^1"))? != base)
+        || !retained_candidate_matches(&git, reference, commit, tree, base)?
     {
         return fail("The retained candidate differs from the approved commit, tree or base.");
     }

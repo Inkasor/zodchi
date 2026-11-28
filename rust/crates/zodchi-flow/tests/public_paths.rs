@@ -251,7 +251,8 @@ fn public_fields(
     fields!(check; setup: Vec<String>, setup_source: &'static str, checks: Vec<String>, verify: Vec<String>,
         check_source: &'static str, verify_source: &'static str, full_local: Vec<String>, full_in_ci: bool);
     fields!(journal; dir: PathBuf);
-    public_struct!(git, Git; root: PathBuf);
+    // Git keeps a private batch reader since 1.0.6; build it with Git::new. Its root stays public.
+    fields!(git; root: PathBuf);
     public_struct!(exit, Exit; result: Value, code: u8);
     public_struct!(call, Call; id: &str, step: &str, round: u32, role: &str, pick: &Pick,
         schema: &Value, prompt: String, writer_workspace: Option<&Path>);

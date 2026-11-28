@@ -3,13 +3,14 @@
 // It builds the binaries once, then runs the `zodchi` command and `zodchi-server` the way a user does, against
 // scripts/e2e/fake-codex.mjs in place of Codex: no model, no network beyond 127.0.0.1, nothing spent.
 //
-//   node scripts/e2e.mjs [--cargo-profile <name>] [--no-build] [--bin-dir <dir>] [--keep] [--out <dir>] [scenario ...]
+//   node scripts/e2e.mjs [--cargo-profile <name>] [--no-build] [--bin-dir <dir>] [--keep] [--out <dir>] [--jobs <1-8>] [scenario ...]
 //
 //   --cargo-profile  Cargo profile and its rust/target subfolder, default release
 //   --no-build   use the binaries already built for that profile (CI builds them in the step before)
 //   --bin-dir    with --no-build, test a separate candidate without replacing the active release binaries
 //   --keep       keep the scratch folder (fixture repositories, data folders, Codex homes) after a pass too
 //   --out <dir>  where the traces go; default .agent-tmp/e2e-traces/ of this repository, emptied at the start
+//   --jobs       parallel shards, default 1; browser and acceptance scenarios share one shard
 //   scenario     run only these (names as printed); default all
 //
 // Every scenario writes one trace, <out>/<scenario>.log: each command or HTTP call with its exit code or status and
@@ -26,6 +27,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { durationLookup, loadDurations, parseJobs, phasePlan, phaseShardLabel, shardResult } from "./ci-select.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FAKE = path.join(ROOT, "scripts", "e2e", "fake-codex.mjs");
@@ -42,6 +44,8 @@ const keep = flag("--keep");
 const outOption = option("--out");
 const binOption = option("--bin-dir");
 const cargoProfile = option("--cargo-profile");
+const jobsIndex = argv.indexOf("--jobs");
+const jobs = parseJobs(jobsIndex < 0 ? undefined : (option("--jobs") ?? ""));
 const profile = cargoProfile === null ? "release" : cargoProfile;
 if (!/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(profile ?? "")) throw new Error("--cargo-profile requires a Cargo profile name");
 if (binOption && !noBuild) throw new Error("--bin-dir requires --no-build");
@@ -1111,6 +1115,46 @@ const FIXED = "export const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x))
 const CLOSED = "// clamp keeps x between lo and hi.\nexport const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));\n";
 const blobOf = (r, text) => gitOut(r, ["hash-object", "--no-filters", "--stdin"], text);
 
+let flowSeed;
+function copyFlowFiles(source, destination, relative = "") {
+  let resolved;
+  try {
+    resolved = fs.realpathSync(source);
+  } catch (error) {
+    if (error.code === "ENOENT" && path.dirname(relative) === path.join(".git", "hooks") && fs.lstatSync(source).isSymbolicLink()) return;
+    throw error;
+  }
+  const stat = fs.statSync(resolved);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(destination, { recursive: true, mode: stat.mode });
+    for (const entry of fs.readdirSync(resolved)) copyFlowFiles(path.join(resolved, entry), path.join(destination, entry), path.join(relative, entry));
+  } else {
+    fs.copyFileSync(resolved, destination);
+    fs.chmodSync(destination, stat.mode);
+  }
+}
+
+function copyFlowRepo(t, w) {
+  if (!flowSeed) {
+    const r = repo(t, { dir: path.join(scratch, "flow-seed"), env: w.env });
+    const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(r, rel)), { recursive: true }); fs.writeFileSync(path.join(r, rel), text); };
+    put("src/math.mjs", STUB);
+    put("src/other.mjs", "export const other = 1;\n");
+    put("test/math.test.mjs", 'import { clamp } from "../src/math.mjs";\nif (clamp(5, 0, 3) !== 3 || clamp(-1, 0, 3) !== 0) { console.error("clamp is wrong"); process.exit(1); }\nconsole.log("clamp ok");\n');
+    put("smoke.mjs", 'import { clamp } from "./src/math.mjs";\nconsole.log("smoke", clamp(9, 1, 4));\nprocess.exit(process.argv.includes("--fail") ? 1 : 0);\n');
+    put("REVIEW.md", "# Review focus\n\nFlag:\n- A clamp that lets a value out of its range (REVIEW-BASE-MARKER).\n");
+    for (const args of [["config", "user.name", "Fixture"], ["config", "user.email", "fixture" + "@" + "example.org"], ["add", "-A"], ["commit", "-q", "-m", "baseline"]]) gitOut(r, args);
+    const base = gitOut(r, ["rev-parse", "HEAD"]);
+    t.ok(/^[0-9a-f]{40}$/.test(base), `the fixture has its baseline commit ${base}`);
+    flowSeed = { r, base };
+  }
+  const r = path.join(w.dir, "repo");
+  copyFlowFiles(flowSeed.r, r);
+  const base = gitOut(r, ["rev-parse", "HEAD"]);
+  t.eq(base, flowSeed.base, "the fixture copy has the seed baseline commit");
+  return { r, base };
+}
+
 function flowWorld(t, name) {
   const w = world(name);
   w.env = { ...w.env, ZODCHI_CODEX_BIN: FAKE_FLOW, ZODCHI_ROLES: path.join(ROOT, "roles") };
@@ -1122,16 +1166,7 @@ function flowWorld(t, name) {
     writer: { candidates: [{ provider: "claude", model: "sonnet", effort: "high" }, { provider: "codex", model: "fake-writer", effort: "xhigh" }] },
     reviewer: { candidates: [{ provider: "codex", model: "fake-writer", effort: "medium" }, { provider: "codex", model: "fake-reviewer", effort: "high" }] },
   } }));
-  const r = repo(t, w);
-  const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(r, rel)), { recursive: true }); fs.writeFileSync(path.join(r, rel), text); };
-  put("src/math.mjs", STUB);
-  put("src/other.mjs", "export const other = 1;\n");
-  put("test/math.test.mjs", 'import { clamp } from "../src/math.mjs";\nif (clamp(5, 0, 3) !== 3 || clamp(-1, 0, 3) !== 0) { console.error("clamp is wrong"); process.exit(1); }\nconsole.log("clamp ok");\n');
-  put("smoke.mjs", 'import { clamp } from "./src/math.mjs";\nconsole.log("smoke", clamp(9, 1, 4));\nprocess.exit(process.argv.includes("--fail") ? 1 : 0);\n');
-  put("REVIEW.md", "# Review focus\n\nFlag:\n- A clamp that lets a value out of its range (REVIEW-BASE-MARKER).\n");
-  for (const args of [["config", "user.name", "Fixture"], ["config", "user.email", "fixture" + "@" + "example.org"], ["add", "-A"], ["commit", "-q", "-m", "baseline"]]) gitOut(r, args);
-  const base = gitOut(r, ["rev-parse", "HEAD"]);
-  t.ok(/^[0-9a-f]{40}$/.test(base), `the fixture has its baseline commit ${base}`);
+  const { r, base } = copyFlowRepo(t, w);
   const brief = path.join(w.dir, "brief.md");
   fs.writeFileSync(brief, "# Brief: clamp\n\nMake clamp(x, lo, hi) keep x between lo and hi. Done: node test/math.test.mjs passes.\n");
   const answer = (step, value) => {
@@ -1160,6 +1195,53 @@ function flowWorld(t, name) {
   const commits = () => gitOut(r, ["rev-list", `${base}..HEAD`]).split("\n").filter(Boolean);
   return { w, r, base, brief, answer, patch, modify, review, finding, args, flow, steps, claim, commits };
 }
+
+scenario("flow-seed-independence", "copied flow repositories have independent worktrees, indexes and refs", async (t) => {
+  // Git templates may contain relative symlinks. Exercise the same copy operation on a small fixture
+  // without modifying the closed flow seed or relying on the host's Git template configuration.
+  const linkFixture = path.join(scratch, "flow-copy-link-fixture");
+  const source = path.join(linkFixture, "source");
+  fs.mkdirSync(source, { recursive: true });
+  fs.writeFileSync(path.join(source, "target"), "original\n");
+  const hooks = path.join(source, ".git", "hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  let linkSupported = true;
+  try {
+    fs.symlinkSync("target", path.join(source, "link"), "file");
+    fs.symlinkSync("missing-optional-hook", path.join(hooks, "pre-commit"), "file");
+  } catch (error) {
+    if (!["EPERM", "EACCES", "ENOSYS"].includes(error.code)) throw error;
+    linkSupported = false;
+    t.log(`relative symlink check unavailable: ${error.code}`);
+  }
+  if (linkSupported) {
+    const first = path.join(linkFixture, "first");
+    const second = path.join(linkFixture, "second");
+    copyFlowFiles(source, first);
+    copyFlowFiles(source, second);
+    t.ok(!fs.existsSync(path.join(first, ".git", "hooks", "pre-commit")), "dangling optional hook is omitted");
+    t.ok(!fs.lstatSync(path.join(first, "link")).isSymbolicLink(), "copied template link is dereferenced");
+    fs.writeFileSync(path.join(first, "link"), "changed\n");
+    t.eq(fs.readFileSync(path.join(second, "link"), "utf8"), "original\n", "another copy does not share the link target");
+    t.eq(fs.readFileSync(path.join(source, "target"), "utf8"), "original\n", "the seed link target remains unchanged");
+    fs.symlinkSync("missing", path.join(source, "broken"), "file");
+    let copyError;
+    try { copyFlowFiles(source, path.join(linkFixture, "broken-copy")); } catch (error) { copyError = error; }
+    t.eq(copyError?.code, "ENOENT", "a dangling link outside hooks still fails the copy");
+  }
+  const a = flowWorld(t, "flow-seed-independence-a");
+  const b = flowWorld(t, "flow-seed-independence-b");
+  fs.writeFileSync(path.join(a.r, "src/math.mjs"), "first\n");
+  fs.writeFileSync(path.join(b.r, "src/math.mjs"), "second\n");
+  gitOut(a.r, ["add", "src/math.mjs"]);
+  gitOut(b.r, ["add", "src/math.mjs"]);
+  t.eq(gitOut(a.r, ["show", ":src/math.mjs"]), "first", "first index retains its own content");
+  t.eq(gitOut(b.r, ["show", ":src/math.mjs"]), "second", "second index retains its own content");
+  t.ok(gitOut(a.r, ["write-tree"]) !== gitOut(b.r, ["write-tree"]), "staged trees differ");
+  gitOut(a.r, ["commit", "-q", "-m", "first"]);
+  t.eq(gitOut(b.r, ["rev-parse", "HEAD"]), b.base, "committing first leaves second HEAD unchanged");
+  t.eq(fs.readFileSync(path.join(b.r, "src/math.mjs"), "utf8"), "second\n", "second worktree stays independent");
+});
 
 scenario("flow-round-exhaustion", "important findings in every review: the run stops by the rounds rule, the findings stay open, the claim is closed as stopped", async (t) => {
   const f = flowWorld(t, "flow-round-exhaustion");
@@ -1378,6 +1460,51 @@ let skipped = 0;
 let blocked = 0;
 const selectedScenarios = scenarios.filter((x) => !wanted.length || wanted.includes(x.name));
 
+if (jobs > 1) {
+  const seconds = loadDurations();
+  const duration = durationLookup(seconds);
+  const phases = phasePlan(selectedScenarios.map(s => s.name), jobs, seconds);
+  for (const { number, shards } of phases) for (const [i, shard] of shards.entries()) {
+    const expected = shard.reduce((sum, name) => sum + duration(name), 0);
+    console.log(`${phaseShardLabel(number, i).display}: ${shard.length} scenarios, expected ${Number(expected.toFixed(1))} seconds: ${shard.join(", ")}`);
+  }
+  const results = [];
+  for (const { number, shards } of phases) results.push(...await Promise.all(shards.map((shard, i) => new Promise(resolve => {
+    const args = [fileURLToPath(import.meta.url), "--no-build", "--cargo-profile", profile,
+      "--out", path.join(traces, phaseShardLabel(number, i).trace)];
+    args.push("--bin-dir", binDir);
+    if (keep) args.push("--keep");
+    const child = spawn(process.execPath, [...args, ...shard], { cwd: ROOT, stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+    let pending = "";
+    let counts = null;
+    const line = text => {
+      const match = /^scenarios [\d.]+ s: (\d+) passed, (\d+) failed, (\d+) skipped, (\d+) blocked, (\d+) not run; traces in /.exec(text);
+      if (match) counts = match.slice(1).map(Number);
+      else if (text) console.log(text);
+    };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      pending += chunk;
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      for (const text of lines) line(text.replace(/\r$/, ""));
+    });
+    child.once("error", error => console.error(error.message));
+    child.once("close", code => {
+      if (pending) line(pending.replace(/\r$/, ""));
+      resolve(shardResult(counts, shard.length, code));
+    });
+  }))));
+  const sums = results.reduce((a, b) => a.map((n, i) => n + b.counts[i]), [0, 0, 0, 0, 0]);
+  console.log(`\nscenarios ${((Date.now() - suiteStarted) / 1000).toFixed(1)} s: ${sums[0]} passed, ${sums[1]} failed, ${sums[2]} skipped, ${sums[3]} blocked, ${sums[4]} not run; traces in ${traces}`);
+  if (!keep) {
+    try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }); } catch { /* left in the temp folder */ }
+  }
+  const status = results.some(result => result.status === 1) ? 1 : results.some(result => result.status === 2) ? 2 : 0;
+  await new Promise(resolve => process.stdout.write("", resolve));
+  process.exit(status);
+}
+
 for (const s of selectedScenarios) {
   const t = new Trace(s.name);
   t.log(`# ${s.name}: ${s.about}`);
@@ -1426,4 +1553,5 @@ if (!failed && !blocked && !keep) {
 } else if (failed || blocked) {
   console.log(`kept for inspection: ${scratch}`);
 }
+await new Promise(resolve => process.stdout.write("", resolve));
 process.exit(failed ? 1 : blocked ? 2 : 0);

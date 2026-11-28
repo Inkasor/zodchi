@@ -118,6 +118,27 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     }
     t.eq(snapshot(), before, "wait also leaves the fixture homes unchanged");
 
+    seed("finished-live-owner", { kind: "finished", step: "result" }, {
+      result: { approved: true }, ownerFile: "worker.json", ownerPid: process.pid,
+    });
+    seed("closed-live-owner", [
+      { kind: "waiting", step: "write", question: "Which boundary?" },
+      { kind: "closed", step: "write" },
+      { kind: "finished", verdict: "closed" },
+    ].map((event) => JSON.stringify(event)).join("\n"), {
+      result: { verdict: "closed" }, ownerFile: "worker.json", ownerPid: process.pid,
+    });
+    const terminalRows = await caller(["runs"]);
+    t.eq(["closed-live-owner", "finished-live-owner"].map((id) => {
+      const row = terminalRows.json.find((item) => item.runId === id);
+      return [row?.status, row?.live];
+    }), [["closed", true], ["finished", true]], "runs retains terminal rows even with a live-looking owner");
+    const activeAfterTerminal = await caller(["runs", "--active"]);
+    const activeIds = activeAfterTerminal.json.map((row) => row.runId);
+    t.ok(activeAfterTerminal.code === 0 && activeIds.includes("awaiting") && activeIds.includes("fresh")
+      && !activeIds.includes("closed-live-owner") && !activeIds.includes("finished-live-owner"),
+      "runs --active keeps waiting and live runs but excludes closed and finished runs with live-looking owners");
+
     const finished = { kind: "finished", step: "result" };
     for (const [workflow, result] of [
       ["candidate-acceptance", { verdict: "pass" }],

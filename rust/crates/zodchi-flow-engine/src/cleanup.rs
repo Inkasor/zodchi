@@ -255,6 +255,7 @@ enum Kind {
     Candidate,
     CheckTemp,
     CheckStage,
+    CheckCache,
     JournalTemp,
     Journal,
     RetiredJournal,
@@ -274,6 +275,7 @@ impl Kind {
             Self::Candidate => "candidate-workspace",
             Self::CheckTemp => "check-temp",
             Self::CheckStage => "check-stage",
+            Self::CheckCache => "check-cache",
             Self::JournalTemp => "journal-temp",
             Self::Journal => "journal",
             Self::RetiredJournal => "retired-journal",
@@ -771,10 +773,16 @@ fn check_stages(root: &Path) -> Result<Vec<PathBuf>> {
             stages.push(repo);
             continue;
         }
-        for path in entries(&repo)? {
-            if checks::is_repo_check_stage(&path)? && ordinary_dir(&path)? {
-                stages.push(path);
-            }
+        stages.extend(repo_check_stages(&repo)?);
+    }
+    Ok(stages)
+}
+
+fn repo_check_stages(repo: &Path) -> Result<Vec<PathBuf>> {
+    let mut stages = Vec::new();
+    for path in entries(repo)? {
+        if checks::is_repo_check_stage(&path)? && ordinary_dir(&path)? {
+            stages.push(path);
         }
     }
     Ok(stages)
@@ -839,6 +847,9 @@ fn collect_check_stages(
         return;
     };
     for stage in stages {
+        if report.items.iter().any(|item| item.kind == Kind::CheckCache && stage.starts_with(&item.path)) {
+            continue;
+        }
         if let Some(false) =
             report.scanned(check_stage_busy(&root, &stage, &owners).map(Some))
         {
@@ -848,6 +859,73 @@ fn collect_check_stages(
                 None,
                 Decision::Remove("unpublished check export"),
             );
+        }
+    }
+}
+
+fn cache_decision(home: &Path, slug: &str, owners: &[Value]) -> Result<Decision> {
+    let root = home.join(checks::CHECKS_DIR);
+    let check = root.join(slug);
+    let cache = home.join("flow-cache").join(slug);
+    // Reuse the stage's repository matching and legacy slot checks.
+    if check_stage_busy(&root, &check.join(".p-cache"), owners)? {
+        return Ok(Decision::Keep("the repository holds the check slot"));
+    }
+    match read_json(&check.join("repository.json"))? {
+        Some(record) => {
+            let Some(path) = record["path"].as_str().map(Path::new).filter(|path| path.is_absolute()) else {
+                return Ok(Decision::Keep("invalid repository record"));
+            };
+            if path.try_exists()? {
+                Ok(Decision::Keep("repository still exists"))
+            } else {
+                Ok(Decision::Remove("repository no longer exists"))
+            }
+        }
+        None => {
+            for path in [&check, &cache] {
+                if let Some(meta) = checked(path)? {
+                    if !meta.is_dir() || meta.modified()?.elapsed().map_or(true, |age| age.as_secs() < 30 * 86_400) {
+                        return Ok(Decision::Keep("cache was recently modified"));
+                    }
+                }
+            }
+            Ok(Decision::Remove("unrecorded cache unused for 30 days"))
+        }
+    }
+}
+
+fn collect_check_caches(home: &Path, report: &mut Report, slot_owners: &impl Fn() -> Result<Vec<Value>>) {
+    let root = home.join(checks::CHECKS_DIR);
+    let cache_root = home.join("flow-cache");
+    let mut slugs = BTreeSet::new();
+    for path in report.scanned(entries(&root)).into_iter().chain(report.scanned(entries(&cache_root))) {
+        if !report.scanned(ordinary_dir(&path).map_err(Into::into)) {
+            continue;
+        }
+        if let Some(slug) = name(&path).filter(|slug| !slug.starts_with('.') && !slug.ends_with(".cache")) {
+            slugs.insert(slug.to_owned());
+        }
+    }
+    let candidates: Vec<_> = slugs.into_iter().filter(|slug| {
+        matches!(report.scanned(cache_decision(home, slug, &[]).map(Some)), Some(Decision::Remove(_)))
+    }).collect();
+    if candidates.is_empty() { return; }
+    let Some(owners) = report.scanned(slot_owners().map(Some)) else { return; };
+    for slug in candidates {
+        let Some(decision) = report.scanned(cache_decision(home, &slug, &owners).map(Some)) else { continue; };
+        // Remove the writer cache first, retaining the repository record for the second recheck.
+        let writer = cache_root.join(&slug);
+        let errors_before_writer = report.errors.len();
+        if report.scanned(ordinary_dir(&writer).map_err(Into::into)) {
+            report.record(writer, Kind::CheckCache, None, decision);
+        }
+        if matches!(decision, Decision::Remove(_)) && report.errors.len() != errors_before_writer {
+            continue;
+        }
+        let check = root.join(&slug);
+        if report.scanned(ordinary_dir(&check).map_err(Into::into)) {
+            report.record(check, Kind::CheckCache, None, decision);
         }
     }
 }
@@ -1302,6 +1380,7 @@ fn collect(
             decide(Kind::CheckTemp, &id),
         );
     }
+    collect_check_caches(home, &mut report, &slot_owners);
     collect_check_stages(home, &mut report, &slot_owners);
     for path in &runs.retired {
         if let Some(decision) = report.scanned(retired_decision(path, &packages).map(Some)) {
@@ -1376,10 +1455,17 @@ fn apply(
     slot_owners: &impl Fn() -> Result<Vec<Value>>,
 ) {
     // The plan lists external workspaces and check temps before their journals.
+    let mut failed_writer_caches = BTreeSet::new();
     for item in &mut report.items {
         let result = match item.kind {
             Kind::DevBuild => remove_build(home, &item.path),
             Kind::CheckStage => remove_check_stage(home, &item.path, slot_owners),
+            Kind::CheckCache if item.path.parent() == Some(home.join(checks::CHECKS_DIR).as_path())
+                && name(&item.path).is_some_and(|slug| failed_writer_caches.contains(slug)) =>
+            {
+                fail("writer cache removal failed; preserving repository record")
+            }
+            Kind::CheckCache => remove_check_cache(home, &item.path, slot_owners),
             Kind::RetiredJournal => remove_retired_journal(home, profile_packages, &item.path),
             Kind::Claim | Kind::Pending => {
                 archive_package(home, profile_packages, &item.path, item.kind)
@@ -1402,6 +1488,11 @@ fn apply(
                 }
             }
             Err(e) => {
+                if item.kind == Kind::CheckCache && item.path.parent() == Some(home.join("flow-cache").as_path()) {
+                    if let Some(slug) = name(&item.path) {
+                        failed_writer_caches.insert(slug.to_owned());
+                    }
+                }
                 if item.kind.is_external_scratch() {
                     report
                         .incomplete_scratch
@@ -1413,6 +1504,29 @@ fn apply(
             }
         }
     }
+}
+
+fn remove_check_cache(home: &Path, path: &Path, slot_owners: &impl Fn() -> Result<Vec<Value>>) -> Result<()> {
+    let check_root = home.join(checks::CHECKS_DIR);
+    let cache_root = home.join("flow-cache");
+    if path.parent() != Some(check_root.as_path()) && path.parent() != Some(cache_root.as_path()) {
+        return fail("cache is outside the check and writer cache roots");
+    }
+    let Some(slug) = name(path).filter(|slug| !slug.starts_with('.') && !slug.ends_with(".cache")) else {
+        return fail("invalid cache slug");
+    };
+    if !matches!(cache_decision(home, slug, &slot_owners()?)?, Decision::Remove(_)) {
+        return fail("cache is no longer eligible for cleanup");
+    }
+    if !ordinary_dir(path)? {
+        return fail("cache is no longer an ordinary directory");
+    }
+    if path.parent() == Some(check_root.as_path()) {
+        for stage in repo_check_stages(path)? {
+            remove_check_stage(home, &stage, slot_owners)?;
+        }
+    }
+    checks::clear_export(path)
 }
 
 fn remove_check_stage(
@@ -2282,6 +2396,28 @@ mod tests {
         assert_eq!(reclaimed.items.len(), 1);
         assert_eq!(reclaimed.freed, b"remaining journal evidence\n".len() as u64);
         assert!(reclaimed.items[0].removed && !remaining.exists());
+    }
+
+    #[test]
+    fn check_cache_keeps_busy_and_existing_repositories() {
+        let f = Fixture::new();
+        let missing = f.root.join("missing-repository");
+        let live = f.root.join("live-repository");
+        fs::create_dir(&live).unwrap();
+        for (slug, repo) in [("busy", &missing), ("gone", &missing), ("live", &live)] {
+            f.json(&format!("flow-checks/{slug}/repository.json"), json!({"path": repo}));
+            f.file(&format!("flow-cache/{slug}/payload"), b"cache");
+        }
+        let report = f.report_with_slot(Options { apply: true, ..Options::default() }, || {
+            Ok(vec![json!({"repoSlug":"busy"})])
+        });
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        for slug in ["busy", "live"] {
+            assert!(f.home.join("flow-checks").join(slug).exists());
+            assert!(f.home.join("flow-cache").join(slug).exists());
+        }
+        assert!(!f.home.join("flow-checks/gone").exists());
+        assert!(!f.home.join("flow-cache/gone").exists());
     }
 
     #[test]

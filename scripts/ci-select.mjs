@@ -151,7 +151,7 @@ async function selectPullRequest() {
   }
 }
 
-function durationLookup(seconds) {
+export function durationLookup(seconds) {
   const values = Object.values(seconds).sort((a, b) => a - b);
   const middle = Math.floor(values.length / 2);
   const median = values.length ? (values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2) : 0;
@@ -170,22 +170,60 @@ export function shardCount(override, cores) {
   return Math.max(2, Math.min(4, cores - 1));
 }
 
+export function parseJobs(value) {
+  if (value === undefined) return 1;
+  if (!/^[1-8]$/.test(value)) throw new Error("--jobs must be an integer from 1 to 8");
+  return Number(value);
+}
+
+// A shard can fail before it reports any scenario results; keep that status out of the counts.
+export function shardResult(counts, size, code) {
+  const resultCounts = counts ?? [0, 0, 0, 0, size];
+  const status = resultCounts[1] || (code !== 0 && code !== 2) || (!counts && code === 0)
+    ? 1 : resultCounts[3] || code === 2 ? 2 : 0;
+  return { counts: resultCounts, status };
+}
+
 export function shardScenarios(names, count, seconds) {
   const duration = durationLookup(seconds);
-  const shards = Array.from({ length: count }, () => []);
-  const totals = Array(count).fill(0);
-  for (const name of [...names].sort((a, b) => duration(b) - duration(a) || (a < b ? -1 : a > b ? 1 : 0))) {
-    const lightest = totals.indexOf(Math.min(...totals));
+  const sorted = [...names].sort((a, b) => duration(b) - duration(a) || (a < b ? -1 : a > b ? 1 : 0));
+  const browser = count > 1 ? sorted.filter(name => /browser|acceptance/.test(name)) : [];
+  const remaining = browser.length ? sorted.filter(name => !/browser|acceptance/.test(name)) : sorted;
+  const slots = count - (browser.length ? 1 : 0);
+  const shards = Array.from({ length: slots }, () => []);
+  const totals = Array(slots).fill(0);
+  for (const name of remaining) {
+    const lightest = totals.reduce((best, total, i) =>
+      total < totals[best] || (total === totals[best] && shards[i].length < shards[best].length) ? i : best, 0);
     shards[lightest].push(name);
     totals[lightest] += duration(name);
   }
-  return shards.filter(shard => shard.length);
+  return [...(browser.length ? [browser] : []), ...shards.filter(shard => shard.length)];
 }
 
 export function shardPlan(mode, names, count, seconds) {
   // A repeated name ran once in one runner; in two shards it could run twice.
   const unique = [...new Set(names)];
-  return mode === "selected" && unique.length <= 8 ? [unique] : shardScenarios(unique, count, seconds);
+  return shardScenarios(unique, count, seconds);
+}
+
+export function ciShardPlan(names, count, seconds) {
+  const unique = [...new Set(names)];
+  const browser = unique.filter(name => /browser|acceptance/.test(name));
+  const rest = unique.filter(name => !/browser|acceptance/.test(name));
+  const browserShard = browser.length ? shardScenarios(browser, 1, seconds)[0] : [];
+  const shards = shardScenarios(rest, count, seconds);
+  while (shards.length < count) shards.push([]);
+  return [browserShard, ...shards];
+}
+
+export function phasePlan(names, count, seconds) {
+  const [browser, ...rest] = ciShardPlan(names, count, seconds);
+  return [...(browser.length ? [{ number: 1, shards: [browser] }] : []), ...(rest.some(shard => shard.length) ? [{ number: 2, shards: rest.filter(shard => shard.length) }] : [])];
+}
+
+export function phaseShardLabel(number, index) {
+  return { display: `Phase ${number}, shard ${index + 1}`, trace: `phase-${number}-shard-${index + 1}` };
 }
 
 function listAllScenarios() {
@@ -231,19 +269,28 @@ async function runE2e(plan, out) {
   const seconds = loadDurations();
   const duration = durationLookup(seconds);
   const names = plan.mode === "selected" ? plan.scenarios : listAllScenarios();
-  const shards = shardPlan(plan.mode, names, count, seconds);
-  if (!shards.length) {
+  if (!names.length && plan.mode !== "selected") {
     console.warn("Scenario listing unavailable. Running the driver with its default full suite.");
-    shards.push([]);
+    if (process.env.CI_E2E_SHARD !== undefined) throw new Error("Cannot distribute an unavailable scenario listing");
+    return await runShard([], path.join(out, "shard-1"));
   }
-  for (const [i, shard] of shards.entries()) {
+  const index = process.env.CI_E2E_SHARD;
+  if (index !== undefined) {
+    if (!/^(0|[1-8])$/.test(index) || Number(index) > count) throw new Error("CI_E2E_SHARD must be between 0 and CI_E2E_SHARDS");
+    const shard = ciShardPlan(names, count, seconds)[Number(index)];
+    console.log(`CI shard ${index}: ${shard.length} scenarios: ${shard.join(", ")}`);
+    return shard.length ? await runShard(shard, path.join(out, `shard-${index}`)) : 0;
+  }
+  const phases = phasePlan(names, count, seconds);
+  for (const { number, shards } of phases) for (const [i, shard] of shards.entries()) {
     const expected = shard.reduce((total, name) => total + duration(name), 0);
-    console.log(shard.length
-      ? `Shard ${i + 1}: ${shard.length} scenarios, expected ${Number(expected.toFixed(1))} seconds`
-      : `Shard ${i + 1}: scenario count and expected seconds unavailable (default full suite)`);
+    console.log(`${phaseShardLabel(number, i).display}: ${shard.length} scenarios, expected ${Number(expected.toFixed(1))} seconds: ${shard.join(", ")}`);
   }
-  const results = await Promise.all(shards.map((shard, i) => runShard(shard, path.join(out, `shard-${i + 1}`))));
-  return results.includes(1) ? 1 : Math.max(...results);
+  const results = [];
+  for (const { number, shards } of phases) {
+    results.push(...await Promise.all(shards.map((shard, i) => runShard(shard, path.join(out, phaseShardLabel(number, i).trace)))));
+  }
+  return results.includes(1) ? 1 : Math.max(0, ...results);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === script) {
