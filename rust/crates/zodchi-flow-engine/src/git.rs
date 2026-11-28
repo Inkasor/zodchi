@@ -3,9 +3,10 @@
 
 use std::cell::Cell;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
 use zodchi_core::process::command_without_window;
 use zodchi_core::util::{fail, GatewayError, Result};
 
@@ -24,8 +25,326 @@ fn trace(args: &[&str], started: std::time::Instant, at: &std::panic::Location<'
     }
 }
 
+fn trace_batch(expression: &str, started: std::time::Instant, at: &std::panic::Location<'_>) {
+    let Some(file) = std::env::var_os("ZODCHI_GIT_TRACE") else { return };
+    let process: Vec<String> = std::env::args().skip(1).take(3).collect();
+    let line = serde_json::json!({ "pid": std::process::id(), "process": process, "git": ["cat-file", expression], "via": "batch", "ms": started.elapsed().as_millis() as u64, "at": format!("{}:{}", at.file(), at.line()) });
+    if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(file) { let _ = writeln!(out, "{line}"); }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    /// `cat-file --batch-command` exists since Git 2.36; older git keeps the one-shot calls, so these tests skip.
+    fn batch_command_supported() -> bool {
+        let supported = Command::new("git").args(["cat-file", "--batch-command"]).stdin(Stdio::null())
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+        if !supported {
+            eprintln!("skipping: this git has no cat-file --batch-command");
+        }
+        supported
+    }
+
+    #[test]
+    fn reader_matches_git_and_sees_moved_refs() {
+        if !batch_command_supported() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("zodchi-git-reader-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "first"]).unwrap();
+        let first = git.rev("HEAD").unwrap();
+        #[cfg(any(windows, target_os = "linux"))]
+        let reader_pid = match &*git.reader.lock().unwrap() {
+            ReaderState::Running(reader) => reader.child.id(),
+            _ => panic!("first revision was not answered by a running reader"),
+        };
+        git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "second"]).unwrap();
+        let second = git.rev("HEAD").unwrap();
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(matches!(&*git.reader.lock().unwrap(), ReaderState::Running(reader) if reader.child.id() == reader_pid));
+        assert_ne!(first, second);
+        git.run(&["branch", "reader-branch"]).unwrap();
+        let tree = format!("{second}^{{tree}}");
+        let parent = format!("{second}^1");
+        for name in [second.as_str(), "reader-branch", "HEAD", tree.as_str(), parent.as_str(), "missing-name", "-missing"] {
+            let expected = git.run(&["rev-parse", "--verify", "--quiet", "--end-of-options", name]);
+            let expected = expected.map(|s| s.trim().to_owned()).map_err(|e| e.to_string());
+            assert_eq!(git.rev(name).map_err(|e| e.to_string()), expected, "{name}");
+        }
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reader_files_modes_and_dead_child() {
+        if !batch_command_supported() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("zodchi-git-files-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        std::fs::write(dir.join("plain"), b"plain bytes\n").unwrap();
+        std::fs::write(dir.join("executable"), b"executable bytes\n").unwrap();
+        git.run(&["add", "plain", "executable"]).unwrap();
+        git.run(&["update-index", "--chmod=+x", "executable"]).unwrap();
+        git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "files"]).unwrap();
+        let expected_error = git.run(&["ls-tree", "-z", "", "--", "plain"]).unwrap_err().to_string();
+        assert_eq!(git.entry_at("", "plain").unwrap_err().to_string(), expected_error);
+        assert_eq!(git.exists_at("", "plain").unwrap_err().to_string(), expected_error);
+        assert_eq!(git.show("", "plain").unwrap_err().to_string(), expected_error);
+        for (path, expected) in [("plain", Some("100644")), ("executable", Some("100755")), ("absent", None)] {
+            assert_eq!(git.entry_at("HEAD", path).unwrap().map(|e| e.0), expected.map(str::to_owned));
+        }
+        assert_eq!(git.show("HEAD", "plain").unwrap(), Some(b"plain bytes\n".to_vec()));
+        assert_eq!(git.show("HEAD", "absent").unwrap(), None);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            assert!(git.batch("HEAD:plain", false).is_some());
+            assert!(git.batch("HEAD:missing file", false).is_none());
+            assert!(matches!(&*git.reader.lock().unwrap(), ReaderState::Running(_)));
+        }
+        let before = git.rev(":plain").unwrap();
+        std::fs::write(dir.join("plain"), b"updated\n").unwrap();
+        git.run(&["add", "plain"]).unwrap();
+        assert_ne!(before, git.rev(":plain").unwrap());
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let mut state = git.reader.lock().unwrap();
+            let ReaderState::Running(reader) = &mut *state else { panic!("reader must be running before it is killed") };
+            reader.child.kill().unwrap();
+            reader.child.wait().unwrap();
+        }
+        assert_eq!(git.rev("HEAD").unwrap(), git.run(&["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD"]).unwrap().trim());
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(matches!(*git.reader.lock().unwrap(), ReaderState::Failed));
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entry_at_treeish_with_colon_matches_ls_tree() {
+        let dir = std::env::temp_dir().join(format!("zodchi-git-treeish-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        let nested = git.run_env(&["hash-object", "-w", "--stdin"], &[], Some(b"nested")).unwrap();
+        let root = git.run_env(&["hash-object", "-w", "--stdin"], &[], Some(b"root")).unwrap();
+        let subtree = git.run_env(&["mktree"], &[], Some(format!("100644 blob {}\tfile\n", nested.trim()).as_bytes())).unwrap();
+        let tree = git.run_env(&["mktree"], &[], Some(format!("040000 tree {}\tdir\n100644 blob {}\tdir:file\n", subtree.trim(), root.trim()).as_bytes())).unwrap();
+        let treeish = format!("{}:dir", tree.trim());
+        assert_eq!(git.entry_at(&treeish, "file").unwrap(), Some(("100644".into(), "blob".into(), nested.trim().into())));
+        assert_eq!(git.show(&treeish, "file").unwrap(), Some(b"nested".to_vec()));
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reader_sees_blob_replacement_changes() {
+        let dir = std::env::temp_dir().join(format!("zodchi-git-replace-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        std::fs::write(dir.join("file"), b"original").unwrap();
+        git.run(&["add", "file"]).unwrap();
+        git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "file"]).unwrap();
+        let original = git.rev("HEAD:file").unwrap();
+        let replacement = git.run_env(&["hash-object", "-w", "--stdin"], &[], Some(b"replacement")).unwrap();
+        assert_eq!(git.show("HEAD", "file").unwrap(), Some(b"original".to_vec()));
+        git.run(&["replace", &original, replacement.trim()]).unwrap();
+        drop(git);
+        let git = Git::new(&dir);
+        assert_eq!(git.show("HEAD", "file").unwrap(), Some(b"replacement".to_vec()));
+        assert!(matches!(*git.reader.lock().unwrap(), ReaderState::Failed));
+        git.run(&["replace", "-d", &original]).unwrap();
+        assert_eq!(git.show("HEAD", "file").unwrap(), Some(b"original".to_vec()));
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entry_at_sees_tree_replacement_changes() {
+        let dir = std::env::temp_dir().join(format!("zodchi-git-replace-tree-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        std::fs::write(dir.join("file"), b"original").unwrap();
+        git.run(&["add", "file"]).unwrap();
+        git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "file"]).unwrap();
+        let tree = git.rev("HEAD^{tree}").unwrap();
+        let blob = git.run_env(&["hash-object", "-w", "--stdin"], &[], Some(b"changed")).unwrap();
+        let replacement = git.run_env(&["mktree"], &[], Some(format!("100755 blob {}\tfile\n", blob.trim()).as_bytes())).unwrap();
+        assert_eq!(git.entry_at("HEAD", "file").unwrap().unwrap().0, "100644");
+        git.run(&["replace", &tree, replacement.trim()]).unwrap();
+        drop(git);
+        let git = Git::new(&dir);
+        assert_eq!(git.entry_at("HEAD", "file").unwrap().unwrap().0, "100755");
+        assert_eq!(git.show("HEAD", "file").unwrap(), Some(b"changed".to_vec()));
+        git.run(&["replace", "-d", &tree]).unwrap();
+        assert_eq!(git.entry_at("HEAD", "file").unwrap().unwrap().0, "100644");
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Suspend the reader with a request pending, then forcibly terminate its owner.
+    #[cfg(windows)]
+    #[test]
+    fn reader_dies_with_forced_parent_exit() {
+        if !batch_command_supported() {
+            return;
+        }
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "ntdll")]
+        unsafe extern "system" { fn NtSuspendProcess(process: *mut std::ffi::c_void) -> i32; }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+        }
+        if let Some(dir) = std::env::var_os("ZODCHI_READER_EXIT_TEST") {
+            let dir = PathBuf::from(dir);
+            let git = Git::new(&dir);
+            git.rev("HEAD").unwrap();
+            let mut state = git.reader.lock().unwrap();
+            let ReaderState::Running(reader) = &mut *state else { panic!("reader did not start") };
+            assert_eq!(unsafe { NtSuspendProcess(reader.child.as_raw_handle() as *mut _) }, 0);
+            writeln!(reader.input, "info HEAD").unwrap();
+            reader.input.flush().unwrap();
+            std::fs::write(dir.join("reader-pid"), reader.child.id().to_string()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            panic!("parent was not terminated");
+        }
+        let dir = std::env::temp_dir().join(format!("zodchi-reader-exit-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "first"]).unwrap();
+        let mut owner = command_without_window(&std::env::current_exe().unwrap());
+        let mut owner = owner.args(["--exact", "git::reader_tests::reader_dies_with_forced_parent_exit", "--nocapture"])
+            .env("ZODCHI_READER_EXIT_TEST", &dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(dir.join("reader-pid")) { break pid.parse::<u32>().unwrap(); }
+            assert!(owner.try_wait().unwrap().is_none(), "owner exited before reader was ready");
+            assert!(std::time::Instant::now() < deadline, "reader did not become ready");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let handle = unsafe { OpenProcess(0x00100000, 0, pid) }; // SYNCHRONIZE
+        assert!(!handle.is_null());
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        let result = unsafe { WaitForSingleObject(handle, 5000) };
+        unsafe { CloseHandle(handle); }
+        assert_eq!(result, 0, "reader survived forced parent exit");
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reader_sees_commit_replacement_changes() {
+        let dir = std::env::temp_dir().join(format!("zodchi-git-replace-commit-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        for message in ["first", "second", "third"] {
+            git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", message]).unwrap();
+        }
+        let head = git.rev("HEAD").unwrap();
+        let first = git.rev("HEAD~2").unwrap();
+        let tree = git.rev("HEAD^{tree}").unwrap();
+        let replacement = git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit-tree", &tree, "-p", &first, "-m", "replacement"]).unwrap();
+        let old_parent = git.rev("HEAD^1").unwrap();
+        git.run(&["replace", &head, replacement.trim()]).unwrap();
+        drop(git);
+        let git = Git::new(&dir);
+        assert_ne!(old_parent, first);
+        assert_eq!(git.rev("HEAD^1").unwrap(), first);
+        git.run(&["replace", "-d", &head]).unwrap();
+        assert_eq!(git.rev("HEAD^1").unwrap(), old_parent);
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 pub struct Git {
     pub root: PathBuf,
+    reader: Mutex<ReaderState>,
+}
+
+enum ReaderState { New, Failed, Running(Batch) }
+
+struct Batch {
+    child: Child,
+    #[cfg(windows)]
+    _job: ReaderJob,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    root: PathBuf,
+    preview: bool,
+    modes: bool,
+}
+
+// The job handle is owned only by the engine. Windows closes it even on forced termination.
+#[cfg(windows)]
+struct ReaderJob(*mut std::ffi::c_void);
+#[cfg(windows)]
+unsafe impl Send for ReaderJob {}
+#[cfg(windows)]
+impl Drop for ReaderJob {
+    fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
+}
+#[cfg(windows)]
+#[repr(C)]
+struct BasicLimits {
+    per_process_time: i64, per_job_time: i64, flags: u32,
+    min_working_set: usize, max_working_set: usize, active_process_limit: u32,
+    affinity: usize, priority_class: u32, scheduling_class: u32,
+}
+#[cfg(windows)]
+#[repr(C)]
+struct IoCounters { read_ops: u64, write_ops: u64, other_ops: u64, read_bytes: u64, write_bytes: u64, other_bytes: u64 }
+#[cfg(windows)]
+#[repr(C)]
+struct ExtendedLimits {
+    basic: BasicLimits, io: IoCounters, process_memory: usize, job_memory: usize,
+    peak_process_memory: usize, peak_job_memory: usize,
+}
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(attributes: *mut std::ffi::c_void, name: *const u16) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(job: *mut std::ffi::c_void, class: i32, info: *const std::ffi::c_void, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+#[cfg(windows)]
+impl ReaderJob {
+    fn attach(child: &Child) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if handle.is_null() { return Err(std::io::Error::last_os_error()); }
+            let job = Self(handle);
+            let mut limits: ExtendedLimits = std::mem::zeroed();
+            limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if SetInformationJobObject(handle, 9, &limits as *const _ as *const _, std::mem::size_of::<ExtendedLimits>() as u32) == 0
+                || AssignProcessToJobObject(handle, child.as_raw_handle() as *mut _) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 thread_local! {
@@ -34,7 +353,93 @@ thread_local! {
 
 impl Git {
     pub fn new(root: &Path) -> Git {
-        Git { root: root.to_path_buf() }
+        Git { root: root.to_path_buf(), reader: Mutex::new(ReaderState::New) }
+    }
+
+    // None means the caller must use the original command, including for missing or ambiguous objects.
+    #[track_caller]
+    fn batch(&self, expression: &str, contents: bool) -> Option<(String, String, String, Vec<u8>)> {
+        if expression.contains(['\n', '\r', '\0']) { return None; }
+        let started = std::time::Instant::now();
+        let mut state = self.reader.lock().ok()?;
+        if matches!(&*state, ReaderState::Running(b) if b.root != self.root || b.preview != PREVIEW.get()) {
+            *state = ReaderState::New;
+        }
+        if matches!(*state, ReaderState::New) {
+            // cat-file caches replacement refs. Check once at startup; refs added while
+            // this reader is alive are intentionally outside this check's scope.
+            match self.output(&["for-each-ref", "--format=%(refname)", "refs/replace/"], &[], None) {
+                Ok(out) if out.status.success() && out.stdout.is_empty() => {},
+                _ => { *state = ReaderState::Failed; return None; }
+            }
+            static MODES: OnceLock<bool> = OnceLock::new();
+            let modes = *MODES.get_or_init(|| self.output(&["cat-file", "--batch-check=%(objectmode)"], &[], Some(b"")).is_ok_and(|o| o.status.success()));
+            let format = if modes { "--batch-command=%(objectname) %(objecttype) %(objectsize) %(objectmode)" } else { "--batch-command=%(objectname) %(objecttype) %(objectsize)" };
+            let mut command = self.command(&[]);
+            command.args(["cat-file", format]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                let parent = unsafe { libc::getpid() };
+                unsafe { command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 { return Err(std::io::Error::last_os_error()); }
+                    if libc::getppid() != parent { return Err(std::io::Error::other("reader parent exited")); }
+                    Ok(())
+                }); }
+            }
+            // On platforms without an enforced parent lifetime, retain the one-shot behavior.
+            #[cfg(not(any(windows, target_os = "linux")))]
+            { *state = ReaderState::Failed; return None; }
+            let start = std::time::Instant::now();
+            let child = command.spawn();
+            trace(&["cat-file", format], start, std::panic::Location::caller());
+            *state = match child {
+                Ok(mut child) => {
+                    #[cfg(windows)]
+                    // Before assignment the idle child exits on stdin EOF if its parent dies.
+                    let job = match ReaderJob::attach(&child) {
+                        Ok(job) => job,
+                        Err(_) => { let _ = child.kill(); let _ = child.wait(); *state = ReaderState::Failed; return None; }
+                    };
+                    match (child.stdin.take(), child.stdout.take()) {
+                    (Some(input), Some(output)) => ReaderState::Running(Batch { child, #[cfg(windows)] _job: job, input, output: BufReader::new(output), root: self.root.clone(), preview: PREVIEW.get(), modes }),
+                    _ => { let _ = child.kill(); let _ = child.wait(); ReaderState::Failed }
+                } },
+                Err(_) => ReaderState::Failed,
+            };
+        }
+        let ReaderState::Running(reader) = &mut *state else { return None };
+        let result = (|| -> std::io::Result<_> {
+            writeln!(reader.input, "{} {expression}", if contents { "contents" } else { "info" })?;
+            reader.input.flush()?;
+            let mut header = String::new();
+            if reader.output.read_line(&mut header)? == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+            let header = header.strip_suffix('\n').ok_or(std::io::ErrorKind::InvalidData)?;
+            if header == format!("{expression} missing") { return Ok(None); }
+            let fields: Vec<_> = header.split(' ').collect();
+            if fields.len() != if reader.modes { 4 } else { 3 } || !fields[0].bytes().all(|b| b.is_ascii_hexdigit()) || !matches!(fields[1], "blob" | "tree" | "commit" | "tag") {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let size: usize = fields[2].parse().map_err(|_| std::io::ErrorKind::InvalidData)?;
+            let mode = if reader.modes { fields[3].to_owned() } else { String::new() };
+            let mut bytes = Vec::new();
+            if contents {
+                bytes.resize(size, 0);
+                reader.output.read_exact(&mut bytes)?;
+                let mut newline = [0];
+                reader.output.read_exact(&mut newline)?;
+                if newline != [b'\n'] { return Err(std::io::ErrorKind::InvalidData.into()); }
+            }
+            Ok(Some((fields[0].to_owned(), fields[1].to_owned(), mode, bytes)))
+        })();
+        match result {
+            Ok(Some(answer)) => {
+                trace_batch(expression, started, std::panic::Location::caller());
+                Some(answer)
+            }
+            Ok(None) => { trace_batch(expression, started, std::panic::Location::caller()); None },
+            Err(_) => { *state = ReaderState::Failed; None }
+        }
     }
 
     /// Use read-only Git settings for the preview's synchronous gates, including commands issued by shared helpers.
@@ -117,6 +522,10 @@ impl Git {
 
     #[track_caller]
     pub fn rev(&self, what: &str) -> Result<String> {
+        // cat-file keeps its index in memory; index expressions must be resolved by a fresh process.
+        if !what.contains(':') && !what.chars().any(char::is_whitespace) {
+            if let Some((id, _, _, _)) = self.batch(what, false) { return Ok(id); }
+        }
         Ok(self.run(&["rev-parse", "--verify", "--quiet", "--end-of-options", what])?.trim().to_string())
     }
 
@@ -152,6 +561,13 @@ impl Git {
     /// commit Git cannot read is an error, never a missing path.
     #[track_caller]
     pub fn entry_at(&self, commit: &str, path: &str) -> Result<Option<(String, String, String)>> {
+        if !commit.is_empty() && !commit.contains(':') && !commit.starts_with('-') && !commit.chars().any(char::is_whitespace) && !path.starts_with('/') && !path.ends_with('/') && !path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+            if let Some((id, kind, mode, _)) = self.batch(&format!("{commit}:{path}"), false) {
+                if matches!(mode.as_str(), "100644" | "100755" | "120000" | "040000" | "160000") {
+                    return Ok(Some((mode, kind, id)));
+                }
+            }
+        }
         let out = self.run(&["ls-tree", "-z", commit, "--", path])?;
         for entry in out.split('\0') {
             let Some((meta, name)) = entry.split_once('\t') else { continue };
@@ -178,6 +594,11 @@ impl Git {
         let Some((mode, kind, id)) = self.entry_at(commit, path)? else { return Ok(None) };
         if kind != "blob" || !mode.starts_with("100") {
             return Ok(None);
+        }
+        if !commit.contains(':') {
+            if let Some((_, kind, _, bytes)) = self.batch(&id, true) {
+                if kind == "blob" { return Ok(Some(bytes)); }
+            }
         }
         let out = self.output(&["cat-file", "blob", &id], &[], None)?;
         if !out.status.success() {
