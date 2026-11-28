@@ -377,6 +377,8 @@ impl Drop for CheckSlot {
 pub struct ProjectPaths {
     pub cache: PathBuf,
     parent: PathBuf,
+    /// The repository's top level, recorded beside its check checkout when one is prepared.
+    repository: Option<PathBuf>,
 }
 
 pub(crate) const CHECKS_DIR: &str = "flow-checks";
@@ -396,23 +398,26 @@ impl ProjectPaths {
         let top = top.trim_end_matches(['\r', '\n']);
         let slug = repo_slug(top)?;
         let home = std::path::absolute(home)?;
-        let paths = Self { cache: home.join("flow-cache").join(&slug), parent: home.join(CHECKS_DIR).join(slug) };
-        let record = paths.parent.join("repository.json");
-        let absolute = std::path::absolute(top)?;
-        let stored = read_stored(&record);
-        let current = absolute.to_string_lossy();
-        if stored.as_ref().is_none_or(|value| {
-            value["path"].as_str() != Some(current.as_ref())
-                || value["lastUsed"].as_str().and_then(parse_iso_ms)
-                    .is_none_or(|at| now_ms() - at >= 86_400_000)
-        }) {
-            // The record only helps cleanup find caches of deleted repositories. Writing it is best effort, so an
-            // obstruction at the slug path is still repaired by `checkout` as before.
-            if fs::create_dir_all(&paths.parent).is_ok() {
-                let _ = write_json_atomic(&record, &json!({ "path": current.as_ref(), "lastUsed": iso() }));
-            }
+        Ok(Self {
+            cache: home.join("flow-cache").join(&slug),
+            parent: home.join(CHECKS_DIR).join(slug),
+            repository: Some(std::path::absolute(top)?),
+        })
+    }
+
+    /// Records the repository beside its check checkout, so cleanup can find caches of deleted repositories. Only a
+    /// real checkout writes it (a dry run writes nothing), at most once a day, and a failure never stops the checks.
+    fn record_repository(&self) {
+        let Some(repository) = &self.repository else { return };
+        let record = self.parent.join("repository.json");
+        let current = repository.to_string_lossy();
+        let fresh = read_stored(&record).is_some_and(|value| {
+            value["path"].as_str() == Some(current.as_ref())
+                && value["lastUsed"].as_str().and_then(parse_iso_ms).is_some_and(|at| now_ms() - at < 86_400_000)
+        });
+        if !fresh {
+            let _ = write_json_atomic(&record, &json!({ "path": current.as_ref(), "lastUsed": iso() }));
         }
-        Ok(paths)
     }
 
     pub fn private_places(&self) -> [(String, &'static str); 2] {
@@ -455,6 +460,7 @@ impl ProjectPaths {
             clear_export(&self.parent)?;
             fs::create_dir(&self.parent)?;
         }
+        self.record_repository();
         // Git writes into a unique stage. If the engine dies during the export, an old Git process cannot write
         // into the next holder's checkout. Keep the path short for Git object paths on Windows.
         let stage = StagedExport::new(&self.parent)?;
@@ -1681,7 +1687,7 @@ mod tests {
     fn a_partial_check_attempt_stops_if_a_command_is_unconfirmed_or_its_checkout_is_gone() {
         let fixture = Fixture::new();
         let mut journal = fixture.journal("run");
-        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo") };
+        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo"), repository: None };
         let logs = journal.file("logs");
         let cheap = ["check".into()];
         let verify = ["verify".into()];
@@ -1706,7 +1712,7 @@ mod tests {
     fn completed_check_receipts_survive_replacement_of_the_checkout() {
         let fixture = Fixture::new();
         let mut journal = fixture.journal("run");
-        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo") };
+        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo"), repository: None };
         let logs = journal.file("logs");
         let cheap = ["cheap".into()];
         let verify = ["verify".into()];
@@ -1859,7 +1865,7 @@ mod tests {
         let fixture = Fixture::new();
         let mut journal = fixture.journal("run");
         let _slot = fixture.acquire(&mut journal, "verify");
-        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo") };
+        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo"), repository: None };
         let abandoned = paths.parent.join(".p-deadbeef");
         let another_repo = paths.check_root().join("another-repo/.p-deadbeef");
         for stage in [&abandoned, &another_repo] {
