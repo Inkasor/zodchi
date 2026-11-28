@@ -161,7 +161,10 @@ pub(crate) fn list(args: &[String]) -> Result<Exit> {
         let dir = flows.join(&id);
         let live = Journal::active_at(&dir);
         let Observation { mut row, .. } = observe(&home, &id, live, false);
-        if active_only && !live && row["waiting"].is_null() {
+        if active_only
+            && (matches!(row["status"].as_str(), Some("finished" | "closed"))
+                || (!live && row["waiting"].is_null()))
+        {
             continue;
         }
         let modified = journal::last_write(&dir);
