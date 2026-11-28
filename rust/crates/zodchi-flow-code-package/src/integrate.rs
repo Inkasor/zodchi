@@ -20,13 +20,15 @@ pub(crate) enum Request<'a> {
 pub(crate) struct LandRequest<'a> {
     pub(crate) reference: &'a str,
     pub(crate) expect: Option<&'a str>,
+    /// The exact tip a caller reviewed; landing refuses any other tip.
+    pub(crate) tip: Option<&'a str>,
 }
 
 pub(crate) fn parse_land(args: &[String]) -> Result<LandRequest<'_>> {
     match args {
-        [reference] if !reference.starts_with('-') => Ok(LandRequest { reference, expect: None }),
+        [reference] if !reference.starts_with('-') => Ok(LandRequest { reference, expect: None, tip: None }),
         [reference, flag, expect] if !reference.starts_with('-') && flag == "--expect" && !expect.is_empty() => {
-            Ok(LandRequest { reference, expect: Some(expect) })
+            Ok(LandRequest { reference, expect: Some(expect), tip: None })
         }
         _ => fail("Expected land <ref> [--expect <commit>]."),
     }
@@ -176,12 +178,42 @@ pub fn integrate(args: &[String]) -> Result<zodchi_flow_engine::boundary::Exit> 
 }
 
 fn integrate_inner(args: &[String]) -> Result<Value> {
-    use crate::candidate::{approved_candidate, moved_application, Application};
-    use zodchi_core::{config::Config, util::read_stored};
-    use zodchi_flow_engine::boundary::cut;
     let request = parse(args)?;
     let git = project()?;
-    let home = Config::new(None)?.home;
+    let home = zodchi_core::config::Config::new(None)?.home;
+    integrate_request(&git, &home, request)
+}
+
+/// Integrate one approved wave candidate onto the wave's private ref. The first
+/// call creates the ref from the wave's base; later calls must find that same
+/// base recorded, so a foreign record for the ref is refused.
+pub(crate) fn integrate_run(home: &Path, repo: &Path, id: &str, reference: &str, base: &str, checks: &[String]) -> Result<Value> {
+    let git = Git::new(repo);
+    validate_ref(&git, reference)?;
+    let recorded = zodchi_core::util::read_stored(&state_dir(home, &git, reference)?.join("state.json"));
+    let from = match &recorded {
+        None => Some(base),
+        Some(state) if state["base"] == base => None,
+        Some(_) => return fail(format!("{reference} records a different base than {base}.")),
+    };
+    integrate_request(&git, home, Request::Integrate { id, reference, from, checks: checks.to_vec() })
+}
+
+/// The current tip of a recorded integration ref, or none before its first integration.
+pub(crate) fn recorded_tip(home: &Path, repo: &Path, reference: &str) -> Result<Option<String>> {
+    let git = Git::new(repo);
+    validate_ref(&git, reference)?;
+    if zodchi_core::util::read_stored(&state_dir(home, &git, reference)?.join("state.json")).is_none() {
+        return Ok(None);
+    }
+    git.rev(reference).map(Some)
+}
+
+fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
+    use crate::candidate::{approved_candidate, moved_application, Application};
+    use zodchi_core::util::read_stored;
+    use zodchi_flow_engine::boundary::cut;
+    let (git, home) = (Git::new(&git.root), home.to_path_buf());
     let reference = match &request { Request::Status { reference } | Request::Integrate { reference, .. } => *reference };
     validate_ref(&git, reference)?;
     let dir = state_dir(&home, &git, reference)?;
@@ -312,15 +344,25 @@ pub fn land(args: &[String]) -> Result<zodchi_flow_engine::boundary::Exit> {
 fn land_inner(args: &[String]) -> Result<Value> {
     let request = parse_land(args)?;
     let git = project()?;
-    validate_ref(&git, request.reference)?;
     let home = zodchi_core::config::Config::new(None)?.home;
-    let dir = state_dir(&home, &git, request.reference)?;
+    land_request(&git, &home, request)
+}
+
+/// Land a finished wave: the same fast-forward as `flow land`, in the wave's repository.
+pub(crate) fn land_run(home: &Path, repo: &Path, reference: &str, expect: &str, tip: &str) -> Result<Value> {
+    land_request(&Git::new(repo), home, LandRequest { reference, expect: Some(expect), tip: Some(tip) })
+}
+
+fn land_request(git: &Git, home: &Path, request: LandRequest<'_>) -> Result<Value> {
+    validate_ref(git, request.reference)?;
+    let dir = state_dir(home, git, request.reference)?;
     let _lock = Journal::lock_directory(dir.join("lock"))?;
     let state = zodchi_core::util::read_stored(&dir.join("state.json")).ok_or_else(|| zodchi_core::util::GatewayError("No integration record exists for this ref.".into()))?;
     if state["status"] != "green" || !state["pending"].is_null() { return fail("The last integration is not green or an integration is pending."); }
     let tip = git.rev(request.reference)?;
     let recorded = state["integrated"].as_array().and_then(|a| a.last()).and_then(|v| v["commit"].as_str()).ok_or_else(|| zodchi_core::util::GatewayError("No green integration is recorded.".into()))?;
     if tip != recorded { return fail("Integration ref differs from its checked tip."); }
+    if request.tip.is_some_and(|reviewed| reviewed != tip) { return fail("Integration ref differs from the reviewed tip."); }
     let branch = git.branch()?.ok_or_else(|| zodchi_core::util::GatewayError("Landing requires a checked-out branch.".into()))?;
     let head = git.rev(&branch)?;
     if let Some(expect) = request.expect {
