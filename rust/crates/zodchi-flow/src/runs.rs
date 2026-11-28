@@ -6,6 +6,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs,
     io::ErrorKind,
     path::Path,
@@ -147,11 +148,33 @@ fn observe(home: &Path, id: &str, live: bool, details: bool) -> Observation {
     Observation { row, approved }
 }
 
+/// The waves that own package runs: by linked run id, and by the launch label of
+/// an intent whose run was not linked yet.
+fn wave_owners(home: &Path, ids: &[String]) -> (HashMap<String, String>, HashMap<String, String>) {
+    let (mut runs, mut labels) = (HashMap::new(), HashMap::new());
+    for id in ids {
+        let Ok((journal, run)) = Journal::open(home, id) else { continue };
+        if run["workflow"] != "wave" { continue; }
+        let Ok(events) = journal.snapshot() else { continue };
+        for event in events {
+            if let Some(run) = event["runId"].as_str().filter(|_| event["kind"] == "wave-launch-run") {
+                runs.insert(run.to_owned(), id.clone());
+            }
+            if let Some(label) = event["label"].as_str().filter(|_| event["kind"] == "wave-launch-intent") {
+                labels.insert(label.to_owned(), id.clone());
+            }
+        }
+    }
+    (runs, labels)
+}
+
 fn attention_rows(home: &Path) -> Result<Vec<Value>> {
     let flows = journal::flows_dir(home);
     let now = SystemTime::now();
     let mut rows = Vec::new();
-    for id in run_ids(&flows)? {
+    let ids = run_ids(&flows)?;
+    let (wave_runs, wave_labels) = wave_owners(home, &ids);
+    for id in ids {
         let dir = flows.join(&id);
         let live = Journal::active_at(&dir);
         let Observation { row, approved } = observe(home, &id, live, true);
@@ -174,13 +197,19 @@ fn attention_rows(home: &Path) -> Result<Vec<Value>> {
             "running" if live && age.is_some_and(|seconds| seconds > STALE_SECONDS) => "stale",
             _ => continue,
         };
+        // A wave integrates and lands its own packages: never offer to apply one.
+        let wave = wave_runs.get(&id).or_else(|| run["inputs"]["args"]["label"].as_str().and_then(|label| wave_labels.get(label)))
+            .filter(|_| row["workflow"] == "code-package");
         let workflow = row["workflow"].as_str().unwrap_or("");
         let resume = format!("zodchi flow {workflow} --resume {id}");
         let close = format!("zodchi flow close {id} --reason <text>");
         let commands = match kind {
             "waiting" => vec![format!("zodchi flow reply {id} --file <text>"), resume, close],
             "stopped" | "interrupted" => vec![resume, close],
-            "candidate" => vec![format!("zodchi flow apply {id}")],
+            "candidate" => match wave {
+                Some(wave) => vec![format!("zodchi flow wave status {wave}")],
+                None => vec![format!("zodchi flow apply {id}")],
+            },
             _ => vec![],
         };
         let cause = row["question"].as_str().or_else(|| last["question"].as_str())
@@ -188,7 +217,10 @@ fn attention_rows(home: &Path) -> Result<Vec<Value>> {
             .or_else(|| last["stoppedAt"].as_str())
             .or_else(|| receipt["reason"].as_str()).or_else(|| receipt["stoppedAt"].as_str())
             .unwrap_or(match kind { "interrupted" => "Worker gone; run can be resumed", "candidate" => "Approved candidate awaits application", "stale" => "Live journal has not changed for over an hour", "waiting" => "Waiting for owner", _ => "Run stopped" });
-        let cause = cause.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cause = match (kind, wave) {
+            ("candidate", Some(wave)) => format!("Approved candidate belongs to wave {wave}, which integrates it"),
+            _ => cause.split_whitespace().collect::<Vec<_>>().join(" "),
+        };
         rows.push((modified, id.clone(), json!({
             "runId": id, "workflow": row["workflow"], "label": row["label"], "kind": kind,
             "cause": cause, "secondsSinceLastWrite": age, "commands": commands,

@@ -124,6 +124,9 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow wave resume <wave-id> [--detach]
        zodchi flow wave status <wave-id> [--json]
        zodchi flow wave wait <wave-id> [--timeout-min N]
+       zodchi flow wave retry <wave-id> <node> --reason <text>
+       zodchi flow wave skip <wave-id> <node> --reason <text>
+       zodchi flow wave land <wave-id>
        zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]
        zodchi flow budget <run-id> [--add-calls <n>] [--add-minutes <n>]
        zodchi flow remark <run-id> --file <text>
@@ -330,10 +333,8 @@ fn wave(args: &[String]) -> Result<Exit> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["validate", plan] => zodchi_flow_code_package::validate_wave(plan),
-        ["run", plan] | ["run", plan, "--detach"] => wave::start(
-            plan, words.len() == 3, control::launch_wave, code_package::start_detached, control::resume_wave_package,
-        ),
-        ["resume", id] => wave::reconcile_locked(id, code_package::start_detached, control::resume_wave_package),
+        ["run", plan] | ["run", plan, "--detach"] => wave::start(plan, words.len() == 3, control::launch_wave, control::WAVE_HOOKS),
+        ["resume", id] => wave::reconcile_locked(id, control::WAVE_HOOKS),
         ["resume", id, "--detach"] => control::resume_wave(id),
         ["status", id] | ["status", id, "--json"] => wave::status(id),
         ["wait", id] => wave::wait(id, None),
@@ -344,6 +345,9 @@ fn wave(args: &[String]) -> Result<Exit> {
             })?;
             wave::wait(id, Some(minutes))
         }
+        ["retry", id, node, "--reason", reason] => wave::retry(id, node, reason),
+        ["skip", id, node, "--reason", reason] => wave::skip(id, node, reason),
+        ["land", id] => wave::land(id),
         _ => fail(USAGE),
     }
 }
