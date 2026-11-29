@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 use zodchi_core::{
@@ -21,6 +22,7 @@ use zodchi_core::{
 use zodchi_flow_engine::{
     boundary::{cut, Launch},
     catalog::ProjectGate,
+    checks,
     executor, gateway,
     git::Git,
     input_common,
@@ -45,6 +47,7 @@ const MAX_PROPOSAL_GROUP_CHARS: usize = 80;
 const MAX_CITATION_LINES: usize = 40;
 const EXPERT_PROMPT_RESERVE: usize = 1024;
 const CLAIM_NOT_SENT: &str = "The fact checker did not receive the complete claim.";
+const CITATION_NOT_SENT: &str = "Fact screening refused unavailable cited evidence";
 const ROLES: [(&str, &str); 3] = [
     ("constraintChecker", "research-constraints"),
     ("researchExpert", "research-expert"),
@@ -330,10 +333,9 @@ impl<'a> Wave<'a> {
         accept: impl FnOnce(Value) -> Result<Option<WaveStop<'static>>>,
     ) -> Result<()> {
         // A withheld claim stops new work, but a failure found while draining a peer takes precedence.
-        let may_replace_stop = self
-            .stop
-            .as_ref()
-            .is_none_or(|(_, reason)| reason == CLAIM_NOT_SENT);
+        let may_replace_stop = self.stop.as_ref().is_none_or(|(_, reason)| {
+            reason == CLAIM_NOT_SENT || reason.starts_with(CITATION_NOT_SENT)
+        });
         match result {
             Ok(gateway::Step::Done(value)) => {
                 if let Some(stop) = accept(value)? {
@@ -432,16 +434,8 @@ impl Research<'_> {
             }
         }
         self.privacy = fresh;
-        let validate = |value: &Value| {
-            if value.is_object() && public(value, &self.privacy) {
-                Ok(())
-            } else {
-                Err(
-                    "The research role must return a structured object without private text."
-                        .into(),
-                )
-            }
-        };
+        let staged = &self.run["inputs"]["pin"]["material"];
+        let validate = |value: &Value| validate_answer(value, step, staged, &self.privacy);
         let key = self
             .journal
             .last("intent", step, attempt)
@@ -578,17 +572,63 @@ impl Research<'_> {
 }
 
 fn public(value: &Value, privacy: &Privacy) -> bool {
+    !has_private_field(value, &|text| privacy.answer_is_private(text))
+}
+
+fn has_private_field(value: &Value, private: &impl Fn(&str) -> bool) -> bool {
     match value {
-        Value::String(text) => !privacy.answer_is_private(text),
-        Value::Object(fields) => fields.iter().all(|(key, value)| match value {
+        Value::String(text) => private(text),
+        Value::Object(fields) => fields.iter().any(|(key, value)| match value {
             // A scalar credential field can split the name and value of an assignment.
-            Value::String(text) => !privacy.answer_is_private(&format!("{key}= {text}")),
-            Value::Number(number) => !privacy.answer_is_private(&format!("{key}= {number}")),
-            _ => !privacy.answer_is_private(key) && public(value, privacy),
+            Value::String(text) => private(&format!("{key}= {text}")),
+            Value::Number(number) => private(&format!("{key}= {number}")),
+            _ => private(key) || has_private_field(value, private),
         }),
-        Value::Array(values) => values.iter().all(|value| public(value, privacy)),
-        _ => true,
+        Value::Array(values) => values.iter().any(|value| has_private_field(value, private)),
+        _ => false,
     }
+}
+
+fn validate_answer(
+    value: &Value,
+    step: &str,
+    staged: &Value,
+    privacy: &Privacy,
+) -> std::result::Result<(), String> {
+    if !value.is_object() {
+        return Err("The research role must return a structured object.".into());
+    }
+    if public(value, privacy) {
+        return Ok(());
+    }
+    let fact = value["facts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .find(|(_, row)| !public(row, privacy));
+    let location = if let Some((index, row)) = fact {
+        row["source"]
+            .as_str()
+            .and_then(|source| {
+                let attachments = attachment_lines(staged, privacy);
+                citation_range(source, &attachments)?;
+                (privacy.text(source) == source).then_some(source)
+            })
+            .map(String::from)
+            .unwrap_or_else(|| format!("fact {}", index + 1))
+    } else {
+        "role answer".into()
+    };
+    let credentials = input_common::Scrubber::with_private_words("");
+    let class = if has_private_field(fact.map_or(value, |(_, row)| row), &|text| {
+        credentials.answer_is_private(text)
+    }) {
+        "credential"
+    } else {
+        "private material"
+    };
+    Err(format!("Answer screening at {step} refused {class} in {location}."))
 }
 
 fn attachment_lines(staged: &Value, privacy: &Privacy) -> BTreeMap<String, Vec<String>> {
@@ -951,9 +991,7 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
                 .unwrap_or_default();
             let verdicts =
                 collect_verdicts(batches[offset], &answer, &mut reports, &mut extra_ids, |fact| {
-                    let claim = fact["claim"].as_str().expect("fact claim");
-                    let normalized = claim.lines().collect::<Vec<_>>().join("\n");
-                    submitted.iter().any(|sent| sent["id"] == fact["id"] && sent["claim"] == normalized)
+                    fact_screening_problem(fact, &submitted, &attachments, &research.privacy)
                 });
             Ok(verdicts.err())
         })?;
@@ -1016,16 +1054,58 @@ fn submitted_fact_batch(journal: &Journal, step: &str) -> Option<Vec<Value>> {
     serde_json::Deserializer::from_str(body).into_iter().next()?.ok()
 }
 
+fn fact_screening_problem(
+    fact: &Value,
+    submitted: &[Value],
+    attachments: &BTreeMap<String, Vec<String>>,
+    privacy: &Privacy,
+) -> Option<String> {
+    let claim = fact["claim"].as_str().expect("fact claim");
+    let claim = claim.lines().collect::<Vec<_>>().join("\n");
+    let sent = submitted.iter().find(|sent| sent["id"] == fact["id"]);
+    let Some(sent) = sent.filter(|sent| sent["claim"] == claim) else {
+        return Some(CLAIM_NOT_SENT.into());
+    };
+    let source = fact["source"].as_str().expect("fact citation");
+    let available = sent["source"] == source
+        && citation_range(source, attachments).is_some_and(|(name, range)| {
+            let cited = &attachments[name][*range.start() - 1..*range.end()];
+            let excerpt = sent["excerpt"].as_str().unwrap_or("");
+            let span = cited.join("\n");
+            let normalized = span.strip_suffix('\n').unwrap_or(&span);
+            // Match the cited span. Optional surrounding lines may also be screened.
+            cited.iter().any(|line| !line.trim().is_empty())
+                && privacy.text(&span) == normalized
+                && !privacy.answer_is_private(&span)
+                && cited.iter().zip(range).all(|(line, number)| {
+                    let text = line.trim();
+                    let numbered = format!("{number}: {line}");
+                    text != checks::LEGACY_WITHHELD_LINE
+                        && input_common::withheld_lines(text) == 0
+                        && excerpt.lines().any(|sent_line| sent_line == numbered)
+                })
+        });
+    if available {
+        return None;
+    }
+    let reference = if privacy.text(source) == source {
+        source
+    } else {
+        fact["id"].as_str().expect("fact ID")
+    };
+    Some(format!("{CITATION_NOT_SENT} at {reference}."))
+}
+
 fn collect_verdicts(
     batch: &[Value],
     answer: &Value,
     reports: &mut Vec<Value>,
     extra_ids: &mut Vec<String>,
-    claim_sent: impl Fn(&Value) -> bool,
+    screening_problem: impl Fn(&Value) -> Option<String>,
 ) -> std::result::Result<(), (&'static str, String)> {
     let mut unresolved = false;
     let mut contradicted = false;
-    let mut withheld_claim = false;
+    let mut screened = None;
     let mut rows_by_id = BTreeMap::new();
     for row in answer["verdicts"].as_array().into_iter().flatten() {
         let Some(id) = row["id"].as_str() else {
@@ -1042,9 +1122,11 @@ fn collect_verdicts(
     }
     for fact in batch {
         let id = fact["id"].as_str().expect("fact ID");
-        if !claim_sent(fact) {
-            reports.push(json!({"id":id, "verdict":"unchecked", "note":CLAIM_NOT_SENT}));
-            withheld_claim = true;
+        if let Some(problem) = screening_problem(fact) {
+            reports.push(json!({"id":id, "verdict":"unchecked", "note":problem}));
+            if screened.is_none() || problem == CLAIM_NOT_SENT {
+                screened = Some(problem);
+            }
             continue;
         }
         let verdict = rows_by_id.remove(id).flatten().filter(|row| {
@@ -1071,8 +1153,8 @@ fn collect_verdicts(
         ))
     } else if unresolved {
         Err(("facts", "Every batched fact needs one verdict.".into()))
-    } else if withheld_claim {
-        Err(("facts", CLAIM_NOT_SENT.into()))
+    } else if let Some(problem) = screened {
+        Err(("facts", problem))
     } else {
         Ok(())
     }
@@ -1249,6 +1331,25 @@ fn cite<'a>(
     source: &'a str,
     attachments: &BTreeMap<String, Vec<String>>,
 ) -> Option<(&'a str, String)> {
+    let (name, range) = citation_range(source, attachments)?;
+    let lines = &attachments[name];
+    let a = range.start().saturating_sub(3);
+    let b = (range.end() + 2).min(lines.len());
+    Some((
+        name,
+        lines[a..b]
+            .iter()
+            .enumerate()
+            .map(|(i, line)| format!("{}: {line}", a + i + 1))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
+}
+
+fn citation_range<'a>(
+    source: &'a str,
+    attachments: &BTreeMap<String, Vec<String>>,
+) -> Option<(&'a str, RangeInclusive<usize>)> {
     let (name, range) = source.rsplit_once(':')?;
     let name = name.strip_prefix("attach/").unwrap_or(name);
     let (first, last) = range.split_once('-').unwrap_or((range, range));
@@ -1265,17 +1366,7 @@ fn cite<'a>(
     if first > last || last > lines.len() || last - first >= MAX_CITATION_LINES {
         return None;
     }
-    let a = first.saturating_sub(3);
-    let b = (last + 2).min(lines.len());
-    Some((
-        name,
-        lines[a..b]
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{}: {line}", a + i + 1))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    ))
+    Some((name, first..=last))
 }
 
 /// A research reply may contain a correction for every line of the owner's list.
@@ -1563,6 +1654,83 @@ mod tests {
         assert_eq!(fact_batch_len(&facts, two_rows - 1), 1);
         assert_eq!(fact_batch_len(&facts, 1), 0);
         assert_eq!(fact_batch_len(&facts, LIMIT_PROMPT), 15);
+    }
+
+    #[test]
+    fn fact_screening_reuses_saved_public_citation_and_refuses_withheld_evidence() {
+        let home = std::env::temp_dir().join(new_run_id());
+        let repo = home.join("repo");
+        let mut cfg = Config::tenant(&home, "fixture").unwrap();
+        cfg.home = home.join("config");
+        let privacy = Privacy::new(
+            &cfg,
+            &json!({"salt":"fixture","entries":[]}),
+            &repo,
+            &home.join("notes"),
+        )
+        .unwrap();
+        let dummy = format!("{:032x}", rand::random::<u128>());
+        let shaped = format!("https://fixture:{dummy}@example.test/design");
+        let input = format!("Synthetic drawing: support at each edge in {}.\nSynthetic fixture: {shaped}", repo.display());
+        let staged = json!({"attachments":[{"name":"1-drawing.txt", "text":privacy.text(&input)}]});
+        let attachments = attachment_lines(&staged, &privacy);
+        assert!(attachments["1-drawing.txt"][0].contains("support at each edge in <repo>"));
+        assert!(!staged.to_string().contains(&dummy));
+
+        let answer = json!({
+            "items":[{"text":"Use two supports.", "group":"Drawing", "replaces":[]}],
+            "assumptions":[],
+            "facts":[
+                {"claim":"The drawing has a support at each edge.", "source":"1-drawing.txt:1"},
+                {"claim":"The drawing records a comparison.", "source":"1-drawing.txt:2"}
+            ]
+        });
+        assert!(validate_answer(&answer, "ask q1", &staged, &privacy).is_ok());
+        let mut blocked = answer.clone();
+        blocked["facts"][1]["claim"] = json!(format!("Synthetic fixture: {shaped}"));
+        let refusal = validate_answer(&blocked, "ask q1", &staged, &privacy).unwrap_err();
+        assert_eq!(
+            refusal,
+            "Answer screening at ask q1 refused credential in 1-drawing.txt:2."
+        );
+        assert!(!refusal.contains(&dummy));
+
+        let facts = collect_answer(&answer, 1, "Drawing", &[], &attachments, &privacy)
+            .unwrap()
+            .facts;
+        let id = new_run_id();
+        let step = "check f1";
+        let mut journal = Journal::create(&home, &id, &json!({"runId":id,"workflow":NAME})).unwrap();
+        let body = serde_json::to_string_pretty(&facts).unwrap();
+        let request = json!({"prompt":privacy.text(&format!("Step: {step}\n\n{body}"))});
+        let path = "fact-request.json";
+        journal.write_value(path, &request).unwrap();
+        // A pre-turn retry uses the same saved request digest and changes the job key.
+        for key in ["first", "retry"] {
+            journal.append(json!({"kind":"intent","step":step,"attempt":1,"key":key,
+                "request":path,"digest":sha256_hex(request.to_string())})).unwrap();
+        }
+        let (mut resumed, _) = Journal::open(&home, &id).unwrap();
+        {
+            let _lock = resumed.lock().unwrap();
+            resumed.load().unwrap();
+        }
+        let submitted = submitted_fact_batch(&resumed, step).unwrap();
+        assert_eq!(submitted, facts);
+
+        let verdicts = json!({"verdicts": ["F1.1", "F1.2"].map(|id|
+            json!({"id":id,"verdict":"supported","note":"Checked the line."}))});
+        let mut reports = Vec::new();
+        let stop = collect_verdicts(&facts, &verdicts, &mut reports, &mut Vec::new(), |fact| {
+            fact_screening_problem(fact, &submitted, &attachments, &privacy)
+        })
+        .unwrap_err();
+        assert_eq!(stop.0, "facts");
+        assert_eq!(stop.1, format!("{CITATION_NOT_SENT} at 1-drawing.txt:2."));
+        assert_eq!(reports[0]["verdict"], "supported");
+        assert_eq!(reports[1]["verdict"], "unchecked");
+        assert!(!stop.1.contains(&dummy));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
     patch,
 };
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 const LITERAL: &str = "[literal withheld]";
 
@@ -45,7 +45,9 @@ pub struct Omission<'a> {
 fn hunk_start(header: &str) -> Option<(usize, usize)> {
     let mut fields = header.strip_prefix("@@ ")?.split_ascii_whitespace();
     let start = |field: &str, prefix: char| field.strip_prefix(prefix)?.split(',').next()?.parse::<usize>().ok();
-    Some((start(fields.next()?, '-')?, start(fields.next()?, '+')?))
+    let base = start(fields.next()?, '-')?;
+    let candidate = start(fields.next()?, '+')?;
+    (fields.next()? == "@@").then_some((base, candidate))
 }
 
 fn hunk_line((base, candidate): &mut (usize, usize), line: &str) -> Option<FileLine> {
@@ -67,6 +69,7 @@ fn hunk_line((base, candidate): &mut (usize, usize), line: &str) -> Option<FileL
 
 fn source_file(file: &File<'_>) -> bool {
     file.regular
+        && source_path(file.path)
         && matches!(
             Path::new(file.path)
                 .extension()
@@ -82,10 +85,27 @@ pub fn screen(
     places: &[(String, &str)],
 ) -> (String, Vec<Value>) {
     let (text, omissions) = screen_with_locations(diff, files, scrubber, places);
-    let receipt = omissions.into_iter().map(|omission| json!({
-        "file": omission.file, "diffLine": omission.diff_line,
-        "reason": omission.reason, "scope": omission.scope,
-    })).collect();
+    let mut safe_paths = HashMap::new();
+    let receipt = omissions
+        .into_iter()
+        .map(|omission| {
+            let file = omission.file.map(|path| {
+                safe_paths
+                    .entry(path)
+                    .or_insert_with(|| scrubber.text(path, places))
+                    .clone()
+            });
+            let (side, line) = match omission.file_line {
+                Some(FileLine::Base(line)) => (Some("base"), Some(line)),
+                Some(FileLine::Candidate(line)) => (Some("candidate"), Some(line)),
+                None => (None, None),
+            };
+            json!({
+                "stage": "diff screening", "file": file, "diffLine": omission.diff_line,
+                "fileSide": side, "fileLine": line, "reason": omission.reason, "scope": omission.scope,
+            })
+        })
+        .collect();
     (text, receipt)
 }
 
@@ -102,7 +122,6 @@ pub fn screen_with_locations<'a>(
         == files.len();
     let mut next = files.iter();
     let mut file = None;
-    let mut hunk = false;
     let mut position = None;
     let mut key_or_shape = key_or_credential_shape();
     let mut withheld = Vec::new();
@@ -110,10 +129,8 @@ pub fn screen_with_locations<'a>(
     for (index, line) in diff.lines().enumerate() {
         if line.starts_with("diff --git ") {
             file = if aligned { next.next() } else { None };
-            hunk = false;
             position = None;
         } else if line.starts_with("@@ ") {
-            hunk = true;
             position = hunk_start(line);
         }
         let file_line = position.as_mut().and_then(|position| hunk_line(position, line));
@@ -130,7 +147,7 @@ pub fn screen_with_locations<'a>(
             diff_line: index + 1,
             reason,
             scope,
-            file_line,
+            file_line: file.and(file_line),
         };
         let hide = |reason| {
             let marker = if reason == "private-word" {
@@ -144,10 +161,7 @@ pub fn screen_with_locations<'a>(
             hide(reason)
         } else if !checks::credential_line(line) {
             (line.to_string(), None)
-        } else if let Some(code) = hunk
-            .then(|| line.as_bytes().first())
-            .flatten()
-            .filter(|&&prefix| matches!(prefix, b'+' | b'-' | b' '))
+        } else if let Some(code) = file_line
             .filter(|_| file.is_some_and(source_file))
             .and_then(|_| source_line(&line[1..]))
         {
