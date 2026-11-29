@@ -125,17 +125,24 @@ fn record_reply(id: &str, reply: &Reply<'_>) -> Result<Exit> {
     let _lock = journal.lock()?;
     let target = ReplyRun { id, config: &config, run: &run };
     let entry = registry::for_run(&run);
-    if let Some(handle_reply) = entry.and_then(|entry| entry.handle_reply) {
-        return handle_reply(&mut journal, &target, reply);
+    let mut exit = if let Some(handle_reply) = entry.and_then(|entry| entry.handle_reply) {
+        handle_reply(&mut journal, &target, reply)?
+    } else {
+        journal.load()?;
+        check_reply_open(&journal, id)?;
+        if reply.allow_files.is_some() {
+            return Err(no_scope_wait(id));
+        }
+        let file = reply.file.expect("reply without a scope file has an answer file");
+        let policy = entry.map_or(ReplyPolicy::TEXT, |entry| entry.reply_policy);
+        record_standard_reply(&mut journal, &target, file, reply, policy, None)?
+    };
+    let result = &mut exit.result;
+    result["ready"] = json!(result["status"] == "ready");
+    if let Some(workflow) = run["workflow"].as_str() {
+        result["resumeCommand"] = json!(format!("zodchi flow {workflow} --resume {id} --detach"));
     }
-    journal.load()?;
-    check_reply_open(&journal, id)?;
-    if reply.allow_files.is_some() {
-        return Err(no_scope_wait(id));
-    }
-    let file = reply.file.expect("reply without a scope file has an answer file");
-    let policy = entry.map_or(ReplyPolicy::TEXT, |entry| entry.reply_policy);
-    record_standard_reply(&mut journal, &target, file, reply, policy, None)
+    Ok(exit)
 }
 
 pub(crate) fn no_scope_wait(id: &str) -> GatewayError {
@@ -176,8 +183,10 @@ pub(crate) fn record_standard_reply(
     if waiting.is_some_and(|event| event["kind"] == "waiting" && event["reason"] == "budget") {
         return fail(format!("Use zodchi flow budget {id} to extend the package budget."));
     }
-    let Some(step) = waiting.filter(|event| event["kind"] == "waiting")
-        .and_then(|event| event["writerStep"].as_str().or_else(|| event["step"].as_str())).map(String::from) else {
+    let Some(waiting) = waiting.filter(|event| event["kind"] == "waiting") else {
+        return fail(format!("Run {id} must be waiting or stopped to receive a reply."));
+    };
+    let Some(step) = waiting["writerStep"].as_str().or_else(|| waiting["step"].as_str()) else {
         return fail(format!("Run {id} must be waiting or stopped to receive a reply."));
     };
     let text = if let Some(read_text) = policy.read_text {
@@ -189,11 +198,14 @@ pub(crate) fn record_standard_reply(
         return fail("--answered and --no-new-decisions apply only to design-brief.");
     }
     if let Some(validate) = policy.media_decision {
-        validate(journal.last_event().unwrap(), &text)?;
+        validate(waiting, &text)?;
     }
     let mut event = json!({ "kind": "rerun", "step": step, "ownerAnswer": text });
+    // A free-text answer to several displayed decisions does not explicitly mark any number answered.
+    let mut answered = waiting["decisions"].is_array().then(Vec::new);
+    let mut remaining = Vec::new();
     if reply.answered.is_some() || reply.no_new_decisions {
-        let decisions = journal.last_event().unwrap()["decisions"].as_array()
+        let decisions = waiting["decisions"].as_array()
             .ok_or_else(|| zodchi_core::util::GatewayError("The run has no displayed owner decisions.".into()))?;
         if let Some(selection) = reply.answered {
             let indices = if selection == "all" {
@@ -206,12 +218,33 @@ pub(crate) fn record_standard_reply(
             };
             let questions: Vec<&Value> = indices.iter().map(|index| &decisions[*index]["question"]).collect();
             event["answeredDecisions"] = json!(questions);
+            if !reply.no_new_decisions {
+                remaining = (0..decisions.len()).filter(|index| !indices.contains(index))
+                    .map(|index| index + 1).collect();
+            }
+            answered = Some(indices.into_iter().map(|index| index + 1).collect::<Vec<_>>());
         }
         if reply.no_new_decisions {
             event["noNewDecisions"] = json!(true);
         }
     }
-    record_answer(journal, id, event, approval)
+    // Older code-package journals only kept the display string for writer questions.
+    let single_question = waiting["question"].is_string()
+        && (run["workflow"] != crate::code_package::WORKFLOW
+            || waiting["scope"].is_array()
+            || waiting["questionCount"].as_u64() == Some(1));
+    let free_text = answered.is_none() && !single_question;
+    let mut exit = record_answer(journal, id, event, approval)?;
+    exit.result["answeredQuestions"] = json!(answered.unwrap_or_else(|| {
+        if single_question { vec![1] } else { Vec::new() }
+    }));
+    if free_text {
+        exit.result["freeTextRecorded"] = json!(true);
+    }
+    if !remaining.is_empty() {
+        exit.result["remainingQuestions"] = json!(remaining);
+    }
+    Ok(exit)
 }
 
 pub(crate) fn record_answer(journal: &mut Journal, id: &str, mut event: Value, approval: Option<Value>) -> Result<Exit> {

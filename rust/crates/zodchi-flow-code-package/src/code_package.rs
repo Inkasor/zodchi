@@ -53,6 +53,7 @@ pub(crate) const REVIEW_SCHEMA: &str = include_str!("../flows/code-package/v1/re
 const WAVE_INTEGRATION: &str = "wave-integration";
 const WAVE_WRITER_RULE: &str = "Do not build or run tests. The lead builds and runs end-to-end verification after integration.";
 const WRITER_NO_PROGRESS: &str = "writer no progress";
+const WRITER_PROGRESS_REPLIES: [&str; 2] = ["continue", "rerun"];
 const MAX_STALLED_TURNS: u64 = 2;
 
 fn exit_of(result: Value) -> Exit {
@@ -60,12 +61,20 @@ fn exit_of(result: Value) -> Exit {
     Exit { result, code }
 }
 
-pub fn credits(_: &Value, events: &[Value], result: &mut Value) {
+pub fn credits(run: &Value, events: &[Value], result: &mut Value) {
     if let Some(credits) = gateway::credits_report(events, None) {
         result["credits"] = credits;
     }
     if events.iter().any(|event| event["kind"] == "findings ledger") {
         result["findings"] = json!(findings_ledger(events));
+    }
+    if result["status"] == "waiting" {
+        if let Some(waiting) = journal::last_state_event(events) {
+            let id = result["runId"].as_str().expect("status has a run ID");
+            if let Some(form) = answer_form(id, run, waiting) {
+                result["answerForm"] = form;
+            }
+        }
     }
 }
 
@@ -240,6 +249,82 @@ impl GapOption {
     }
 }
 
+fn gap_ids(gaps: &[Value]) -> impl Iterator<Item = &str> {
+    gaps.iter().map(|gap| gap["id"].as_str().expect("waiting review gap has an id"))
+}
+
+fn gap_template(gaps: &[Value]) -> String {
+    gap_ids(gaps).map(|id| format!("{id}: {}\n<one or more lines of explanation>", GapOption::Accept.label()))
+        .collect::<Vec<_>>().join("\n")
+}
+
+fn scope_template(paths: &Value) -> String {
+    serde_json::to_string_pretty(paths).expect("JSON paths can be formatted")
+}
+
+fn is_apply_refusal(waiting: &Value) -> bool {
+    waiting["step"].as_str().is_some_and(|step| step.starts_with("apply "))
+        && matches!(waiting["reason"].as_str(), Some("claim conflict" | "patch refused" | "stale patch" | "patch outside the claim"))
+}
+
+fn resume_command(id: &str) -> String {
+    format!("zodchi flow {WORKFLOW} --resume {id} --detach")
+}
+
+fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
+    if is_apply_refusal(waiting) {
+        return Some(json!({
+            "kind": "resolve-and-resume", "command": resume_command(id),
+            "instruction": "Resolve the patch refusal before resuming, or close the run.",
+        }));
+    }
+    let text_command = format!("zodchi flow reply {id} --file <answer.txt>");
+    if waiting["reason"] == REVIEW_GAPS {
+        let gaps = waiting["gaps"].as_array()?;
+        return Some(json!({
+            "kind": "review-gaps", "command": text_command,
+            "gapIds": gap_ids(gaps).collect::<Vec<_>>(), "options": GapOption::ALL.map(GapOption::label),
+            "template": gap_template(gaps),
+        }));
+    }
+    if waiting["scope"].is_array() {
+        let mut form = json!({
+            "kind": "allow-files", "command": format!("zodchi flow reply {id} --allow-files <file.json>"),
+            "options": ["--allow-files", "--file"], "paths": waiting["scope"],
+            "template": scope_template(&waiting["scope"]), "textCommand": text_command,
+        });
+        if waiting["reason"] == "protected change" {
+            form["textTemplate"] = json!("drop");
+        }
+        return Some(form);
+    }
+    let options = word_reply_options(run, waiting)?;
+    Some(json!({ "kind": "choice", "command": text_command, "options": options, "template": "continue" }))
+}
+
+fn word_reply_options(run: &Value, waiting: &Value) -> Option<&'static [&'static str]> {
+    match waiting["reason"].as_str()? {
+        NOT_CONVERGING if run["inputs"]["args"]["isolated"] == true => Some(&["accept", "continue", "close"]),
+        NOT_CONVERGING => Some(&["continue", "close"]),
+        WRITER_NO_PROGRESS => Some(&WRITER_PROGRESS_REPLIES),
+        _ => None,
+    }
+}
+
+fn reply_word(text: &str) -> String {
+    text.trim().to_ascii_lowercase()
+}
+
+fn invalid_gap_reply(gaps: &[Value], error: GatewayError) -> GatewayError {
+    let options = GapOption::ALL.map(GapOption::label).join(", ");
+    let choices = gap_ids(gaps).map(|id| format!("{id}: {options}")).collect::<Vec<_>>().join("\n");
+    // The CLI recognizes the `Reply needs` prefix as a wrong call in agent mode.
+    GatewayError(format!(
+        "Reply needs a decision for every open review gap. {}\n\nOpen gaps and accepted options:\n{choices}\n\nAnswer file template:\n{}",
+        error.0, gap_template(gaps),
+    ))
+}
+
 struct GapDecision {
     id: String,
     option: GapOption,
@@ -262,31 +347,29 @@ impl GapDecision {
 
 fn gap_decisions(text: &str, gaps: &[Value]) -> Result<Vec<GapDecision>> {
     let mut decisions: Vec<GapDecision> = Vec::new();
-    for line in text.trim_start_matches('\u{feff}').lines() {
+    for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let number = index + 1;
         let header = line.split_once(':').filter(|(id, _)| is_gap_id(id.trim()));
         if let Some((id, option)) = header {
             let id = id.trim();
-            if !gaps.iter().any(|gap| gap["id"] == id) {
-                return fail(format!("Unknown review gap {id}."));
+            if !gap_ids(gaps).any(|open| open == id) {
+                return fail(format!("Line {number}: Unknown review gap {id}."));
             }
             if decisions.iter().any(|decision| decision.id == id) {
-                return fail(format!("Repeated review gap {id}."));
+                return fail(format!("Line {number}: Repeated review gap {id}."));
             }
             let option = GapOption::parse(option.trim()).ok_or_else(|| {
-                GatewayError(format!(
-                    "For {id}, choose accept, attach context or verification, or review again."
-                ))
+                GatewayError(format!("Line {number}: Unrecognized option for review gap {id}."))
             })?;
             decisions.push(GapDecision { id: id.to_string(), option, material: String::new() });
         } else if let Some(decision) = decisions.last_mut() {
             decision.material.push_str(line);
             decision.material.push('\n');
         } else if !line.trim().is_empty() {
-            return fail("Start the reply with a line of the form <gap id>: <option>.");
+            return fail(format!("Line {number}: Start the reply with a line of the form <gap id>: <option>."));
         }
     }
-    for gap in gaps {
-        let id = gap["id"].as_str().expect("waiting review gap has an id");
+    for id in gap_ids(gaps) {
         if !decisions.iter().any(|decision| decision.id == id) {
             return fail(format!("Missing decision for review gap {id}."));
         }
@@ -343,61 +426,79 @@ pub fn handle_reply(
     record_standard_reply: impl FnOnce(&mut Journal, &str, Option<Value>) -> Result<Exit>,
 ) -> Result<Exit> {
     let ReplyInput { id, config, run, .. } = reply;
-    let wait = journal::last_state_event(&journal.snapshot()?).filter(|event| event["kind"] == "waiting").cloned();
-    let gap_wait = wait.as_ref().filter(|event| event["reason"] == REVIEW_GAPS);
-    let convergence_wait = wait.as_ref().filter(|event| event["reason"] == NOT_CONVERGING);
-    if gap_wait.is_none() && convergence_wait.is_none() {
-        journal.load()?;
-    }
+    let events = journal.snapshot()?;
+    let wait = journal::last_state_event(&events).filter(|event| event["kind"] == "waiting");
+    let gap_wait = wait.filter(|event| event["reason"] == REVIEW_GAPS);
+    let word_options = wait.and_then(|event| word_reply_options(run, event));
+    let protected_wait = wait.filter(|event| event["reason"] == "protected change");
     (input.check_reply_open)(journal, id)?;
-    let approval = reply.allow_files.map(|scope| {
-        let wait = wait.as_ref().ok_or_else(|| (input.no_scope_wait)(id))?;
-        scope_approval(journal, run, wait, scope)
+    if let Some(waiting) = wait.filter(|event| is_apply_refusal(event)) {
+        let reason = waiting["reason"].as_str().expect("apply refusal has a reason");
+        return fail(format!("Reply needs an owner question. Resolve the {reason}, then run {} or close the run.", resume_command(id)));
+    }
+    let scope = reply.allow_files.map(|scope| -> Result<_> {
+        let wait = wait.ok_or_else(|| (input.no_scope_wait)(id))?;
+        Ok((wait, scope_paths(run, wait, scope)?))
     }).transpose()?;
+    let approval = |journal: &Journal| scope.map(|(wait, files)| scope_approval(journal, wait, files));
     let Some(file) = reply.file else {
-        let mut approval = approval.expect("reply has an answer or a scope file");
-        let awaiting_reply = !wait.as_ref().is_some_and(|event| event["scope"].is_array());
+        journal.load()?;
+        let mut approval = approval(journal).expect("reply has an answer or a scope file");
+        let awaiting_reply = !wait.is_some_and(|event| event["scope"].is_array());
         approval["kind"] = json!("scope allowed");
         approval["awaitingReply"] = json!(awaiting_reply);
-        let result = json!({
+        let mut result = json!({
             "runId": id, "status": if awaiting_reply { "waiting" } else { "ready" },
             "step": approval["step"], "allowFiles": approval["files"],
         });
-        if gap_wait.is_some() {
-            journal.load()?;
+        if let Some(waiting) = gap_wait {
+            let gaps = waiting["gaps"].as_array().expect("waiting review gaps");
+            result["remainingGaps"] = json!(gap_ids(gaps).collect::<Vec<_>>());
+        } else if !awaiting_reply {
+            result["answeredQuestions"] = json!([1]);
+        } else if word_options.is_some() || wait.is_some_and(|event| event["questionCount"].as_u64() == Some(1)) {
+            result["remainingQuestions"] = json!([1]);
+        } else if let Some(question) = wait.and_then(|event| event["question"].as_str()) {
+            result["remainingQuestion"] = json!(question);
         }
         journal.append(approval)?;
         return Ok(Exit { result, code: 0 });
     };
-    if let Some(waiting) = wait.as_ref().filter(|event| event["reason"] == "protected change") {
-        if reply.answered.is_some() || reply.no_new_decisions || approval.is_some() {
-            return fail("Reply with drop, or approve the proposed paths with --allow-files.");
+    if let Some(waiting) = protected_wait {
+        if reply.answered.is_some() || reply.no_new_decisions || reply.allow_files.is_some() {
+            return fail("Reply needs either drop in the answer file or --allow-files with the proposed paths.");
         }
         let answer = (input.read_input)(file, false)?.trim().to_ascii_lowercase();
         if answer != "drop" {
-            return fail("Reply with drop, approve the proposed paths with --allow-files, or close the run.");
+            return fail("Reply needs drop in the answer file. You can also approve the proposed paths with --allow-files or close the run.");
         }
+        journal.load()?;
         journal.append(json!({
             "kind": "protected dropped", "step": waiting["step"], "round": waiting["round"],
             "paths": waiting["scope"],
         }))?;
-        return Ok(Exit { result: json!({"runId": id, "status": "ready", "step": waiting["step"]}), code: 0 });
+        return Ok(Exit {
+            result: json!({"runId": id, "status": "ready", "step": waiting["step"], "answeredQuestions": [1]}),
+            code: 0,
+        });
     }
-    if let Some(waiting) = convergence_wait {
+    if let (Some(waiting), Some(options)) = (wait, word_options) {
         if reply.answered.is_some() || reply.no_new_decisions {
             return fail("--answered and --no-new-decisions apply only to design-brief.");
         }
-        let answer = (input.read_input)(file, false)?.trim().to_ascii_lowercase();
-        if !["accept", "continue", "close"].contains(&answer.as_str()) {
-            return fail("Choose accept, continue, or close.");
+        let answer = reply_word(&(input.read_input)(file, false)?);
+        if !options.contains(&answer.as_str()) {
+            return fail(format!("Reply needs one of {}.\n\nAnswer file template:\ncontinue", options.join(", ")));
         }
-        if answer == "accept" && run["inputs"]["args"]["isolated"] != true {
-            return fail("Accepting open important findings is available only for isolated candidates.");
+        let mut event = json!({ "kind": "rerun", "step": waiting["step"], "ownerAnswer": answer });
+        if waiting["reason"] == NOT_CONVERGING {
+            event["attempt"] = waiting["attempt"].clone();
         }
         journal.load()?;
-        return (input.record_answer)(journal, id, json!({
-            "kind": "rerun", "step": waiting["step"], "attempt": waiting["attempt"], "ownerAnswer": answer,
-        }), approval);
+        let approval = approval(journal);
+        let mut exit = (input.record_answer)(journal, id, event, approval)?;
+        exit.result["answeredQuestions"] = json!([1]);
+        return Ok(exit);
     }
     if let Some(waiting) = gap_wait {
         // Validate the entire gap reply before appending or repairing the journal.
@@ -405,7 +506,9 @@ pub fn handle_reply(
             return fail("--answered and --no-new-decisions apply only to design-brief.");
         }
         let gaps = waiting["gaps"].as_array().expect("waiting review gaps");
-        let mut decisions = gap_decisions(&(input.read_input)(file, false)?, gaps)?;
+        let mut decisions = (input.read_input)(file, false)
+            .and_then(|answer| gap_decisions(&answer, gaps))
+            .map_err(|error| invalid_gap_reply(gaps, error))?;
         let scrubber = Scrubber::new(config)?;
         let places = (input.private_places)(config, run);
         for decision in &mut decisions {
@@ -417,14 +520,18 @@ pub fn handle_reply(
             "kind": "rerun", "step": step, "attempt": waiting["attempt"],
             "ownerAnswer": decisions.iter().map(GapDecision::to_json).collect::<Vec<_>>(),
         });
-        let result = (input.record_answer)(journal, id, event, approval)?;
+        let approval = approval(journal);
+        let mut result = (input.record_answer)(journal, id, event, approval)?;
+        result.result["answeredGaps"] = json!(decisions.iter().map(|decision| &decision.id).collect::<Vec<_>>());
         cut("review gap reply");
         return Ok(result);
     }
+    journal.load()?;
+    let approval = approval(journal);
     record_standard_reply(journal, file, approval)
 }
 
-fn scope_approval(journal: &Journal, run: &Value, wait: &Value, file: &str) -> Result<Value> {
+fn scope_paths(run: &Value, wait: &Value, file: &str) -> Result<Value> {
     let mut raw = String::new();
     std::fs::File::open(file)?.take(32769).read_to_string(&mut raw)?;
     let mut keys = HashSet::new();
@@ -432,20 +539,23 @@ fn scope_approval(journal: &Journal, run: &Value, wait: &Value, file: &str) -> R
     let names: Vec<String> = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .ok().filter(|names: &Vec<String>| raw.len() <= 32768 && !names.is_empty()
             && names.iter().all(|path| patch::plain(path) && keys.insert(fold(path))))
-        .ok_or_else(|| GatewayError("The scope decision file must be a JSON array of distinct relative file paths.".into()))?;
-    let files = if let Some(pending) = wait["scope"].as_array() {
+        .ok_or_else(|| GatewayError("Reply needs a scope decision file containing a JSON array of distinct relative file paths.".into()))?;
+    if let Some(pending) = wait["scope"].as_array() {
         if names.len() != pending.len() || pending.iter().any(|path| path.as_str().is_none_or(|path| !keys.contains(&fold(path)))) {
-            return fail("Approve precisely the proposed paths, or reply in text to ask the writer to adjust its proposal.");
+            return fail(format!("Reply needs approval for precisely these paths:\n{}", scope_template(&wait["scope"])));
         }
-        wait["scope"].clone()
+        Ok(wait["scope"].clone())
     } else {
-        json!(names)
-    };
+        Ok(json!(names))
+    }
+}
+
+fn scope_approval(journal: &Journal, wait: &Value, files: Value) -> Value {
     let step = wait["step"].as_str().unwrap_or("");
-    Ok(json!({
+    json!({
         "step": step, "attempt": wait["attempt"].as_u64().unwrap_or_else(|| u64::from(journal.attempt(step))),
         "round": journal::scope_round(wait), "files": files, "allowCheckChanges": files,
-    }))
+    })
 }
 
 pub fn unknown_shutdown_files<'a>(journal: &'a Journal, run: &Value) -> Option<(&'a str, Value)> {
@@ -1732,7 +1842,10 @@ impl Run {
         let step = waiting_step.as_str();
         let attempt = self.attempt(step);
         if self.journal.last("waiting", step, attempt).is_none() {
-            let event = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round, "attempt": attempt, "question": q }));
+            let event = self.journal.append(json!({
+                "kind": "waiting", "step": step, "round": round, "attempt": attempt,
+                "question": q, "questionCount": patch.questions.len(),
+            }));
             self.infra(step, event)?;
         }
         Err(Halt)
@@ -2164,7 +2277,7 @@ impl Run {
         let waiting_seq = waiting["seq"].as_u64().unwrap_or(0);
         let answer = self.journal.events().iter().rfind(|event| event["kind"] == "rerun" && event["step"] == turn
             && event["seq"].as_u64().unwrap_or(0) > waiting_seq)
-            .and_then(|event| event["ownerAnswer"].as_str()).map(|answer| answer.trim().to_ascii_lowercase());
+            .and_then(|event| event["ownerAnswer"].as_str()).map(reply_word);
         let choice = match answer.as_deref() {
             Some("continue") => "continue",
             Some("rerun") => {

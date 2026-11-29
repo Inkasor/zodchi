@@ -17,7 +17,17 @@ use zodchi_core::{
 };
 
 pub fn status(id: &str) -> Result<Exit> {
-    journal::status(id, registry::status_hooks())
+    let mut exit = journal::status(id, registry::status_hooks())?;
+    let result = &mut exit.result;
+    if result["status"] == "waiting" && result["question"].is_string()
+        && result["reason"] != "budget" && result.get("answerForm").is_none()
+    {
+        result["answerForm"] = json!({
+            "kind": "free-text",
+            "command": format!("zodchi flow reply {id} --file <answer.txt>"),
+        });
+    }
+    Ok(exit)
 }
 
 #[derive(Clone, Copy)]

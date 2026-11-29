@@ -3,8 +3,56 @@ import path from "node:path";
 
 export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED }) {
   const math = "src/math.mjs";
-  const cli = (t, f, args) => zodchi(t, f.w, ["flow", ...args], { cwd: f.r, env: f.w.env });
+  const cli = (t, f, args, env = {}) => zodchi(t, f.w, ["flow", ...args], { cwd: f.r, env: { ...f.w.env, ...env } });
   const original = f => fs.readFileSync(path.join(f.r, math), "utf8");
+
+  scenario("flow-review-ledger-apply-refusal-reply", "a stale patch requires resolving the refusal before resuming", async (t) => {
+    const f = flowWorld(t, "flow-review-ledger-apply-refusal-reply");
+    f.answer("write", f.patch([f.modify(math, FIXED, "// This patch expects the fix already applied.\n" + FIXED)]));
+    const stopped = await f.flow(["--args", f.args()]);
+    t.eq([stopped.code, stopped.json?.status ?? null], [2, "waiting"], "the stale patch parks the run");
+    const id = stopped.json.runId;
+    const status = await cli(t, f, ["status", id]);
+    const command = `zodchi flow code-package --resume ${id} --detach`;
+    t.eq([status.json?.reason ?? null, status.json?.answerForm?.kind ?? null, status.json?.answerForm?.command ?? null],
+      ["stale patch", "resolve-and-resume", command], "status directs the owner to resolve the patch and resume");
+
+    const journal = path.join(status.json.journal, "events.jsonl");
+    const before = fs.readFileSync(journal);
+    const replyFile = path.join(f.w.dir, "stale-patch-answer.txt");
+    fs.writeFileSync(replyFile, "Please continue.");
+    const reply = await cli(t, f, ["reply", id, "--file", replyFile], { ZODCHI_AGENT: "0" });
+    t.eq([reply.code, reply.out], [1, ""], "text produces no success receipt for an apply refusal");
+    t.ok(reply.err.includes("Resolve the stale patch") && reply.err.includes(command), "the refusal explains how to proceed");
+    t.ok(before.equals(fs.readFileSync(journal)), "the refused text leaves the journal unchanged");
+    const after = await cli(t, f, ["status", id]);
+    t.eq([after.json?.status ?? null, after.json?.question ?? null], ["waiting", status.json.question], "the same apply refusal remains");
+  });
+
+  scenario("flow-review-ledger-writer-question-receipt", "a writer reply only identifies a known single question", async (t) => {
+    for (const count of [1, 2]) {
+      const f = flowWorld(t, `flow-review-ledger-writer-questions-${count}`);
+      const questions = ["Which boundary applies (lower | upper)?", "Which numeric inputs should be supported?"].slice(0, count);
+      f.answer("write", { ...f.patch([]), status: "blocked", questions });
+      const waiting = await f.flow(["--args", f.args()]);
+      t.eq([waiting.code, waiting.json?.question ?? null], [2, questions.join(" | ")], "the writer's question text is preserved");
+      const id = waiting.json.runId;
+      const status = await cli(t, f, ["status", id]);
+      t.eq([status.json?.answerForm?.kind ?? null, status.json?.answerForm?.command ?? null],
+        ["free-text", `zodchi flow reply ${id} --file <answer.txt>`], "writer questions accept free text");
+      const replyFile = path.join(f.w.dir, "writer-answer.txt");
+      const answer = "Use the limits from the brief.";
+      fs.writeFileSync(replyFile, answer);
+      const reply = await cli(t, f, ["reply", id, "--file", replyFile]);
+      t.eq([reply.code, reply.json?.ready ?? null, reply.json?.answeredQuestions ?? null],
+        [0, true, count === 1 ? [1] : []], "the receipt identifies a question only when its number is known");
+      if (count === 2) {
+        t.eq(reply.json?.freeTextRecorded ?? null, true, "the compound reply confirms unnumbered free text");
+      }
+      const journal = fs.readFileSync(path.join(status.json.journal, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      t.eq(journal.at(-1)?.ownerAnswer ?? null, answer, "the full reply is recorded as the writer's answer");
+    }
+  });
 
   scenario("flow-review-ledger-deferred", "a later non-blocker is deferred and the ledger survives resume", async (t) => {
     const f = flowWorld(t, "flow-review-ledger-deferred");
@@ -73,8 +121,33 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     const gap = await f.flow(["--resume", id]);
     t.eq(gap.json?.status, "waiting", "the owner is asked about the gap");
     t.ok(JSON.stringify(gap.json).includes("g4-1"), "the gap is identified");
+    const status = await cli(t, f, ["status", id]);
+    const form = status.json?.answerForm;
+    const template = "g4-1: accept\n<one or more lines of explanation>";
+    t.eq(form?.command ?? null, `zodchi flow reply ${id} --file <answer.txt>`, "status shows how to reply to this run");
+    t.eq(form?.options ?? null, ["accept", "attach context or verification", "review again"], "status lists the accepted options");
+    t.eq(form?.template ?? null, template, "status shows the answer template for the open gap");
+
+    const eventFile = path.join(status.json.journal, "events.jsonl");
+    const before = fs.readFileSync(eventFile);
+    fs.writeFileSync(replyFile, "accept g4-1");
+    const args = ["reply", id, "--file", replyFile];
+    const invalid = await cli(t, f, args, { ZODCHI_AGENT: "0" });
+    t.eq(invalid.code, 1, "a malformed gap answer fails");
+    t.eq(invalid.out, "", "a malformed gap answer has no success receipt");
+    t.ok(invalid.err.includes("Line 1") && invalid.err.includes(template), "the error identifies the wrong line and shows the template");
+    t.ok(invalid.err.includes("g4-1: accept, attach context or verification, review again"), "the error lists the open gap and its options");
+    const agent = await cli(t, f, args, { ZODCHI_AGENT: "1" });
+    t.eq([agent.code, JSON.parse(agent.err).error.kind], [1, "wrong-call"], "agent mode reports a wrong call");
+    t.ok(before.equals(fs.readFileSync(eventFile)), "the malformed answer leaves the journal unchanged");
+    const stillWaiting = await cli(t, f, ["status", id]);
+    t.eq([stillWaiting.json?.status ?? null, stillWaiting.json?.question ?? null], ["waiting", status.json.question], "the same question remains open");
+
     fs.writeFileSync(replyFile, "g4-1: accept");
-    t.eq((await cli(t, f, ["reply", id, "--file", replyFile])).code, 0, "the gap acceptance is recorded");
+    const reply = await cli(t, f, args);
+    t.eq(reply.code, 0, "the gap acceptance is recorded");
+    t.eq([reply.json?.ready ?? null, reply.json?.answeredGaps ?? null, reply.json?.resumeCommand ?? null],
+      [true, ["g4-1"], `zodchi flow code-package --resume ${id} --detach`], "the receipt confirms the gap and how to resume");
     const resumed = await f.flow(["--resume", id]);
     t.eq([resumed.json?.status, resumed.json?.stoppedAt], ["waiting", "not-converging"], "the owner is asked again after the authorized round");
     t.ok(JSON.stringify(resumed.json).includes("F1"), "the earlier finding remains open");
