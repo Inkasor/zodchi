@@ -9,6 +9,20 @@ process.exit(child.status ?? 1);`;
 export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, samePath }) {
   scenario("flow-writer-env", "the writer environment and native build guard stay pinned through resume", async (t) => {
     const f = flowWorld(t, "flow-writer-env");
+    const toolBin = path.join(f.w.dir, "fixture-tools");
+    const ext = process.platform === "win32" ? ".exe" : "";
+    fs.mkdirSync(toolBin);
+    // Exercise native PATH lookup with executables that need no Rust toolchain in the fixture HOME.
+    for (const tool of ["cargo", "rustc"]) {
+      const file = path.join(toolBin, tool + ext);
+      fs.copyFileSync(process.execPath, file);
+      if (process.platform !== "win32") fs.chmodSync(file, 0o755);
+    }
+    const pathKey = process.platform === "win32"
+      ? Object.keys(f.w.env).find(key => key.toUpperCase() === "PATH") ?? "PATH"
+      : "PATH";
+    f.w.env[pathKey] = [toolBin, f.w.env[pathKey]].filter(Boolean).join(path.delimiter);
+
     const config = path.join(f.r, ".zodchi", "verify.json");
     const writerEnv = { CARGO_TARGET_DIR: "{writerCache}/target", CARGO_BUILD_JOBS: "4" };
     const privateWord = "fixturewriterlabel";
@@ -41,9 +55,10 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
         assert.equal(jobs, "6");
         assert.equal(target, undefined);
         for (const tool of ["cargo", "rustc"]) {
-          const real = spawn(tool, ["--version"], process.env);
-          assert.equal(real.status, 0, real.stderr || real.error?.message);
-          assert.match(real.stdout, new RegExp("^" + tool + " "));
+          const expected = fs.realpathSync.native(path.join(${JSON.stringify(toolBin)}, tool + ${JSON.stringify(ext)}));
+          const allowed = spawn(tool, ["-p", "require('node:fs').realpathSync.native(process.execPath)"], process.env);
+          assert.equal(allowed.status, 0, allowed.stderr || allowed.error?.message);
+          assert.equal(allowed.stdout.trim(), expected, tool + " resolves to the permitted fixture executable");
         }
         for (const step of ["write", "write continue 1"]) {
           assert.equal(fs.readFileSync(path.join(checkCache, "writer", step + "-guarded"), "utf8"), "guarded");
@@ -120,7 +135,9 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
       t.ok(samePath(env.CARGO_TARGET_DIR, path.join(cache, "target")), `${turn.step} receives the pinned Cargo target`);
       const token = path.basename(roots[1]);
       const bin = path.join(result.json.journal, "writer-guard-bin", token);
-      t.ok(samePath(env.PATH.split(path.delimiter)[0].replace(/^"|"$/g, ""), bin), `${turn.step} prepends the native stand-ins`);
+      const [guardPath, normalPath] = env.PATH.split(path.delimiter).map(entry => entry.replace(/^"|"$/g, ""));
+      t.ok(samePath(guardPath, bin), `${turn.step} prepends the native stand-ins`);
+      t.ok(samePath(normalPath, toolBin), `${turn.step} keeps the normal fixture tools behind the guard`);
       t.ok(roots.length === 2 && samePath(roots[0], cache)
         && samePath(roots[1], path.join(result.json.journal, "writer-guard-inboxes", token)),
       `${turn.step} adds only the per-turn inbox to the existing writer cache root`);

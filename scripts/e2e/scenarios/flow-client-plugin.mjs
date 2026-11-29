@@ -3,9 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { execFileSync, spawnSync } from "node:child_process";
 
 export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, run, FIXED, STUB, zodchi, FAKE_FLOW, samePath }) {
+  const catalogFile = "workflows/catalog.json";
   const release = (args) => JSON.parse(execFileSync(ZODCHI, ["release", ...args], {
     cwd: ROOT, encoding: "utf8", windowsHide: true,
   }));
@@ -256,8 +258,11 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     t.eq([portable.name, codex.name, claude.name], ["zodchi", "zodchi", "zodchi"], "the package has one identity");
     t.eq([portable.version, codex.version, claude.version], [built.version, built.version, built.version], "claims the same version");
     t.eq(codex.skills, "./skills/", "Codex reads the bundled skills");
-    t.eq(read("assets/workflows/catalog.json"), fs.readFileSync(path.join(ROOT, "workflows/catalog.json"), "utf8"), "the build pins the shared catalog");
-    for (const entry of JSON.parse(read("assets/workflows/catalog.json")).workflows) {
+    const catalog = JSON.parse(read(`assets/${catalogFile}`));
+    const list = await run(t, ZODCHI, ["flow", "list"], { cwd: ROOT });
+    t.eq(list.code, 0, "the CLI lists the public catalog");
+    t.eq(catalog, list.json, "the marketplace publishes the full public catalog");
+    for (const entry of catalog.workflows) {
       const doc = entry.docs.split("#")[0];
       t.eq(read(doc), fs.readFileSync(path.join(ROOT, doc), "utf8"), `${doc} is installed`);
     }
@@ -270,6 +275,23 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     const market = (file) => JSON.parse(fs.readFileSync(path.join(output, file), "utf8")).plugins[0];
     t.eq(market(".agents/plugins/marketplace.json").source.path, market(".claude-plugin/marketplace.json").source,
       "both local marketplaces point to the same installation payload");
+
+    const driftSource = path.join(scratch, "catalog-drift-source");
+    fs.mkdirSync(path.join(driftSource, "workflows"), { recursive: true });
+    for (const file of ["package.json", "LICENSE", "models.json", "roles"]) {
+      fs.cpSync(path.join(ROOT, file), path.join(driftSource, file), { recursive: true });
+    }
+    const drift = JSON.parse(fs.readFileSync(path.join(ROOT, catalogFile), "utf8"));
+    drift.workflows[0].purpose += " Fixture source drift.";
+    fs.writeFileSync(path.join(driftSource, catalogFile), JSON.stringify(drift));
+    for (const command of ["marketplace", "build"]) {
+      const driftOutput = path.join(scratch, `catalog-drift-${command}`);
+      const refused = await run(t, ZODCHI, ["release", command, "--out", driftOutput], { cwd: driftSource });
+      t.eq([refused.code, fs.existsSync(driftOutput)], [1, false], `release ${command} leaves no output after source drift`);
+      t.ok(refused.err.includes("The CLI and marketplace contain different workflow catalogs."),
+        `release ${command} identifies the catalog mismatch`);
+    }
+
     // The fake clients implement marketplace add and plugin install in isolated directories.
     // Each reads its own registration, so a missing or incorrect source cannot pass by
     // inspecting only the builder's returned root.
@@ -311,6 +333,8 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     for (const client of ["codex", "claude"]) {
       t.eq(fs.readFileSync(path.join(fixture, client, "installed", "hooks", "hooks.json")).toString("hex"),
         fs.readFileSync(path.join(ROOT, "install/session-start-hooks.json")).toString("hex"), `${client} installs the source hook bytes`);
+      t.eq(JSON.parse(fs.readFileSync(path.join(fixture, client, "installed", "assets", catalogFile), "utf8")),
+        catalog, `${client} installs the full public catalog from the release bundle`);
     }
     for (const name of built.skills) {
       const file = `skills/${name}/SKILL.md`;
@@ -359,11 +383,14 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     t.eq([stableNotes.channel, stableNotes.version], ["stable", version], "selected stable child identifies itself");
     t.eq(call(["--version"]).trim(), "zodchi " + version, "the launcher starts the verified native binary");
     const installedCatalog = JSON.parse(call(["flow", "list"]));
-    t.eq({
+    t.eq(installedCatalog, read(`assets/${catalogFile}`), "the installed CLI lists the full packaged catalog");
+    const sourceCatalog = JSON.parse(fs.readFileSync(path.join(ROOT, catalogFile), "utf8"));
+    const withSourceFields = {
       ...installedCatalog,
-      workflows: installedCatalog.workflows.map(({ stages, ...entry }) => entry),
-    }, JSON.parse(fs.readFileSync(path.join(ROOT, "workflows/catalog.json"), "utf8")),
-    "the installed CLI preserves the packaged catalog fields");
+      ...sourceCatalog,
+      workflows: sourceCatalog.workflows.map((entry, index) => ({ ...installedCatalog.workflows[index], ...entry })),
+    };
+    t.ok(isDeepStrictEqual(installedCatalog, withSourceFields), "the installed CLI preserves the source catalog fields");
     t.ok(call(["roles"]).includes("code-review"), "installed roles travel with the executable");
 
     // Give the installed fixture distinct bytes to verify that skill export reads the selected release.
