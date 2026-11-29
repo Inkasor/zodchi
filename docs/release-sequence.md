@@ -108,4 +108,3 @@ The release-sequence tests use disposable journals and a fake remote for
 ambiguous effects, CI and drift refusals, digest mismatch, and resuming a
 pending verification through the provider receipt format. The CLI tests
 exercise the catalog, argument validation and dry-run routing.
-
