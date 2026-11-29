@@ -8,6 +8,7 @@ use std::{
     env, fs, io,
     io::Write,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 const MP4: &str = "fixture MP4";
@@ -40,8 +41,22 @@ impl<'a> Video<'a> {
             .root
             .join(format!("video-fixture{}", env::consts::EXE_SUFFIX));
         let tool_source = world.checkout()?.join("scripts/e2e/fixtures/video-tool.rs");
+        // Resolve rustup's compiler before the scenario replaces HOME with its fixture.
+        let sysroot = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--print", "sysroot"])
+            .output()?;
+        if !sysroot.status.success() {
+            return Err(io::Error::other(format!(
+                "resolve fixture compiler: {}",
+                String::from_utf8_lossy(&sysroot.stderr).trim()
+            )));
+        }
+        let sysroot = std::str::from_utf8(&sysroot.stdout).map_err(io::Error::other)?;
+        let compiler = Path::new(sysroot.trim_end())
+            .join("bin")
+            .join(format!("rustc{}", env::consts::EXE_SUFFIX));
         let (code, _, stderr) = world.command(
-            Path::new("rustc"),
+            &compiler,
             &[
                 "--edition=2021".into(),
                 path_arg(&tool_source)?.into(),
