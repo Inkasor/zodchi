@@ -14,10 +14,18 @@ export default function register({ scenario, flowWorld, zodchi, STUB, FIXED }) {
       fs.writeFileSync(args, JSON.stringify(input));
     };
     write({ method: "timber", rounds: [] });
-    const flow = (argv, env = {}) => zodchi(t, f.w, ["flow", ...argv], {
-      cwd: f.r, env: { ...f.w.env, ...env },
-    });
-    const read = () => JSON.parse(fs.readFileSync(ledger, "utf8"));
+    const flow = (argv, env = {}) => {
+      // The gate overwrites both files between invocations.
+      if (argv[0] === "asset-round" && argv[1] === "--args") {
+        t.observeFile(f.w, "assetPlanBeforeStart", args);
+        t.observeFile(f.w, "ledgerBeforeStart", ledger);
+      }
+      return zodchi(t, f.w, ["flow", ...argv], { cwd: f.r, env: { ...f.w.env, ...env } });
+    };
+    const read = (checkpoint) => {
+      const value = JSON.parse(fs.readFileSync(ledger, "utf8"));
+      return checkpoint ? t.observe(f.w, checkpoint, value) : value;
+    };
     return { f, args, ledger, write, read, flow, plan };
   }
 
@@ -27,20 +35,20 @@ export default function register({ scenario, flowWorld, zodchi, STUB, FIXED }) {
     f.answer("review 1", f.review("approved"));
     const cut = await flow(["asset-round", "--args", args], { ZODCHI_FLOW_CUT: "asset ledger" });
     t.eq(cut.code, 75, "the parent stopped just after recording the ledger row");
-    const original = read().rounds[0];
+    const original = read("ledgerAfterCut").rounds[0];
     t.eq([original.n, original.owner], [1, null], "one round awaits its owner");
     const id = original.runId;
     const waiting = await flow(["asset-round", "--resume", id]);
     t.eq([waiting.code, waiting.json?.status], [2, "waiting"], "another CLI process sees the same pending round");
-    t.eq(f.steps(), ["write", "review 1"], "the child model steps ran once");
+    t.eq(t.observe(f.w, "stepsWhileWaiting", f.steps()), ["write", "review 1"], "the child model steps ran once");
     const answer = path.join(f.w.dir, "owner.txt");
     fs.writeFileSync(answer, "accepted shelf support\n");
     const reply = await flow(["reply", id, "--file", answer]);
     t.eq(reply.code, 0, "the owner verdict is attached to this run");
     const done = await flow(["asset-round", "--resume", id]);
-    t.eq([done.code, done.json?.approved, read().rounds.length], [0, true, 1], "owner acceptance closes exactly one round");
-    t.eq(read().rounds[0].owner, "accepted shelf support", "the ledger holds the exact verdict");
-    t.eq(f.steps(), ["write", "review 1"], "acceptance never starts the child again");
+    t.eq([done.code, done.json?.approved, read("ledgerAfterAcceptance").rounds.length], [0, true, 1], "owner acceptance closes exactly one round");
+    t.eq(t.observe(f.w, "ownerAfterAcceptance", read().rounds[0].owner), "accepted shelf support", "the ledger holds the exact verdict");
+    t.eq(t.observe(f.w, "stepsAfterAcceptance", f.steps()), ["write", "review 1"], "acceptance never starts the child again");
   });
 
   scenario("flow-asset-round-gate", "stage and latest method decide whether another round can proceed", async t => {
@@ -58,6 +66,6 @@ export default function register({ scenario, flowWorld, zodchi, STUB, FIXED }) {
     t.ok(String(limited.json?.refused).includes("Three rounds"), "the refusal identifies the current method");
     write({ method: "timber", rounds: [{ n: 1, owner: null }] });
     const blocked = await flow(["asset-round", "--args", args]);
-    t.eq([blocked.code, f.steps()], [2, []], "an unjudged prior round spends no model turns");
+    t.eq([blocked.code, t.observe(f.w, "stepsAfterRefusal", f.steps())], [2, []], "an unjudged prior round spends no model turns");
   });
 }

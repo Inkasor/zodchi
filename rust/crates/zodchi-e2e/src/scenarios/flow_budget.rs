@@ -1,14 +1,14 @@
-use crate::{
-    flow_world::{FlowWorld, FIXED, STUB},
-    harness::World,
-};
+use super::{observe, record_flow};
+use crate::flow_world::{FlowWorld, FIXED, STUB};
 use serde_json::{json, Value};
 use std::{fs, io, path::Path};
 
 const ARGS_FILE: &str = "args-00000000-0000-4000-8000-000000000001.json";
 
 pub fn flow_package_budget(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
-    record_scenario(bin, out, scratch, "flow-package-budget", |w, f, exe| {
+    let id = "flow-package-budget";
+    record_flow(bin, out, scratch, id, id, |w, exe, observations| {
+        let f = FlowWorld::create(w)?;
         let report = |status: &str, flow_writes: Value| {
             json!({
                 "status": status,
@@ -52,6 +52,12 @@ pub fn flow_package_budget(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
         let (code, pause) = f.resume(w, exe, &run, &[])?;
         let pause = pause.unwrap_or(Value::Null);
         let claim = f.claim()?.unwrap_or(Value::Null);
+        observe(
+            w,
+            observations,
+            "claimWhileWaiting",
+            claim["status"].clone(),
+        );
         w.assertion(
             "the next unsent call waits for a budget decision".into(),
             code == 2
@@ -85,6 +91,7 @@ pub fn flow_package_budget(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
         let (code, finished) = f.resume(w, exe, &run, &[])?;
         let finished = finished.unwrap_or(Value::Null);
         let steps = f.steps()?;
+        observe(w, observations, "stepsAfterReview", json!(steps));
         w.assertion(
             "resuming reuses earlier keys and runs the pending review once".into(),
             code == 0
@@ -96,80 +103,37 @@ pub fn flow_package_budget(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
 }
 
 pub fn flow_package_no_progress(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
-    record_scenario(
-        bin,
-        out,
-        scratch,
-        "flow-package-no-progress",
-        |w, f, exe| {
-            f.answer(
-                "write",
-                &FlowWorld::patch(
-                    vec![f.modify_from("src/math.mjs", STUB, "export const clamp = () => 9;\n")?],
-                    "clamp keeps x in range",
-                ),
-            )?;
-            f.answer("fix 1.1", &FlowWorld::patch(vec![], "No tree changes"))?;
+    let id = "flow-package-no-progress";
+    record_flow(bin, out, scratch, id, id, |w, exe, observations| {
+        let f = FlowWorld::create(w)?;
+        f.answer(
+            "write",
+            &FlowWorld::patch(
+                vec![f.modify_from("src/math.mjs", STUB, "export const clamp = () => 9;\n")?],
+                "clamp keeps x in range",
+            ),
+        )?;
+        f.answer("fix 1.1", &FlowWorld::patch(vec![], "No tree changes"))?;
 
-            let args = w.dir.join(ARGS_FILE);
-            f.args(&args, &json!({"fixes": 3, "budget": {"calls": 10}}))?;
-            let (code, result) = f.run(w, exe, &args, &[])?;
-            let result = result.unwrap_or(Value::Null);
-            let expected = "same failure on unchanged candidate";
-            let stopped = match &result["stoppedAt"] {
-                Value::String(reason) => reason.contains(expected),
-                Value::Array(values) => values.iter().any(|value| value.as_str() == Some(expected)),
-                Value::Null => false,
-                _ => return Err(io::Error::other("stoppedAt has no includes method")),
-            };
-            w.assertion("the stop names the lack of progress".into(), stopped)?;
-            let steps = f.steps()?;
-            w.assertion(
-                "the remaining fixes are spared".into(),
-                code == 2
-                    && result["budget"]["checkRuns"].as_f64() == Some(2.0)
-                    && steps == ["write", "fix 1.1"],
-            )
-        },
-    )
-}
-
-fn record_scenario(
-    bin: &Path,
-    out: &Path,
-    scratch: Option<&Path>,
-    id: &str,
-    run: impl FnOnce(&mut World, &FlowWorld, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let (root, commands, assertions, result) = match World::for_scenario(out, scratch, id) {
-        Ok(mut w) => {
-            let exe = bin.join(if cfg!(windows) {
-                "zodchi.exe"
-            } else {
-                "zodchi"
-            });
-            let result = FlowWorld::create(&mut w).and_then(|f| run(&mut w, &f, &exe));
-            (Some(w.root), w.commands, w.assertions, result)
-        }
-        Err(error) => {
-            fs::create_dir_all(out)?;
-            (scratch.map(Path::to_path_buf), vec![], vec![], Err(error))
-        }
-    };
-    let verdict = match &result {
-        Ok(()) => "pass",
-        Err(error) if error.to_string().contains("STATUS_DLL_INIT_FAILED") => "blocked",
-        Err(_) => "fail",
-    };
-    fs::write(
-        out.join(format!("{id}.json")),
-        serde_json::to_vec_pretty(&json!({
-            "scenario": id,
-            "root": root,
-            "commands": commands,
-            "assertions": assertions,
-            "verdict": verdict,
-        }))?,
-    )?;
-    result
+        let args = w.dir.join(ARGS_FILE);
+        f.args(&args, &json!({"fixes": 3, "budget": {"calls": 10}}))?;
+        let (code, result) = f.run(w, exe, &args, &[])?;
+        let result = result.unwrap_or(Value::Null);
+        let expected = "same failure on unchanged candidate";
+        let stopped = match &result["stoppedAt"] {
+            Value::String(reason) => reason.contains(expected),
+            Value::Array(values) => values.iter().any(|value| value.as_str() == Some(expected)),
+            Value::Null => false,
+            _ => return Err(io::Error::other("stoppedAt has no includes method")),
+        };
+        w.assertion("the stop names the lack of progress".into(), stopped)?;
+        let steps = f.steps()?;
+        observe(w, observations, "stepsAfterStop", json!(steps));
+        w.assertion(
+            "the remaining fixes are spared".into(),
+            code == 2
+                && result["budget"]["checkRuns"].as_f64() == Some(2.0)
+                && steps == ["write", "fix 1.1"],
+        )
+    })
 }

@@ -12,6 +12,8 @@
 //   --keep       keep the scratch folder (fixture repositories, data folders, Codex homes) after a pass too
 //   --out <dir>  where the traces go; default .agent-tmp/e2e-traces/ of this repository, emptied at the start
 //   --jobs       parallel shards, default 1; browser and acceptance scenarios share one shard
+//   --record     write the raw record to this file for one supported scenario
+//   --scratch-root  with --record, use this existing empty scratch directory
 //   scenario     run only these (names as printed); default all
 //
 // Every scenario writes one trace, <out>/<scenario>.log: each command or HTTP call with its exit code or status and
@@ -62,12 +64,20 @@ const binDir = binOption ? path.resolve(binOption) : path.join(targetDir, cargoD
 const binaries = ["zodchi" + EXE, "zodchi-server" + EXE];
 const wanted = argv;
 
+const flowRecordScenarios = [
+  "flow-package-budget", "flow-package-no-progress",
+  "flow-asset-round-resume", "flow-asset-round-gate",
+  "flow-edits-approve", "flow-edits-refused", "flow-apply-claim-retry",
+  "flow-index-reconcile-worktree", "flow-index-rollback", "flow-claim-close-error",
+];
 const tempDirectory = fs.realpathSync(os.tmpdir());
 if (scratchOption && !recordOption) throw new Error("--scratch-root requires --record");
 const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
 if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
-if (record && (argv.length !== 1 || !["cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs", "flow-isolated-apply", "flow-wave-validate", "cli-commands"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+const recordFlow = Boolean(record && flowRecordScenarios.includes(record.scenario));
+if (record && (argv.length !== 1 || (!recordFlow && !["cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs", "flow-isolated-apply", "flow-wave-validate", "cli-commands"].includes(record.scenario)) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+if (recordFlow) record.observations = [];
 const recordCli = record?.scenario === "cli-commands";
 const cliEnv = env => recordCli ? { env: Object.fromEntries([
   "HOME", "USERPROFILE", "ZODCHI_HOME", "CODEX_HOME", "ZODCHI_ROLES", "ZODCHI_CODEX_BIN",
@@ -129,6 +139,18 @@ class Trace {
     const a = JSON.stringify(actual);
     const e = JSON.stringify(expected);
     this.ok(a === e, `${message} (got ${clip(a, 300)}${a === e ? "" : `, expected ${clip(e, 300)}`})`);
+  }
+  observe(fixture, name, value) {
+    if (recordFlow) record.observations.push({
+      fixture: path.basename(fixture.dir), afterCommands: record.commands.length, name, value: value ?? null,
+    });
+    return value;
+  }
+  observeFile(fixture, name, file) {
+    if (recordFlow) this.observe(fixture, name, [...fs.readFileSync(file)]);
+  }
+  flowGit(f, args) {
+    return gitOut(f.r, args, undefined, f.w);
   }
   /** Waits for `probe` to return something truthy, checking every 25 ms, at most `ms`. */
   async until(what, probe, ms = 30000) {
@@ -1181,10 +1203,30 @@ scenario("server-stop", "POSIX: SIGTERM stops the server: a sign-in whose start 
 // step from fake-flow/<step>.json, on a throwaway fixture repository (a clamp stub, its test, a smoke command and a
 // REVIEW.md). The roles are those of this repository; the role table names two distinct fake Codex models.
 
-const gitOut = (r, args, input) => {
-  const res = spawnSync("git", ["-C", r, ...args], { encoding: "utf8", input, windowsHide: true });
+const gitOut = (r, args, input, fixture) => {
+  const probe = recordFlow && fixture;
+  const argv = ["-C", r, ...args];
+  // Use the native harness's fixture commit date for a comparable baseline.
+  const fixtureCommit = recordFlow && args[0] === "commit" ? {
+    env: { ...(fixture?.env ?? process.env), GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" },
+  } : {};
+  const res = spawnSync("git", argv, {
+    ...(probe ? { cwd: r, env: fixture.env } : { encoding: "utf8" }),
+    input, windowsHide: true, ...fixtureCommit,
+  });
+  if (probe) {
+    record.commands.push({
+      program: "git", argv, cwd: r, code: res.status,
+      stdoutBytes: [...(res.stdout ?? [])], stderrBytes: [...(res.stderr ?? [])],
+      timedOut: false, ...(res.error && { error: String(res.error) }),
+    });
+  }
   checkStartup(res.status, "git");
-  return (res.stdout || "").trim();
+  // A failed read can have empty stdout, the expected result of some index probes.
+  if (probe && res.status !== 0) {
+    throw new Failure(`git ${args.join(" ")} failed (${res.status}): ${res.error ?? res.stderr?.toString("utf8").trim()}`);
+  }
+  return (res.stdout || "").toString().trim();
 };
 const STUB = "export const clamp = (x, lo, hi) => x;\n";
 const FIXED = "export const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));\n";

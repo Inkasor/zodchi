@@ -50,6 +50,46 @@ const SCENARIOS: &[(&str, Handler)] = &[
         scenarios::cli_commands::ID,
         Handler::Plain(scenarios::cli_commands::run),
     ),
+    (
+        "flow-package-budget",
+        Handler::Plain(scenarios::flow_budget::flow_package_budget),
+    ),
+    (
+        "flow-package-no-progress",
+        Handler::Plain(scenarios::flow_budget::flow_package_no_progress),
+    ),
+    (
+        "flow-asset-round-resume",
+        Handler::Plain(scenarios::flow_asset_round::flow_asset_round_resume),
+    ),
+    (
+        "flow-asset-round-gate",
+        Handler::Plain(scenarios::flow_asset_round::flow_asset_round_gate),
+    ),
+    (
+        "flow-edits-approve",
+        Handler::Plain(scenarios::flow_edits_recovery::flow_edits_approve),
+    ),
+    (
+        "flow-edits-refused",
+        Handler::Plain(scenarios::flow_edits_recovery::flow_edits_refused),
+    ),
+    (
+        "flow-apply-claim-retry",
+        Handler::Plain(scenarios::flow_edits_recovery::flow_apply_claim_retry),
+    ),
+    (
+        "flow-index-reconcile-worktree",
+        Handler::Plain(scenarios::flow_edits_recovery::flow_index_reconcile_worktree),
+    ),
+    (
+        "flow-index-rollback",
+        Handler::Plain(scenarios::flow_edits_recovery::flow_index_rollback),
+    ),
+    (
+        "flow-claim-close-error",
+        Handler::Plain(scenarios::flow_edits_recovery::flow_claim_close_error),
+    ),
 ];
 
 fn main() {
@@ -105,10 +145,10 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("{e}");
-        process::exit(if e.to_string().contains("STATUS_DLL_INIT_FAILED") {
-            2
-        } else {
-            1
-        });
+        process::exit(if startup_blocked(&e) { 2 } else { 1 });
     }
+}
+
+fn startup_blocked(error: &io::Error) -> bool {
+    error.to_string().contains("STATUS_DLL_INIT_FAILED")
 }
