@@ -1,6 +1,37 @@
 # Rewriting a service with a differential oracle
 
-This note is for a developer who wants to rewrite a service and prove that the new engine behaves like the old one. The [test prototype](../scripts/e2e/fixtures/oracle-compare.mjs) records the comparison rules for the next packages. Packages 2 and 3 cover the CLI, file formats and adapter contract.
+Use this workflow to establish what a rewrite must preserve and to record the evidence for accepting it. The [comparison prototype](../scripts/e2e/fixtures/oracle-compare.mjs) defines the field-level rules. The [Rust e2e port plan](e2e-rust-port-plan.md) shows how the same approach applies to a test harness.
+
+## Acceptance workflow for 1.0.9
+
+1. **Inventory the old boundary before editing.** Record the source revision and each public entry point and caller. Map each route, command, or exported operation to its inputs, defaults, normal results, failures, ordering and side effects. Include durable writes, outgoing calls, jobs, files and cleanup or retry behavior where observable. Name the scenarios and assertions that prove each item, the supported platforms, and any coverage gaps. Have the owner review and pin this inventory and the workload for the performance comparison before implementation.
+2. **Keep the public entry and its side effects stable.** Reach the replacement through the same entry point and use old fixtures and existing data where they affect caller behavior. Keep the invocation, response and error contract, side effects and their order as recorded. Record the new inventory at the candidate revision and reconcile it with the old one item by item. Each change to the boundary or coverage needs an explicit owner disposition.
+3. **Run an independent oracle.** Pin the old executable or source revision, adapters, fixture bytes, coverage manifest, comparator and accepted expectations outside the port author's change. Give the two engines separate writable copies of one seed, separate profiles and call logs, and identical fake dependencies. Capture each response and its required effects at the same observation points. The owner reviews the assertion mapping and negative controls, including a changed observation and an omitted assertion. A pin identifies the inputs. The protected review path controls who may change them.
+4. **Bound fixes and record the disposition.** Agree a fix-attempt limit before the first run. Start with two attempts unless the owner specifies a different bound. For each attempt record the first divergent scenario, step and field, the correction and the replay receipt. At the limit, stop patching and give the owner the reproducer and raw differences to decide whether to defer or revert the rewrite, approve a specific behavior change, or authorize a further bounded iteration. A blocked run or matching lane failures leave parity unverified.
+5. **Record parity and approved changes.** Keep both raw receipts, the invocation, date, platform, oracle and candidate pins, fixture and executable hashes, case and assertion coverage, and gate result. Record each accepted difference as one expectation for the named scenario, step, exact path, old and new values and presence flags. Attach its rationale, approver and review condition. Require each expectation to match exactly once and every applicable case to complete. Missing observations, malformed effects, binding violations, unused expectations and unapproved differences fail acceptance. Record platform exclusions and uncovered cases in the owner's decision.
+6. **Apply the Rust quality checks.** Use safe Rust and add `#![forbid(unsafe_code)]` at each crate root with no justified unsafe boundary. Document the safety invariant and justification for any boundary the owner approves. Run Clippy on the affected targets and supported feature sets with warnings denied. For the workspace defaults, use `cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings`. Where the rewrite implements a rule table, add property-based tests for applicable invariants such as coverage, precedence, mutual exclusion and fallback behavior. Retain the scenario examples and independent oracle for externally observable behavior.
+
+## Performance comparison gate
+
+Compare equivalent work only after the pair passes the behavior gate. Before measuring, agree on the workload, the resource measures and any workload-specific budget with the owner. Record the observed differences and the owner's performance disposition before accepting the rewrite. If required evidence is missing, or a result exceeds the agreed budget, leave the performance gate open for the owner. Keep each raw reading and any failure. A single pilot does not establish whole-suite or production performance.
+
+### Reproduce the Node and Rust harness pilot
+
+Use a disposable checkout with the [manifest's pinned Node commit](../scripts/e2e/oracle/manifest.json) available locally. Use a prebuilt directory from the same candidate revision and profile with the binaries from `zodchi-cli`, `zodchi-server` and `zodchi-e2e` (`--bins`). The example uses `rust/target/flow-check`. Run from the candidate checkout on a quiet host with Node and Git on `PATH`.
+
+```text
+node scripts/e2e/benchmark-pair.mjs --bin-dir rust/target/flow-check --iterations 3 --host-load "idle before launch"
+```
+
+Set `--host-load` to what you observed. Use `--cache-state` to describe deliberate cache preparation. The default is `uncontrolled`. The receipt distinguishes the first pair and repeats and reverses lane order on even iterations. The script leaves caches under host control. Label a run cold or warmed only when the preparation applies to both lanes, and keep those readings separate. Keep the host, load, profile, inputs and iteration count comparable across runs.
+
+The [measurement entry point](../scripts/e2e/benchmark-pair.mjs) uses the existing paired runner's pin selection, isolated profiles and comparator. Each lane initializes a fresh Git repo and exercises the same 24 local `wait` commands against the same candidate CLI bytes. The fixture covers missing keys in a local job list and starts no gateway or model provider. The script uses local Git objects and prebuilt binaries, runs one to ten serial pairs and sets a 60-second deadline on each harness launch. Run in a disposable environment because the deadline kills the direct harness, and a child already launched may briefly outlive it.
+
+Keep `.agent-tmp/benchmark-pair-*/benchmark.json`, both raw traces and the harness logs together. The report includes the command and working directory, source pins, SHA-256 fingerprints, elapsed wall time per harness launch, actual exit status or signal, trace verdict, host details and recorded command count. Lane time includes harness startup and fixture work. Checkout setup, builds, hashes and comparison occur outside lane time. A failing lane or comparator leaves the run failed and its readings unsuitable for a speed comparison. The expected individual `wait` exits are checked by the comparator.
+
+On Linux, the sampler attempts a live procfs snapshot every 50 ms. Peak sampled RSS is the largest sum of resident memory for the harness and descendants visible in a snapshot. Peak sampled active processes is the largest visible concurrent count, including the harness. Shared pages can be counted more than once, and short-lived, reparented, inaccessible or detached processes can be missed. These are sampled maxima with collection overhead. A full child process tree measurement requires OS accounting that includes short-lived descendants and defines how memory is aggregated. When sampling is unsupported or no usable snapshot is captured, the OS metrics are `null` with a reason. The trace's recorded command count is available from the harness and measures recorded operations only.
+
+The release lead records the actual observation alongside the acceptance decision using the receipt path, source pins, profile, host and load, cache preparation, pair count, parity result, raw timing and resource readings, and the owner's disposition.
 
 ## Why
 
@@ -78,7 +109,7 @@ Why nothing else is replaced: a string that equals or contains a bound value at 
 - A service's CI runs the CLI from a zodchi checkout pinned to an exact commit; the commit and the CLI call stay in one CI step.
 - A service keeps its oracle files in an `oracle/` folder of its own repository, relocatable as a unit. A separate repository is promised only after adapter and fixture resolution is checked too.
 
-## The five packages and what version 1 does not do
+## Original oracle package plan
 
 1. Package 1 (this one): `compare.mjs` and one in-memory scenario of the e2e suite.
 2. Package 2: file loading and the file formats (scenario, manifest, expectations), hashes and scenario selection.
