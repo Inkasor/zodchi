@@ -11,6 +11,8 @@ zodchi flow workspace-audit --resume <run-id>
 
 Supply an absolute `root`. For a verified archive copy, also name an absolute `archive` path in an existing directory outside the audited root and Git checkouts. That archive path must be new. The workflow waits at the inventory until the owner replies with `{"inventorySha256":"<digest>","copy":["exact-name.txt"]}`. Eligible items are regular top-level files identified as archivable in the report.
 
+With `search` enabled, an archive destination containing a private term is refused before a journal is created, and the refusal identifies the term by its index in the configured list.
+
 The archive contains a copy and the workflow returns its hash. The workflow verifies the source against the inventory before copying and verifies the output after writing. Changed sources are skipped. The native archive step preserves the originals. Use the workspace-audit skill for an owner-authorized removal, including the in-use and duplicate-copy checks.
 
 ## Private term search
