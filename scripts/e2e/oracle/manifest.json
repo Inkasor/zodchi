@@ -238,12 +238,14 @@
   {
    "id": "flow-asset-round-resume",
    "source": "scripts/e2e/scenarios/flow-asset-round.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-asset-round-gate",
    "source": "scripts/e2e/scenarios/flow-asset-round.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-branch-review-fork-screening",
@@ -283,12 +285,14 @@
   {
    "id": "flow-package-budget",
    "source": "scripts/e2e/scenarios/flow-budget.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-package-no-progress",
    "source": "scripts/e2e/scenarios/flow-budget.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-fork-publish-guard",
@@ -863,27 +867,32 @@
   {
    "id": "video-manifest-init",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "video-manifest-check",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "video-manifest-renders",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "video-manifest-status",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "video-manifest-paths",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-isolated-integration",
