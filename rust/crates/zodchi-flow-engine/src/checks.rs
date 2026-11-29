@@ -10,7 +10,7 @@ use crate::{claims, git::Git, journal::{self, Journal}};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -106,7 +106,8 @@ pub fn preflight_tools(tools: &[String]) -> Result<()> {
     if tools.is_empty() { return Ok(()); }
     let out = command_without_window(find_bash())
         .args(["-c", "for tool; do command -v \"$tool\" >/dev/null || printf '%s\\n' \"$tool\"; done", "zodchi-tool-check"])
-        .args(tools).stdin(Stdio::null()).output()?;
+        .args(tools).stdin(Stdio::null()).output()
+        .map_err(|error| GatewayError(format!("Could not inspect the verification tools on PATH: {error}")))?;
     let missing = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() { return zodchi_core::util::fail("Could not inspect the verification tools on PATH."); }
     let missing: Vec<_> = missing.lines().collect();
@@ -896,13 +897,59 @@ struct CommandExit {
     code: Option<i32>,
     ms: u64,
     note: String,
+    excerpt: Option<String>,
 }
 
 impl CommandExit {
     fn evidence(&self, cmd: &str, source: &str, log: &Path) -> Value {
-        json!({ "command": cmd, "source": source, "exitCode": self.code, "log": log.display().to_string(),
-            "ms": self.ms, "note": self.note })
+        let mut result = json!({ "command": cmd, "source": source, "exitCode": self.code, "log": log.display().to_string(),
+            "ms": self.ms, "note": self.note });
+        if let Some(excerpt) = &self.excerpt {
+            result["safeExcerpt"] = json!(excerpt);
+        }
+        result
     }
+}
+
+/// Interpret the runner's receipt, including older receipts that record failures in the note.
+pub fn command_failure(item: &Value) -> &'static str {
+    match item["exitCode"].as_i64() {
+        // Windows STATUS_DLL_INIT_FAILED can be stored as either signed or unsigned.
+        Some(-1073741502 | 3221225794) => return "shell_start",
+        Some(code) if code != 0 => return "command_exit",
+        _ => {}
+    }
+    match item["note"].as_str().unwrap_or_default() {
+        "the log could not be created" | "the log could not be opened twice" => "log_setup",
+        note if note.starts_with("bash could not start (") || note.starts_with("Cannot create the check process job:")
+            || note.starts_with("Cannot open the check gate:") || note == "The check gate has no input pipe." => "process_start",
+        note if note.starts_with("stopped at its time limit") => "timeout",
+        note if note.starts_with("waiting for it failed:") => "process_wait",
+        _ => "unknown",
+    }
+}
+
+pub const STOPPED_EXCERPT_LIMIT: usize = 1024;
+
+fn stopped_excerpt(mut log: File, cwd: &Path, repo: Option<&Path>) -> Option<String> {
+    let config = zodchi_core::config::Config::new(Some(cwd)).ok()?;
+    let scrubber = crate::input_common::Scrubber::new(&config).ok()?;
+    let places = crate::input_common::places(&config, &[json!({ "root": cwd }), json!({ "root": repo })]);
+    log.rewind().ok()?;
+    let mut screened = false;
+    let excerpt = read_review_output(log, STOPPED_EXCERPT_LIMIT - 80, |raw| {
+        // Control sequences can hide text from both the scrubber and the terminal reader.
+        let raw = raw.replace("\r\n", "\n");
+        if raw.chars().any(|ch| ch == '\u{fffd}' || ch.is_control() && !matches!(ch, '\n' | '\t')) {
+            return String::new();
+        }
+        let withheld: Vec<_> = scrubber.input_withholdings(&raw).collect();
+        let redacted = crate::input_common::Scrubber::redact_lines(&raw, &withheld);
+        let clean = scrubber.text(&redacted, &places);
+        screened = !clean.trim().is_empty();
+        clean
+    }).ok()?;
+    (screened && excerpt.len() <= STOPPED_EXCERPT_LIMIT).then_some(excerpt)
 }
 
 /// Open the gate only once the child is contained and the journal has its identity.
@@ -910,7 +957,15 @@ impl CommandExit {
 fn run_one(bash: &Path, cmd: &str, cwd: &Path, log: &Path, limit: Duration, environment: &CommandEnvironment<'_>, on_start: impl FnOnce(u32, Option<&str>) -> Result<()>) -> Result<CommandExit> {
     let started = Instant::now();
     let no_start = |note: String| Ok(CommandExit { note, ..CommandExit::default() });
-    let Ok(file) = fs::File::create(log) else { return no_start("the log could not be created".into()) };
+    // Keep the new log open through settlement so a path replacement cannot redirect the excerpt.
+    let (file, owned_log) = match OpenOptions::new().read(true).write(true).create_new(true).open(log) {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let Ok(file) = File::create(log) else { return no_start("the log could not be created".into()) };
+            (file, false)
+        }
+        Err(_) => return no_start("the log could not be created".into()),
+    };
     let mut c = command_without_window(bash);
     c.arg("-c").arg(GATE).arg("zodchi-check").arg(cmd).current_dir(cwd);
     keep_environment(&mut c);
@@ -928,8 +983,10 @@ fn run_one(bash: &Path, cmd: &str, cwd: &Path, log: &Path, limit: Duration, envi
     let spawned = job.spawn(&c, &file).map(|(child, stdin)| (child, Some(stdin)));
     #[cfg(not(windows))]
     let spawned = {
-        let Ok(err) = file.try_clone() else { return no_start("the log could not be opened twice".into()) };
-        c.stdin(Stdio::piped()).stdout(Stdio::from(file)).stderr(Stdio::from(err));
+        let (Ok(out), Ok(err)) = (file.try_clone(), file.try_clone()) else {
+            return no_start("the log could not be opened twice".into());
+        };
+        c.stdin(Stdio::piped()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -981,7 +1038,9 @@ fn run_one(bash: &Path, cmd: &str, cwd: &Path, log: &Path, limit: Duration, envi
         }
     }
     go?;
-    Ok(CommandExit { pid: Some(pid), code, ms: started.elapsed().as_millis() as u64, note })
+    let ms = started.elapsed().as_millis() as u64;
+    let excerpt = if owned_log && code != Some(0) { stopped_excerpt(file, cwd, environment.repo) } else { None };
+    Ok(CommandExit { pid: Some(pid), code, ms, note, excerpt })
 }
 
 /// Runs a list of commands in order, each to its end. Every entry of the evidence holds the command, its source,
@@ -1615,11 +1674,14 @@ fn tail_text(text: &str, max: usize) -> String {
 
 /// Read from the beginning so the scrubber sees multiline credentials before anything is clipped for review.
 pub fn review_output(log: &Path, budget: usize, clean: impl FnOnce(&str) -> String) -> String {
+    File::open(log).and_then(|file| read_review_output(file, budget, clean))
+        .unwrap_or_else(|_| "[log unavailable]".into())
+}
+
+fn read_review_output(log: File, budget: usize, clean: impl FnOnce(&str) -> String) -> io::Result<String> {
     const READ_LIMIT: u64 = 128 * 1024;
     let mut bytes = Vec::new();
-    if fs::File::open(log).and_then(|file| file.take(READ_LIMIT + 1).read_to_end(&mut bytes)).is_err() {
-        return "[log unavailable]".into();
-    }
+    log.take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
     let clipped = bytes.len() as u64 > READ_LIMIT;
     if clipped {
         // Keep complete lines from the bounded read. Do not expose an incomplete value at its boundary.
@@ -1627,7 +1689,7 @@ pub fn review_output(log: &Path, budget: usize, clean: impl FnOnce(&str) -> Stri
     }
     let text = clean(&String::from_utf8_lossy(&bytes));
     let excerpt = tail_text(&text, budget);
-    if clipped { format!("{excerpt}\n[remaining log omitted]") } else { excerpt }
+    Ok(if clipped { format!("{excerpt}\n[remaining log omitted]") } else { excerpt })
 }
 
 pub fn temp_dir(run: &str, tag: &str) -> Result<PathBuf> {
