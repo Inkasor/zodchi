@@ -535,9 +535,10 @@ pub(super) fn route(args: &[String], agent: bool) -> Result<Option<u8>> {
 }
 
 fn launch(binary: &Path, home: &Path, args: &[String], agent: bool) -> Result<u8> {
-    let consent = agent && args.split_first().is_some_and(|(command, tail)| {
-        command == "flow" && zodchi_flow::requests_consent(tail)
-    });
+    let consent = agent
+        && args.split_first().is_some_and(|(command, tail)| {
+            command == "flow" && zodchi_flow::requests_consent(tail)
+        });
     // Preserve a Windows console for consent and for status to detect interactive stdout.
     let inherit_console = cfg!(windows)
         && (consent || (!agent && crate::requests_status_json(args)))
@@ -580,7 +581,14 @@ mod tests {
             &["flow", "status", "original", "--short"][..],
             &["flow", "code-package", "--resume", "original"][..],
             &["flow", "reply", "original", "--file", "--help"][..],
-            &["flow", "video", "publish", "original", "--file", "request.json"][..],
+            &[
+                "flow",
+                "video",
+                "publish",
+                "original",
+                "--file",
+                "request.json",
+            ][..],
         ] {
             let args: Vec<_> = args.iter().copied().map(String::from).collect();
             assert_eq!(existing_run(&args), Some("original"), "{args:?}");

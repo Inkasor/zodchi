@@ -17,7 +17,10 @@ fn review_receipt_keeps_the_public_line_and_locates_the_blocked_line() {
     let scrubber = Scrubber::with_private_words("");
     let (public, receipt) = review_source::screen(
         &diff,
-        &[File { path, regular: true }],
+        &[File {
+            path,
+            regular: true,
+        }],
         &scrubber,
         &[],
     );
@@ -49,7 +52,10 @@ fn review_receipt_screens_the_path_and_preserves_candidate_coordinates() {
     let scrubber = Scrubber::with_private_words(name);
     let (public, receipt) = review_source::screen(
         &diff,
-        &[File { path: &path, regular: true }],
+        &[File {
+            path: &path,
+            regular: true,
+        }],
         &scrubber,
         &[],
     );

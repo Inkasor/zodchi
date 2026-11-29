@@ -260,7 +260,10 @@ fn cut_with_final(
         fixture.flow.answer("ask q1", &json!({"flowHang": true}))?;
         json!({"disconnectOnRelease": {"cwdSuffix": "-ask-q1", "marker": "disconnect"}})
     };
-    write_json(&fixture.flow.codex.join("fake-flow-transport.json"), &transport)?;
+    write_json(
+        &fixture.flow.codex.join("fake-flow-transport.json"),
+        &transport,
+    )?;
     fixture.flow.answer("ask q2", &proposal("Add a bracket."))?;
 
     let mut released = false;

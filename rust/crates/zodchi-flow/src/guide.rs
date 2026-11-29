@@ -227,7 +227,10 @@ fn work_item(name: &str, row: &Value) -> Option<Value> {
         (
             "attention",
             _,
-            Some(kind @ ("waiting" | "stopped" | "interrupted" | "candidate" | "integrated" | "stale")),
+            Some(
+                kind @ ("waiting" | "stopped" | "interrupted" | "candidate" | "integrated"
+                | "stale"),
+            ),
         ) => kind,
         _ => "unknown",
     };

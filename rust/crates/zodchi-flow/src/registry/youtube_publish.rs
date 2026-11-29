@@ -32,11 +32,11 @@ fn requests_consent(args: &[String]) -> bool {
 
 fn special(args: &[String]) -> Option<Result<Exit>> {
     match args {
-        [_, _, file] if requests_consent(args) => Some(
-            video_media::read_json(Path::new(file)).and_then(|args| {
+        [_, _, file] if requests_consent(args) => {
+            Some(video_media::read_json(Path::new(file)).and_then(|args| {
                 workflow::connect(&args, controlling_terminal, NO_CONSENT_TERMINAL)
-            }),
-        ),
+            }))
+        }
         [command, flag, profile] if command == "whoami" && flag == "--profile" => {
             Some(workflow::whoami(profile))
         }

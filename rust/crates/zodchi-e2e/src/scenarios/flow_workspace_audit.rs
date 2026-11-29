@@ -43,7 +43,12 @@ fn record(
         "zodchi"
     });
     let result = FlowWorld::create(&mut world).and_then(|fixture| {
-        observe(&world, &mut observations, "fixtureBase", json!(fixture.base))?;
+        observe(
+            &world,
+            &mut observations,
+            "fixtureBase",
+            json!(fixture.base),
+        )?;
         scenario(&mut world, &fixture, &exe, &mut observations)
     });
     let verdict = if result.is_ok() { "pass" } else { "fail" };

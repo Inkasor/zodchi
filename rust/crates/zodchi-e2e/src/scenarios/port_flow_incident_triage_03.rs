@@ -201,8 +201,8 @@ pub fn flow_incident_triage_refusals(
         fs::write(w.codex.join("fake-reject-unsupported-model"), b"")?;
         status_adapter(&adapter, json!([node, program, "status"]))?;
         let (code, _) = cli(w, exe, &args, Some(&fake))?;
-        let handler_exists = fs::read(w.codex.join("fake-unsupported-model-observed"))?
-            == b"thread/start\n";
+        let handler_exists =
+            fs::read(w.codex.join("fake-unsupported-model-observed"))? == b"thread/start\n";
         observe(
             w,
             observations,

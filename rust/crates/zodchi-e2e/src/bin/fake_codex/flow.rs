@@ -104,10 +104,7 @@ pub fn run() -> Result<(), Error> {
                 return Err(io::Error::other("stdin reader disconnected before EOF").into());
             }
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(turn) = flow
-                    .pending
-                    .pop_front_if(|turn| turn.due <= Instant::now())
-                {
+                if let Some(turn) = flow.pending.pop_front_if(|turn| turn.due <= Instant::now()) {
                     flow.finish(turn)?;
                 }
             }
@@ -216,7 +213,10 @@ impl<W: Write> Flow<W> {
                     && params["model"].as_str() == Some("unsupported-model")
                     && self.home.join("fake-reject-unsupported-model").is_file()
                 {
-                    fs::write(self.home.join("fake-unsupported-model-observed"), b"thread/start\n")?;
+                    fs::write(
+                        self.home.join("fake-unsupported-model-observed"),
+                        b"thread/start\n",
+                    )?;
                     return self.send(json!({"id": id, "error": {
                         "code": -32602, "message": "unsupported model"
                     }}));

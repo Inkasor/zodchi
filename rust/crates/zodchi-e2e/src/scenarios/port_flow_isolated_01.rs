@@ -51,7 +51,10 @@ pub fn flow_isolated_stops(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
 
         f.answer("review 1", &FlowWorld::review("approved", vec![]))?;
         let (code, ready) = run_package(w, &f, exe, 3, json!({"isolated": true}))?;
-        w.assertion("another candidate is approved on the same base".into(), code == 0)?;
+        w.assertion(
+            "another candidate is approved on the same base".into(),
+            code == 0,
+        )?;
         fs::write(
             &math_file,
             format!("// Committed on the target after review.\n{original}"),
@@ -199,7 +202,11 @@ pub fn flow_isolated_successor(bin: &Path, out: &Path, scratch: Option<&Path>) -
     })
 }
 
-pub fn flow_provider_safety_block(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
+pub fn flow_provider_safety_block(
+    bin: &Path,
+    out: &Path,
+    scratch: Option<&Path>,
+) -> io::Result<()> {
     let id = "flow-provider-safety-block";
     record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
@@ -284,7 +291,9 @@ fn run_package(
     attempt: u8,
     args: Value,
 ) -> io::Result<(i32, Value)> {
-    let file = w.dir.join(format!("args-00000000-0000-4000-8000-{attempt:012}.json"));
+    let file = w
+        .dir
+        .join(format!("args-00000000-0000-4000-8000-{attempt:012}.json"));
     f.args(&file, &args)?;
     let (code, result) = f.run(w, exe, &file, &[])?;
     Ok((code, result.unwrap_or(Value::Null)))

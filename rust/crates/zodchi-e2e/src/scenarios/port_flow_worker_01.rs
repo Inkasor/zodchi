@@ -447,7 +447,8 @@ fn utc_ms(text: &str) -> Option<u64> {
     if !text.ends_with('Z') {
         return None;
     }
-    let at = time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
+    let at =
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
 }
 

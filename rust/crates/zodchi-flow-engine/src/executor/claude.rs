@@ -20,15 +20,26 @@
 //! and no `final.json` is a call that may have run, an unknown outcome, never called again by itself.
 
 use serde_json::{json, Value};
-use std::{fs, io::{self, Write}, path::{Path, PathBuf}, time::Duration};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use zodchi_core::config::Config;
 use zodchi_core::job::LIMIT_PROMPT;
 use zodchi_core::role::{check_role, load_role, Overrides};
-use zodchi_core::util::{fail, is_key, iso, read_stored, sha256_hex, write_json_atomic, GatewayError, Result};
+use zodchi_core::util::{
+    fail, is_key, iso, read_stored, sha256_hex, write_json_atomic, GatewayError, Result,
+};
 
 use super::Executor;
-use crate::{boundary::cut, gateway::{self, CallError}, journal::Journal};
 use crate::models::{claude_enabled, Pick};
+use crate::{
+    boundary::cut,
+    gateway::{self, CallError},
+    journal::Journal,
+};
 pub use zodchi_core::claude::{call, find_program, message, signed_in, version, Program, Sent};
 
 const RUN_ID_LEN: usize = 22; // "20261118-120000-abcdef"
@@ -48,23 +59,39 @@ pub fn ask_screened(
 ) -> std::result::Result<Value, CallError> {
     let step = call.step;
     let attempt = journal.attempt(step);
-    let stop = |at, reason| CallError::Stop { at: format!("{at} at {step}"), reason };
+    let stop = |at, reason| CallError::Stop {
+        at: format!("{at} at {step}"),
+        reason,
+    };
     let infra = |error: GatewayError| stop("infrastructure", error.0);
     let exec = Claude::new(cfg.clone());
     let intents = journal.all("intent", step, attempt);
-    if journal.last("done", step, attempt).is_none() && journal.last("safety blocked", step, attempt).is_none() {
+    if journal.last("done", step, attempt).is_none()
+        && journal.last("safety blocked", step, attempt).is_none()
+    {
         if let Some(intent) = intents.last() {
             // A receipt for a started turn can always be read. Only unsent requests that
             // the gateway is eligible to retry need to pass the privacy rules again.
             let key = intent["key"].as_str().unwrap_or("");
-            if allow_retry && intents.len() < 3 && intent["executor"] == exec.name()
-                && exec.exists(key) && exec.wait_final(key).is_ok_and(|fin| exec.died_before_turn(&fin))
+            if allow_retry
+                && intents.len() < 3
+                && intent["executor"] == exec.name()
+                && exec.exists(key)
+                && exec
+                    .wait_final(key)
+                    .is_ok_and(|fin| exec.died_before_turn(&fin))
             {
-                if let Some(stored) = intent["request"].as_str().and_then(|file| journal.read_value(file))
+                if let Some(stored) = intent["request"]
+                    .as_str()
+                    .and_then(|file| journal.read_value(file))
                     .filter(|stored| intent["digest"] == sha256_hex(stored.to_string()))
                 {
-                    let prompt = stored["prompt"].as_str()
-                        .ok_or_else(|| stop("privacy", "The saved request has no prompt to check before retry.".into()))?;
+                    let prompt = stored["prompt"].as_str().ok_or_else(|| {
+                        stop(
+                            "privacy",
+                            "The saved request has no prompt to check before retry.".into(),
+                        )
+                    })?;
                     if scrub(prompt) != prompt.lines().collect::<Vec<_>>().join("\n") {
                         return Err(stop("privacy", "The saved request is covered by a newer privacy rule. Start a fresh round for a new request.".into()));
                     }
@@ -75,9 +102,13 @@ pub fn ask_screened(
             let prompt = scrub(&format!("{}{suffix}", call.prompt));
             // Flow's journaled text requests share this byte limit with the Codex gateway.
             if prompt.len() > LIMIT_PROMPT {
-                return Err(CallError::Context { bytes: prompt.len() });
+                return Err(CallError::Context {
+                    bytes: prompt.len(),
+                });
             }
-            let request_role = exec.role(call.role, call.pick, call.schema).map_err(infra)?;
+            let request_role = exec
+                .role(call.role, call.pick, call.schema)
+                .map_err(infra)?;
             let stored = json!({ "role": request_role, "prompt": prompt });
             let key = gateway::base_key(call.id, step, attempt);
             let file = format!("requests/{}.json", gateway::slug(&key));
@@ -87,7 +118,10 @@ pub fn ask_screened(
                 "digest": sha256_hex(stored.to_string()), "key": key, "request": file,
                 "role": call.role, "model": call.pick.model, "effort": call.pick.effort, "executor": exec.name(),
             })).map_err(infra)?;
-            eprintln!("{}: {step} · {}/{} {} · {key}", call.id, call.pick.provider, call.pick.model, call.pick.effort);
+            eprintln!(
+                "{}: {step} · {}/{} {} · {key}",
+                call.id, call.pick.provider, call.pick.model, call.pick.effort
+            );
             let created = exec.submit(&key, &stored).map_err(infra)?;
             cut(&format!("submit {step}"));
             journal.append(json!({ "kind": "submitted", "step": step, "attempt": attempt, "key": key, "created": created })).map_err(infra)?;
@@ -107,13 +141,24 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(windows)]
     let opened = {
         use std::os::windows::fs::OpenOptionsExt;
-        fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(dir) // FILE_FLAG_BACKUP_SEMANTICS
+        fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(dir) // FILE_FLAG_BACKUP_SEMANTICS
     };
     #[cfg(not(windows))]
     let opened = fs::File::open(dir);
     let synced = opened.and_then(|f| f.sync_all());
     match synced {
-        Err(e) if cfg!(windows) || matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => Ok(()),
+        Err(e)
+            if cfg!(windows)
+                || matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+        {
+            Ok(())
+        }
         other => other,
     }
 }
@@ -147,7 +192,10 @@ impl Claude {
     /// The folder of a key's job: in the journal of its run when the key names one (`flow-<run id>-<step>`),
     /// otherwise under `claude-jobs/` of the zodchi home.
     pub fn job_dir(&self, key: &str) -> PathBuf {
-        if let Some(run) = key.strip_prefix("flow-").and_then(|rest| rest.get(..RUN_ID_LEN).filter(|_| rest.as_bytes().get(RUN_ID_LEN) == Some(&b'-'))) {
+        if let Some(run) = key.strip_prefix("flow-").and_then(|rest| {
+            rest.get(..RUN_ID_LEN)
+                .filter(|_| rest.as_bytes().get(RUN_ID_LEN) == Some(&b'-'))
+        }) {
             let journal = self.cfg.home.join("flows").join(run);
             if journal.join("run.json").is_file() {
                 return journal.join("claude").join(key);
@@ -176,10 +224,22 @@ fn final_state(dir: &Path, key: &str) -> Result<Value> {
         return Ok(ended(key, "failed", "the process of the call ended after reserving the key and before recording the job: claude was not started", &Value::Null, &Value::Null));
     }
     let Some(job) = read_stored(&file) else {
-        return Ok(ended(key, "unknown", "the job record of the call cannot be read: the call may have run", &Value::Null, &Value::Null));
+        return Ok(ended(
+            key,
+            "unknown",
+            "the job record of the call cannot be read: the call may have run",
+            &Value::Null,
+            &Value::Null,
+        ));
     };
     if job.get("turnStartedAt").is_none_or(Value::is_null) {
-        return Ok(ended(key, "failed", "the process of the call ended before claude was started", &Value::Null, &job["account"]));
+        return Ok(ended(
+            key,
+            "failed",
+            "the process of the call ended before claude was started",
+            &Value::Null,
+            &job["account"],
+        ));
     }
     Ok(ended(key, "unknown", "the process of the call ended after claude was started and before its answer was saved: the call may have run", &job["turnStartedAt"], &job["account"]))
 }
@@ -187,13 +247,20 @@ fn final_state(dir: &Path, key: &str) -> Result<Value> {
 impl Claude {
     /// Whether this call may go out now, checked right before it: Claude is still enabled on this machine and Claude
     /// Code is signed in with the account the run was bound to at the gate. The binding, or why nothing is sent.
-    fn authorized(&self, p: &Program, cwd: &Path, role: &Value) -> std::result::Result<String, String> {
+    fn authorized(
+        &self,
+        p: &Program,
+        cwd: &Path,
+        role: &Value,
+    ) -> std::result::Result<String, String> {
         if !claude_enabled(&self.cfg) {
             return Err("Claude is no longer enabled as an executor (\"claude\": true in ~/.zodchi/flow.json): nothing was sent".into());
         }
         let bound = role[ROLE_ACCOUNT].as_str().unwrap_or("");
         if bound.is_empty() {
-            return Err("the request names no Claude account bound at the gate: nothing was sent".into());
+            return Err(
+                "the request names no Claude account bound at the gate: nothing was sent".into(),
+            );
         }
         let now = signed_in(p, cwd).map_err(|why| format!("{why}: nothing was sent"))?;
         if now != bound {
@@ -207,7 +274,15 @@ impl Executor for Claude {
     /// The installed role with the pinned model and effort and the schema of this version: its frame and time limit
     /// are the call's. It carries the account the run was bound to at the gate, checked before each call.
     fn role(&self, name: &str, pick: &Pick, schema: &Value) -> Result<Value> {
-        let mut role = load_role(&self.cfg, name, &Overrides { model: Some(pick.model.clone()), effort: Some(pick.effort.clone()), ..Default::default() })?;
+        let mut role = load_role(
+            &self.cfg,
+            name,
+            &Overrides {
+                model: Some(pick.model.clone()),
+                effort: Some(pick.effort.clone()),
+                ..Default::default()
+            },
+        )?;
         role["outputSchema"] = schema.clone();
         let mut role = check_role(&role)?;
         role[ROLE_ACCOUNT] = json!(pick.account);
@@ -242,7 +317,10 @@ impl Executor for Claude {
         let role = &stored["role"];
         let model = role["model"].as_str().unwrap_or("").to_string();
         let effort = role["effort"].as_str().unwrap_or("medium").to_string();
-        let minutes = role["timeoutMin"].as_f64().filter(|m| m.is_finite() && *m > 0.0).unwrap_or(30.0);
+        let minutes = role["timeoutMin"]
+            .as_f64()
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .unwrap_or(30.0);
         let bound = role[ROLE_ACCOUNT].clone();
         let mut job = json!({ "key": key, "executor": "claude", "model": model, "effort": effort, "timeoutMin": minutes,
             "account": bound, "status": "starting", "createdAt": iso(), "pid": std::process::id() });
@@ -253,7 +331,11 @@ impl Executor for Claude {
                 Err(why) => ended(key, "refused", &why, &Value::Null, &bound),
                 Ok(account) => {
                     let account = json!(account);
-                    let text = message(role["instructions"].as_str().unwrap_or(""), stored["prompt"].as_str().unwrap_or(""), &role["outputSchema"]);
+                    let text = message(
+                        role["instructions"].as_str().unwrap_or(""),
+                        stored["prompt"].as_str().unwrap_or(""),
+                        &role["outputSchema"],
+                    );
                     let turn = iso();
                     let job_file = dir.join("job.json");
                     let started = || {
@@ -261,7 +343,16 @@ impl Executor for Claude {
                         job["turnStartedAt"] = json!(turn);
                         write_synced(&job_file, &job)
                     };
-                    let outcome = call(&program, &dir, &model, &effort, &text, &role["outputSchema"], Duration::from_secs_f64(minutes * 60.0), started);
+                    let outcome = call(
+                        &program,
+                        &dir,
+                        &model,
+                        &effort,
+                        &text,
+                        &role["outputSchema"],
+                        Duration::from_secs_f64(minutes * 60.0),
+                        started,
+                    );
                     let raw = match &outcome {
                         Ok((_, raw)) => Some(raw.clone()),
                         Err((Sent::Yes | Sent::TimedOut, _, raw)) => Some(raw.clone()),
@@ -277,9 +368,15 @@ impl Executor for Claude {
                             fin["result"] = json!({ "data": data });
                             fin
                         }
-                        Err((Sent::TimedOut, why, _)) => ended(key, "timeout", &why, &json!(turn), &account),
-                        Err((Sent::Yes, why, _)) => ended(key, "failed", &why, &json!(turn), &account),
-                        Err((Sent::No, why, _)) => ended(key, "failed", &why, &Value::Null, &account),
+                        Err((Sent::TimedOut, why, _)) => {
+                            ended(key, "timeout", &why, &json!(turn), &account)
+                        }
+                        Err((Sent::Yes, why, _)) => {
+                            ended(key, "failed", &why, &json!(turn), &account)
+                        }
+                        Err((Sent::No, why, _)) => {
+                            ended(key, "failed", &why, &Value::Null, &account)
+                        }
                     }
                 }
             },
@@ -313,18 +410,41 @@ mod tests {
 
     #[test]
     fn a_cut_job_is_read_by_how_far_it_came() {
-        let dir = std::env::temp_dir().join(format!("zodchi-claude-test-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+        let dir = std::env::temp_dir().join(format!(
+            "zodchi-claude-test-{}-{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
         let key = "flow-test-write";
         assert!(final_state(&dir, key).is_err(), "no folder: no job");
         fs::create_dir_all(&dir).unwrap();
-        write_synced(&dir.join("job.json"), &json!({ "key": key, "status": "starting", "account": "claude-x" })).unwrap();
+        write_synced(
+            &dir.join("job.json"),
+            &json!({ "key": key, "status": "starting", "account": "claude-x" }),
+        )
+        .unwrap();
         assert_eq!(final_state(&dir, key).unwrap()["status"], json!("failed"));
-        write_synced(&dir.join("job.json"), &json!({ "key": key, "status": "running", "turnStartedAt": "t" })).unwrap();
-        assert_eq!(final_state(&dir, key).unwrap()["status"], json!("unknown"), "a started call may have run");
+        write_synced(
+            &dir.join("job.json"),
+            &json!({ "key": key, "status": "running", "turnStartedAt": "t" }),
+        )
+        .unwrap();
+        assert_eq!(
+            final_state(&dir, key).unwrap()["status"],
+            json!("unknown"),
+            "a started call may have run"
+        );
         fs::write(dir.join("job.json"), "{ cut").unwrap();
-        assert_eq!(final_state(&dir, key).unwrap()["status"], json!("unknown"), "an unreadable record is never read as not started");
+        assert_eq!(
+            final_state(&dir, key).unwrap()["status"],
+            json!("unknown"),
+            "an unreadable record is never read as not started"
+        );
         write_synced(&dir.join("final.json"), &json!({ "status": "succeeded" })).unwrap();
-        assert_eq!(final_state(&dir, key).unwrap()["status"], json!("succeeded"));
+        assert_eq!(
+            final_state(&dir, key).unwrap()["status"],
+            json!("succeeded")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

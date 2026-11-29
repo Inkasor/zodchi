@@ -1,8 +1,16 @@
 //! Native PATH stand-ins for local writer turns and their bounded receipt protocol.
 
-use crate::{cleanup::{checked, entries}, journal::{is_run_id, Journal}};
+use crate::{
+    cleanup::{checked, entries},
+    journal::{is_run_id, Journal},
+};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, BTreeSet}, env, fs, io::{self, Read, Write}, path::{Path, PathBuf}};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
 use zodchi_core::util::{fail, now_ms, GatewayError, Result};
 
 pub(crate) const BIN: &str = "writer-guard-bin";
@@ -12,26 +20,50 @@ const RECEIPT_LIMIT: u64 = 256;
 
 fn plain_tool(name: &str) -> bool {
     name.len() <= 64
-        && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
 }
 
 fn reserved_tool(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "zodchi" || lower.starts_with("zodchi-") || lower.starts_with("zodchi_")
-        || (cfg!(windows) && (matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
-            || lower.strip_prefix("com").or_else(|| lower.strip_prefix("lpt"))
-                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())))
+    lower == "zodchi"
+        || lower.starts_with("zodchi-")
+        || lower.starts_with("zodchi_")
+        || (cfg!(windows)
+            && (matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
+                || lower
+                    .strip_prefix("com")
+                    .or_else(|| lower.strip_prefix("lpt"))
+                    .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())))
 }
 
 pub(crate) fn blocked_tools(value: Option<&Value>) -> Result<Vec<String>> {
-    let Some(value) = value else { return Ok(vec![]) };
-    let invalid = || GatewayError(".zodchi/verify.json writerBlockedTools must list up to 16 safe tool basenames without extensions, paths, or reserved names.".into());
-    let entries = value.as_array().filter(|entries| entries.len() <= 16).ok_or_else(invalid)?;
+    let Some(value) = value else {
+        return Ok(vec![]);
+    };
+    let invalid = || {
+        GatewayError(".zodchi/verify.json writerBlockedTools must list up to 16 safe tool basenames without extensions, paths, or reserved names.".into())
+    };
+    let entries = value
+        .as_array()
+        .filter(|entries| entries.len() <= 16)
+        .ok_or_else(invalid)?;
     let mut tools = Vec::new();
     for entry in entries {
-        let name = entry.as_str().filter(|name| plain_tool(name) && !reserved_tool(name)).ok_or_else(invalid)?;
-        let name = if cfg!(windows) { name.to_ascii_lowercase() } else { name.to_owned() };
+        let name = entry
+            .as_str()
+            .filter(|name| plain_tool(name) && !reserved_tool(name))
+            .ok_or_else(invalid)?;
+        let name = if cfg!(windows) {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        };
         if !tools.contains(&name) {
             tools.push(name);
         }
@@ -39,7 +71,12 @@ pub(crate) fn blocked_tools(value: Option<&Value>) -> Result<Vec<String>> {
     Ok(tools)
 }
 
-pub(crate) fn rule_only_reason(executor: &str, provider: &str, agent: bool, native_host: bool) -> Option<&'static str> {
+pub(crate) fn rule_only_reason(
+    executor: &str,
+    provider: &str,
+    agent: bool,
+    native_host: bool,
+) -> Option<&'static str> {
     if !agent {
         Some("writer has no shell")
     } else if executor != "local-gateway" || provider != "codex" {
@@ -64,8 +101,13 @@ fn is_link(meta: &fs::Metadata) -> bool {
 fn owned_directory(path: &Path) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists
-            && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -96,15 +138,30 @@ fn executable_file(name: &str) -> String {
 }
 
 pub(crate) fn valid_identifier(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub(crate) fn prepare(journal: &Journal, tools: &[String]) -> Result<Value> {
     let executable = env::current_exe()?;
-    let executable_name = if cfg!(windows) { executable.file_stem() } else { executable.file_name() };
-    if tools.iter().any(|tool| executable_name.and_then(|name| name.to_str()).is_some_and(|name| {
-        if cfg!(windows) { name.eq_ignore_ascii_case(tool) } else { name == tool }
-    })) {
+    let executable_name = if cfg!(windows) {
+        executable.file_stem()
+    } else {
+        executable.file_name()
+    };
+    if tools.iter().any(|tool| {
+        executable_name
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case(tool)
+                } else {
+                    name == tool
+                }
+            })
+    }) {
         return fail("writerBlockedTools collides with the running CLI name.");
     }
     let base = journal.dir.join(BIN);
@@ -182,25 +239,43 @@ fn file_id(path: &Path, _meta: &fs::Metadata) -> io::Result<(FileId, u64, u64)> 
         return Err(io::Error::last_os_error());
     }
     let info = unsafe { info.assume_init() };
-    if info.attributes & (0x400 | 0x10) != 0 { // Reparse point or directory.
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected an ordinary writer stand-in"));
+    if info.attributes & (0x400 | 0x10) != 0 {
+        // Reparse point or directory.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected an ordinary writer stand-in",
+        ));
     }
     let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
     let bytes = (u64::from(info.size_high) << 32) | u64::from(info.size_low);
-    Ok(((u64::from(info.volume), index), u64::from(info.links), bytes))
+    Ok((
+        (u64::from(info.volume), index),
+        u64::from(info.links),
+        bytes,
+    ))
 }
 
 #[cfg(not(any(unix, windows)))]
 fn file_id(_path: &Path, _meta: &fs::Metadata) -> io::Result<(FileId, u64, u64)> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "Cannot identify writer stand-ins on this platform"))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Cannot identify writer stand-ins on this platform",
+    ))
 }
 
 fn stand_in_info(path: &Path) -> Result<(FileId, u64, u64)> {
     let Some(meta) = checked(path)?.filter(|meta| meta.is_file()) else {
-        return fail(format!("Expected a regular writer stand-in: {}", path.display()));
+        return fail(format!(
+            "Expected a regular writer stand-in: {}",
+            path.display()
+        ));
     };
-    file_id(path, &meta)
-        .map_err(|error| GatewayError(format!("Cannot inspect writer stand-in {}: {error}", path.display())))
+    file_id(path, &meta).map_err(|error| {
+        GatewayError(format!(
+            "Cannot inspect writer stand-in {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 pub(crate) struct Scratch {
@@ -216,7 +291,10 @@ impl Scratch {
         };
         let tools = blocked_tools(tools_pin)?;
         if !meta.is_dir() || tools.is_empty() {
-            return fail(format!("Cannot establish writer stand-in directory ownership: {}", base.display()));
+            return fail(format!(
+                "Cannot establish writer stand-in directory ownership: {}",
+                base.display()
+            ));
         }
         let aliases: BTreeSet<_> = tools.iter().map(|tool| executable_file(tool)).collect();
         let source = base.join(executable_file(".stand-in"));
@@ -236,11 +314,21 @@ impl Scratch {
                 continue;
             }
             if !name.is_some_and(valid_identifier) {
-                return fail(format!("Unexpected writer stand-in entry: {}", entry.display()));
+                return fail(format!(
+                    "Unexpected writer stand-in entry: {}",
+                    entry.display()
+                ));
             }
             for alias in entries(&entry)? {
-                if !alias.file_name().and_then(|name| name.to_str()).is_some_and(|name| aliases.contains(name)) {
-                    return fail(format!("Unexpected writer stand-in alias: {}", alias.display()));
+                if !alias
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| aliases.contains(name))
+                {
+                    return fail(format!(
+                        "Unexpected writer stand-in alias: {}",
+                        alias.display()
+                    ));
                 }
                 paths.push(alias);
             }
@@ -273,10 +361,16 @@ impl Scratch {
         for (path, expected) in self.files {
             let (id, links, bytes) = stand_in_info(&path)?;
             if id != expected {
-                return fail(format!("Writer stand-in changed before removal: {}", path.display()));
+                return fail(format!(
+                    "Writer stand-in changed before removal: {}",
+                    path.display()
+                ));
             }
             fs::remove_file(&path).map_err(|error| {
-                GatewayError(format!("Cannot remove writer stand-in {}: {error}", path.display()))
+                GatewayError(format!(
+                    "Cannot remove writer stand-in {}: {error}",
+                    path.display()
+                ))
             })?;
             if links == 1 {
                 *freed = freed.saturating_add(bytes);
@@ -284,10 +378,16 @@ impl Scratch {
         }
         for dir in self.dirs {
             if !checked(&dir)?.is_some_and(|meta| meta.is_dir()) {
-                return fail(format!("Expected a writer stand-in directory: {}", dir.display()));
+                return fail(format!(
+                    "Expected a writer stand-in directory: {}",
+                    dir.display()
+                ));
             }
             fs::remove_dir(&dir).map_err(|error| {
-                GatewayError(format!("Cannot remove writer stand-in directory {}: {error}", dir.display()))
+                GatewayError(format!(
+                    "Cannot remove writer stand-in directory {}: {error}",
+                    dir.display()
+                ))
             })?;
         }
         Ok(())
@@ -298,16 +398,35 @@ impl Scratch {
 pub(crate) fn dispatch() -> Option<u8> {
     let executable = env::current_exe().ok()?;
     let bin = executable.parent()?;
-    let token = bin.file_name()?.to_str().filter(|id| valid_identifier(id))?;
-    let base = bin.parent().filter(|p| p.file_name().is_some_and(|name| name == BIN))?;
-    let run = base.parent().filter(|p| p.file_name().and_then(|id| id.to_str()).is_some_and(is_run_id))?;
-    let name = if cfg!(windows) { executable.file_stem() } else { executable.file_name() };
+    let token = bin
+        .file_name()?
+        .to_str()
+        .filter(|id| valid_identifier(id))?;
+    let base = bin
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|name| name == BIN))?;
+    let run = base.parent().filter(|p| {
+        p.file_name()
+            .and_then(|id| id.to_str())
+            .is_some_and(is_run_id)
+    })?;
+    let name = if cfg!(windows) {
+        executable.file_stem()
+    } else {
+        executable.file_name()
+    };
     let tool = name?.to_str()?;
     if !plain_tool(tool) || reserved_tool(tool) {
         return None;
     }
-    let tool = if cfg!(windows) { tool.to_ascii_lowercase() } else { tool.to_owned() };
-    ::std::eprintln!("{tool} is blocked during the writer turn. Flow runs the configured checks after handoff.");
+    let tool = if cfg!(windows) {
+        tool.to_ascii_lowercase()
+    } else {
+        tool.to_owned()
+    };
+    ::std::eprintln!(
+        "{tool} is blocked during the writer turn. Flow runs the configured checks after handoff."
+    );
     if write_receipt(&run.join(INBOXES).join(token), &tool).is_err() {
         ::std::eprintln!("The writer tool denial receipt could not be recorded.");
     }
@@ -321,8 +440,15 @@ fn write_receipt(inbox: &Path, tool: &str) -> Result<()> {
     let id = identifier();
     let temporary = inbox.join(format!(".{id}.tmp"));
     let result = (|| -> io::Result<()> {
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-        write!(file, "{}", json!({ "tool": tool, "invokedAtMs": now_ms() as i64 }))?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        write!(
+            file,
+            "{}",
+            json!({ "tool": tool, "invokedAtMs": now_ms() as i64 })
+        )?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, inbox.join(format!("{id}.json")))?;
@@ -337,7 +463,8 @@ fn write_receipt(inbox: &Path, tool: &str) -> Result<()> {
 }
 
 fn read_receipt(path: &Path, tools: &[String], since: i64) -> Option<Value> {
-    let regular = |meta: &fs::Metadata| meta.is_file() && !is_link(meta) && meta.len() <= RECEIPT_LIMIT;
+    let regular =
+        |meta: &fs::Metadata| meta.is_file() && !is_link(meta) && meta.len() <= RECEIPT_LIMIT;
     if !regular(&fs::symlink_metadata(path).ok()?) {
         return None;
     }
@@ -365,27 +492,45 @@ fn read_receipt(path: &Path, tools: &[String], since: i64) -> Option<Value> {
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     let tool = value["tool"].as_str()?;
     let invoked = value["invokedAtMs"].as_i64()?;
-    (value.as_object()?.len() == 2 && tools.iter().any(|name| name == tool)
-        && (since..=now_ms() as i64).contains(&invoked)).then_some(value)
+    (value.as_object()?.len() == 2
+        && tools.iter().any(|name| name == tool)
+        && (since..=now_ms() as i64).contains(&invoked))
+    .then_some(value)
 }
 
 /// Context comes only from pinned intents. Inbox contents supply a bounded invocation ID, tool and time.
 pub(crate) fn collect(journal: &mut Journal) -> Result<()> {
-    let turns: Vec<_> = journal.events().iter()
+    let turns: Vec<_> = journal
+        .events()
+        .iter()
         .filter(|event| native_intent(event))
-        .cloned().collect();
+        .cloned()
+        .collect();
     if turns.is_empty() {
         return Ok(());
     }
-    let run = journal.read_value("run.json").ok_or_else(|| GatewayError("The run pin is missing.".into()))?;
+    let run = journal
+        .read_value("run.json")
+        .ok_or_else(|| GatewayError("The run pin is missing.".into()))?;
     let tools = blocked_tools(run["verificationPlan"].get("writerBlockedTools"))?;
-    let mut seen: BTreeSet<_> = journal.events().iter().filter(|event| event["kind"] == DENIAL)
-        .filter_map(|event| event["id"].as_str().map(str::to_owned)).collect();
+    let mut seen: BTreeSet<_> = journal
+        .events()
+        .iter()
+        .filter(|event| event["kind"] == DENIAL)
+        .filter_map(|event| event["id"].as_str().map(str::to_owned))
+        .collect();
     let mut visited = BTreeSet::new();
     for turn in turns {
         let guard = &turn["writerBuildGuard"];
-        let Some(token) = guard["token"].as_str().filter(|token| valid_identifier(token)) else { continue };
-        let Some(since) = guard["sinceMs"].as_i64() else { continue };
+        let Some(token) = guard["token"]
+            .as_str()
+            .filter(|token| valid_identifier(token))
+        else {
+            continue;
+        };
+        let Some(since) = guard["sinceMs"].as_i64() else {
+            continue;
+        };
         if !visited.insert(token.to_owned()) {
             continue;
         }
@@ -396,11 +541,19 @@ pub(crate) fn collect(journal: &mut Journal) -> Result<()> {
         for entry in fs::read_dir(inbox)? {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")).filter(|id| valid_identifier(id)) else { continue };
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .filter(|id| valid_identifier(id))
+            else {
+                continue;
+            };
             if seen.contains(id) {
                 continue;
             }
-            let Some(receipt) = read_receipt(&entry.path(), &tools, since) else { continue };
+            let Some(receipt) = read_receipt(&entry.path(), &tools, since) else {
+                continue;
+            };
             journal.append(json!({
                 "kind": DENIAL, "id": id, "runId": journal.dir.file_name().and_then(|name| name.to_str()),
                 "step": turn["step"], "round": turn["round"], "attempt": turn["attempt"],
@@ -425,7 +578,16 @@ mod tests {
         } else {
             assert_eq!(tools, ["cargo", "CARGO", "clang++"]);
         }
-        for name in ["", "cargo.exe", "../cargo", "bin\\cargo", "cargo --version", "-cargo", "ZODCHI", "zodchi-server"] {
+        for name in [
+            "",
+            "cargo.exe",
+            "../cargo",
+            "bin\\cargo",
+            "cargo --version",
+            "-cargo",
+            "ZODCHI",
+            "zodchi-server",
+        ] {
             assert!(blocked_tools(Some(&json!([name]))).is_err(), "{name}");
         }
         assert!(blocked_tools(None).unwrap().is_empty());
@@ -433,9 +595,18 @@ mod tests {
 
     #[test]
     fn unsupported_writer_routes_have_explicit_reasons() {
-        assert_eq!(rule_only_reason("server", "codex", false, true), Some("writer has no shell"));
-        assert_eq!(rule_only_reason("server", "codex", true, true), Some("executor does not support native writer stand-ins"));
-        assert_eq!(rule_only_reason("local-gateway", "codex", true, false), Some("host does not support native writer stand-ins"));
+        assert_eq!(
+            rule_only_reason("server", "codex", false, true),
+            Some("writer has no shell")
+        );
+        assert_eq!(
+            rule_only_reason("server", "codex", true, true),
+            Some("executor does not support native writer stand-ins")
+        );
+        assert_eq!(
+            rule_only_reason("local-gateway", "codex", true, false),
+            Some("host does not support native writer stand-ins")
+        );
         assert_eq!(rule_only_reason("local-gateway", "codex", true, true), None);
     }
 }

@@ -18,8 +18,22 @@ pub(crate) const DETAILED_USAGE: &str = "zodchi flow status <run-id> [--short [-
 pub(crate) fn is_control(name: &str) -> bool {
     matches!(
         name,
-        "status" | "wait" | "runs" | "attention" | "guide" | "cancel" | "close" | "cleanup"
-            | "integrate" | "land" | "wave" | "budget" | "remark" | "reply" | "apply" | "list"
+        "status"
+            | "wait"
+            | "runs"
+            | "attention"
+            | "guide"
+            | "cancel"
+            | "close"
+            | "cleanup"
+            | "integrate"
+            | "land"
+            | "wave"
+            | "budget"
+            | "remark"
+            | "reply"
+            | "apply"
+            | "list"
     )
 }
 
@@ -58,5 +72,8 @@ pub(crate) fn usage_for(path: &[String]) -> Option<Exit> {
     for form in forms {
         usage.push_str(&format!("\n       {FLOW_PREFIX}{form}"));
     }
-    Some(Exit { code: 0, result: json!({ "usage": usage }) })
+    Some(Exit {
+        code: 0,
+        result: json!({ "usage": usage }),
+    })
 }

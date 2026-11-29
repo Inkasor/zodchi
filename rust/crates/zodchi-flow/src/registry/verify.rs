@@ -79,7 +79,9 @@ impl<'a> Options<'a> {
                 _ => return Err(crate::unexpected(flag)),
             }
         }
-        if options.release && (options.file.is_some() || !matches!(options.selection, Selection::All)) {
+        if options.release
+            && (options.file.is_some() || !matches!(options.selection, Selection::All))
+        {
             return fail("--release uses the committed release policy. Use zodchi flow verify <revision> --release [--repo <dir>] [--detach].");
         }
         Ok(options)

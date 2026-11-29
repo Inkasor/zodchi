@@ -85,12 +85,7 @@ pub fn scrub_corrections(actions: &mut [Value], privacy: &Privacy) {
     }
 }
 
-pub fn apply(
-    mut ledger: Value,
-    actions: &[Value],
-    round: u64,
-    lines: &[Value],
-) -> Result<Value> {
+pub fn apply(mut ledger: Value, actions: &[Value], round: u64, lines: &[Value]) -> Result<Value> {
     let entries = ledger["entries"].as_array_mut().expect("validated entries");
     for line in lines {
         let mut entry = line.clone();

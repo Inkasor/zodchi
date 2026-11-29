@@ -175,15 +175,21 @@ impl<W: Write> Gateway<W> {
         if let Some(fault) = self.reject_auth_at.as_deref() {
             let method = method.and_then(Value::as_str).unwrap_or("");
             let response = match method {
-                denied if denied == fault || denied == "thread/start" => json!({"id": id, "error": {
-                    "code": -32000, "message": "Expired private-token-fixture",
-                    "data": {"codexErrorInfo": "unauthorized"}
-                }}),
+                denied if denied == fault || denied == "thread/start" => {
+                    json!({"id": id, "error": {
+                        "code": -32000, "message": "Expired private-token-fixture",
+                        "data": {"codexErrorInfo": "unauthorized"}
+                    }})
+                }
                 "initialize" => json!({"id": id, "result": {}}),
                 "account/read" => json!({"id": id, "result": {"account": {"type": "chatgpt"}}}),
-                "account/rateLimits/read" => json!({"id": id, "result": {"ordinaryUsageAllowed": true}}),
+                "account/rateLimits/read" => {
+                    json!({"id": id, "result": {"ordinaryUsageAllowed": true}})
+                }
                 "config/read" => json!({"id": id, "result": {"config": {}}}),
-                other => json!({"id": id, "error": {"code": -32601, "message": format!("Unexpected fixture method {other}")}}),
+                other => {
+                    json!({"id": id, "error": {"code": -32601, "message": format!("Unexpected fixture method {other}")}})
+                }
             };
             return self.send(response);
         }

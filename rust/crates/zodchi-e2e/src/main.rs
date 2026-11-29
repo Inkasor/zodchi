@@ -348,7 +348,9 @@ const SCENARIOS: &[(&str, Handler)] = &[
     ),
     (
         "flow-branch-review-coordinator-rounds",
-        Handler::Plain(scenarios::port_flow_branch_review_01::flow_branch_review_coordinator_rounds),
+        Handler::Plain(
+            scenarios::port_flow_branch_review_01::flow_branch_review_coordinator_rounds,
+        ),
     ),
     (
         "flow-project-domains",
@@ -440,11 +442,15 @@ const SCENARIOS: &[(&str, Handler)] = &[
     ),
     (
         "flow-review-ledger-continue-accepted-gap",
-        Handler::Plain(scenarios::port_flow_review_ledger_01::flow_review_ledger_continue_accepted_gap),
+        Handler::Plain(
+            scenarios::port_flow_review_ledger_01::flow_review_ledger_continue_accepted_gap,
+        ),
     ),
     (
         "flow-review-ledger-continue-writer-gap",
-        Handler::Plain(scenarios::port_flow_review_ledger_02::flow_review_ledger_continue_writer_gap),
+        Handler::Plain(
+            scenarios::port_flow_review_ledger_02::flow_review_ledger_continue_writer_gap,
+        ),
     ),
     (
         "flow-review-ledger-unused-id",
@@ -452,7 +458,9 @@ const SCENARIOS: &[(&str, Handler)] = &[
     ),
     (
         "flow-review-ledger-gap-after-flat-count",
-        Handler::Plain(scenarios::port_flow_review_ledger_02::flow_review_ledger_gap_after_flat_count),
+        Handler::Plain(
+            scenarios::port_flow_review_ledger_02::flow_review_ledger_gap_after_flat_count,
+        ),
     ),
     (
         "flow-review-ledger-not-converging",
@@ -460,11 +468,15 @@ const SCENARIOS: &[(&str, Handler)] = &[
     ),
     (
         "flow-review-ledger-apply-refusal-reply",
-        Handler::Plain(scenarios::port_flow_review_ledger_03::flow_review_ledger_apply_refusal_reply),
+        Handler::Plain(
+            scenarios::port_flow_review_ledger_03::flow_review_ledger_apply_refusal_reply,
+        ),
     ),
     (
         "flow-review-ledger-writer-question-receipt",
-        Handler::Plain(scenarios::port_flow_review_ledger_03::flow_review_ledger_writer_question_receipt),
+        Handler::Plain(
+            scenarios::port_flow_review_ledger_03::flow_review_ledger_writer_question_receipt,
+        ),
     ),
     (
         "flow-seed-independence",
@@ -540,7 +552,9 @@ const SCENARIOS: &[(&str, Handler)] = &[
     ),
     (
         "flow-design-brief-private-word-exception",
-        Handler::Plain(scenarios::port_flow_design_brief_01::flow_design_brief_private_word_exception),
+        Handler::Plain(
+            scenarios::port_flow_design_brief_01::flow_design_brief_private_word_exception,
+        ),
     ),
     (
         "flow-design-brief-large-source",
@@ -580,23 +594,33 @@ const SCENARIOS: &[(&str, Handler)] = &[
     ),
     (
         "flow-incident-triage-fixture-bad-adapter",
-        Handler::Plain(scenarios::port_flow_incident_triage_01::flow_incident_triage_fixture_bad_adapter),
+        Handler::Plain(
+            scenarios::port_flow_incident_triage_01::flow_incident_triage_fixture_bad_adapter,
+        ),
     ),
     (
         "flow-incident-triage-fixture-access-in-gap",
-        Handler::Plain(scenarios::port_flow_incident_triage_01::flow_incident_triage_fixture_access_in_gap),
+        Handler::Plain(
+            scenarios::port_flow_incident_triage_01::flow_incident_triage_fixture_access_in_gap,
+        ),
     ),
     (
         "flow-incident-triage-fixture-agent-capability",
-        Handler::Plain(scenarios::port_flow_incident_triage_01::flow_incident_triage_fixture_agent_capability),
+        Handler::Plain(
+            scenarios::port_flow_incident_triage_01::flow_incident_triage_fixture_agent_capability,
+        ),
     ),
     (
         "flow-incident-triage-fixture-stale-no-deploy",
-        Handler::Plain(scenarios::port_flow_incident_triage_02::flow_incident_triage_fixture_stale_no_deploy),
+        Handler::Plain(
+            scenarios::port_flow_incident_triage_02::flow_incident_triage_fixture_stale_no_deploy,
+        ),
     ),
     (
         "flow-incident-triage-oversized-failure",
-        Handler::Plain(scenarios::port_flow_incident_triage_02::flow_incident_triage_oversized_failure),
+        Handler::Plain(
+            scenarios::port_flow_incident_triage_02::flow_incident_triage_oversized_failure,
+        ),
     ),
     (
         "flow-incident-triage-recovery",
@@ -604,7 +628,9 @@ const SCENARIOS: &[(&str, Handler)] = &[
     ),
     (
         "flow-incident-triage-unresolved-read",
-        Handler::Plain(scenarios::port_flow_incident_triage_02::flow_incident_triage_unresolved_read),
+        Handler::Plain(
+            scenarios::port_flow_incident_triage_02::flow_incident_triage_unresolved_read,
+        ),
     ),
     (
         "flow-incident-triage-refusals",
@@ -612,11 +638,15 @@ const SCENARIOS: &[(&str, Handler)] = &[
     ),
     (
         "flow-incident-triage-answer-refused",
-        Handler::Plain(scenarios::port_flow_incident_triage_03::flow_incident_triage_answer_refused),
+        Handler::Plain(
+            scenarios::port_flow_incident_triage_03::flow_incident_triage_answer_refused,
+        ),
     ),
     (
         "flow-incident-triage-ordinary-words",
-        Handler::Plain(scenarios::port_flow_incident_triage_03::flow_incident_triage_ordinary_words),
+        Handler::Plain(
+            scenarios::port_flow_incident_triage_03::flow_incident_triage_ordinary_words,
+        ),
     ),
     (
         "flow-incident-triage-detached",

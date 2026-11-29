@@ -393,7 +393,12 @@ fn release_lock(path: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>, children: &Children) -> Result<Exit> {
+pub fn resume(
+    id: &str,
+    given: Option<&Value>,
+    retry: Option<&str>,
+    children: &Children,
+) -> Result<Exit> {
     let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
     if run["workflow"] != NAME
         || run["version"] != VERSION

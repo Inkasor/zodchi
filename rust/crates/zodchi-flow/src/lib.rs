@@ -12,8 +12,8 @@ mod registry;
 mod release_sequence;
 mod runs;
 
-use zodchi_flow_engine::{boundary, budget, catalog, cleanup, input_common, video_media};
 pub use zodchi_flow_engine::git;
+use zodchi_flow_engine::{boundary, budget, catalog, cleanup, input_common, video_media};
 
 // Keep the facade's public imports separate from the engine API used by workflows.
 pub mod args {
@@ -22,8 +22,8 @@ pub mod args {
 
 pub mod checks {
     pub use zodchi_flow_engine::checks::{
-        end_group, find_bash, name, passed, preflight, preflight_tools, remove, result, review_output,
-        run_list, sanitize, tail, temp_dir, Phase,
+        end_group, find_bash, name, passed, preflight, preflight_tools, remove, result,
+        review_output, run_list, sanitize, tail, temp_dir, Phase,
     };
     pub(crate) use zodchi_flow_engine::checks::{reap_unended, DEFAULT_BROWSER_VARIABLE, KEEP};
 }
@@ -53,24 +53,24 @@ pub mod gateway {
 }
 
 pub mod journal {
-    pub use zodchi_flow_engine::journal::{flows_dir, is_run_id, new_run_id, Journal, RunLock};
     pub(crate) use zodchi_flow_engine::journal::{
-        finished_event, last_state_event, last_write, live_pid, safety_block, status, status_outcome,
-        unknown_model_step, StatusHooks, SHUTDOWN_REQUEST,
+        finished_event, last_state_event, last_write, live_pid, safety_block, status,
+        status_outcome, unknown_model_step, StatusHooks, SHUTDOWN_REQUEST,
     };
+    pub use zodchi_flow_engine::journal::{flows_dir, is_run_id, new_run_id, Journal, RunLock};
 }
 
 pub mod models {
     pub use zodchi_flow_engine::models::{
-        claude_enabled, codex_usable, resolve, table, ClaudeGate, Pick, CLAUDE_ENTRY, REVIEWER_ROLE,
-        WRITER_ROLE,
+        claude_enabled, codex_usable, resolve, table, ClaudeGate, Pick, CLAUDE_ENTRY,
+        REVIEWER_ROLE, WRITER_ROLE,
     };
 }
 
 pub mod patch {
     pub use zodchi_flow_engine::patch::{
-        apply, apply_recoverable, claimed_as, no_links, outside, parse, plan, reconcile, Change, Edit,
-        Patch, Plan, Refusal,
+        apply, apply_recoverable, claimed_as, no_links, outside, parse, plan, reconcile, Change,
+        Edit, Patch, Plan, Refusal,
     };
 }
 
@@ -102,9 +102,16 @@ use zodchi_core::util::{fail, GatewayError, Result};
 
 pub fn environment_keys() -> impl Iterator<Item = &'static str> {
     [
-        AGENT_ENV, "ZODCHI_BASH", "ZODCHI_CHECK_SLOT_DIR", "ZODCHI_DENYLIST",
-        "ZODCHI_FLOW_CUT", "ZODCHI_TEST_CHECK_SLOT_TMP", checks::DEFAULT_BROWSER_VARIABLE,
-    ].into_iter().chain(checks::KEEP)
+        AGENT_ENV,
+        "ZODCHI_BASH",
+        "ZODCHI_CHECK_SLOT_DIR",
+        "ZODCHI_DENYLIST",
+        "ZODCHI_FLOW_CUT",
+        "ZODCHI_TEST_CHECK_SLOT_TMP",
+        checks::DEFAULT_BROWSER_VARIABLE,
+    ]
+    .into_iter()
+    .chain(checks::KEEP)
 }
 
 pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--detach]
@@ -170,7 +177,10 @@ const RUN_FLAGS: &[(&str, &str)] = &[
 
 const HELP_FLAGS: [&str; 2] = ["--help", "-h"];
 fn unsupported_preview() -> String {
-    format!("This command does not support --dry-run. Available workflows: {}.", registry::preview_workflows())
+    format!(
+        "This command does not support --dry-run. Available workflows: {}.",
+        registry::preview_workflows()
+    )
 }
 
 #[derive(Default)]
@@ -181,10 +191,14 @@ struct UsageCommand<'a> {
 
 impl UsageCommand<'_> {
     fn describe(self, name: &str) -> Value {
-        let flags: Vec<_> = self.flags.into_iter()
+        let flags: Vec<_> = self
+            .flags
+            .into_iter()
             .map(|(name, kind)| json!({ "name": name, "valueKind": kind }))
             .collect();
-        let subcommands: Vec<_> = self.subcommands.into_iter()
+        let subcommands: Vec<_> = self
+            .subcommands
+            .into_iter()
             .map(|(name, command)| command.describe(name))
             .collect();
         json!({ "name": name, "flags": flags, "subcommands": subcommands })
@@ -196,7 +210,9 @@ fn documented_commands(usage: &str) -> BTreeMap<&str, UsageCommand<'_>> {
     for form in usage.lines().filter_map(command_help::command_form) {
         let mut words = form.split_whitespace().peekable();
         let is_command = |word: &str| word.starts_with(|c: char| c.is_ascii_lowercase());
-        let Some(name) = words.next().filter(|word| is_command(word)) else { continue };
+        let Some(name) = words.next().filter(|word| is_command(word)) else {
+            continue;
+        };
         let mut command: &mut UsageCommand<'_> = commands.entry(name).or_default();
         while let Some(&word) = words.peek().filter(|word| is_command(word)) {
             words.next();
@@ -250,16 +266,24 @@ pub fn usage() -> Value {
         let name = entry["name"].as_str().expect("workflow name");
         let command = commands.entry(name).or_default();
         let supports_preview = registry::get(name).is_some_and(|entry| entry.dry_run.is_some());
-        command.flags.extend(RUN_FLAGS.iter().copied().filter(|(flag, _)| {
-            *flag != "--dry-run" || supports_preview
-        }));
+        command.flags.extend(
+            RUN_FLAGS
+                .iter()
+                .copied()
+                .filter(|(flag, _)| *flag != "--dry-run" || supports_preview),
+        );
         command.flags.extend(help_flags);
     }
-    let mut subcommands: Vec<_> = commands.into_iter()
+    let mut subcommands: Vec<_> = commands
+        .into_iter()
         .map(|(name, command)| command.describe(name))
         .collect();
-    subcommands.push(json!({ "name": "_worker", "flags": [], "subcommands": [], "internal": true }));
-    let flags: Vec<_> = HELP_FLAGS.iter().map(|name| json!({ "name": name, "valueKind": "boolean" })).collect();
+    subcommands
+        .push(json!({ "name": "_worker", "flags": [], "subcommands": [], "internal": true }));
+    let flags: Vec<_> = HELP_FLAGS
+        .iter()
+        .map(|name| json!({ "name": name, "valueKind": "boolean" }))
+        .collect();
     json!({ "name": "flow", "flags": flags, "subcommands": subcommands })
 }
 
@@ -276,13 +300,22 @@ fn run_options(tail: &[String]) -> Result<RunOptions<'_>> {
     let mut parsed = RunOptions::default();
     let mut options = tail.iter().map(String::as_str);
     while let Some(flag) = options.next() {
-        let value_kind = RUN_FLAGS.iter().find(|(name, _)| *name == flag).map(|(_, kind)| *kind);
+        let value_kind = RUN_FLAGS
+            .iter()
+            .find(|(name, _)| *name == flag)
+            .map(|(_, kind)| *kind);
         match (value_kind, flag) {
             (Some("boolean"), "--detach") if !parsed.detach => parsed.detach = true,
             (Some("boolean"), "--dry-run") if !parsed.dry_run => parsed.dry_run = true,
-            (Some("json-file"), _) => parsed.file = Some(options.next().ok_or_else(|| unexpected(flag))?),
-            (Some("run-id"), _) => parsed.resume = Some(options.next().ok_or_else(|| unexpected(flag))?),
-            (Some("step"), _) => parsed.rerun = Some(options.next().ok_or_else(|| unexpected(flag))?),
+            (Some("json-file"), _) => {
+                parsed.file = Some(options.next().ok_or_else(|| unexpected(flag))?)
+            }
+            (Some("run-id"), _) => {
+                parsed.resume = Some(options.next().ok_or_else(|| unexpected(flag))?)
+            }
+            (Some("step"), _) => {
+                parsed.rerun = Some(options.next().ok_or_else(|| unexpected(flag))?)
+            }
             _ => return Err(unexpected(flag)),
         }
     }
@@ -297,26 +330,36 @@ fn unexpected(flag: &str) -> GatewayError {
 }
 
 fn read_args(file: &str) -> Result<Value> {
-    let text = fs::read_to_string(file).map_err(|_| GatewayError(format!("Cannot read the args {file}")))?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|error| GatewayError(format!("The args {file} are not JSON: {error}")))
+    let text = fs::read_to_string(file)
+        .map_err(|_| GatewayError(format!("Cannot read the args {file}")))?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|error| GatewayError(format!("The args {file} are not JSON: {error}")))
 }
 
 /// Recognize a start before selecting the release that will resolve the workflow name.
 pub fn starts_run(args: &[String]) -> bool {
-    let Some((name, tail)) = args.split_first() else { return false };
+    let Some((name, tail)) = args.split_first() else {
+        return false;
+    };
     if name == zodchi_flow_engine::verify::NAME {
         return registry::verify_entry::starts_run(tail);
     }
     // The launcher may predate workflows in the next release.
     if !name.starts_with(|c: char| c.is_ascii_lowercase())
-        || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || command_help::is_control(name)
     {
         return false;
     }
     run_options(tail).is_ok_and(|options| {
-        options.file.is_some_and(|file| !file.is_empty() && !file.starts_with("--"))
-            && options.resume.is_none() && options.rerun.is_none() && !options.dry_run
+        options
+            .file
+            .is_some_and(|file| !file.is_empty() && !file.starts_with("--"))
+            && options.resume.is_none()
+            && options.rerun.is_none()
+            && !options.dry_run
     })
 }
 
@@ -331,7 +374,8 @@ pub fn requests_dry_run(args: &[String]) -> bool {
     while let Some(arg) = options.next() {
         match arg.as_str() {
             "--dry-run" => return true,
-            "--args" | "--resume" | "--rerun" | "--file" | "--allow-files" | "--profile" | "--repo" | "--reason" | "--only" => {
+            "--args" | "--resume" | "--rerun" | "--file" | "--allow-files" | "--profile"
+            | "--repo" | "--reason" | "--only" => {
                 options.next();
             }
             _ => {}
@@ -342,8 +386,11 @@ pub fn requests_dry_run(args: &[String]) -> bool {
 
 /// Whether a flow call opens the interactive YouTube consent prompt.
 pub fn requests_consent(args: &[String]) -> bool {
-    let Some((name, tail)) = args.split_first() else { return false };
-    registry::get(name).and_then(|entry| entry.requests_consent)
+    let Some((name, tail)) = args.split_first() else {
+        return false;
+    };
+    registry::get(name)
+        .and_then(|entry| entry.requests_consent)
         .is_some_and(|requests_consent| requests_consent(tail))
 }
 
@@ -352,7 +399,10 @@ pub fn controlling_terminal() -> io::Result<fs::File> {
     let name = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
     let terminal = fs::OpenOptions::new().read(true).write(true).open(name)?;
     if !terminal.is_terminal() {
-        return Err(io::Error::new(io::ErrorKind::NotConnected, "No controlling terminal."));
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "No controlling terminal.",
+        ));
     }
     Ok(terminal)
 }
@@ -363,16 +413,27 @@ fn wave(args: &[String]) -> Result<Exit> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["validate", plan] => zodchi_flow_code_package::validate_wave(plan),
-        ["run", plan] | ["run", plan, "--detach"] => wave::start(plan, words.len() == 3, control::launch_wave, control::WAVE_HOOKS),
+        ["run", plan] | ["run", plan, "--detach"] => wave::start(
+            plan,
+            words.len() == 3,
+            control::launch_wave,
+            control::WAVE_HOOKS,
+        ),
         ["resume", id] => wave::reconcile_locked(id, control::WAVE_HOOKS),
         ["resume", id, "--detach"] => control::resume_wave(id),
         ["status", id] | ["status", id, "--json"] => wave::status(id),
         ["wait", id] => wave::wait(id, None),
         ["wait", id, "--timeout-min", minutes] => {
-            let minutes = minutes.parse::<f64>().ok().filter(|m| m.is_finite() && *m >= 0.0).ok_or_else(|| {
-                GatewayError(format!("--timeout-min needs a finite, nonnegative duration in minutes.
-{USAGE}"))
-            })?;
+            let minutes = minutes
+                .parse::<f64>()
+                .ok()
+                .filter(|m| m.is_finite() && *m >= 0.0)
+                .ok_or_else(|| {
+                    GatewayError(format!(
+                        "--timeout-min needs a finite, nonnegative duration in minutes.
+{USAGE}"
+                    ))
+                })?;
             wave::wait(id, Some(minutes))
         }
         ["retry", id, node, "--reason", reason] => wave::retry(id, node, reason),
@@ -397,18 +458,26 @@ pub fn terminal_cli(args: &[String]) -> Result<(Exit, Option<String>)> {
 }
 
 fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
-    let Some(name) = args.first() else { return fail(USAGE) };
+    let Some(name) = args.first() else {
+        return fail(USAGE);
+    };
     if name == "guide" {
         return guide::cli(&args[1..], text);
     }
     if let Some(path) = command_help::path(args) {
         return match path {
-            [] => Ok(Exit { code: 0, result: json!({ "usage": USAGE, "catalog": compiled_catalog() }) }),
+            [] => Ok(Exit {
+                code: 0,
+                result: json!({ "usage": USAGE, "catalog": compiled_catalog() }),
+            }),
             [name] if name == "cleanup" => cleanup::cli(&args[1..]),
             [name] if !command_help::is_control(name) => {
                 let entry = registry::catalog_entry(name)
                     .ok_or_else(|| GatewayError(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.")))?;
-                Ok(Exit { code: 0, result: entry.clone() })
+                Ok(Exit {
+                    code: 0,
+                    result: entry.clone(),
+                })
             }
             _ => command_help::usage_for(path).ok_or_else(|| GatewayError(USAGE.into())),
         };
@@ -424,7 +493,9 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
         "attention" => return runs::attention_output(&args[1..], text),
         "wait" => return runs::wait(&args[1..], text),
         "cancel" | "close" => {
-            let [_, id, flag, reason] = args else { return fail(USAGE) };
+            let [_, id, flag, reason] = args else {
+                return fail(USAGE);
+            };
             if flag != "--reason" {
                 return fail(USAGE);
             }
@@ -433,12 +504,22 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
         _ => {}
     }
     match args {
-        [command] if command == "list" => return Ok(Exit { code: 0, result: compiled_catalog() }),
+        [command] if command == "list" => {
+            return Ok(Exit {
+                code: 0,
+                result: compiled_catalog(),
+            })
+        }
         [command, flag, root] if command == "list" && flag == "--repo" => {
-            return Ok(Exit { code: 0, result: catalog::project(std::path::Path::new(root), compiled_catalog)? });
+            return Ok(Exit {
+                code: 0,
+                result: catalog::project(std::path::Path::new(root), compiled_catalog)?,
+            });
         }
         [command, id] if command == "status" => return control::status(id),
-        [command, id, flag] if command == "status" && flag == "--handoff" => return control::handoff(id),
+        [command, id, flag] if command == "status" && flag == "--handoff" => {
+            return control::handoff(id)
+        }
         [command, id, flag] if command == "status" && flag == "--short" => {
             let exit = runs::short_status(id, false)?;
             if let Some(text) = text {
@@ -446,10 +527,14 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
             }
             return Ok(exit);
         }
-        [command, id, flag, json] if command == "status" && flag == "--short" && json == "--json" => {
+        [command, id, flag, json]
+            if command == "status" && flag == "--short" && json == "--json" =>
+        {
             return runs::short_status(id, false);
         }
-        [command, id, flag, mode] if command == "status" && flag == "--handoff" && mode == "--text" => {
+        [command, id, flag, mode]
+            if command == "status" && flag == "--handoff" && mode == "--text" =>
+        {
             let exit = runs::short_status(id, true)?;
             if let Some(text) = text {
                 *text = Some(control::render_handoff(&exit.result));
@@ -458,7 +543,9 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
         }
         [command, id] if command == "apply" => return zodchi_flow_code_package::apply(id),
         [command, rest @ ..] if command == "wave" => return wave(rest),
-        [command, rest @ ..] if command == "integrate" => return zodchi_flow_code_package::integrate(rest),
+        [command, rest @ ..] if command == "integrate" => {
+            return zodchi_flow_code_package::integrate(rest)
+        }
         [command, rest @ ..] if command == "land" => return zodchi_flow_code_package::land(rest),
         [command, id, rest @ ..] if command == "budget" => return control::extend_budget(id, rest),
         [command, id, flag, file] if command == "remark" && flag == "--file" => {
@@ -469,13 +556,24 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
         [command, id, rerun] if command == "_worker" => return control::worker(id, Some(rerun)),
         _ => {}
     }
-    if let Some(result) = entry.and_then(|entry| entry.special).and_then(|special| special(&args[1..])) {
+    if let Some(result) = entry
+        .and_then(|entry| entry.special)
+        .and_then(|special| special(&args[1..]))
+    {
         return result;
     }
     if registry::catalog_entry(name).is_none() {
-        return fail(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.\n{USAGE}"));
+        return fail(format!(
+            "No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.\n{USAGE}"
+        ));
     }
-    let RunOptions { file, resume, rerun, detach, dry_run } = run_options(&args[1..])?;
+    let RunOptions {
+        file,
+        resume,
+        rerun,
+        detach,
+        dry_run,
+    } = run_options(&args[1..])?;
     let given = file.map(read_args).transpose()?;
     match (resume, given) {
         (Some(id), given) => control::resume(name, id, given.as_ref(), rerun, detach),

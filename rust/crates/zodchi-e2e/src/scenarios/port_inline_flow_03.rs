@@ -160,13 +160,23 @@ pub fn flow_private_checks(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
             })
             .collect::<io::Result<Vec<_>>>()?;
         let private_markers: Vec<_> = prompts.iter().map(|p| p.contains("PRIVMARK")).collect();
-        observe(w, observations, "privateCommandsByTurn", json!(private_markers));
+        observe(
+            w,
+            observations,
+            "privateCommandsByTurn",
+            json!(private_markers),
+        );
         w.assertion(
             "raw private commands do not reach a model".into(),
             private_markers.iter().all(|&present| !present),
         )?;
         let writer_names_checks = prompts[0].contains("checks #1, args.verify #1");
-        observe(w, observations, "writerNamesChecks", json!(writer_names_checks));
+        observe(
+            w,
+            observations,
+            "writerNamesChecks",
+            json!(writer_names_checks),
+        );
         w.assertion(
             "the writer learns the checks by source and number".into(),
             writer_names_checks,
@@ -197,7 +207,9 @@ pub fn flow_private_checks(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
             "a line that may hold a credential is left out".into(),
             !contains_key && withholds_line,
         )?;
-        let temp_dir = real_path(&env::temp_dir())?.to_string_lossy().to_lowercase();
+        let temp_dir = real_path(&env::temp_dir())?
+            .to_string_lossy()
+            .to_lowercase();
         let log_contains_temp = failure.to_lowercase().contains(temp_dir.as_str());
         let log_uses_placeholder = failure.contains("<tmp>");
         observe(
@@ -245,13 +257,19 @@ pub fn flow_private_checks(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
             .map(|entry| json!([entry["check"], entry["exitCode"], entry["command"]]))
             .collect();
         let commands = json!(commands);
-        observe(w, observations, "reviewVerificationCommands", commands.clone());
+        observe(
+            w,
+            observations,
+            "reviewVerificationCommands",
+            commands.clone(),
+        );
         w.assertion(
             "the review evidence names the checks and redacts both private commands".into(),
-            commands == json!([
-                ["checks #1", 0, "[private text removed]"],
-                ["args.verify #1", 0, "[private text removed]"],
-            ]),
+            commands
+                == json!([
+                    ["checks #1", 0, "[private text removed]"],
+                    ["args.verify #1", 0, "[private text removed]"],
+                ]),
         )
     })
 }

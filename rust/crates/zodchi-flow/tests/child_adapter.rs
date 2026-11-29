@@ -299,7 +299,10 @@ fn asset_child_reenters_through_control_after_context_cut() {
     let resumed = result(&fixture.run_flow(fixture.flow(&resume), 2));
     assert_eq!(resumed["status"], "waiting");
     assert!(resumed["stoppedAt"].is_null());
-    assert_eq!(fixture.runs("code-package").as_slice(), std::slice::from_ref(&child));
+    assert_eq!(
+        fixture.runs("code-package").as_slice(),
+        std::slice::from_ref(&child)
+    );
     assert_eq!(fixture.child_starts(), 1);
     assert_eq!(fs::read(journal).unwrap(), frozen);
     assert_eq!(

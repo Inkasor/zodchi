@@ -1,8 +1,8 @@
 //! The `zodchi` command: one call to a Codex model in a named role. Commands and options are those of the
 //! reference gateway, so workflows and skills do not notice the replacement.
 
-mod release;
 mod expert;
+mod release;
 
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -106,20 +106,40 @@ const HELP_ALIASES: [&str; 2] = ["--help", "-h"];
 type Flags = &'static [(&'static str, &'static str)];
 const CONFIG_FLAGS: Flags = &[("root", "directory"), ("context", "directory")];
 const ROLE_FLAGS: Flags = &[
-    ("role", "role-or-json-file"), ("model", "model"), ("effort", "effort"),
-    ("timeout-min", "number"), ("questions", "json-file"),
+    ("role", "role-or-json-file"),
+    ("model", "model"),
+    ("effort", "effort"),
+    ("timeout-min", "number"),
+    ("questions", "json-file"),
 ];
 const JOB_FLAGS: Flags = &[
-    ("prompt", "file"), ("attach", "file"), ("image", "file"), ("provider", "provider"),
-    ("keep-thread", "boolean"), ("no-keep-thread", "boolean"), ("resume", "job-key"),
-    ("credits", "boolean"), ("paid", "boolean"),
+    ("prompt", "file"),
+    ("attach", "file"),
+    ("image", "file"),
+    ("provider", "provider"),
+    ("keep-thread", "boolean"),
+    ("no-keep-thread", "boolean"),
+    ("resume", "job-key"),
+    ("credits", "boolean"),
+    ("paid", "boolean"),
 ];
 const KEY_FLAG: Flags = &[("key", "job-key")];
 const RESULT_FLAGS: Flags = &[("out", "file"), ("wait-sec", "seconds")];
-const EXPERT_FLAGS: Flags = &[("model", "model"), ("effort", "effort"), ("prompt", "file"), ("attach", "file"), ("frame", "file"), ("schema", "file"), ("detach", "boolean")];
+const EXPERT_FLAGS: Flags = &[
+    ("model", "model"),
+    ("effort", "effort"),
+    ("prompt", "file"),
+    ("attach", "file"),
+    ("frame", "file"),
+    ("schema", "file"),
+    ("detach", "boolean"),
+];
 const SUBMIT_FLAGS: Flags = &[("list", "json-file"), ("quiet", "boolean")];
 const WAIT_FLAGS: Flags = &[
-    ("all", "boolean"), ("any", "boolean"), ("list", "json-file"), ("keys", "job-key-list"),
+    ("all", "boolean"),
+    ("any", "boolean"),
+    ("list", "json-file"),
+    ("keys", "job-key-list"),
 ];
 const JSON_FLAG: &str = "json";
 const STATUS_FLAGS: Flags = &[(JSON_FLAG, "boolean")];
@@ -159,22 +179,55 @@ impl ErrorKind {
     fn gateway(error: &GatewayError) -> Self {
         // Older gateway APIs carry only human diagnostics. Classify known diagnostics at this boundary.
         let diagnostic = &error.0;
-        let starts_with = |prefixes: &[&str]| prefixes.iter().any(|prefix| diagnostic.starts_with(*prefix));
-        if starts_with(&["No job ", "No run ", "No live runs ", "No role ", "No Claude job "]) {
+        let starts_with = |prefixes: &[&str]| {
+            prefixes
+                .iter()
+                .any(|prefix| diagnostic.starts_with(*prefix))
+        };
+        if starts_with(&[
+            "No job ",
+            "No run ",
+            "No live runs ",
+            "No role ",
+            "No Claude job ",
+        ]) {
             Self::NotFound
         } else if starts_with(&[
-            "--", "Usage: ", "Unexpected ", "Repeated option", "Invalid or repeated option",
-            "Missing --", "Missing value for --", "No workflow ", "Not a run id:", "Invalid run ID.",
-            "Budget additions must", "Reply needs ", "The args differ ", "The args ",
-            "Run the gateway inside ", "wait needs ", "batch wait ", "Claude effort is ",
-            "Claude gateway jobs use ", "A local gateway context ", "A decisions call needs ",
-            "The prompt is empty ", "At most ", "The client list accepts ",
+            "--",
+            "Usage: ",
+            "Unexpected ",
+            "Repeated option",
+            "Invalid or repeated option",
+            "Missing --",
+            "Missing value for --",
+            "No workflow ",
+            "Not a run id:",
+            "Invalid run ID.",
+            "Budget additions must",
+            "Reply needs ",
+            "The args differ ",
+            "The args ",
+            "Run the gateway inside ",
+            "wait needs ",
+            "batch wait ",
+            "Claude effort is ",
+            "Claude gateway jobs use ",
+            "A local gateway context ",
+            "A decisions call needs ",
+            "The prompt is empty ",
+            "At most ",
+            "The client list accepts ",
         ]) || diagnostic.contains("\nUsage: zodchi flow ")
         {
             Self::WrongCall
-        } else if starts_with(&["limited: ", "The limit of every subscription ", "The package budget for new model calls "]) {
+        } else if starts_with(&[
+            "limited: ",
+            "The limit of every subscription ",
+            "The package budget for new model calls ",
+        ]) {
             Self::Limit
-        } else if (starts_with(&["Key "]) && diagnostic.contains(" already belongs to a different request"))
+        } else if (starts_with(&["Key "])
+            && diagnostic.contains(" already belongs to a different request"))
             || starts_with(&["The provider blocked ", "The flow server refused "])
         {
             Self::Refused
@@ -194,11 +247,19 @@ type CliResult<T> = std::result::Result<T, Failure>;
 
 impl Failure {
     fn wrong_call(diagnostic: GatewayError, code: u8) -> Self {
-        Self { kind: ErrorKind::WrongCall, code, diagnostic: Some(diagnostic) }
+        Self {
+            kind: ErrorKind::WrongCall,
+            code,
+            diagnostic: Some(diagnostic),
+        }
     }
 
     fn sign_in(provider: SignIn) -> Self {
-        Self { kind: ErrorKind::SignIn(provider), code: SIGN_IN_REQUIRED, diagnostic: None }
+        Self {
+            kind: ErrorKind::SignIn(provider),
+            code: SIGN_IN_REQUIRED,
+            diagnostic: None,
+        }
     }
 
     fn with_code(self, code: u8) -> Self {
@@ -209,10 +270,17 @@ impl Failure {
         if agent {
             // Only these fixed strings enter the envelope. Errors and request arguments can contain private data.
             let (kind, message, mut hint) = self.kind.details();
-            if self.diagnostic.as_ref().is_some_and(|d| d.0 == expert::MODEL_DIAGNOSTIC) {
+            if self
+                .diagnostic
+                .as_ref()
+                .is_some_and(|d| d.0 == expert::MODEL_DIAGNOSTIC)
+            {
                 hint = expert::MODEL_DIAGNOSTIC;
             }
-            eprintln!("{}", json!({ "error": { "kind": kind, "message": message, "hint": hint, "exitCode": self.code } }));
+            eprintln!(
+                "{}",
+                json!({ "error": { "kind": kind, "message": message, "hint": hint, "exitCode": self.code } })
+            );
         } else if let Some(diagnostic) = self.diagnostic {
             eprintln!("{diagnostic}");
         }
@@ -222,7 +290,11 @@ impl Failure {
 
 impl From<GatewayError> for Failure {
     fn from(diagnostic: GatewayError) -> Self {
-        Self { kind: ErrorKind::gateway(&diagnostic), code: COMMAND_FAILED, diagnostic: Some(diagnostic) }
+        Self {
+            kind: ErrorKind::gateway(&diagnostic),
+            code: COMMAND_FAILED,
+            diagnostic: Some(diagnostic),
+        }
     }
 }
 
@@ -231,7 +303,10 @@ impl Command {
         if HELP_ALIASES.contains(&name) {
             return Some(Self::Help);
         }
-        COMMANDS.iter().find(|(spelling, _)| *spelling == name).map(|(_, command)| *command)
+        COMMANDS
+            .iter()
+            .find(|(spelling, _)| *spelling == name)
+            .map(|(_, command)| *command)
     }
 
     fn flag_groups(self) -> &'static [Flags] {
@@ -249,7 +324,9 @@ impl Command {
     }
 
     fn flag_kind(self, name: &str) -> Option<&'static str> {
-        self.flag_groups().iter().flat_map(|group| group.iter())
+        self.flag_groups()
+            .iter()
+            .flat_map(|group| group.iter())
             .find(|(flag, _)| *flag == name)
             .map(|(_, kind)| *kind)
     }
@@ -278,14 +355,32 @@ fn usage() -> Value {
             }
         }
     }).collect();
-    let flags: Vec<_> = [VERSION_FLAG, USAGE_FLAG].into_iter().chain(HELP_ALIASES)
-        .map(|name| json!({ "name": name, "valueKind": "boolean" })).collect();
-    let environment: BTreeSet<_> = zodchi_flow::environment_keys().chain([
-        "ZODCHI_HOME", "ZODCHI_ROLES", "ZODCHI_CODEX_BIN", zodchi_core::claude::ENV_BIN,
-        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPENAI_API_KEY", "SystemRoot",
-        "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
-        "https_proxy", "http_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE",
-    ]).collect();
+    let flags: Vec<_> = [VERSION_FLAG, USAGE_FLAG]
+        .into_iter()
+        .chain(HELP_ALIASES)
+        .map(|name| json!({ "name": name, "valueKind": "boolean" }))
+        .collect();
+    let environment: BTreeSet<_> = zodchi_flow::environment_keys()
+        .chain([
+            "ZODCHI_HOME",
+            "ZODCHI_ROLES",
+            "ZODCHI_CODEX_BIN",
+            zodchi_core::claude::ENV_BIN,
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "OPENAI_API_KEY",
+            "SystemRoot",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "all_proxy",
+            "no_proxy",
+            "SSL_CERT_FILE",
+        ])
+        .collect();
     json!({
         "flags": flags,
         "commands": commands,
@@ -335,7 +430,9 @@ fn parse(command: Option<Command>, args: &[String]) -> Result<Options> {
     let mut o = Options::default();
     let mut i = 0;
     while i < args.len() {
-        let Some(name) = args[i].strip_prefix("--") else { return fail(format!("Unexpected argument: {}", args[i])) };
+        let Some(name) = args[i].strip_prefix("--") else {
+            return fail(format!("Unexpected argument: {}", args[i]));
+        };
         let kind = command.and_then(|command| command.flag_kind(name));
         if command == Some(Command::Expert) && kind.is_none() {
             return fail(format!("Unexpected expert option: --{name}"));
@@ -343,7 +440,10 @@ fn parse(command: Option<Command>, args: &[String]) -> Result<Options> {
         if command == Some(Command::Wait) && kind.is_none() {
             return fail(format!("Unexpected wait option: --{name}"));
         }
-        if command == Some(Command::Wait) && matches!(name, "list" | "keys") && o.get(name).is_some() {
+        if command == Some(Command::Wait)
+            && matches!(name, "list" | "keys")
+            && o.get(name).is_some()
+        {
             return fail(format!("Repeated option: --{name}"));
         }
         // Generic job commands historically accepted the job switches even when they had no effect.
@@ -352,7 +452,12 @@ fn parse(command: Option<Command>, args: &[String]) -> Result<Options> {
             i += 1;
             continue;
         }
-        let Some(value) = args.get(i + 1).filter(|v| command != Some(Command::Expert) || !v.starts_with("--")) else { return fail(format!("Unexpected argument: {}", args[i])) };
+        let Some(value) = args
+            .get(i + 1)
+            .filter(|v| command != Some(Command::Expert) || !v.starts_with("--"))
+        else {
+            return fail(format!("Unexpected argument: {}", args[i]));
+        };
         match name {
             "attach" => o.attach.push(value.clone()),
             "image" => o.image.push(value.clone()),
@@ -373,7 +478,10 @@ mod parse_tests {
     #[test]
     fn option_looking_values_remain_valid_for_other_commands() {
         let args = vec!["--prompt".to_string(), "--notes.md".to_string()];
-        assert_eq!(parse(Some(Command::Submit), &args).unwrap().get("prompt"), Some("--notes.md"));
+        assert_eq!(
+            parse(Some(Command::Submit), &args).unwrap().get("prompt"),
+            Some("--notes.md")
+        );
         assert!(parse(Some(Command::Expert), &args).is_err());
     }
 }
@@ -384,18 +492,35 @@ fn read_file(file: &str, what: &str) -> Result<Vec<u8>> {
 
 fn role(cfg: &Config, o: &Options) -> Result<Value> {
     let questions = match o.get("questions") {
-        Some(file) => Some(serde_json::from_slice(&read_file(file, "the questions")?).map_err(|_| GatewayError(format!("The questions are not JSON: {file}")))?),
+        Some(file) => Some(
+            serde_json::from_slice(&read_file(file, "the questions")?)
+                .map_err(|_| GatewayError(format!("The questions are not JSON: {file}")))?,
+        ),
         None => None,
     };
     let timeout_min = match o.get("timeout-min") {
-        Some(t) => Some(t.parse::<f64>().map_err(|_| GatewayError(format!("--timeout-min is a number: {t}")))?),
+        Some(t) => Some(
+            t.parse::<f64>()
+                .map_err(|_| GatewayError(format!("--timeout-min is a number: {t}")))?,
+        ),
         None => None,
     };
-    load_role(cfg, o.get("role").unwrap_or(""), &Overrides { model: o.get("model").map(String::from), effort: o.get("effort").map(String::from), timeout_min, questions })
+    load_role(
+        cfg,
+        o.get("role").unwrap_or(""),
+        &Overrides {
+            model: o.get("model").map(String::from),
+            effort: o.get("effort").map(String::from),
+            timeout_min,
+            questions,
+        },
+    )
 }
 
 fn request(cfg: &Config, o: &Options) -> Result<Request> {
-    let Some(prompt) = o.get("prompt") else { return fail("--prompt <file> is required") };
+    let Some(prompt) = o.get("prompt") else {
+        return fail("--prompt <file> is required");
+    };
     if o.has("keep-thread") && o.has("no-keep-thread") {
         return fail("--keep-thread and --no-keep-thread exclude each other");
     }
@@ -408,11 +533,21 @@ fn request(cfg: &Config, o: &Options) -> Result<Request> {
         key: o.get("key").unwrap_or("").to_string(),
         role: role(cfg, o)?,
         prompt: compose_prompt(&text, &attachments)?,
-        images: o.image.iter().map(|f| read_file(f, "the image")).collect::<Result<_>>()?,
+        images: o
+            .image
+            .iter()
+            .map(|f| read_file(f, "the image"))
+            .collect::<Result<_>>()?,
         credits: o.has("credits"),
         paid: o.has("paid"),
         resume: o.get("resume").map(String::from),
-        keep_thread: if o.has("keep-thread") { Some(true) } else if o.has("no-keep-thread") { Some(false) } else { None },
+        keep_thread: if o.has("keep-thread") {
+            Some(true)
+        } else if o.has("no-keep-thread") {
+            Some(false)
+        } else {
+            None
+        },
         fingerprint: None,
     })
 }
@@ -442,12 +577,15 @@ fn check_key<'a>(key: &'a str, seen: &mut HashSet<&'a str>, source: &str) -> Res
 }
 
 fn list_entries<'a>(list: &'a Value, file: &str) -> Result<Vec<(&'a str, &'a Value)>> {
-    let jobs = list["jobs"].as_array()
+    let jobs = list["jobs"]
+        .as_array()
         .ok_or_else(|| GatewayError(format!("{file}: jobs must be an array")))?;
     let mut seen = HashSet::new();
     let mut entries = Vec::with_capacity(jobs.len());
     for entry in jobs {
-        let key = entry["key"].as_str().ok_or_else(|| GatewayError(format!("{file}: every job needs a key")))?;
+        let key = entry["key"]
+            .as_str()
+            .ok_or_else(|| GatewayError(format!("{file}: every job needs a key")))?;
         check_key(key, &mut seen, file)?;
         entries.push((key, entry));
     }
@@ -455,9 +593,14 @@ fn list_entries<'a>(list: &'a Value, file: &str) -> Result<Vec<(&'a str, &'a Val
 }
 
 fn string_field<'a>(entry: &'a Value, field: &str, context: &str) -> Result<Option<&'a str>> {
-    entry.get(field).map(|value| {
-        value.as_str().ok_or_else(|| GatewayError(format!("{context}: {field} must be a string")))
-    }).transpose()
+    entry
+        .get(field)
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| GatewayError(format!("{context}: {field} must be a string")))
+        })
+        .transpose()
 }
 
 // Match exactly the numbered filenames produced by deliver, including stems with dots and extensionless outputs.
@@ -466,12 +609,20 @@ fn image_sibling(base: &Path, candidate: &Path) -> bool {
         return false;
     }
     let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-    let extension = base.extension().and_then(|s| s.to_str()).map(|s| format!(".{s}")).unwrap_or_default();
-    let number = candidate.file_name().and_then(|s| s.to_str())
+    let extension = base
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_default();
+    let number = candidate
+        .file_name()
+        .and_then(|s| s.to_str())
         .and_then(|name| name.strip_suffix(&extension))
         .and_then(|name| name.strip_prefix(stem))
         .and_then(|suffix| suffix.strip_prefix('-'));
-    number.is_some_and(|n| !n.is_empty() && !n.starts_with('0') && n != "1" && n.bytes().all(|b| b.is_ascii_digit()))
+    number.is_some_and(|n| {
+        !n.is_empty() && !n.starts_with('0') && n != "1" && n.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 struct Destination {
@@ -481,8 +632,14 @@ struct Destination {
     image: bool,
 }
 
-fn check_destination(previous: &mut Vec<Destination>, key: &str, out: &str, image: bool) -> Result<()> {
-    let absolute = std::path::absolute(out).map_err(|error| GatewayError(format!("{key}: {out}: {error}")))?;
+fn check_destination(
+    previous: &mut Vec<Destination>,
+    key: &str,
+    out: &str,
+    image: bool,
+) -> Result<()> {
+    let absolute =
+        std::path::absolute(out).map_err(|error| GatewayError(format!("{key}: {out}: {error}")))?;
     let mut folded = PathBuf::new();
     for component in absolute.components() {
         if component == std::path::Component::ParentDir {
@@ -492,16 +649,26 @@ fn check_destination(previous: &mut Vec<Destination>, key: &str, out: &str, imag
         }
     }
     for other in previous.iter() {
-        let overlap = if other.folded == folded || (other.image && image_sibling(&other.folded, &folded)) {
-            &absolute
-        } else if image && image_sibling(&folded, &other.folded) {
-            &other.absolute
-        } else {
-            continue;
-        };
-        return fail(format!("{} and {key} both write {}", other.key, overlap.display()));
+        let overlap =
+            if other.folded == folded || (other.image && image_sibling(&other.folded, &folded)) {
+                &absolute
+            } else if image && image_sibling(&folded, &other.folded) {
+                &other.absolute
+            } else {
+                continue;
+            };
+        return fail(format!(
+            "{} and {key} both write {}",
+            other.key,
+            overlap.display()
+        ));
     }
-    previous.push(Destination { key: key.to_owned(), absolute, folded, image });
+    previous.push(Destination {
+        key: key.to_owned(),
+        absolute,
+        folded,
+        image,
+    });
     Ok(())
 }
 
@@ -531,7 +698,10 @@ fn submit_list(cfg: &Config, options: &Options) -> Result<u8> {
         let mut options = options.clone();
         // list_entries already checked that this object has a string key.
         for name in entry.as_object().unwrap().keys() {
-            if !matches!(name.as_str(), "key" | "prompt" | "role" | "attach" | "image" | "out") {
+            if !matches!(
+                name.as_str(),
+                "key" | "prompt" | "role" | "attach" | "image" | "out"
+            ) {
                 return fail(format!("{key}: unknown field '{name}'"));
             }
         }
@@ -542,13 +712,18 @@ fn submit_list(cfg: &Config, options: &Options) -> Result<u8> {
         if let Some(role) = string_field(entry, "role", key)?.or(default_role) {
             options.values.insert("role".into(), role.into());
         }
-        for (name, paths) in [("attach", &mut options.attach), ("image", &mut options.image)] {
+        for (name, paths) in [
+            ("attach", &mut options.attach),
+            ("image", &mut options.image),
+        ] {
             if let Some(value) = entry.get(name) {
-                *paths = serde_json::from_value(value.clone())
-                    .map_err(|_| GatewayError(format!("{key}: {name} must be an array of paths")))?;
+                *paths = serde_json::from_value(value.clone()).map_err(|_| {
+                    GatewayError(format!("{key}: {name} must be an array of paths"))
+                })?;
             }
         }
-        let req = request(cfg, &options).map_err(|error| GatewayError(format!("{key}: {error}")))?;
+        let req =
+            request(cfg, &options).map_err(|error| GatewayError(format!("{key}: {error}")))?;
         if let Some(out) = string_field(entry, "out", key)? {
             check_destination(&mut destinations, key, out, req.role["kind"] == "image")?;
         }
@@ -563,7 +738,11 @@ fn submit_list(cfg: &Config, options: &Options) -> Result<u8> {
     }
     if options.has("quiet") {
         for row in jobs {
-            println!("{} {}", row["key"].as_str().unwrap(), row["status"].as_str().unwrap());
+            println!(
+                "{} {}",
+                row["key"].as_str().unwrap(),
+                row["status"].as_str().unwrap()
+            );
         }
     } else {
         print(&json!({ "jobs": jobs }));
@@ -605,21 +784,31 @@ fn wait_targets(options: &Options) -> Result<Vec<(String, Option<String>)>> {
 }
 
 fn elapsed_seconds(current: &Value) -> Option<u64> {
-    current["createdAt"].as_str().and_then(parse_iso_ms).map(|created| {
-        let end = current["finishedAt"].as_str().and_then(parse_iso_ms).unwrap_or_else(now_ms);
-        ((end - created).max(0) / 1000) as u64
-    })
+    current["createdAt"]
+        .as_str()
+        .and_then(parse_iso_ms)
+        .map(|created| {
+            let end = current["finishedAt"]
+                .as_str()
+                .and_then(parse_iso_ms)
+                .unwrap_or_else(now_ms);
+            ((end - created).max(0) / 1000) as u64
+        })
 }
 
 fn wait_batch(cfg: &Config, options: &Options) -> Result<u8> {
     let all = options.has("all");
-    if all == options.has("any") || (options.get("list").is_none() && options.get("keys").is_none()) {
+    if all == options.has("any") || (options.get("list").is_none() && options.get("keys").is_none())
+    {
         return fail("wait needs one of --all or --any and a --list or --keys");
     }
     if options.get("key").is_some() || options.get("out").is_some() {
         return fail("batch wait excludes --key and --out");
     }
-    let seconds = options.get("wait-sec").unwrap_or("540").parse::<u64>()
+    let seconds = options
+        .get("wait-sec")
+        .unwrap_or("540")
+        .parse::<u64>()
         .map_err(|_| GatewayError("--wait-sec must be a nonnegative integer".into()))?;
     let targets = wait_targets(options)?;
     let mut destinations = Vec::new();
@@ -643,7 +832,8 @@ fn wait_batch(cfg: &Config, options: &Options) -> Result<u8> {
             done.push(key);
             if status == "succeeded" {
                 if let Some(path) = out {
-                    written = deliver(&job, Path::new(path)).map_err(|error| GatewayError(format!("deliver {key}: {error}")))?;
+                    written = deliver(&job, Path::new(path))
+                        .map_err(|error| GatewayError(format!("deliver {key}: {error}")))?;
                 }
             } else {
                 failed = true;
@@ -653,13 +843,28 @@ fn wait_batch(cfg: &Config, options: &Options) -> Result<u8> {
         }
         jobs.push(json!({ "key": key, "status": status, "elapsedSeconds": elapsed_seconds(&job), "written": written }));
     }
-    let timed_out = if all { !pending.is_empty() } else { done.is_empty() };
-    print(&json!({ "mode": if all { "all" } else { "any" }, "jobs": jobs, "done": done, "pending": pending }));
-    Ok(if timed_out { STILL_RUNNING } else if failed { NOT_APPROVED } else { 0 })
+    let timed_out = if all {
+        !pending.is_empty()
+    } else {
+        done.is_empty()
+    };
+    print(
+        &json!({ "mode": if all { "all" } else { "any" }, "jobs": jobs, "done": done, "pending": pending }),
+    );
+    Ok(if timed_out {
+        STILL_RUNNING
+    } else if failed {
+        NOT_APPROVED
+    } else {
+        0
+    })
 }
 
 fn print(value: &Value) {
-    println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
 }
 
 fn report(current: &Value, extra: Value) -> u8 {
@@ -677,8 +882,17 @@ fn report(current: &Value, extra: Value) -> u8 {
     }
 }
 
-fn wait_and_report(cfg: &Config, o: &Options, key: &str, mut extra: Value, report_sign_in: bool) -> CliResult<u8> {
-    let seconds: u64 = o.get("wait-sec").map(|s| s.parse().unwrap_or(540)).unwrap_or(540);
+fn wait_and_report(
+    cfg: &Config,
+    o: &Options,
+    key: &str,
+    mut extra: Value,
+    report_sign_in: bool,
+) -> CliResult<u8> {
+    let seconds: u64 = o
+        .get("wait-sec")
+        .map(|s| s.parse().unwrap_or(540))
+        .unwrap_or(540);
     let done = job::wait(cfg, key, Duration::from_secs(seconds))?;
     if let Some(out) = o.get("out") {
         if done.get("status").and_then(Value::as_str) == Some("succeeded") {
@@ -711,7 +925,10 @@ impl<'a> StatusOptions<'a> {
             match name.and_then(|name| Command::Status.flag_kind(name)) {
                 Some("boolean") if !options.json_output => options.json_output = true,
                 Some("directory") if options.root.is_none() && options.context.is_none() => {
-                    let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")) else {
+                    let Some(path) = args
+                        .next()
+                        .filter(|p| !p.is_empty() && !p.starts_with("--"))
+                    else {
                         return fail(format!("{arg} needs a directory"));
                     };
                     if name == Some("root") {
@@ -732,9 +949,14 @@ impl<'a> StatusOptions<'a> {
 }
 
 fn status(args: &[String], agent: bool) -> CliResult<u8> {
-    let StatusOptions { root, context, json_output, keys } = StatusOptions::parse(args)
-        .map_err(|error| Failure::wrong_call(error, NOT_APPROVED))?;
-    let cfg = Config::for_cli(root, context, agent).map_err(|error| Failure::from(error).with_code(NOT_APPROVED))?;
+    let StatusOptions {
+        root,
+        context,
+        json_output,
+        keys,
+    } = StatusOptions::parse(args).map_err(|error| Failure::wrong_call(error, NOT_APPROVED))?;
+    let cfg = Config::for_cli(root, context, agent)
+        .map_err(|error| Failure::from(error).with_code(NOT_APPROVED))?;
     let mut rows = Vec::new();
     let mut failure = None;
     for key in keys {
@@ -817,10 +1039,18 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
         return status(&args[1..], agent);
     }
     if agent && command.is_none() {
-        return Err(Failure::wrong_call(GatewayError(USAGE.into()), COMMAND_FAILED));
+        return Err(Failure::wrong_call(
+            GatewayError(USAGE.into()),
+            COMMAND_FAILED,
+        ));
     }
-    let o = parse(command, &args[1..]).map_err(|error| Failure::wrong_call(error, COMMAND_FAILED))?;
-    let cfg = Config::for_cli(o.get("root").map(Path::new), o.get("context").map(Path::new), agent)?;
+    let o =
+        parse(command, &args[1..]).map_err(|error| Failure::wrong_call(error, COMMAND_FAILED))?;
+    let cfg = Config::for_cli(
+        o.get("root").map(Path::new),
+        o.get("context").map(Path::new),
+        agent,
+    )?;
     match command {
         Some(Command::Expert) => expert::run(&cfg, &o, agent),
         Some(Command::Run) => {
@@ -839,9 +1069,21 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
             }
             Ok(0)
         }
-        Some(Command::Wait) if o.has("all") || o.has("any") || o.get("keys").is_some() || o.get("list").is_some() => Ok(wait_batch(&cfg, &o)?),
-        Some(Command::Wait) => wait_and_report(&cfg, &o, o.get("key").unwrap_or(""), json!({}), false),
-        Some(Command::Job) => Ok(report(&job::job(&cfg, o.get("key").unwrap_or(""))?, json!({}))),
+        Some(Command::Wait)
+            if o.has("all")
+                || o.has("any")
+                || o.get("keys").is_some()
+                || o.get("list").is_some() =>
+        {
+            Ok(wait_batch(&cfg, &o)?)
+        }
+        Some(Command::Wait) => {
+            wait_and_report(&cfg, &o, o.get("key").unwrap_or(""), json!({}), false)
+        }
+        Some(Command::Job) => Ok(report(
+            &job::job(&cfg, o.get("key").unwrap_or(""))?,
+            json!({}),
+        )),
         Some(Command::Work) => {
             job::work(&cfg, o.get("key").unwrap_or(""))?;
             Ok(0)
@@ -853,7 +1095,11 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
         Some(Command::Check) => {
             let result = job::check(&cfg, &role(&cfg, &o)?)?;
             print(&result);
-            Ok(if result.get("ok") == Some(&json!(true)) { 0 } else { 2 })
+            Ok(if result.get("ok") == Some(&json!(true)) {
+                0
+            } else {
+                2
+            })
         }
         Some(Command::Account) => {
             print(&job::account(&cfg));
@@ -867,13 +1113,18 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
             println!("{USAGE}");
             Ok(COMMAND_FAILED)
         }
-        Some(Command::Release | Command::Flow | Command::Status) => unreachable!("handled before job parsing"),
+        Some(Command::Release | Command::Flow | Command::Status) => {
+            unreachable!("handled before job parsing")
+        }
     }
 }
 
 fn requests_status_json(args: &[String]) -> bool {
-    args.first().is_some_and(|name| Command::named(name) == Some(Command::Status))
-        && args[1..].iter().any(|arg| arg.strip_prefix("--") == Some(JSON_FLAG))
+    args.first()
+        .is_some_and(|name| Command::named(name) == Some(Command::Status))
+        && args[1..]
+            .iter()
+            .any(|arg| arg.strip_prefix("--") == Some(JSON_FLAG))
 }
 
 fn main() -> ExitCode {
@@ -881,7 +1132,8 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let agent = agent_requested() || (!std::io::stdout().is_terminal() && requests_status_json(&args));
+    let agent =
+        agent_requested() || (!std::io::stdout().is_terminal() && requests_status_json(&args));
     match main_inner(&args, agent) {
         Ok(code) => ExitCode::from(code),
         Err(failure) => ExitCode::from(failure.print(agent)),

@@ -12,8 +12,14 @@ pub(super) fn binaries() -> &'static FixtureBinaries {
         // These binaries belong to sibling packages. Cargo reports their paths in the build output.
         const FAKE: &str = "zodchi-e2e-fake-codex-flow";
         let test = std::env::current_exe().unwrap();
-        let directory = test.ancestors()
-            .find(|p| matches!(p.file_name().and_then(|n| n.to_str()), Some("deps" | "build")))
+        let directory = test
+            .ancestors()
+            .find(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("deps" | "build")
+                )
+            })
             .and_then(|p| p.parent())
             .and_then(|p| p.file_name());
         let profile = match directory.and_then(|name| name.to_str()) {

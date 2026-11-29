@@ -44,7 +44,10 @@ pub(super) fn run(
 }
 
 pub(super) fn run_with_env(
-    tool: Tool<'_>, journal: &mut Journal, step: &str, attempt: u32,
+    tool: Tool<'_>,
+    journal: &mut Journal,
+    step: &str,
+    attempt: u32,
     extra: &[(&str, &Path)],
 ) -> Result<Value> {
     let began = Instant::now();

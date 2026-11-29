@@ -159,8 +159,12 @@ static ENTRIES: &[&Entry] = &[
 ];
 
 pub(crate) fn preview_workflows() -> String {
-    ENTRIES.iter().filter(|entry| entry.dry_run.is_some())
-        .map(|entry| entry.name).collect::<Vec<_>>().join(", ")
+    ENTRIES
+        .iter()
+        .filter(|entry| entry.dry_run.is_some())
+        .map(|entry| entry.name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(crate) fn get(name: &str) -> Option<&'static Entry> {
@@ -266,9 +270,17 @@ mod tests {
         assert_eq!(compiled, shipped);
         for entry in ENTRIES {
             let item = catalog_entry(entry.name).unwrap_or_else(|| {
-                panic!("workflow {:?} is missing from the shipped catalog", entry.name)
+                panic!(
+                    "workflow {:?} is missing from the shipped catalog",
+                    entry.name
+                )
             });
-            assert_eq!(item["version"].as_str(), Some(entry.catalog_version), "{}", entry.name);
+            assert_eq!(
+                item["version"].as_str(),
+                Some(entry.catalog_version),
+                "{}",
+                entry.name
+            );
         }
     }
 }

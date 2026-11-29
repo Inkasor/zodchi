@@ -37,7 +37,10 @@ pub(crate) struct Source {
 
 impl Source {
     pub fn context(text: String) -> Self {
-        Self { text, origin: Origin::Context }
+        Self {
+            text,
+            origin: Origin::Context,
+        }
     }
 }
 
@@ -102,7 +105,11 @@ pub fn capture(raw: &Value, cfg: &Config) -> Result<(Value, bool)> {
             {
                 continue;
             }
-            let Some(size) = entry.split_ascii_whitespace().nth(3).and_then(|size| size.parse::<usize>().ok()) else {
+            let Some(size) = entry
+                .split_ascii_whitespace()
+                .nth(3)
+                .and_then(|size| size.parse::<usize>().ok())
+            else {
                 continue;
             };
             let alias = format!("{id}/{file}");
@@ -118,8 +125,12 @@ pub fn capture(raw: &Value, cfg: &Config) -> Result<(Value, bool)> {
         "inventory": inventory, "sources": sources, "public": public,
         "allowPrivateWords": allowed, "oversized": oversized,
     });
-    let CapturedTask { screened, locations, word_exception, rewrote_paths } =
-        capture_task(raw, cfg, &material, &scrubber)?;
+    let CapturedTask {
+        screened,
+        locations,
+        word_exception,
+        rewrote_paths,
+    } = capture_task(raw, cfg, &material, &scrubber)?;
     if locations.is_empty() {
         if let Some(problem) = screened.get("taskProblem").and_then(Value::as_str) {
             return fail(problem);
@@ -128,10 +139,14 @@ pub fn capture(raw: &Value, cfg: &Config) -> Result<(Value, bool)> {
         material["taskScreening"] = json!({ "locations": locations });
         if let Some(approved) = word_exception {
             // Bind a future approval to this snapshot without storing its words or lines.
-            material["taskScreening"]["wordApprovalSha256"] = json!(sha256_hex(approved.to_string()));
+            material["taskScreening"]["wordApprovalSha256"] =
+                json!(sha256_hex(approved.to_string()));
         }
     }
-    material.as_object_mut().expect("pinned material").extend(screened);
+    material
+        .as_object_mut()
+        .expect("pinned material")
+        .extend(screened);
     Ok((material, rewrote_paths))
 }
 
@@ -142,12 +157,21 @@ struct CapturedTask {
     rewrote_paths: bool,
 }
 
-pub(crate) fn task_word_exception(raw: &Value, cfg: &Config, material: &Value) -> Result<Option<Value>> {
+pub(crate) fn task_word_exception(
+    raw: &Value,
+    cfg: &Config,
+    material: &Value,
+) -> Result<Option<Value>> {
     let scrubber = scrubber(cfg, material)?;
     Ok(capture_task(raw, cfg, material, &scrubber)?.word_exception)
 }
 
-fn capture_task(raw: &Value, cfg: &Config, material: &Value, scrubber: &Scrubber) -> Result<CapturedTask> {
+fn capture_task(
+    raw: &Value,
+    cfg: &Config,
+    material: &Value,
+    scrubber: &Scrubber,
+) -> Result<CapturedTask> {
     let sources = material["sources"].as_array().expect("pinned sources");
     let inventory = material["inventory"].as_array().expect("pinned inventory");
     let public = material["public"] == true;
@@ -191,7 +215,10 @@ fn capture_task(raw: &Value, cfg: &Config, material: &Value, scrubber: &Scrubber
         let alias = source["id"].as_str().unwrap_or("");
         for path in ["AGENTS.md", "CLAUDE.md"] {
             let name = format!("{alias}/{path}");
-            if inventory.iter().any(|file| file.as_str() == Some(name.as_str())) {
+            if inventory
+                .iter()
+                .any(|file| file.as_str() == Some(name.as_str()))
+            {
                 if let SourceText::Screened(text) = read_source(sources, &name, &screen)? {
                     documents.push((name, false, TaskText::same(text)));
                 }
@@ -251,7 +278,10 @@ fn capture_task(raw: &Value, cfg: &Config, material: &Value, scrubber: &Scrubber
                     }
                 }
             }
-            questions.push((task.screen(&format!("questions[{}]", index + 1), text), files));
+            questions.push((
+                task.screen(&format!("questions[{}]", index + 1), text),
+                files,
+            ));
         }
     }
     let screened = task_material(&goal, &documents, &questions, false)?;
@@ -264,7 +294,10 @@ fn capture_task(raw: &Value, cfg: &Config, material: &Value, scrubber: &Scrubber
         }))
     };
     Ok(CapturedTask {
-        screened, locations: task.locations, word_exception, rewrote_paths: task.rewrote_paths,
+        screened,
+        locations: task.locations,
+        word_exception,
+        rewrote_paths: task.rewrote_paths,
     })
 }
 
@@ -276,16 +309,27 @@ struct TaskText {
 
 impl TaskText {
     fn same(screened: String) -> Self {
-        Self { screened, with_words: None, affected: false }
+        Self {
+            screened,
+            with_words: None,
+            affected: false,
+        }
     }
 
     fn select(&self, allow: bool) -> &str {
-        self.with_words.as_deref().filter(|_| allow).unwrap_or(&self.screened)
+        self.with_words
+            .as_deref()
+            .filter(|_| allow)
+            .unwrap_or(&self.screened)
     }
 
     fn usable(&self, allow: bool) -> bool {
-        !self.affected || self.select(allow).lines().map(str::trim)
-            .any(|line| !line.is_empty() && !withheld_line(line))
+        !self.affected
+            || self
+                .select(allow)
+                .lines()
+                .map(str::trim)
+                .any(|line| !line.is_empty() && !withheld_line(line))
     }
 }
 
@@ -300,16 +344,27 @@ struct TaskScreening<'a> {
 
 impl<'a> TaskScreening<'a> {
     fn new(scrubber: &'a Scrubber, places: &'a [(String, &'static str)], public: bool) -> Self {
-        Self { scrubber, places, public, locations: Vec::new(), words: BTreeSet::new(), rewrote_paths: false }
+        Self {
+            scrubber,
+            places,
+            public,
+            locations: Vec::new(),
+            words: BTreeSet::new(),
+            rewrote_paths: false,
+        }
     }
 
     fn screen(&mut self, name: &str, raw: &str) -> TaskText {
         let prior = self.locations.len();
-        let paths = screen_public_paths(checks::screen_paths(raw.lines(), self.places), self.public);
+        let paths =
+            screen_public_paths(checks::screen_paths(raw.lines(), self.places), self.public);
         let mut screened = Vec::new();
         let mut with_words = Vec::new();
-        for (index, ((line, reason), path_screened)) in self.scrubber.design_lines(raw)
-            .zip(paths.split('\n')).enumerate()
+        for (index, ((line, reason), path_screened)) in self
+            .scrubber
+            .design_lines(raw)
+            .zip(paths.split('\n'))
+            .enumerate()
         {
             let location = index + 1;
             // Apply the existing task line rule even when a line also matches a private word.
@@ -319,27 +374,31 @@ impl<'a> TaskScreening<'a> {
                 }
                 reason => reason,
             };
-            let (visible, allowed) = match (reason, line != path_screened, path_screened == PRIVATE_PATH) {
-                (Some(Withholding::PrivateWord), true, _) | (None, true, true) => {
-                    self.locations.push(format!("{name}:{location} (private-path)"));
-                    (PRIVATE_PATH, PRIVATE_PATH)
-                }
-                (Some(reason), _, _) => {
-                    self.locations.push(format!("{name}:{location} ({})", reason.reason()));
-                    let marker = reason.marker();
-                    let allowed = if self.public && matches!(reason, Withholding::PrivateWord) {
-                        self.words.extend(self.scrubber.matching_words(line).map(String::from));
-                        line
-                    } else {
-                        marker
-                    };
-                    (marker, allowed)
-                }
-                (None, rewritten, _) => {
-                    self.rewrote_paths |= rewritten;
-                    (path_screened, path_screened)
-                }
-            };
+            let (visible, allowed) =
+                match (reason, line != path_screened, path_screened == PRIVATE_PATH) {
+                    (Some(Withholding::PrivateWord), true, _) | (None, true, true) => {
+                        self.locations
+                            .push(format!("{name}:{location} (private-path)"));
+                        (PRIVATE_PATH, PRIVATE_PATH)
+                    }
+                    (Some(reason), _, _) => {
+                        self.locations
+                            .push(format!("{name}:{location} ({})", reason.reason()));
+                        let marker = reason.marker();
+                        let allowed = if self.public && matches!(reason, Withholding::PrivateWord) {
+                            self.words
+                                .extend(self.scrubber.matching_words(line).map(String::from));
+                            line
+                        } else {
+                            marker
+                        };
+                        (marker, allowed)
+                    }
+                    (None, rewritten, _) => {
+                        self.rewrote_paths |= rewritten;
+                        (path_screened, path_screened)
+                    }
+                };
             screened.push(visible);
             with_words.push(allowed);
         }
@@ -357,20 +416,33 @@ fn task_material(
     questions: &[(TaskText, Vec<String>)],
     allow: bool,
 ) -> Result<Map<String, Value>> {
-    let documents_for = |include_extracts| documents.iter()
-        .filter(|(_, extract, _)| include_extracts || !*extract)
-        .map(|(name, _, text)| (name.clone(), text.select(allow).as_bytes().to_vec()))
-        .collect::<Vec<_>>();
+    let documents_for = |include_extracts| {
+        documents
+            .iter()
+            .filter(|(_, extract, _)| include_extracts || !*extract)
+            .map(|(name, _, text)| (name.clone(), text.select(allow).as_bytes().to_vec()))
+            .collect::<Vec<_>>()
+    };
     let context = compose_prompt(goal.select(allow), &documents_for(true))?;
-    let extracts: BTreeMap<_, _> = documents.iter().filter(|(_, extract, _)| *extract)
-        .map(|(name, _, text)| (name, text.select(allow))).collect();
-    let research_context = if extracts.is_empty() { None } else {
+    let extracts: BTreeMap<_, _> = documents
+        .iter()
+        .filter(|(_, extract, _)| *extract)
+        .map(|(name, _, text)| (name, text.select(allow)))
+        .collect();
+    let research_context = if extracts.is_empty() {
+        None
+    } else {
         Some(compose_prompt(goal.select(allow), &documents_for(false))?)
     };
-    let questions: Vec<_> = questions.iter().filter(|(text, _)| text.usable(allow))
-        .map(|(text, files)| json!({ "question": text.select(allow), "files": files })).collect();
-    let needs_plan = questions.is_empty() || questions.iter()
-        .any(|question| question["files"].as_array().is_some_and(Vec::is_empty));
+    let questions: Vec<_> = questions
+        .iter()
+        .filter(|(text, _)| text.usable(allow))
+        .map(|(text, files)| json!({ "question": text.select(allow), "files": files }))
+        .collect();
+    let needs_plan = questions.is_empty()
+        || questions
+            .iter()
+            .any(|question| question["files"].as_array().is_some_and(Vec::is_empty));
     let mut material = Map::from_iter([
         ("context".into(), json!(context)),
         ("researchContext".into(), json!(research_context)),
@@ -458,9 +530,17 @@ fn screen_public_paths(screened: String, public: bool) -> String {
     if !public {
         return screened;
     }
-    screened.split('\n')
-        .map(|line| if public_path(line) { PRIVATE_PATH } else { line })
-        .collect::<Vec<_>>().join("\n")
+    screened
+        .split('\n')
+        .map(|line| {
+            if public_path(line) {
+                PRIVATE_PATH
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn join_screened(mut lines: Vec<&str>, public: bool) -> String {
@@ -489,38 +569,54 @@ impl AnswerScreening<'_> {
         let quoted = line.strip_prefix("> ").map(str::trim_start).unwrap_or(line);
         self.supplied.contains(line)
             || self.supplied.contains(quoted)
-            || quoted.strip_prefix('`').and_then(|quote| quote.strip_suffix('`'))
+            || quoted
+                .strip_prefix('`')
+                .and_then(|quote| quote.strip_suffix('`'))
                 .is_some_and(|quote| self.supplied.contains(quote))
     }
 
     fn withholdings(&self, text: &str) -> Vec<(usize, &'static str)> {
-        let paths = screen_public_paths(checks::screen_paths(text.lines(), self.places), self.public);
-        self.scrubber.design_lines(text).zip(paths.split('\n')).enumerate()
+        let paths =
+            screen_public_paths(checks::screen_paths(text.lines(), self.places), self.public);
+        self.scrubber
+            .design_lines(text)
+            .zip(paths.split('\n'))
+            .enumerate()
             .filter_map(|(index, ((line, reason), path_screened))| {
                 if self.is_supplied(line) {
                     return None;
                 }
-                let reason = reason.or_else(|| checks::credential_line(line).then_some(Withholding::Value));
-                reason.map(|reason| reason.reason()).or_else(|| (line != path_screened).then_some("private-path"))
+                let reason =
+                    reason.or_else(|| checks::credential_line(line).then_some(Withholding::Value));
+                reason
+                    .map(|reason| reason.reason())
+                    .or_else(|| (line != path_screened).then_some("private-path"))
                     .map(|reason| (index + 1, reason))
-            }).collect()
+            })
+            .collect()
     }
 
     pub fn keep_lines(&mut self, field: &str, text: &str) -> String {
         let mut omitted = self.withholdings(text).into_iter().peekable();
-        text.split_inclusive('\n').enumerate().filter_map(|(index, line)| {
-            let number = index + 1;
-            if let Some((_, reason)) = omitted.next_if(|(at, _)| *at == number) {
-                self.rejected.push(json!({ "field": field, "line": number, "reason": reason }));
-                None
-            } else {
-                Some(line)
-            }
-        }).collect()
+        text.split_inclusive('\n')
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let number = index + 1;
+                if let Some((_, reason)) = omitted.next_if(|(at, _)| *at == number) {
+                    self.rejected
+                        .push(json!({ "field": field, "line": number, "reason": reason }));
+                    None
+                } else {
+                    Some(line)
+                }
+            })
+            .collect()
     }
 
     fn reason(&self, text: &Value) -> Option<&'static str> {
-        self.withholdings(text.as_str()?).first().map(|(_, reason)| *reason)
+        self.withholdings(text.as_str()?)
+            .first()
+            .map(|(_, reason)| *reason)
     }
 }
 
@@ -570,7 +666,8 @@ fn source_size_error(name: &str, bytes: usize) -> String {
 pub(crate) fn repository_alias(material: &Value, alias: &str) -> bool {
     material["extracts"].get(alias).is_none()
         && (material["oversized"].get(alias).is_some()
-            || material["inventory"].as_array()
+            || material["inventory"]
+                .as_array()
                 .is_some_and(|files| files.iter().any(|file| file.as_str() == Some(alias))))
 }
 
@@ -582,7 +679,12 @@ pub(crate) fn question_sources(
     let available = material["sources"].as_array().expect("pinned Git sources");
     let scrubber = scrubber(cfg, material)?;
     let places = places(cfg, available);
-    let screen = |text: &str| trim_public_text(scrubber.repository_text(text, &places), material["public"] == true);
+    let screen = |text: &str| {
+        trim_public_text(
+            scrubber.repository_text(text, &places),
+            material["public"] == true,
+        )
+    };
     let mut sources = BTreeMap::new();
     let mut omitted = Vec::new();
     for file in text_list(&question["files"], "question.files")? {
@@ -596,16 +698,26 @@ pub(crate) fn question_sources(
         }
         match read_source(available, &file, &screen)? {
             SourceText::Screened(text) => {
-                sources.insert(file, Source { text, origin: Origin::Repository });
+                sources.insert(
+                    file,
+                    Source {
+                        text,
+                        origin: Origin::Repository,
+                    },
+                );
             }
             SourceText::TooLarge(bytes) => omitted.push(source_size_error(&file, bytes)),
-            SourceText::Unavailable => omitted.push(format!("The question file {file} is unavailable as screened text.")),
+            SourceText::Unavailable => omitted.push(format!(
+                "The question file {file} is unavailable as screened text."
+            )),
         }
     }
     if sources.is_empty() || !omitted.is_empty() {
         for (file, value) in material["extracts"].as_object().into_iter().flatten() {
             if let Some(text) = value.as_str() {
-                sources.entry(file.clone()).or_insert_with(|| Source::context(text.to_owned()));
+                sources
+                    .entry(file.clone())
+                    .or_insert_with(|| Source::context(text.to_owned()));
             }
         }
     }
@@ -643,9 +755,11 @@ pub(crate) fn retain_verified_facts(
                 if origin == Origin::Repository {
                     repository_facts += 1;
                 }
-                fact.as_object_mut().expect("verified fields").retain(|field, _| {
-                    matches!(field.as_str(), "claim" | "file" | "line" | "quote")
-                });
+                fact.as_object_mut()
+                    .expect("verified fields")
+                    .retain(|field, _| {
+                        matches!(field.as_str(), "claim" | "file" | "line" | "quote")
+                    });
                 // This is the supplied line, even when the answer used a verbatim excerpt.
                 fact["quote"] = json!(line);
                 accepted.push(fact);
@@ -654,9 +768,9 @@ pub(crate) fn retain_verified_facts(
         }
     }
     *facts = accepted;
-    data.as_object_mut().expect("validated fact response").retain(|field, _| {
-        matches!(field.as_str(), "facts" | "unknowns")
-    });
+    data.as_object_mut()
+        .expect("validated fact response")
+        .retain(|field, _| matches!(field.as_str(), "facts" | "unknowns"));
     if !rejected.is_empty() {
         data["rejectedFacts"] = json!(rejected);
     }
@@ -682,7 +796,8 @@ fn cited_line<'a>(
         .and_then(|n| usize::try_from(n).ok())
         .filter(|n| *n > 0)
         .ok_or("invalid line number")?;
-    let line = source.text
+    let line = source
+        .text
         .lines()
         .nth(number - 1)
         .map(str::trim)

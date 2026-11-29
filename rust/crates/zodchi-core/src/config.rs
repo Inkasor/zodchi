@@ -1,12 +1,12 @@
 //! Where things are: the repository of the call, its job folder, the installed roles, the Codex program and the
 //! subscriptions (Codex homes) the user listed.
 
+use crate::process::command_without_window;
 use crate::util::{fail, Result};
 use serde_json::{json, Value};
 use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use crate::process::command_without_window;
 
 // No cap by default (owner decision 2026-11-21): maxParallelJobs is an optional cap.
 const DEFAULT_MAX_PARALLEL_JOBS: usize = usize::MAX;
@@ -26,7 +26,10 @@ pub fn cli_warning(
     diagnostic: fmt::Arguments<'_>,
 ) {
     if agent {
-        eprintln!("{}", json!({ "warning": { "kind": kind, "message": message } }));
+        eprintln!(
+            "{}",
+            json!({ "warning": { "kind": kind, "message": message } })
+        );
     } else {
         eprintln!("{diagnostic}");
     }
@@ -69,7 +72,9 @@ pub fn user_home() -> PathBuf {
 
 pub fn is_source_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64)
-        && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A DEV executable installed under its source revision can pin that revision in a new run.
@@ -85,12 +90,21 @@ pub fn dev_build_commit(home: &Path) -> Option<String> {
 }
 
 fn git_top(cwd: &Path) -> Option<PathBuf> {
-    let out = command_without_window("git").arg("-C").arg(cwd).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let out = command_without_window("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() { None } else { std::path::absolute(text).ok() }
+    if text.is_empty() {
+        None
+    } else {
+        std::path::absolute(text).ok()
+    }
 }
 
 fn on_path(names: &[&str]) -> Option<PathBuf> {
@@ -112,11 +126,19 @@ pub fn find_codex() -> PathBuf {
     if let Some(bin) = var_set("ZODCHI_CODEX_BIN") {
         return PathBuf::from(bin);
     }
-    if let Some(native) = on_path(if cfg!(windows) { &["codex.exe"] } else { &["codex"] }) {
+    if let Some(native) = on_path(if cfg!(windows) {
+        &["codex.exe"]
+    } else {
+        &["codex"]
+    }) {
         // On POSIX npm links `codex` to codex.js; that is run through Node like the other case.
         return native;
     }
-    if let Some(node) = on_path(if cfg!(windows) { &["node.exe"] } else { &["node"] }) {
+    if let Some(node) = on_path(if cfg!(windows) {
+        &["node.exe"]
+    } else {
+        &["node"]
+    }) {
         let dir = node.parent().unwrap_or(Path::new("."));
         for candidate in [
             dir.join("node_modules/@openai/codex/bin/codex.js"),
@@ -135,8 +157,13 @@ pub fn find_codex() -> PathBuf {
 pub fn load_accounts(home: &Path) -> Result<Vec<Account>> {
     let file = home.join("accounts.json");
     if !file.exists() {
-        let codex_home = var_set("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| user_home().join(".codex"));
-        return Ok(vec![Account { name: "default".into(), codex_home }]);
+        let codex_home = var_set("CODEX_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_home().join(".codex"));
+        return Ok(vec![Account {
+            name: "default".into(),
+            codex_home,
+        }]);
     }
     let text = std::fs::read_to_string(&file)?;
     let value: Value = match serde_json::from_str(&text) {
@@ -144,14 +171,39 @@ pub fn load_accounts(home: &Path) -> Result<Vec<Account>> {
         Err(_) => return fail(format!("{} is not JSON", file.display())),
     };
     let mut accounts = Vec::new();
-    for (index, entry) in value.get("accounts").and_then(Value::as_array).cloned().unwrap_or_default().iter().enumerate() {
-        let name = entry.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    for (index, entry) in value
+        .get("accounts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let codex_home = entry.get("codexHome").and_then(Value::as_str).unwrap_or("");
-        if name.is_empty() || codex_home.is_empty() || accounts.iter().any(|a: &Account| a.name == name) {
-            return fail(format!("{}: account {} needs a unique name and a codexHome", file.display(), index + 1));
+        if name.is_empty()
+            || codex_home.is_empty()
+            || accounts.iter().any(|a: &Account| a.name == name)
+        {
+            return fail(format!(
+                "{}: account {} needs a unique name and a codexHome",
+                file.display(),
+                index + 1
+            ));
         }
-        let expanded = if let Some(rest) = codex_home.strip_prefix("~/") { user_home().join(rest) } else { PathBuf::from(codex_home) };
-        accounts.push(Account { name, codex_home: expanded });
+        let expanded = if let Some(rest) = codex_home.strip_prefix("~/") {
+            user_home().join(rest)
+        } else {
+            PathBuf::from(codex_home)
+        };
+        accounts.push(Account {
+            name,
+            codex_home: expanded,
+        });
     }
     if accounts.is_empty() {
         return fail(format!("{} lists no accounts", file.display()));
@@ -249,7 +301,9 @@ impl Config {
             Some(r) => Some(std::path::absolute(r)?),
             None => git_top(&env::current_dir()?),
         };
-        let home = var_set("ZODCHI_HOME").map(PathBuf::from).unwrap_or_else(|| user_home().join(".zodchi"));
+        let home = var_set("ZODCHI_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_home().join(".zodchi"));
         let accounts = load_accounts(&home)?;
         Ok(Config {
             jobs_dir: top.as_ref().map(|t| t.join(".agent-tmp").join("gateway")),
@@ -268,19 +322,28 @@ impl Config {
     /// outside `[a-z0-9-]{1,40}` or a data folder that cannot be made absolute builds no Config.
     pub fn tenant(data_root: &Path, user_id: &str) -> Result<Config> {
         if !crate::util::is_user_id(user_id) {
-            return fail(format!("Not a user id: {user_id:?}; a user id is 1-40 characters a-z 0-9 -."));
+            return fail(format!(
+                "Not a user id: {user_id:?}; a user id is 1-40 characters a-z 0-9 -."
+            ));
         }
         let data = std::path::absolute(data_root)?;
         let user = data.join("users").join(user_id);
-        let home = var_set("ZODCHI_HOME").map(PathBuf::from).unwrap_or_else(|| user_home().join(".zodchi"));
+        let home = var_set("ZODCHI_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_home().join(".zodchi"));
         Ok(Config {
             root: None,
             jobs_dir: Some(user.join("jobs")),
             max_parallel_jobs: TENANT_MAX_PARALLEL_JOBS,
-            roles_dir: var_set("ZODCHI_ROLES").map(PathBuf::from).unwrap_or_else(|| home.join("roles")),
+            roles_dir: var_set("ZODCHI_ROLES")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("roles")),
             home,
             codex_bin: find_codex(),
-            accounts: vec![Account { name: user_id.to_string(), codex_home: user.join("codex-home") }],
+            accounts: vec![Account {
+                name: user_id.to_string(),
+                codex_home: user.join("codex-home"),
+            }],
             standalone: true,
         })
     }

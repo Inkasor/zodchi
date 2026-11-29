@@ -1180,7 +1180,11 @@ fn origin_matches(url: &str, repo: &str) -> bool {
             url.strip_prefix("git@")?.strip_prefix("github.com:")
         }
     });
-    path.is_some_and(|p| p.strip_suffix(".git").unwrap_or(p).eq_ignore_ascii_case(repo))
+    path.is_some_and(|p| {
+        p.strip_suffix(".git")
+            .unwrap_or(p)
+            .eq_ignore_ascii_case(repo)
+    })
 }
 
 fn supported_platform() -> Option<&'static str> {

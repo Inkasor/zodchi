@@ -37,7 +37,11 @@ const COMMANDS: &[(&str, Command, Flags)] = &[
     (
         "build",
         Command::Build,
-        &[("--out", "directory"), ("--source", "directory"), ("--archive", "boolean")],
+        &[
+            ("--out", "directory"),
+            ("--source", "directory"),
+            ("--archive", "boolean"),
+        ],
     ),
     (
         "marketplace",
@@ -47,7 +51,11 @@ const COMMANDS: &[(&str, Command, Flags)] = &[
     (
         "install",
         Command::Install,
-        &[("--archive", "file"), ("--sha256", "digest"), ("--clients", "client-list")],
+        &[
+            ("--archive", "file"),
+            ("--sha256", "digest"),
+            ("--clients", "client-list"),
+        ],
     ),
     (
         "dev",
@@ -56,11 +64,19 @@ const COMMANDS: &[(&str, Command, Flags)] = &[
     ),
     ("notes", Command::Notes, &[("--hook", "boolean")]),
     ("current", Command::Current, &[]),
-    ("register", Command::Register, &[("--clients", "client-list")]),
+    (
+        "register",
+        Command::Register,
+        &[("--clients", "client-list")],
+    ),
     (
         "skill",
         Command::Skill,
-        &[("--print", "boolean"), ("--into", "directory"), ("--force", "boolean")],
+        &[
+            ("--print", "boolean"),
+            ("--into", "directory"),
+            ("--force", "boolean"),
+        ],
     ),
 ];
 

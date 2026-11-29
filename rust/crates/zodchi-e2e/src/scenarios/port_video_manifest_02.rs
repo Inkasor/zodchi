@@ -88,7 +88,10 @@ impl<'a> Fixture<'a> {
         let dir = root.join("video");
         let helper = world
             .checkout()?
-        .join("scripts").join("e2e").join("fixtures").join("video-manifest-v1.mjs");
+            .join("scripts")
+            .join("e2e")
+            .join("fixtures")
+            .join("video-manifest-v1.mjs");
         let cwd = env::current_dir()?;
         fs::create_dir_all(&dir)?;
         Ok(Self {

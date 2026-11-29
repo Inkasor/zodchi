@@ -161,7 +161,9 @@ fn term_occurrences<'a>(
     terms: &'a [(usize, String)],
 ) -> impl Iterator<Item = usize> + 'a {
     let folded = line.to_lowercase();
-    terms.iter().map(move |(_, term)| folded.matches(term).count())
+    terms
+        .iter()
+        .map(move |(_, term)| folded.matches(term).count())
 }
 
 fn match_line(
@@ -454,8 +456,8 @@ fn prepare(raw: &Value) -> Result<(String, Journal)> {
         .map(|value| SearchSpec::parse(value, &cfg))
         .transpose()?;
     if let (Some(archive), Some(search)) = (&archive, &search) {
-        if let Some(position) = term_occurrences(&archive.to_string_lossy(), &search.terms)
-            .position(|count| count != 0)
+        if let Some(position) =
+            term_occurrences(&archive.to_string_lossy(), &search.terms).position(|count| count != 0)
         {
             let index = search.terms[position].0;
             return fail(format!(
@@ -732,7 +734,11 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
             .collect::<Option<Vec<&Value>>>()
     });
     let Some(selected) = selected else {
-        let by = if inventory.get("search").is_some() { "pathSha256 (search is enabled)" } else { "name" };
+        let by = if inventory.get("search").is_some() {
+            "pathSha256 (search is enabled)"
+        } else {
+            "name"
+        };
         let question = format!(
             "Approve copies by precise inventory item {by}. Reply with a JSON object containing inventorySha256 {:?} and copy, an array of names marked archivable. An empty array keeps everything.",
             inventory_digest

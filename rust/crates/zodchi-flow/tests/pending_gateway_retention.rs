@@ -52,7 +52,12 @@ impl Fixture {
     }
 
     fn journal(&self, id: &str) -> Journal {
-        Journal::create(&self.cfg.home, id, &json!({"workflow": "research", "runId": id})).unwrap()
+        Journal::create(
+            &self.cfg.home,
+            id,
+            &json!({"workflow": "research", "runId": id}),
+        )
+        .unwrap()
     }
 }
 
@@ -77,17 +82,22 @@ fn completion_cut_reuses_one_submission_then_reclaims_at_the_normal_cutoff() {
         "kind": "intent", "effect": "gateway job", "executor": "local-gateway",
         "step": step, "attempt": 1, "key": key, "digest": sha256_hex(stored.to_string()), "request": file,
     })).unwrap();
-    let (queued, created) = job::submit(&f.cfg, &Request {
-        key: key.clone(),
-        role,
-        prompt: "Fixture prompt".into(),
-        images: Vec::new(),
-        credits: false,
-        paid: false,
-        resume: None,
-        keep_thread: None,
-        fingerprint: None,
-    }, false).unwrap();
+    let (queued, created) = job::submit(
+        &f.cfg,
+        &Request {
+            key: key.clone(),
+            role,
+            prompt: "Fixture prompt".into(),
+            images: Vec::new(),
+            credits: false,
+            paid: false,
+            resume: None,
+            keep_thread: None,
+            fingerprint: None,
+        },
+        false,
+    )
+    .unwrap();
     assert!(created);
     // Simulate a cut after dispatch, before Flow recorded either submission or result.
     f.finish(&key, queued);
@@ -107,28 +117,54 @@ fn completion_cut_reuses_one_submission_then_reclaims_at_the_normal_cutoff() {
     let (mut journal, _) = Journal::open(&f.cfg.home, id).unwrap();
     let _lock = journal.lock().unwrap();
     journal.load().unwrap();
-    let pick = Pick { provider: "codex".into(), model: "gpt-6.2-sol".into(), effort: "low".into(), account: String::new() };
+    let pick = Pick {
+        provider: "codex".into(),
+        model: "gpt-6.2-sol".into(),
+        effort: "low".into(),
+        account: String::new(),
+    };
     let call = || Call {
-        id, step, round: 1, role: "writer", pick: &pick, schema: &Value::Null,
-        prompt: String::new(), writer_workspace: None,
+        id,
+        step,
+        round: 1,
+        role: "writer",
+        pick: &pick,
+        schema: &Value::Null,
+        prompt: String::new(),
+        writer_workspace: None,
     };
-    let reconcile = |journal: &mut Journal| {
-        match gateway::ask(journal, &f.cfg, call(), |_| Ok(())) {
-            Ok(answer) => answer,
-            Err(CallError::Stop { at, reason }) => panic!("{at}: {reason}"),
-            Err(CallError::Context { bytes }) => panic!("unexpected context size {bytes}"),
-        }
+    let reconcile = |journal: &mut Journal| match gateway::ask(journal, &f.cfg, call(), |_| Ok(()))
+    {
+        Ok(answer) => answer,
+        Err(CallError::Stop { at, reason }) => panic!("{at}: {reason}"),
+        Err(CallError::Context { bytes }) => panic!("unexpected context size {bytes}"),
     };
-    assert_eq!(reconcile(&mut journal), json!({"answer": "existing result"}));
+    assert_eq!(
+        reconcile(&mut journal),
+        json!({"answer": "existing result"})
+    );
     assert_eq!(journal.events().len(), 2);
     assert_eq!(journal.events()[1]["key"], key);
     assert_eq!(journal.events()[1]["kind"], "done");
-    assert_eq!(fs::read_dir(f.cfg.jobs_dir.as_ref().unwrap()).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(f.cfg.jobs_dir.as_ref().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
     job::sweep_at(&f.cfg, cutoff + 1);
     assert!(!f.job_dir(&key).exists());
-    assert_eq!(reconcile(&mut journal), json!({"answer": "existing result"}));
+    assert_eq!(
+        reconcile(&mut journal),
+        json!({"answer": "existing result"})
+    );
     assert_eq!(journal.events().len(), 2);
-    assert_eq!(fs::read_dir(f.cfg.jobs_dir.as_ref().unwrap()).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(f.cfg.jobs_dir.as_ref().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -164,7 +200,11 @@ fn legacy_retention_uses_exact_local_intents_and_fails_closed_on_an_unreadable_j
     tenant.jobs_dir = Some(f.root.join("tenant/jobs"));
     let tenant_job = job::job_dir(&tenant, &local_key).unwrap();
     fs::create_dir_all(&tenant_job).unwrap();
-    fs::copy(f.job_dir(&local_key).join("final.json"), tenant_job.join("final.json")).unwrap();
+    fs::copy(
+        f.job_dir(&local_key).join("final.json"),
+        tenant_job.join("final.json"),
+    )
+    .unwrap();
     job::sweep_at(&tenant, cutoff);
     assert!(!tenant_job.exists());
     assert!(f.job_dir(&local_key).exists());
@@ -178,11 +218,19 @@ fn legacy_retention_uses_exact_local_intents_and_fails_closed_on_an_unreadable_j
     assert!(!f.job_dir("ordinary").exists());
 
     fs::write(&path, events).unwrap();
-    journal.append(json!({"kind": "done", "step": "write", "attempt": 2, "result": {}})).unwrap();
-    journal.append(json!({"kind": "done", "step": "write", "attempt": 1, "key": unrelated, "result": {}})).unwrap();
+    journal
+        .append(json!({"kind": "done", "step": "write", "attempt": 2, "result": {}}))
+        .unwrap();
+    journal
+        .append(
+            json!({"kind": "done", "step": "write", "attempt": 1, "key": unrelated, "result": {}}),
+        )
+        .unwrap();
     job::sweep_at(&f.cfg, cutoff);
     assert!(f.job_dir(&local_key).exists());
-    journal.append(json!({"kind": "done", "step": "write", "attempt": 1, "result": {}})).unwrap();
+    journal
+        .append(json!({"kind": "done", "step": "write", "attempt": 1, "result": {}}))
+        .unwrap();
     job::sweep_at(&f.cfg, cutoff);
     assert!(!f.job_dir(&local_key).exists());
 }

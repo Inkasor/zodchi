@@ -9,7 +9,8 @@ pub fn check_review(v: &Value) -> std::result::Result<(), String> {
     if !v.is_object() {
         return Err("The review answer must be a JSON object.".into());
     }
-    if !["approved", "changes_requested", "blocked"].contains(&v["verdict"].as_str().unwrap_or("")) {
+    if !["approved", "changes_requested", "blocked"].contains(&v["verdict"].as_str().unwrap_or(""))
+    {
         return Err("verdict must be approved, changes_requested or blocked.".into());
     }
     let Some(list) = v["findings"].as_array() else {
@@ -30,6 +31,9 @@ pub fn check_review(v: &Value) -> std::result::Result<(), String> {
 }
 
 pub fn blocking_findings(review: &Value) -> impl Iterator<Item = &Value> {
-    review["findings"].as_array().into_iter().flatten().filter(|finding|
-        !matches!(finding["severity"].as_str(), Some("nit" | "pre-existing")))
+    review["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|finding| !matches!(finding["severity"].as_str(), Some("nit" | "pre-existing")))
 }

@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use zodchi_core::util::{fail, is_user_id, iso, sha256_hex, write_json_atomic, GatewayError, Result};
+use zodchi_core::util::{
+    fail, is_user_id, iso, sha256_hex, write_json_atomic, GatewayError, Result,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
@@ -44,15 +46,37 @@ fn parse(text: &str, file: &Path) -> Result<Vec<User>> {
     let broken = || GatewayError(format!("{} is not a registry of users.", file.display()));
     let value: Value = serde_json::from_str(text).map_err(|_| broken())?;
     let mut users = Vec::new();
-    for entry in value.get("users").and_then(Value::as_array).ok_or_else(broken)? {
+    for entry in value
+        .get("users")
+        .and_then(Value::as_array)
+        .ok_or_else(broken)?
+    {
         let text_of = |k: &str| entry.get(k).and_then(Value::as_str).map(String::from);
-        let (Some(id), Some(name), Some(created_at)) = (text_of("id"), text_of("name"), text_of("createdAt")) else { return Err(broken()) };
-        let hashes = entry.get("tokenHashes").and_then(Value::as_array).ok_or_else(broken)?;
-        let token_hashes: Vec<String> = hashes.iter().filter_map(|h| h.as_str().map(String::from)).collect();
-        if !is_user_id(&id) || token_hashes.len() != hashes.len() || users.iter().any(|u: &User| u.id == id) {
+        let (Some(id), Some(name), Some(created_at)) =
+            (text_of("id"), text_of("name"), text_of("createdAt"))
+        else {
+            return Err(broken());
+        };
+        let hashes = entry
+            .get("tokenHashes")
+            .and_then(Value::as_array)
+            .ok_or_else(broken)?;
+        let token_hashes: Vec<String> = hashes
+            .iter()
+            .filter_map(|h| h.as_str().map(String::from))
+            .collect();
+        if !is_user_id(&id)
+            || token_hashes.len() != hashes.len()
+            || users.iter().any(|u: &User| u.id == id)
+        {
             return Err(broken());
         }
-        users.push(User { id, name, token_hashes, created_at });
+        users.push(User {
+            id,
+            name,
+            token_hashes,
+            created_at,
+        });
     }
     Ok(users)
 }
@@ -60,7 +84,8 @@ fn parse(text: &str, file: &Path) -> Result<Vec<User>> {
 /// The users as the file says now. A missing or broken file is an error: whoever reads it fails closed.
 pub fn load(data: &Path) -> Result<Vec<User>> {
     let file = registry_file(data);
-    let text = fs::read_to_string(&file).map_err(|e| GatewayError(format!("{}: {e}", file.display())))?;
+    let text =
+        fs::read_to_string(&file).map_err(|e| GatewayError(format!("{}: {e}", file.display())))?;
     parse(&text, &file)
 }
 
@@ -76,7 +101,10 @@ pub fn modify<T>(data: &Path, change: impl FnOnce(&mut Vec<User>) -> Result<T>) 
         Err(e) => return fail(format!("{}: {e}", file.display())),
     };
     let out = change(&mut users)?;
-    write_json_atomic(&file, &json!({ "users": users.iter().map(User::to_json).collect::<Vec<_>>() }))?;
+    write_json_atomic(
+        &file,
+        &json!({ "users": users.iter().map(User::to_json).collect::<Vec<_>>() }),
+    )?;
     Ok(out)
 }
 
@@ -101,7 +129,11 @@ fn slug(name: &str) -> String {
         }
     }
     let out = out.trim_end_matches('-').to_string();
-    if out.is_empty() { "user".into() } else { out }
+    if out.is_empty() {
+        "user".into()
+    } else {
+        out
+    }
 }
 
 /// Adds a user and returns it with its token. The id comes from the name with a random tail and is never one whose
@@ -119,7 +151,12 @@ pub fn add(data: &Path, name: &str) -> Result<(User, String)> {
                 break id;
             }
         };
-        let user = User { id, name: name.to_string(), token_hashes: vec![token_hash(&token)], created_at: iso() };
+        let user = User {
+            id,
+            name: name.to_string(),
+            token_hashes: vec![token_hash(&token)],
+            created_at: iso(),
+        };
         fs::create_dir_all(user_dir(data, &user.id).join("codex-home"))?;
         fs::create_dir_all(user_dir(data, &user.id).join("jobs"))?;
         users.push(user.clone());
@@ -131,7 +168,9 @@ pub fn add(data: &Path, name: &str) -> Result<(User, String)> {
 /// Removes a user from the registry. Their folder stays on disk until the admin deletes it.
 pub fn remove(data: &Path, id: &str) -> Result<User> {
     modify(data, |users| {
-        let Some(at) = users.iter().position(|u| u.id == id) else { return fail(format!("No user {id}.")) };
+        let Some(at) = users.iter().position(|u| u.id == id) else {
+            return fail(format!("No user {id}."));
+        };
         Ok(users.remove(at))
     })
 }
@@ -140,7 +179,9 @@ pub fn remove(data: &Path, id: &str) -> Result<User> {
 pub fn reissue(data: &Path, id: &str) -> Result<String> {
     let token = new_token();
     modify(data, |users| {
-        let Some(user) = users.iter_mut().find(|u| u.id == id) else { return fail(format!("No user {id}.")) };
+        let Some(user) = users.iter_mut().find(|u| u.id == id) else {
+            return fail(format!("No user {id}."));
+        };
         user.token_hashes = vec![token_hash(&token)];
         Ok(())
     })?;

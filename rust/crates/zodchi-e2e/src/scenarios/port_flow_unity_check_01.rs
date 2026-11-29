@@ -9,7 +9,9 @@ pub fn flow_unity_check_resume(bin: &Path, out: &Path, scratch: Option<&Path>) -
     let id = "flow-unity-check-resume";
     record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let flow = FlowWorld::create(w)?;
-        let fixture = w.root.join(format!("unity-fixture{}", env::consts::EXE_SUFFIX));
+        let fixture = w
+            .root
+            .join(format!("unity-fixture{}", env::consts::EXE_SUFFIX));
         build_fixture(w, &fixture)?;
 
         let project = flow.repo.join("Unity Project");
@@ -100,7 +102,11 @@ pub fn flow_unity_check_resume(bin: &Path, out: &Path, scratch: Option<&Path>) -
         observe(w, observations, "callsAfterInterruptedResume", json!(calls));
         w.assertion(
             "resume did not issue a second Editor command".into(),
-            calls.iter().filter(|call| *call == "find_gameobjects").count() == 1,
+            calls
+                .iter()
+                .filter(|call| *call == "find_gameobjects")
+                .count()
+                == 1,
         )?;
         w.assertion(
             "later steps remain pending".into(),
@@ -111,7 +117,12 @@ pub fn flow_unity_check_resume(bin: &Path, out: &Path, scratch: Option<&Path>) -
         observe(w, observations, "runsBeforeDurableCut", json!(prior_runs));
         let prior_calls = read_calls(&trace)?;
         observe(w, observations, "callsBeforeDurableCut", json!(prior_calls));
-        let (code, _) = run(w, "--args", &args, &[("ZODCHI_FLOW_CUT", "done unity editor 1")])?;
+        let (code, _) = run(
+            w,
+            "--args",
+            &args,
+            &[("ZODCHI_FLOW_CUT", "done unity editor 1")],
+        )?;
         w.assertion(
             "the first receipt is durable before the cut".into(),
             code == 75,
@@ -194,7 +205,10 @@ fn build_fixture(w: &mut World, fixture: &Path) -> io::Result<()> {
             entry["stdoutBytes"] = json!(output.stdout);
             entry["stderrBytes"] = json!(output.stderr);
             w.commands.push(entry);
-            let check = w.assertion(assertion.into(), code == Some(0) && output.stderr.is_empty());
+            let check = w.assertion(
+                assertion.into(),
+                code == Some(0) && output.stderr.is_empty(),
+            );
             if cfg!(windows) && code == Some(-1073741502) {
                 return Err(io::Error::other("rustc: STATUS_DLL_INIT_FAILED"));
             }

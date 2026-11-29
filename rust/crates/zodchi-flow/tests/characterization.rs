@@ -351,10 +351,13 @@ fn controls(w: &World) {
     let note = note.to_str().unwrap();
     let scope = w.write("scope.json", &json!(["src/extra.mjs"]));
     let scope = scope.to_str().unwrap();
-    w.write(&format!("zodchi/flows/{id}/run.json"), &json!({
-        "runId":id, "workflow":"code-package", "version":"1", "release":"1.0.3", "repo":w.repo,
-        "inputs":{"args":{"budget":{"calls":1}}}
-    }));
+    w.write(
+        &format!("zodchi/flows/{id}/run.json"),
+        &json!({
+            "runId":id, "workflow":"code-package", "version":"1", "release":"1.0.3", "repo":w.repo,
+            "inputs":{"args":{"budget":{"calls":1}}}
+        }),
+    );
     w.put(&format!("zodchi/flows/{id}/events.jsonl"), "");
     // The CLI also appends events, so load the current history for each fixture write.
     let append = |event: Value| {
@@ -410,11 +413,17 @@ fn controls(w: &World) {
     let short = w.flow_text(&["status", id, "--short"]);
     let text = &short.code(0).out;
     assert!(text.contains("ready  writer"), "{text}");
-    assert!(!text.contains("old stop") && !text.contains("Keep the existing wording."), "{text}");
+    assert!(
+        !text.contains("old stop") && !text.contains("Keep the existing wording."),
+        "{text}"
+    );
     let handoff = w.flow_text(&["status", id, "--handoff", "--text"]);
     let text = &handoff.code(0).out;
     assert!(text.contains("ready  writer"), "{text}");
-    assert!(!text.contains("old-tree") && !text.contains("stoppedAt:"), "{text}");
+    assert!(
+        !text.contains("old-tree") && !text.contains("stoppedAt:"),
+        "{text}"
+    );
     let watch = w.flow(&["wait", id, "--on", "stage", "--timeout-min", "0", "--json"]);
     assert_eq!(watch.code(3).result["events"], json!([]));
     w.flow(&["_worker", missing]).wrong("No run");
@@ -425,7 +434,10 @@ fn controls(w: &World) {
 fn workflow_help_matches_observed_stage_labels() {
     let w = World::new();
     for (workflow, recorded_steps) in [
-        ("code-package", &["write", "checks 1", "review 1", "close 1"][..]),
+        (
+            "code-package",
+            &["write", "checks 1", "review 1", "close 1"][..],
+        ),
         ("branch-review", &["verify", "architecture", "review"][..]),
         ("research", &["constraints", "ask q2", "check f1"][..]),
         ("design-brief", &["facts 2", "draft", "review"][..]),
@@ -434,17 +446,23 @@ fn workflow_help_matches_observed_stage_labels() {
         let help = w.flow(&[workflow, "--help"]);
         let stages = &help.code(0).result["stages"];
         let id = new_run_id();
-        let mut journal = Journal::create(
-            &w.home,
-            &id,
-            &json!({"runId": id, "workflow": workflow}),
-        )
-        .unwrap();
+        let mut journal =
+            Journal::create(&w.home, &id, &json!({"runId": id, "workflow": workflow})).unwrap();
         for step in recorded_steps {
-            journal.append(json!({"kind": "intent", "step": step})).unwrap();
+            journal
+                .append(json!({"kind": "intent", "step": step}))
+                .unwrap();
         }
         let observed = w.flow(&[
-            "wait", &id, "--on", "stage", "--after", "start", "--timeout-min", "0", "--json",
+            "wait",
+            &id,
+            "--on",
+            "stage",
+            "--after",
+            "start",
+            "--timeout-min",
+            "0",
+            "--json",
         ]);
         let events = observed.code(0).result["events"].as_array().unwrap();
         let labels: Vec<_> = events.iter().map(|event| &event["stage"]).collect();
@@ -452,24 +470,41 @@ fn workflow_help_matches_observed_stage_labels() {
             assert_eq!(stages["coverage"], "generic");
             assert!(stages.get("labels").is_none());
             assert_eq!(json!(labels), json!(["snapshot", "static", "dry"]));
-            assert!(events.iter().all(|event| event["stageCoverage"] == stages["coverage"]));
+            assert!(events
+                .iter()
+                .all(|event| event["stageCoverage"] == stages["coverage"]));
             assert_eq!(events[2]["round"], 1);
             assert_eq!(events[2]["attempt"], 2);
         } else {
             assert_eq!(stages["coverage"], "declared");
             assert_eq!(json!(labels), stages["labels"], "{workflow}");
-            assert!(events.iter().all(|event| event.get("stageCoverage").is_none()));
+            assert!(events
+                .iter()
+                .all(|event| event.get("stageCoverage").is_none()));
         }
         let replay = w.flow_text(&[
-            "wait", &id, "--on", "stage", "--after", "start", "--timeout-min", "0",
+            "wait",
+            &id,
+            "--on",
+            "stage",
+            "--after",
+            "start",
+            "--timeout-min",
+            "0",
         ]);
         let mut lines = replay.code(0).out.lines();
         for event in events {
             let seq = event["seq"].as_u64().unwrap();
             let stage = event["stage"].as_str().unwrap();
             let line = lines.next().unwrap();
-            assert!(line.starts_with(&format!("{id}  {workflow}  running  ")), "{line}");
-            assert!(line.contains(stage) && line.ends_with(&format!("#{seq}")), "{line}");
+            assert!(
+                line.starts_with(&format!("{id}  {workflow}  running  ")),
+                "{line}"
+            );
+            assert!(
+                line.contains(stage) && line.ends_with(&format!("#{seq}")),
+                "{line}"
+            );
         }
         let cursor = observed.result["cursor"].as_str().unwrap();
         let cursor_line = format!("cursor: {cursor}");
@@ -477,11 +512,22 @@ fn workflow_help_matches_observed_stage_labels() {
         assert_eq!(lines.next(), None);
 
         let continued = w.flow(&[
-            "wait", &id, "--on", "stage", "--after", cursor, "--timeout-min", "0", "--json",
+            "wait",
+            &id,
+            "--on",
+            "stage",
+            "--after",
+            cursor,
+            "--timeout-min",
+            "0",
+            "--json",
         ]);
-        assert_eq!(continued.code(3).result, json!({
-            "schemaVersion": 1, "status": "timeout", "events": [], "cursor": cursor,
-        }));
+        assert_eq!(
+            continued.code(3).result,
+            json!({
+                "schemaVersion": 1, "status": "timeout", "events": [], "cursor": cursor,
+            })
+        );
     }
 }
 
@@ -608,28 +654,49 @@ fn cli_catalog_controls_and_invalid_calls() {
             }
         }
     }
-    let verify = prior_entries.iter().position(|entry| entry["name"] == "verify").unwrap();
-    let audit = prior_entries.iter().position(|entry| entry["name"] == "repo-audit").unwrap();
-    assert_eq!(prior_entries[audit]["required"], json!(["left", "right", "questions"]));
+    let verify = prior_entries
+        .iter()
+        .position(|entry| entry["name"] == "verify")
+        .unwrap();
+    let audit = prior_entries
+        .iter()
+        .position(|entry| entry["name"] == "repo-audit")
+        .unwrap();
+    assert_eq!(
+        prior_entries[audit]["required"],
+        json!(["left", "right", "questions"])
+    );
     assert_eq!(prior_entries[audit]["docs"], "docs/repo-audit.md");
-    assert_eq!(prior_entries.remove(verify), json!({
-        "name": "verify",
-        "version": "1",
-        "domain": "core",
-        "purpose": "Run the project's verification on a committed tree without a model call.",
-        "limits": "Runs the committed plan in the shared check checkout and records a reusable receipt.",
-        "required": ["commit-or-ref"],
-        "docs": "docs/flow.md#verify-a-commit",
-        "example": { "commit-or-ref": "HEAD" }
-    }));
-    let release = prior_entries.iter().find(|entry| entry["name"] == "release-sequence").unwrap();
+    assert_eq!(
+        prior_entries.remove(verify),
+        json!({
+            "name": "verify",
+            "version": "1",
+            "domain": "core",
+            "purpose": "Run the project's verification on a committed tree without a model call.",
+            "limits": "Runs the committed plan in the shared check checkout and records a reusable receipt.",
+            "required": ["commit-or-ref"],
+            "docs": "docs/flow.md#verify-a-commit",
+            "example": { "commit-or-ref": "HEAD" }
+        })
+    );
+    let release = prior_entries
+        .iter()
+        .find(|entry| entry["name"] == "release-sequence")
+        .unwrap();
     assert_eq!(release["required"], json!(["repo", "releasePlan"]));
     assert_eq!(release["docs"], "docs/release-sequence.md");
-    prior_entries.retain(|entry| entry["name"] != "repo-audit" && entry["name"] != "release-sequence");
-    let package = prior_entries.iter_mut()
-        .find(|entry| entry["name"] == "code-package").unwrap();
-    let limits = package["limits"].as_str().unwrap()
-        .strip_suffix(" Set kind to analysis to select hardWriter (the default is code).").unwrap();
+    prior_entries
+        .retain(|entry| entry["name"] != "repo-audit" && entry["name"] != "release-sequence");
+    let package = prior_entries
+        .iter_mut()
+        .find(|entry| entry["name"] == "code-package")
+        .unwrap();
+    let limits = package["limits"]
+        .as_str()
+        .unwrap()
+        .strip_suffix(" Set kind to analysis to select hardWriter (the default is code).")
+        .unwrap();
     package["limits"] = json!(limits);
     assert_eq!(
         sha256_hex(prior_catalog.to_string()),
@@ -681,7 +748,12 @@ fn cli_catalog_controls_and_invalid_calls() {
         .wrong("--only accepts checks or verify.");
     let overrides = w.write("verify-overrides.json", &json!({"commit-or-ref": "HEAD"}));
     w.flow(&[
-        "verify", "HEAD", "--repo", repo, "--args", overrides.to_str().unwrap(),
+        "verify",
+        "HEAD",
+        "--repo",
+        repo,
+        "--args",
+        overrides.to_str().unwrap(),
     ])
     .wrong("Unknown verification argument: commit-or-ref");
     let cleanup = w.flow(&["cleanup", "--help"]);
@@ -1118,10 +1190,7 @@ fn check_start(name: &str) {
     if name == "player-acceptance" && !cfg!(windows) {
         let result = &response.code(2).result;
         assert_eq!(result["status"], "refused");
-        assert!(result["reason"]
-            .as_str()
-            .unwrap()
-            .contains("Windows host"));
+        assert!(result["reason"].as_str().unwrap().contains("Windows host"));
         assert!(w.runs(name).is_empty());
         return;
     }
@@ -1347,7 +1416,9 @@ fn worker_and_resume_reuse_the_interrupted_local_write() {
     // recorded in the baseline in place of the 1.0.4 value.
     assert_eq!(
         sha256_hex(schema.to_string()),
-        baseline()["codePackageReviewSchemaSha256"].as_str().unwrap()
+        baseline()["codePackageReviewSchemaSha256"]
+            .as_str()
+            .unwrap()
     );
     assert_eq!(
         fs::read_to_string(w.repo.join("src/math.mjs")).unwrap(),
@@ -1431,7 +1502,10 @@ fn asset_child_context_cut_reenters_the_existing_child() {
         starts,
         "resume must not reach another child start gate"
     );
-    assert_eq!(w.runs("code-package").as_slice(), std::slice::from_ref(&child));
+    assert_eq!(
+        w.runs("code-package").as_slice(),
+        std::slice::from_ref(&child)
+    );
     assert_eq!(fs::read(child_run).unwrap(), original);
     assert_eq!(
         fs::read(dir.join("brief.md")).unwrap(),
@@ -1504,7 +1578,10 @@ fn ops_repair_context_cut_stays_unresolved_without_starting_again() {
         starts,
         "the recorded repair intent prevents another start"
     );
-    assert_eq!(w.runs("code-package").as_slice(), std::slice::from_ref(&child));
+    assert_eq!(
+        w.runs("code-package").as_slice(),
+        std::slice::from_ref(&child)
+    );
     assert_eq!(fs::read(child_run).unwrap(), frozen);
     assert!(!w.run(&child).join("initialized").exists());
     assert!(!w.run(&child).join("brief.md").exists());

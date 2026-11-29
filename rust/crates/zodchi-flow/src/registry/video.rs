@@ -24,9 +24,9 @@ pub(super) const ENTRY: Entry = Entry {
 
 fn special(args: &[String]) -> Option<Result<Exit>> {
     match args {
-        [command, flag, file] if command == "research" && flag == "--args" => Some(
-            video_media::read_json(Path::new(file)).and_then(|args| workflow::capture(&args)),
-        ),
+        [command, flag, file] if command == "research" && flag == "--args" => {
+            Some(video_media::read_json(Path::new(file)).and_then(|args| workflow::capture(&args)))
+        }
         [command, id, flag, file]
             if ["publish", "stats"].contains(&command.as_str()) && flag == "--file" =>
         {

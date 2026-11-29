@@ -1,6 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use zodchi_flow_engine::{Exit, catalog, git::Git, stages};
+use zodchi_flow_engine::{catalog, git::Git, stages, Exit};
 
 const PACKAGE_ARGS: &str = include_str!("../../zodchi-flow-engine/src/args.rs");
 const PACKAGE_START: &str = include_str!("../../zodchi-flow-code-package/src/code_package.rs");
@@ -8,8 +8,10 @@ const BRANCH_REVIEW: &str = include_str!("../../zodchi-flow-branch-review/src/br
 const RESEARCH: &str = include_str!("../../zodchi-flow-research/src/research.rs");
 const DESIGN_BRIEF: &str = include_str!("../../zodchi-flow-design-brief/src/design_brief.rs");
 const VERIFY: &str = include_str!("../../zodchi-flow-engine/src/verify.rs");
-const WORKSPACE_AUDIT: &str = include_str!("../../zodchi-flow-workspace-audit/src/workspace_audit.rs");
-const INCIDENT_TRIAGE: &str = include_str!("../../zodchi-flow-incident-triage/src/incident_triage.rs");
+const WORKSPACE_AUDIT: &str =
+    include_str!("../../zodchi-flow-workspace-audit/src/workspace_audit.rs");
+const INCIDENT_TRIAGE: &str =
+    include_str!("../../zodchi-flow-incident-triage/src/incident_triage.rs");
 const OPS_SCRIPT: &str = include_str!("../../zodchi-flow-ops-script/src/ops_script.rs");
 const ACCEPTANCE: &str = include_str!("../../zodchi-flow-acceptance/src/acceptance/plan.rs");
 
@@ -53,9 +55,19 @@ fn help(workflow: &str) -> Value {
 fn detailed_help_matches_workflow_input_inventories() {
     // Read the actual top-level guards. Verify's guard is for overrides only,
     // and remote is an explicit compatibility refusal in ops-script.
-    let guard = |source, start| between(between(source, start, ".contains(&key.as_str())"), "![", "]");
+    let guard = |source, start| {
+        between(
+            between(source, start, ".contains(&key.as_str())"),
+            "![",
+            "]",
+        )
+    };
     let common = between(ACCEPTANCE, "let common = [", "];");
-    let extras = between(ACCEPTANCE, "let extras: &[&str] = if workflow == RELEASE {", "let allowed:");
+    let extras = between(
+        ACCEPTANCE,
+        "let extras: &[&str] = if workflow == RELEASE {",
+        "let allowed:",
+    );
     let candidate = between(extras, "} else if workflow == CANDIDATE {", "} else {");
     let release = extras.split_once("} else if").unwrap().0;
     for (name, fields, additional) in [
@@ -65,7 +77,11 @@ fn detailed_help_matches_workflow_input_inventories() {
         ("workspace-audit", guard(WORKSPACE_AUDIT, "fn prepare("), ""),
         ("incident-triage", guard(INCIDENT_TRIAGE, "fn prepare("), ""),
         ("ops-script", guard(OPS_SCRIPT, "fn parse_mode("), ""),
-        ("candidate-acceptance", common, between(candidate, "&[", "]")),
+        (
+            "candidate-acceptance",
+            common,
+            between(candidate, "&[", "]"),
+        ),
         ("release-acceptance", common, between(release, "&[", "]")),
         ("player-acceptance", common, ""),
     ] {
@@ -90,7 +106,14 @@ fn detailed_help_matches_workflow_input_inventories() {
         }
         assert_eq!(
             entry["answerForms"].as_array().unwrap().is_empty(),
-            matches!(name, "verify" | "incident-triage" | "candidate-acceptance" | "release-acceptance" | "player-acceptance"),
+            matches!(
+                name,
+                "verify"
+                    | "incident-triage"
+                    | "candidate-acceptance"
+                    | "release-acceptance"
+                    | "player-acceptance"
+            ),
             "{name}"
         );
         let args = if name == "verify" {
@@ -98,8 +121,22 @@ fn detailed_help_matches_workflow_input_inventories() {
                 entry["commands"]["start"],
                 "zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]"
             );
-            assert!(!zodchi_flow::starts_run(&["verify".into(), "--args".into(), "args.json".into()]));
-            vec!["verify", "HEAD", "--repo", ".", "--args", "args.json", "--only", "checks", "--detach"]
+            assert!(!zodchi_flow::starts_run(&[
+                "verify".into(),
+                "--args".into(),
+                "args.json".into()
+            ]));
+            vec![
+                "verify",
+                "HEAD",
+                "--repo",
+                ".",
+                "--args",
+                "args.json",
+                "--only",
+                "checks",
+                "--detach",
+            ]
         } else {
             let command = entry["commands"]["start"].as_str().unwrap();
             command.split_whitespace().skip(2).collect()
@@ -128,7 +165,10 @@ fn detailed_help_stages_follow_engine_coverage() {
             assert!(stages.get("labels").is_none(), "{name}");
             assert!(stages["description"].is_string(), "{name}");
             let derived = stages::public_stage(name, "recorded step 12.3").unwrap();
-            assert_eq!((derived.name, derived.round, derived.attempt), ("recorded step", Some(12), Some(3)));
+            assert_eq!(
+                (derived.name, derived.round, derived.attempt),
+                ("recorded step", Some(12), Some(3))
+            );
         }
     }
 }
@@ -224,21 +264,68 @@ fn cli_args(words: &[&str]) -> Vec<String> {
 fn control_help_uses_the_public_command_forms() {
     for (name, required) in [
         ("status", &["--short [--json]", "--handoff [--text]"][..]),
-        ("wait", &["--all [--repo <directory>]", "--on stage", "--after <cursor|start>"]),
+        (
+            "wait",
+            &[
+                "--all [--repo <directory>]",
+                "--on stage",
+                "--after <cursor|start>",
+            ],
+        ),
         ("runs", &["--active", "--live", "--repo", "--short"]),
         ("attention", &["--repo", "--short", "--json"]),
         ("guide", &["--repo", "--json"]),
         ("cancel", &["--reason <text>"]),
         ("close", &["--reason <text>"]),
-        ("cleanup", &["--apply", "--retention-days", "--retention-hours", "--claims"]),
-        ("integrate", &["--onto <ref>", "--from <commit>", "--check <command>", "--status <ref>",
-            "--enqueue <run-id> --onto refs/heads/<branch>", "--queue-status refs/heads/<branch>",
-            "--drain refs/heads/<branch>", "--skip <run-id>", "--replace <run-id> --with <approved-run-id>"]),
-        ("land", &["--expect <commit>", "--onto refs/heads/<branch> --tip <commit>"]),
-        ("wave", &["validate <plan>", "retry <wave-id> --final", "skip <wave-id>"]),
+        (
+            "cleanup",
+            &[
+                "--apply",
+                "--retention-days",
+                "--retention-hours",
+                "--claims",
+            ],
+        ),
+        (
+            "integrate",
+            &[
+                "--onto <ref>",
+                "--from <commit>",
+                "--check <command>",
+                "--status <ref>",
+                "--enqueue <run-id> --onto refs/heads/<branch>",
+                "--queue-status refs/heads/<branch>",
+                "--drain refs/heads/<branch>",
+                "--skip <run-id>",
+                "--replace <run-id> --with <approved-run-id>",
+            ],
+        ),
+        (
+            "land",
+            &[
+                "--expect <commit>",
+                "--onto refs/heads/<branch> --tip <commit>",
+            ],
+        ),
+        (
+            "wave",
+            &[
+                "validate <plan>",
+                "retry <wave-id> --final",
+                "skip <wave-id>",
+            ],
+        ),
         ("budget", &["--add-calls <n>", "--add-minutes <n>"]),
         ("remark", &["--file <text>"]),
-        ("reply", &["--file <text>", "--answered 1,2|all", "--no-new-decisions", "--allow-files"]),
+        (
+            "reply",
+            &[
+                "--file <text>",
+                "--answered 1,2|all",
+                "--no-new-decisions",
+                "--allow-files",
+            ],
+        ),
         ("apply", &["<run-id>"]),
         ("list", &["--repo <directory>"]),
     ] {
@@ -268,11 +355,16 @@ fn wave_help_can_target_a_subcommand() {
     let usage = long.result["usage"].as_str().unwrap();
     assert!(usage.contains("retry <wave-id> <node> --reason <text>"));
     assert!(usage.contains("retry <wave-id> --final"));
-    assert!(usage.lines().all(|line| line.contains("zodchi flow wave retry ")));
+    assert!(usage
+        .lines()
+        .all(|line| line.contains("zodchi flow wave retry ")));
 
     let run = zodchi_flow::cli(&cli_args(&["wave", "run", "--help"])).unwrap();
     assert_eq!(run.code, 0);
-    assert_eq!(run.result["usage"], "Usage: zodchi flow wave run <plan> [--detach]");
+    assert_eq!(
+        run.result["usage"],
+        "Usage: zodchi flow wave run <plan> [--detach]"
+    );
 }
 
 #[test]
@@ -294,12 +386,20 @@ fn help_preserves_workflow_catalog_and_parser_errors() {
     assert!(help("verify")["positionals"]["commit-or-ref"].is_string());
 
     for (args, expected) in [
-        (&["unknown-workflow", "-h"][..], "No workflow \"unknown-workflow\""),
+        (
+            &["unknown-workflow", "-h"][..],
+            "No workflow \"unknown-workflow\"",
+        ),
         (&["wave", "unknown", "--help"][..], "Usage: zodchi flow"),
-        (&["wait", "--timeout-min", "--help"][..], "--timeout-min needs a finite"),
+        (
+            &["wait", "--timeout-min", "--help"][..],
+            "--timeout-min needs a finite",
+        ),
         (&["list", "--bad"][..], "No workflow \"list\""),
     ] {
-        let error = zodchi_flow::cli(&cli_args(args)).err().expect("invalid call");
+        let error = zodchi_flow::cli(&cli_args(args))
+            .err()
+            .expect("invalid call");
         assert!(error.0.starts_with(expected), "{args:?}: {}", error.0);
     }
 }

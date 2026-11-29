@@ -41,9 +41,7 @@ impl Transport {
         }
         let disconnect = Release::load(home, &config["disconnectOnRelease"], &cwd_name)?;
         Ok(Self {
-            disconnect_active: disconnect
-                .as_ref()
-                .is_some_and(|rule| rule.step.is_none()),
+            disconnect_active: disconnect.as_ref().is_some_and(|rule| rule.step.is_none()),
             disconnect,
             hold_completion: Release::load(home, &config["holdCompletion"], &cwd_name)?,
             held: Vec::new(),
@@ -51,7 +49,12 @@ impl Transport {
     }
 
     pub(super) fn turn_started(&mut self, step: &str) {
-        if self.disconnect.as_ref().and_then(|rule| rule.step.as_deref()) == Some(step) {
+        if self
+            .disconnect
+            .as_ref()
+            .and_then(|rule| rule.step.as_deref())
+            == Some(step)
+        {
             self.disconnect_active = true;
         }
     }
@@ -104,13 +107,17 @@ impl Release {
             })
             .ok_or_else(|| io::Error::other("expected a fixture release marker filename"))?;
         let step = rule["step"].as_str().filter(|step| !step.is_empty());
-        let suffix = rule["cwdSuffix"].as_str().filter(|suffix| !suffix.is_empty());
+        let suffix = rule["cwdSuffix"]
+            .as_str()
+            .filter(|suffix| !suffix.is_empty());
         if let Some(suffix) = suffix {
             if !cwd_name.ends_with(suffix) {
                 return Ok(None);
             }
         } else if step.is_none() {
-            return Err(io::Error::other("expected a fixture cwd suffix or turn step"));
+            return Err(io::Error::other(
+                "expected a fixture cwd suffix or turn step",
+            ));
         }
         Ok(Some(Self {
             marker: home.join(marker),
@@ -133,7 +140,9 @@ fn regular_file(path: &Path) -> io::Result<bool> {
 
 pub(super) fn check_gate(home: &Path) -> io::Result<()> {
     if !regular_file(&home.join("fake-worker-check-gate"))? {
-        return Err(io::Error::other("expected an opted-in worker verification gate"));
+        return Err(io::Error::other(
+            "expected an opted-in worker verification gate",
+        ));
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let ready = home.join("worker-ready");

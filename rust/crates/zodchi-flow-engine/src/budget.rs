@@ -1,6 +1,9 @@
 //! A limit on new model submissions. Recorded calls and known outcomes are still recoverable at the limit.
 
-use crate::{boundary::{Exit, REVIEWER_GATEWAY_ROLE}, journal::Journal};
+use crate::{
+    boundary::{Exit, REVIEWER_GATEWAY_ROLE},
+    journal::Journal,
+};
 use serde_json::{json, Value};
 use zodchi_core::{
     config::Config,

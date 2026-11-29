@@ -2,7 +2,6 @@
 //! Pattern compilation, argument screening and execution must succeed separately before a
 //! validated adapter can be used for collection.
 
-use zodchi_flow_engine::input_common::Scrubber;
 use regex::Regex;
 use serde_json::json;
 use serde_json::Value;
@@ -15,12 +14,19 @@ use std::time::{Duration, Instant};
 use zodchi_core::process::command_without_window;
 use zodchi_core::process::kill_tree;
 use zodchi_core::util::iso;
+use zodchi_flow_engine::input_common::Scrubber;
 
 // The watchdog is forked in pre_exec, after the operation's process group is
 // established. Its pipe reaches EOF if the workflow dies, even during spawn.
 // It also enforces the deadline independently of the workflow's wait loop.
 #[cfg(unix)]
-fn contain_unix(command: &mut std::process::Command, timeout: u64) -> std::io::Result<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)> {
+fn contain_unix(
+    command: &mut std::process::Command,
+    timeout: u64,
+) -> std::io::Result<(
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+)> {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
@@ -34,22 +40,31 @@ fn contain_unix(command: &mut std::process::Command, timeout: u64) -> std::io::R
             libc::close(write_fd);
             let group = libc::getpgrp();
             let watchdog = libc::fork();
-            if watchdog < 0 { return Err(std::io::Error::last_os_error()); }
+            if watchdog < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             if watchdog == 0 {
                 libc::signal(libc::SIGPIPE, libc::SIG_IGN);
                 let mut start: libc::timespec = std::mem::zeroed();
                 libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut start);
                 // Do not retain stdout, stderr, journal locks, or other inherited handles.
                 for fd in 0..libc::getdtablesize() {
-                    if fd != read_fd { libc::close(fd); }
+                    if fd != read_fd {
+                        libc::close(fd);
+                    }
                 }
                 loop {
                     let mut now: libc::timespec = std::mem::zeroed();
                     libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
                     let elapsed_ms = (now.tv_sec - start.tv_sec) as i64 * 1000
                         + (now.tv_nsec - start.tv_nsec) as i64 / 1_000_000;
-                    let remaining = (timeout as i64 * 1000 - elapsed_ms).clamp(0, i32::MAX as i64) as i32;
-                    let mut pollfd = libc::pollfd { fd: read_fd, events: libc::POLLIN | libc::POLLHUP, revents: 0 };
+                    let remaining =
+                        (timeout as i64 * 1000 - elapsed_ms).clamp(0, i32::MAX as i64) as i32;
+                    let mut pollfd = libc::pollfd {
+                        fd: read_fd,
+                        events: libc::POLLIN | libc::POLLHUP,
+                        revents: 0,
+                    };
                     let ready = libc::poll(&mut pollfd, 1, remaining);
                     if ready == 0 {
                         // Tell the collector why the group is being killed before
@@ -57,7 +72,9 @@ fn contain_unix(command: &mut std::process::Command, timeout: u64) -> std::io::R
                         let marker = [1u8];
                         libc::write(read_fd, marker.as_ptr().cast(), 1);
                     }
-                    if ready >= 0 { break; }
+                    if ready >= 0 {
+                        break;
+                    }
                     // An interrupted or failed poll is conservatively contained.
                     break;
                 }
@@ -76,39 +93,101 @@ fn contain_unix(command: &mut std::process::Command, timeout: u64) -> std::io::R
 #[cfg(windows)]
 mod process_group {
     use std::ffi::c_void;
-    use std::os::windows::{ffi::{OsStrExt, OsStringExt}, io::FromRawHandle};
-    use std::path::{Path, PathBuf};
     use std::os::windows::process::ExitStatusExt;
+    use std::os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::FromRawHandle,
+    };
+    use std::path::{Path, PathBuf};
     use std::process::ExitStatus;
 
     #[repr(C)]
     #[derive(Default)]
     struct BasicLimits {
-        process_time: i64, job_time: i64, flags: u32, min_working_set: usize,
-        max_working_set: usize, active_process_limit: u32, affinity: usize,
-        priority: u32, scheduling: u32,
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
     }
     #[repr(C)]
     #[derive(Default)]
-    struct IoCounters { read_ops: u64, write_ops: u64, other_ops: u64, read_bytes: u64, write_bytes: u64, other_bytes: u64 }
+    struct IoCounters {
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
     #[repr(C)]
     #[derive(Default)]
     struct ExtendedLimits {
-        basic: BasicLimits, io: IoCounters, process_memory: usize, job_memory: usize,
-        peak_process_memory: usize, peak_job_memory: usize,
+        basic: BasicLimits,
+        io: IoCounters,
+        process_memory: usize,
+        job_memory: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
     }
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
-        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, size: u32) -> i32;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
-        fn CreatePipe(read: *mut *mut c_void, write: *mut *mut c_void, security: *mut Security, size: u32) -> i32;
+        fn CreatePipe(
+            read: *mut *mut c_void,
+            write: *mut *mut c_void,
+            security: *mut Security,
+            size: u32,
+        ) -> i32;
         fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
-        fn CreateFileW(name: *const u16, access: u32, share: u32, security: *mut Security, disposition: u32, flags: u32, template: *mut c_void) -> *mut c_void;
-        fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
-        fn UpdateProcThreadAttribute(list: *mut c_void, flags: u32, attribute: usize, value: *mut c_void, size: usize, previous: *mut c_void, returned: *mut usize) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut Security,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn InitializeProcThreadAttributeList(
+            list: *mut c_void,
+            count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *mut c_void,
+            size: usize,
+            previous: *mut c_void,
+            returned: *mut usize,
+        ) -> i32;
         fn DeleteProcThreadAttributeList(list: *mut c_void);
-        fn CreateProcessW(app: *const u16, command: *mut u16, process_security: *const c_void, thread_security: *const c_void, inherit: i32, flags: u32, env: *const c_void, cwd: *const u16, startup: *mut Startup, info: *mut ProcessInfo) -> i32;
+        fn CreateProcessW(
+            app: *const u16,
+            command: *mut u16,
+            process_security: *const c_void,
+            thread_security: *const c_void,
+            inherit: i32,
+            flags: u32,
+            env: *const c_void,
+            cwd: *const u16,
+            startup: *mut Startup,
+            info: *mut ProcessInfo,
+        ) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
         fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
         fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
@@ -118,24 +197,69 @@ mod process_group {
         fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
     }
     #[repr(C)]
-    struct Security { size: u32, descriptor: *mut c_void, inherit: i32 }
+    struct Security {
+        size: u32,
+        descriptor: *mut c_void,
+        inherit: i32,
+    }
     #[repr(C)]
-    struct Startup { size: u32, reserved: *mut u16, desktop: *mut u16, title: *mut u16, geometry: [u32; 7], flags: u32, show: u16, reserved2_size: u16, reserved2: *mut u8, stdin: *mut c_void, stdout: *mut c_void, stderr: *mut c_void }
+    struct Startup {
+        size: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        geometry: [u32; 7],
+        flags: u32,
+        show: u16,
+        reserved2_size: u16,
+        reserved2: *mut u8,
+        stdin: *mut c_void,
+        stdout: *mut c_void,
+        stderr: *mut c_void,
+    }
     #[repr(C)]
-    struct StartupEx { startup: Startup, attributes: *mut c_void }
+    struct StartupEx {
+        startup: Startup,
+        attributes: *mut c_void,
+    }
     #[repr(C)]
-    struct ProcessInfo { process: *mut c_void, thread: *mut c_void, pid: u32, tid: u32 }
+    struct ProcessInfo {
+        process: *mut c_void,
+        thread: *mut c_void,
+        pid: u32,
+        tid: u32,
+    }
     struct Handle(*mut c_void);
-    impl Drop for Handle { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } }
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
     struct Attributes(*mut c_void);
-    impl Drop for Attributes { fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.0); } } }
-    fn wide(s: &std::ffi::OsStr) -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() }
-    fn error(context: &str) -> String { format!("{context}: {}", std::io::Error::last_os_error()) }
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(self.0);
+            }
+        }
+    }
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+    fn error(context: &str) -> String {
+        format!("{context}: {}", std::io::Error::last_os_error())
+    }
     fn pipe(security: &mut Security) -> Result<(Handle, Handle), String> {
         let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
-        if unsafe { CreatePipe(&mut read, &mut write, security, 0) } == 0 { return Err(error("Cannot create output pipe")); }
+        if unsafe { CreatePipe(&mut read, &mut write, security, 0) } == 0 {
+            return Err(error("Cannot create output pipe"));
+        }
         let (read, write) = (Handle(read), Handle(write));
-        if unsafe { SetHandleInformation(read.0, 1, 0) } == 0 { return Err(error("Cannot protect output pipe")); }
+        if unsafe { SetHandleInformation(read.0, 1, 0) } == 0 {
+            return Err(error("Cannot protect output pipe"));
+        }
         Ok((read, write))
     }
     // Microsoft CRT argument quoting, including argv[0].
@@ -143,8 +267,15 @@ mod process_group {
         output.push(b'"' as u16);
         let mut slashes = 0;
         for c in arg.encode_wide() {
-            if c == b'\\' as u16 { slashes += 1; continue; }
-            let count = if c == b'"' as u16 { slashes * 2 + 1 } else { slashes };
+            if c == b'\\' as u16 {
+                slashes += 1;
+                continue;
+            }
+            let count = if c == b'"' as u16 {
+                slashes * 2 + 1
+            } else {
+                slashes
+            };
             output.extend(std::iter::repeat_n(b'\\' as u16, count));
             output.push(c);
             slashes = 0;
@@ -154,28 +285,54 @@ mod process_group {
     }
     pub struct Group(Handle);
     impl Group {
-        pub fn stop(&self) { unsafe { TerminateJobObject(self.0.0, 1); } }
+        pub fn stop(&self) {
+            unsafe {
+                TerminateJobObject(self.0 .0, 1);
+            }
+        }
         pub fn resume(&self, child: &Child) -> std::io::Result<()> {
-            if unsafe { ResumeThread(child.thread.0) } == u32::MAX { return Err(std::io::Error::last_os_error()); }
+            if unsafe { ResumeThread(child.thread.0) } == u32::MAX {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         }
     }
-    pub struct Child { process: Handle, thread: Handle, pid: u32, pub stdout: Option<std::fs::File>, pub stderr: Option<std::fs::File> }
+    pub struct Child {
+        process: Handle,
+        thread: Handle,
+        pid: u32,
+        pub stdout: Option<std::fs::File>,
+        pub stderr: Option<std::fs::File>,
+    }
     impl Child {
-        pub fn id(&self) -> u32 { self.pid }
+        pub fn id(&self) -> u32 {
+            self.pid
+        }
         pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
             match unsafe { WaitForSingleObject(self.process.0, 0) } {
                 258 => Ok(None),
-                0 => { let mut code = 0; if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 { return Err(std::io::Error::last_os_error()); } Ok(Some(ExitStatus::from_raw(code))) },
+                0 => {
+                    let mut code = 0;
+                    if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(Some(ExitStatus::from_raw(code)))
+                }
                 _ => Err(std::io::Error::last_os_error()),
             }
         }
         pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
-            if unsafe { WaitForSingleObject(self.process.0, u32::MAX) } != 0 { return Err(std::io::Error::last_os_error()); }
-            self.try_wait()?.ok_or_else(|| std::io::Error::other("Process did not exit"))
+            if unsafe { WaitForSingleObject(self.process.0, u32::MAX) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            self.try_wait()?
+                .ok_or_else(|| std::io::Error::other("Process did not exit"))
         }
         pub fn kill(&mut self) -> std::io::Result<()> {
-            if unsafe { TerminateProcess(self.process.0, 1) } == 0 { return Err(std::io::Error::last_os_error()); } Ok(())
+            if unsafe { TerminateProcess(self.process.0, 1) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         }
     }
     // CreateProcessW needs a verbatim path for long names. absolute() normalizes
@@ -185,7 +342,9 @@ mod process_group {
         let absolute = std::path::absolute(path)?;
         let units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
         // Leave room for Win32's legacy directory limit as well as MAX_PATH.
-        if units.len() < 248 { return Ok(absolute); }
+        if units.len() < 248 {
+            return Ok(absolute);
+        }
         let mut extended: Vec<u16> = match absolute.components().next() {
             Some(Component::Prefix(prefix)) => match prefix.kind() {
                 Prefix::Disk(_) => r"\\?\".encode_utf16().collect(),
@@ -194,7 +353,12 @@ mod process_group {
             },
             _ => return Ok(absolute),
         };
-        let skip = if matches!(absolute.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(_, _))) { 2 } else { 0 };
+        let skip = if matches!(absolute.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(_, _)))
+        {
+            2
+        } else {
+            0
+        };
         extended.extend_from_slice(&units[skip..]);
         Ok(PathBuf::from(std::ffi::OsString::from_wide(&extended)))
     }
@@ -205,31 +369,56 @@ mod process_group {
         let name = program.as_os_str();
         let units: Vec<u16> = name.encode_wide().collect();
         if units.is_empty() || matches!(units.last(), Some(47 | 92)) {
-            return Err(Error::new(ErrorKind::InvalidInput, "program path has no file name"));
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "program path has no file name",
+            ));
         }
-        let has_exe = name.to_string_lossy().to_ascii_lowercase().ends_with(".exe");
+        let has_exe = name
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".exe");
         let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
         // A prefix or separator makes this an explicit path, not a PATH search.
-        if program.components().count() != 1 || program.has_root() || units.contains(&(b':' as u16)) || units.contains(&(b'/' as u16)) || units.contains(&(b'\\' as u16)) {
+        if program.components().count() != 1
+            || program.has_root()
+            || units.contains(&(b':' as u16))
+            || units.contains(&(b'/' as u16))
+            || units.contains(&(b'\\' as u16))
+        {
             let mut candidate = program.as_os_str().to_os_string();
             if !has_exe {
                 candidate.push(".exe");
-                if exists(Path::new(&candidate)) { return application_path(Path::new(&candidate)); }
+                if exists(Path::new(&candidate)) {
+                    return application_path(Path::new(&candidate));
+                }
             }
             return application_path(program);
         }
         let mut filename = name.to_os_string();
-        if !units.contains(&(b'.' as u16)) { filename.push(".exe"); }
+        if !units.contains(&(b'.' as u16)) {
+            filename.push(".exe");
+        }
         let mut dirs = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() { dirs.push(dir.to_path_buf()); }
+            if let Some(dir) = exe.parent() {
+                dirs.push(dir.to_path_buf());
+            }
         }
-        for get_dir in [GetSystemDirectoryW as unsafe extern "system" fn(*mut u16, u32) -> u32, GetWindowsDirectoryW] {
+        for get_dir in [
+            GetSystemDirectoryW as unsafe extern "system" fn(*mut u16, u32) -> u32,
+            GetWindowsDirectoryW,
+        ] {
             let mut buffer = vec![0u16; 260];
             loop {
                 let len = unsafe { get_dir(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-                if len == 0 { break; }
-                if len >= buffer.len() { buffer.resize(len + 1, 0); continue; }
+                if len == 0 {
+                    break;
+                }
+                if len >= buffer.len() {
+                    buffer.resize(len + 1, 0);
+                    continue;
+                }
                 dirs.push(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])));
                 break;
             }
@@ -239,59 +428,165 @@ mod process_group {
         }
         for dir in dirs {
             let candidate = dir.join(&filename);
-            if exists(&candidate) { return application_path(&candidate); }
+            if exists(&candidate) {
+                return application_path(&candidate);
+            }
         }
         Err(Error::new(ErrorKind::NotFound, "program not found"))
     }
-    pub fn spawn(program: &Path, args: &[std::ffi::OsString], cwd: &Path) -> Result<(Child, Group), String> {
-        if program.as_os_str().encode_wide().chain(cwd.as_os_str().encode_wide()).chain(args.iter().flat_map(|a| a.encode_wide())).any(|c| c == 0) { return Err("Invalid NUL in command".into()); }
-        let application = resolve_executable(program).map_err(|e| format!("Cannot resolve executable: {e}"))?;
+    pub fn spawn(
+        program: &Path,
+        args: &[std::ffi::OsString],
+        cwd: &Path,
+    ) -> Result<(Child, Group), String> {
+        if program
+            .as_os_str()
+            .encode_wide()
+            .chain(cwd.as_os_str().encode_wide())
+            .chain(args.iter().flat_map(|a| a.encode_wide()))
+            .any(|c| c == 0)
+        {
+            return Err("Invalid NUL in command".into());
+        }
+        let application =
+            resolve_executable(program).map_err(|e| format!("Cannot resolve executable: {e}"))?;
         let raw = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
-        if raw.is_null() { return Err(format!("Cannot create process job: {}", std::io::Error::last_os_error())); }
+        if raw.is_null() {
+            return Err(format!(
+                "Cannot create process job: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
         let job = Handle(raw);
         let mut limits = ExtendedLimits::default();
         limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if unsafe { SetInformationJobObject(job.0, 9, (&limits as *const ExtendedLimits).cast(), std::mem::size_of::<ExtendedLimits>() as u32) } == 0 {
-            return Err(format!("Cannot configure process job: {}", std::io::Error::last_os_error()));
+        if unsafe {
+            SetInformationJobObject(
+                job.0,
+                9,
+                (&limits as *const ExtendedLimits).cast(),
+                std::mem::size_of::<ExtendedLimits>() as u32,
+            )
+        } == 0
+        {
+            return Err(format!(
+                "Cannot configure process job: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        let mut security = Security { size: std::mem::size_of::<Security>() as u32, descriptor: std::ptr::null_mut(), inherit: 1 };
+        let mut security = Security {
+            size: std::mem::size_of::<Security>() as u32,
+            descriptor: std::ptr::null_mut(),
+            inherit: 1,
+        };
         let (out_read, out_write) = pipe(&mut security)?;
         let (err_read, err_write) = pipe(&mut security)?;
         let nul = wide(std::ffi::OsStr::new("NUL"));
-        let input = unsafe { CreateFileW(nul.as_ptr(), 0x8000_0000, 3, &mut security, 3, 0, std::ptr::null_mut()) };
-        if input as isize == -1 { return Err(error("Cannot open null input")); }
+        let input = unsafe {
+            CreateFileW(
+                nul.as_ptr(),
+                0x8000_0000,
+                3,
+                &mut security,
+                3,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if input as isize == -1 {
+            return Err(error("Cannot open null input"));
+        }
         let input = Handle(input);
         let mut size = 0usize;
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size); }
-        if size == 0 { return Err(error("Cannot size process attributes")); }
-        let mut storage = vec![0usize; (size + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>()];
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size);
+        }
+        if size == 0 {
+            return Err(error("Cannot size process attributes"));
+        }
+        let mut storage =
+            vec![0usize; (size + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>()];
         let list = storage.as_mut_ptr().cast();
-        if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0 { return Err(error("Cannot initialize process attributes")); }
+        if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0 {
+            return Err(error("Cannot initialize process attributes"));
+        }
         let _attributes = Attributes(list);
         let mut handles = [input.0, out_write.0, err_write.0];
         let mut jobs = [job.0];
-        for (attribute, ptr, bytes) in [(0x0002_0002, handles.as_mut_ptr(), std::mem::size_of_val(&handles)), (0x0002_000d, jobs.as_mut_ptr(), std::mem::size_of_val(&jobs))] {
-            if unsafe { UpdateProcThreadAttribute(list, 0, attribute, ptr.cast(), bytes, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 { return Err(error("Cannot set process attributes")); }
+        for (attribute, ptr, bytes) in [
+            (
+                0x0002_0002,
+                handles.as_mut_ptr(),
+                std::mem::size_of_val(&handles),
+            ),
+            (0x0002_000d, jobs.as_mut_ptr(), std::mem::size_of_val(&jobs)),
+        ] {
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    attribute,
+                    ptr.cast(),
+                    bytes,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(error("Cannot set process attributes"));
+            }
         }
         let mut startup: StartupEx = unsafe { std::mem::zeroed() };
         startup.startup.size = std::mem::size_of::<StartupEx>() as u32;
         startup.startup.flags = 0x100;
-        startup.startup.stdin = input.0; startup.startup.stdout = out_write.0; startup.startup.stderr = err_write.0;
+        startup.startup.stdin = input.0;
+        startup.startup.stdout = out_write.0;
+        startup.startup.stderr = err_write.0;
         startup.attributes = list;
         let mut command = Vec::new();
         quote_arg(program.as_os_str(), &mut command);
-        for arg in args { command.push(b' ' as u16); quote_arg(arg, &mut command); }
+        for arg in args {
+            command.push(b' ' as u16);
+            quote_arg(arg, &mut command);
+        }
         command.push(0);
         let mut info: ProcessInfo = unsafe { std::mem::zeroed() };
-        if unsafe { CreateProcessW(wide(application.as_os_str()).as_ptr(), command.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, 0x0808_0004, std::ptr::null(), wide(cwd.as_os_str()).as_ptr(), &mut startup.startup, &mut info) } == 0 { return Err(error("Cannot start contained process")); }
+        if unsafe {
+            CreateProcessW(
+                wide(application.as_os_str()).as_ptr(),
+                command.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                0x0808_0004,
+                std::ptr::null(),
+                wide(cwd.as_os_str()).as_ptr(),
+                &mut startup.startup,
+                &mut info,
+            )
+        } == 0
+        {
+            return Err(error("Cannot start contained process"));
+        }
         let process = Handle(info.process);
         let thread = Handle(info.thread);
-        drop(out_write); drop(err_write); drop(input);
+        drop(out_write);
+        drop(err_write);
+        drop(input);
         let stdout = unsafe { std::fs::File::from_raw_handle(out_read.0) };
         std::mem::forget(out_read);
         let stderr = unsafe { std::fs::File::from_raw_handle(err_read.0) };
         std::mem::forget(err_read);
-        Ok((Child { process, thread, pid: info.pid, stdout: Some(stdout), stderr: Some(stderr) }, Group(job)))
+        Ok((
+            Child {
+                process,
+                thread,
+                pid: info.pid,
+                stdout: Some(stdout),
+                stderr: Some(stderr),
+            },
+            Group(job),
+        ))
     }
 }
 
@@ -962,19 +1257,29 @@ pub(super) fn collect(item: &Value, cwd: &Path, outcomes: &Value, scrubber: &Scr
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             #[cfg(unix)]
-            let _watchdog = match contain_unix(&mut command, item["timeoutSec"].as_u64().unwrap_or(30)) {
-                Ok(guard) => guard,
-                Err(_) => {
-                    result["outcome"] = json!("failed");
-                    result["error"] = json!("The read process could not be contained.");
-                    result["excerpt"] = json!("");
-                    result["truncated"] = json!(false);
-                    result["missing"] = json!(true);
-                    return result;
-                }
-            };
+            let _watchdog =
+                match contain_unix(&mut command, item["timeoutSec"].as_u64().unwrap_or(30)) {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        result["outcome"] = json!("failed");
+                        result["error"] = json!("The read process could not be contained.");
+                        result["excerpt"] = json!("");
+                        result["truncated"] = json!(false);
+                        result["missing"] = json!(true);
+                        return result;
+                    }
+                };
             #[cfg(windows)]
-            let spawned = process_group::spawn(Path::new(argv[0].as_str().expect("program")), &argv.iter().skip(1).filter_map(Value::as_str).map(std::ffi::OsString::from).collect::<Vec<_>>(), cwd);
+            let spawned = process_group::spawn(
+                Path::new(argv[0].as_str().expect("program")),
+                &argv
+                    .iter()
+                    .skip(1)
+                    .filter_map(Value::as_str)
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+                cwd,
+            );
             #[cfg(not(windows))]
             let spawned = command.spawn();
             match spawned {
@@ -1116,7 +1421,12 @@ mod tests {
     #[test]
     fn executable_lookup_probe() {
         if std::env::var_os("ZODCHI_LOOKUP_LAUNCHER").is_some() {
-            println!("LOOKUP_EXECUTABLE={}", std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap().display());
+            println!(
+                "LOOKUP_EXECUTABLE={}",
+                std::fs::canonicalize(std::env::current_exe().unwrap())
+                    .unwrap()
+                    .display()
+            );
             println!("LOOKUP_CWD={}", std::env::current_dir().unwrap().display());
         }
     }
@@ -1130,15 +1440,34 @@ mod tests {
             let cwd = std::env::current_dir().unwrap();
             let path_dir = cwd.parent().unwrap().join("path");
             let run = |program: &Path, expected: &Path| {
-                let args = ["--exact", "incident_adapter::tests::executable_lookup_probe", "--nocapture"].map(std::ffi::OsString::from);
+                let args = [
+                    "--exact",
+                    "incident_adapter::tests::executable_lookup_probe",
+                    "--nocapture",
+                ]
+                .map(std::ffi::OsString::from);
                 let (mut child, group) = process_group::spawn(program, &args, &path_dir).unwrap();
                 group.resume(&child).unwrap();
                 let status = child.wait().unwrap();
                 let mut output = String::new();
-                child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
+                child
+                    .stdout
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut output)
+                    .unwrap();
                 assert!(status.success(), "{output}");
-                assert!(output.contains(&format!("LOOKUP_EXECUTABLE={}", std::fs::canonicalize(expected).unwrap().display())), "{output}");
-                assert!(output.contains(&format!("LOOKUP_CWD={}", path_dir.display())), "{output}");
+                assert!(
+                    output.contains(&format!(
+                        "LOOKUP_EXECUTABLE={}",
+                        std::fs::canonicalize(expected).unwrap().display()
+                    )),
+                    "{output}"
+                );
+                assert!(
+                    output.contains(&format!("LOOKUP_CWD={}", path_dir.display())),
+                    "{output}"
+                );
             };
             if std::env::var(MARKER).unwrap() == "local-path" {
                 run(Path::new(NAME), &cwd.join(format!("{NAME}.exe")));
@@ -1153,36 +1482,72 @@ mod tests {
                 return;
             }
             run(Path::new(NAME), &path_dir.join(format!("{NAME}.exe")));
-            run(Path::new(&format!("{NAME}.exe")), &path_dir.join(format!("{NAME}.exe")));
-            run(Path::new(&format!(".\\{NAME}")), &cwd.join(format!("{NAME}.exe")));
+            run(
+                Path::new(&format!("{NAME}.exe")),
+                &path_dir.join(format!("{NAME}.exe")),
+            );
+            run(
+                Path::new(&format!(".\\{NAME}")),
+                &cwd.join(format!("{NAME}.exe")),
+            );
             run(&cwd.join(NAME), &cwd.join(format!("{NAME}.exe")));
-            run(Path::new("zodchi-fixture.data"), &path_dir.join("zodchi-fixture.data"));
-            run(&cwd.join("zodchi-fixture.data"), &cwd.join("zodchi-fixture.data"));
-            assert!(process_group::spawn(Path::new("zodchi-only-local"), &[], &cwd).is_err(), "a name found only in the launcher's directory must not run");
+            run(
+                Path::new("zodchi-fixture.data"),
+                &path_dir.join("zodchi-fixture.data"),
+            );
+            run(
+                &cwd.join("zodchi-fixture.data"),
+                &cwd.join("zodchi-fixture.data"),
+            );
+            assert!(
+                process_group::spawn(Path::new("zodchi-only-local"), &[], &cwd).is_err(),
+                "a name found only in the launcher's directory must not run"
+            );
             return;
         }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp").join(format!("lookup-{}", std::process::id()));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.agent-tmp")
+            .join(format!("lookup-{}", std::process::id()));
         let launcher = root.join("launcher");
         let search = root.join("path");
         std::fs::create_dir_all(&launcher).unwrap();
         std::fs::create_dir_all(&search).unwrap();
         let executable = std::env::current_exe().unwrap();
-        for dir in [&launcher, &search] { std::fs::copy(&executable, dir.join(format!("{NAME}.exe"))).unwrap(); }
-        for dir in [&launcher, &search] { std::fs::copy(&executable, dir.join("zodchi-fixture.data")).unwrap(); }
+        for dir in [&launcher, &search] {
+            std::fs::copy(&executable, dir.join(format!("{NAME}.exe"))).unwrap();
+        }
+        for dir in [&launcher, &search] {
+            std::fs::copy(&executable, dir.join("zodchi-fixture.data")).unwrap();
+        }
         std::fs::copy(&executable, launcher.join("zodchi-only-local.exe")).unwrap();
         let result = Command::new(&executable)
             .args(["--exact", "incident_adapter::tests::windows_executable_lookup_ignores_implicit_launcher_directory", "--nocapture"])
             .current_dir(&launcher).env(MARKER, "1").env("PATH", &search).output().unwrap();
-        assert!(result.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
         let result = Command::new(&executable)
             .args(["--exact", "incident_adapter::tests::windows_executable_lookup_ignores_implicit_launcher_directory", "--nocapture"])
             .current_dir(&launcher).env(MARKER, "local-path").env("PATH", ".").output().unwrap();
-        assert!(result.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
         let empty_then_search = std::env::join_paths([Path::new(""), search.as_path()]).unwrap();
         let result = Command::new(&executable)
             .args(["--exact", "incident_adapter::tests::windows_executable_lookup_ignores_implicit_launcher_directory", "--nocapture"])
             .current_dir(&launcher).env(MARKER, "local-path").env("PATH", empty_then_search).output().unwrap();
-        assert!(result.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
         let mut long_dir = root.join("long");
         while std::path::absolute(&long_dir).unwrap().as_os_str().len() < 280 {
             long_dir.push("nested-directory-for-executable-lookup");
@@ -1193,7 +1558,12 @@ mod tests {
             .args(["--exact", "incident_adapter::tests::windows_executable_lookup_ignores_implicit_launcher_directory", "--nocapture"])
             .current_dir(&launcher).env(MARKER, "long-path").env("PATH", &long_dir)
             .env("ZODCHI_LOOKUP_LONG_DIR", &long_dir).output().unwrap();
-        assert!(result.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(windows)]
@@ -1203,9 +1573,18 @@ mod tests {
         let disk = format!(r"{}\{tail}program.exe", "C:");
         let unc = format!(r"\\server\share\{tail}program.exe");
         let verbatim = format!(r"\\?\{}\{tail}program.exe", "C:");
-        assert_eq!(process_group::application_path(Path::new(&disk)).unwrap(), PathBuf::from(format!(r"\\?\{disk}")));
-        assert_eq!(process_group::application_path(Path::new(&unc)).unwrap(), PathBuf::from(format!(r"\\?\UNC\{}", &unc[2..])));
-        assert_eq!(process_group::application_path(Path::new(&verbatim)).unwrap(), PathBuf::from(verbatim));
+        assert_eq!(
+            process_group::application_path(Path::new(&disk)).unwrap(),
+            PathBuf::from(format!(r"\\?\{disk}"))
+        );
+        assert_eq!(
+            process_group::application_path(Path::new(&unc)).unwrap(),
+            PathBuf::from(format!(r"\\?\UNC\{}", &unc[2..]))
+        );
+        assert_eq!(
+            process_group::application_path(Path::new(&verbatim)).unwrap(),
+            PathBuf::from(verbatim)
+        );
     }
     #[cfg(windows)]
     #[test]
@@ -1219,7 +1598,12 @@ mod tests {
         }
         let marker = "ZODCHI_INCIDENT_WINDOWS_CONTAINMENT_TEST";
         if let Some(path) = std::env::var_os(marker) {
-            let (mut child, _group) = process_group::spawn(&std::env::current_exe().unwrap(), &[], &std::env::current_dir().unwrap()).unwrap();
+            let (mut child, _group) = process_group::spawn(
+                &std::env::current_exe().unwrap(),
+                &[],
+                &std::env::current_dir().unwrap(),
+            )
+            .unwrap();
             std::fs::write(path, child.id().to_string()).unwrap();
             let _ = child.wait();
             return;
@@ -1228,14 +1612,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("windows-containment-{}", std::process::id()));
         let mut workflow = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "incident_adapter::tests::suspended_read_is_contained_when_workflow_dies_at_launch", "--nocapture"])
-            .env(marker, &path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            .args([
+                "--exact",
+                "incident_adapter::tests::suspended_read_is_contained_when_workflow_dies_at_launch",
+                "--nocapture",
+            ])
+            .env(marker, &path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let pid = loop {
             if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(pid) = text.parse::<u32>() { break pid; }
+                if let Ok(pid) = text.parse::<u32>() {
+                    break pid;
+                }
             }
-            assert!(Instant::now() < deadline, "collector did not reach containment");
+            assert!(
+                Instant::now() < deadline,
+                "collector did not reach containment"
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
         let handle = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE
@@ -1243,7 +1640,9 @@ mod tests {
         workflow.kill().unwrap();
         workflow.wait().unwrap();
         let result = unsafe { WaitForSingleObject(handle, 5000) };
-        unsafe { CloseHandle(handle); }
+        unsafe {
+            CloseHandle(handle);
+        }
         std::fs::remove_file(path).unwrap();
         assert_eq!(result, 0, "suspended read survived workflow termination");
     }
@@ -1251,7 +1650,11 @@ mod tests {
     #[test]
     fn watchdog_deadline_is_reported_even_if_it_reaps_first() {
         let mut command = std::process::Command::new("/bin/sleep");
-        command.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let guard = contain_unix(&mut command, 1).unwrap();
         let mut child = command.spawn().unwrap();
         std::thread::sleep(Duration::from_secs(2));
@@ -1266,7 +1669,11 @@ mod tests {
         let marker = "ZODCHI_INCIDENT_WATCHDOG_TEST";
         if let Some(path) = std::env::var_os(marker) {
             let mut command = Command::new("/bin/sleep");
-            command.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            command
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             let _guard = contain_unix(&mut command, 10).unwrap();
             let mut child = command.spawn().unwrap();
             std::fs::write(path, child.id().to_string()).unwrap();
@@ -1277,20 +1684,38 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("watchdog-test-{}", std::process::id()));
         let mut workflow = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "incident_adapter::tests::watchdog_stops_read_after_workflow_is_killed", "--nocapture"])
-            .env(marker, &path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            .args([
+                "--exact",
+                "incident_adapter::tests::watchdog_stops_read_after_workflow_is_killed",
+                "--nocapture",
+            ])
+            .env(marker, &path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !path.exists() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(path.exists(), "collector did not start");
         let pid: u32 = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         workflow.kill().unwrap();
         workflow.wait().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let state = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+            let state = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
             let state = String::from_utf8_lossy(&state.stdout);
-            if state.trim().is_empty() || state.trim().starts_with('Z') { break; }
-            assert!(Instant::now() < deadline, "operation survived workflow termination");
+            if state.trim().is_empty() || state.trim().starts_with('Z') {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "operation survived workflow termination"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         std::fs::remove_file(path).unwrap();
@@ -1382,8 +1807,15 @@ mod tests {
         let result = plan(&a, &json!({"id":"4711"}), "test", &scrubber).unwrap();
         assert_eq!(result["items"][1]["timeoutSec"].as_u64(), Some(1));
         assert_eq!(result["items"][1]["maxBytes"].as_u64(), Some(256));
-        for report in ["пароль=очень-секретный", "pwd=confidential-value", "access_key=sample-sensitive-value", "session_id=another-sensitive-value"] {
-            let result = plan(&a, &json!({"id":"4711"}), report, &scrubber).unwrap().to_string();
+        for report in [
+            "пароль=очень-секретный",
+            "pwd=confidential-value",
+            "access_key=sample-sensitive-value",
+            "session_id=another-sensitive-value",
+        ] {
+            let result = plan(&a, &json!({"id":"4711"}), report, &scrubber)
+                .unwrap()
+                .to_string();
             assert!(!result.contains(report.split_once('=').unwrap().1));
         }
     }

@@ -22,8 +22,7 @@ use zodchi_core::{
 use zodchi_flow_engine::{
     boundary::{cut, Launch},
     catalog::ProjectGate,
-    checks,
-    executor, gateway,
+    checks, executor, gateway,
     git::Git,
     input_common,
     journal::{new_run_id, Journal},
@@ -67,9 +66,15 @@ fn research_models(
         if installed["mode"] != "expert" || installed["kind"] != "text" {
             return fail(format!("Install the expert text role {role}."));
         }
-        let pick = claude.one_shot(table, key, Some(installed), &mut skipped, |pick| {
-            if pick.provider == "codex" { codex() } else { Ok(()) }
-        }).map_err(GatewayError)?;
+        let pick = claude
+            .one_shot(table, key, Some(installed), &mut skipped, |pick| {
+                if pick.provider == "codex" {
+                    codex()
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(GatewayError)?;
         pair.insert(key.into(), pick.to_json());
     }
     if !skipped.is_empty() {
@@ -179,7 +184,10 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
     let table = models::table(&cfg, &repo, &overrides).map_err(GatewayError)?;
     let mut claude = models::ClaudeGate::of(&table);
     let local_config = local_config(&cfg)?;
-    let codex = models::local_codex(&cfg, "Research requires the local Codex gateway for Codex candidates.");
+    let codex = models::local_codex(
+        &cfg,
+        "Research requires the local Codex gateway for Codex candidates.",
+    );
     let pair = research_models(&table, &mut claude, &local_config["roles"], codex)?;
     fs::create_dir_all(&tmp)?;
     let tmp = fs::canonicalize(tmp)?;
@@ -372,7 +380,9 @@ impl Research<'_> {
         let (name, gateway_role) = ROLES[role];
         let current = Config::new(self.cfg.root.as_deref())
             .and_then(|cfg| {
-                if ROLES.iter().any(|(key, _)| self.run["pair"][key]["provider"] == "codex")
+                if ROLES
+                    .iter()
+                    .any(|(key, _)| self.run["pair"][key]["provider"] == "codex")
                     && executor::flow_server(&cfg).is_some()
                 {
                     return fail("Research requires the original local Codex gateway.");
@@ -476,17 +486,17 @@ impl Research<'_> {
         if pick.provider == "claude" {
             // The local Codex scheduler submits a wave in parallel. Claude returns
             // its final receipt in the foreground, so there is nothing to drain.
-            return executor::claude::ask_screened(self.journal, self.cfg, call, &scrub, allow_retry, validate)
-                .map(gateway::Step::Done);
+            return executor::claude::ask_screened(
+                self.journal,
+                self.cfg,
+                call,
+                &scrub,
+                allow_retry,
+                validate,
+            )
+            .map(gateway::Step::Done);
         }
-        gateway::local_step(
-            self.journal,
-            self.cfg,
-            call,
-            mode,
-            &scrub,
-            validate,
-        )
+        gateway::local_step(self.journal, self.cfg, call, mode, &scrub, validate)
     }
 
     /// Only this process writes the journal. Drain issued keys before returning a
@@ -509,7 +519,14 @@ impl Research<'_> {
             {
                 continue;
             }
-            let result = self.call(step, role, schema, prompt, gateway::LocalMode::Schedule, wave.stop.is_none());
+            let result = self.call(
+                step,
+                role,
+                schema,
+                prompt,
+                gateway::LocalMode::Schedule,
+                wave.stop.is_none(),
+            );
             wave.record(index, step, result, &mut pending, |value| {
                 accept(index, value, self)
             })?;
@@ -518,7 +535,14 @@ impl Research<'_> {
             let mut retryable = Vec::new();
             for (index, key) in pending.drain(..) {
                 let step = &calls[index].0;
-                let result = self.call(step, role, schema, "", gateway::LocalMode::Drain(&key), false);
+                let result = self.call(
+                    step,
+                    role,
+                    schema,
+                    "",
+                    gateway::LocalMode::Drain(&key),
+                    false,
+                );
                 wave.record(index, step, result, &mut retryable, |value| {
                     accept(index, value, self)
                 })?;
@@ -531,7 +555,14 @@ impl Research<'_> {
                     break;
                 }
                 let step = &calls[index].0;
-                let result = self.call(step, role, schema, "", gateway::LocalMode::Retry(&key), true);
+                let result = self.call(
+                    step,
+                    role,
+                    schema,
+                    "",
+                    gateway::LocalMode::Retry(&key),
+                    true,
+                );
                 wave.record(index, step, result, &mut pending, |value| {
                     accept(index, value, self)
                 })?;
@@ -628,7 +659,9 @@ fn validate_answer(
     } else {
         "private material"
     };
-    Err(format!("Answer screening at {step} refused {class} in {location}."))
+    Err(format!(
+        "Answer screening at {step} refused {class} in {location}."
+    ))
 }
 
 fn attachment_lines(staged: &Value, privacy: &Privacy) -> BTreeMap<String, Vec<String>> {
@@ -987,12 +1020,15 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
             number += 1;
         }
         let failure = research.wave(2, FACTS, &calls, |offset, answer, research| {
-            let submitted = submitted_fact_batch(research.journal, &calls[offset].0)
-                .unwrap_or_default();
-            let verdicts =
-                collect_verdicts(batches[offset], &answer, &mut reports, &mut extra_ids, |fact| {
-                    fact_screening_problem(fact, &submitted, &attachments, &research.privacy)
-                });
+            let submitted =
+                submitted_fact_batch(research.journal, &calls[offset].0).unwrap_or_default();
+            let verdicts = collect_verdicts(
+                batches[offset],
+                &answer,
+                &mut reports,
+                &mut extra_ids,
+                |fact| fact_screening_problem(fact, &submitted, &attachments, &research.privacy),
+            );
             Ok(verdicts.err())
         })?;
         if let Some((step, reason)) = failure {
@@ -1051,7 +1087,10 @@ fn submitted_fact_batch(journal: &Journal, step: &str) -> Option<Vec<Value>> {
     }
     let (_, body) = request["prompt"].as_str()?.split_once("\n\n")?;
     // The JSON array can be followed by owner updates.
-    serde_json::Deserializer::from_str(body).into_iter().next()?.ok()
+    serde_json::Deserializer::from_str(body)
+        .into_iter()
+        .next()?
+        .ok()
 }
 
 fn fact_screening_problem(
@@ -1216,7 +1255,10 @@ impl CollectedAnswer {
         invalid: impl FnOnce() -> GatewayError,
     ) -> Result<Cow<'a, str>> {
         let field = if section == "facts" { "claim" } else { "text" };
-        let Some(text) = record[field].as_str().filter(|text| !text.trim().is_empty()) else {
+        let Some(text) = record[field]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+        else {
             return Err(invalid());
         };
         let original_chars = text.chars().count();
@@ -1244,7 +1286,10 @@ impl CollectedAnswer {
             "originalChars": original_chars,
             "originalText": text,
         }));
-        Ok(Cow::Owned(format!("{}{EXPERT_SHORTENING_MARKER}", &text[..end])))
+        Ok(Cow::Owned(format!(
+            "{}{EXPERT_SHORTENING_MARKER}",
+            &text[..end]
+        )))
     }
 }
 
@@ -1371,7 +1416,10 @@ fn citation_range<'a>(
 
 /// A research reply may contain a correction for every line of the owner's list.
 pub fn reply_text(journal: &Journal, cfg: &Config, run: &Value, file: &Path) -> Result<String> {
-    if !journal.last_event().is_some_and(|event| event["step"] == OWNER) {
+    if !journal
+        .last_event()
+        .is_some_and(|event| event["step"] == OWNER)
+    {
         return fail("The research round must be waiting for owner decisions.");
     }
     let repo = material::path(&run["repo"], "research checkout")?;
@@ -1513,21 +1561,30 @@ mod tests {
     #[test]
     fn research_uses_usable_claude_candidates_and_records_disabled_candidates() {
         let keys = ROLES.map(|(key, _)| key);
-        let installed = Value::Object(ROLES.into_iter().map(|(_, role)| {
-            (role.into(), json!({"mode":"expert","kind":"text"}))
-        }).collect());
+        let installed = Value::Object(
+            ROLES
+                .into_iter()
+                .map(|(_, role)| (role.into(), json!({"mode":"expert","kind":"text"})))
+                .collect(),
+        );
         for enabled in [true, false] {
             let (table, mut gate) = models::test_one_shot_gate(&keys, enabled);
             let pair = research_models(&table, &mut gate, &installed, || {
                 assert!(!enabled, "a Claude-only round does not need Codex");
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
             for (index, key) in keys.iter().enumerate() {
-                assert_eq!(pair[*key]["provider"], if enabled { "claude" } else { "codex" });
+                assert_eq!(
+                    pair[*key]["provider"],
+                    if enabled { "claude" } else { "codex" }
+                );
                 if enabled {
                     assert_eq!(pair[*key]["account"], "claude-0123456789abcdef");
                 } else {
-                    assert!(pair["skipped"][index].as_str().unwrap().contains(&format!("{key} claude/opus: Claude is not an executor of this run: not enabled")));
+                    assert!(pair["skipped"][index].as_str().unwrap().contains(&format!(
+                        "{key} claude/opus: Claude is not an executor of this run: not enabled"
+                    )));
                 }
             }
         }
@@ -1558,10 +1615,7 @@ mod tests {
             &json!({"items":[{"token":"fixture-value"}]}),
             &privacy
         ));
-        assert!(!public(
-            &json!({"items":[{"password":123456}]}),
-            &privacy
-        ));
+        assert!(!public(&json!({"items":[{"password":123456}]}), &privacy));
         assert!(!public(
             &json!({"items":[{"password":"=fixture-value"}]}),
             &privacy
@@ -1615,7 +1669,9 @@ mod tests {
 
     #[test]
     fn prepare_names_an_unknown_key() {
-        let error = prepare(&json!({"maxLine": 2}), crate::require_workflow).err().unwrap();
+        let error = prepare(&json!({"maxLine": 2}), crate::require_workflow)
+            .err()
+            .unwrap();
         assert_eq!(error.0, r#"Unknown research input "maxLine"."#);
     }
 
@@ -1671,7 +1727,10 @@ mod tests {
         .unwrap();
         let dummy = format!("{:032x}", rand::random::<u128>());
         let shaped = format!("https://fixture:{dummy}@example.test/design");
-        let input = format!("Synthetic drawing: support at each edge in {}.\nSynthetic fixture: {shaped}", repo.display());
+        let input = format!(
+            "Synthetic drawing: support at each edge in {}.\nSynthetic fixture: {shaped}",
+            repo.display()
+        );
         let staged = json!({"attachments":[{"name":"1-drawing.txt", "text":privacy.text(&input)}]});
         let attachments = attachment_lines(&staged, &privacy);
         assert!(attachments["1-drawing.txt"][0].contains("support at each edge in <repo>"));
@@ -1700,15 +1759,18 @@ mod tests {
             .facts;
         let id = new_run_id();
         let step = "check f1";
-        let mut journal = Journal::create(&home, &id, &json!({"runId":id,"workflow":NAME})).unwrap();
+        let mut journal =
+            Journal::create(&home, &id, &json!({"runId":id,"workflow":NAME})).unwrap();
         let body = serde_json::to_string_pretty(&facts).unwrap();
         let request = json!({"prompt":privacy.text(&format!("Step: {step}\n\n{body}"))});
         let path = "fact-request.json";
         journal.write_value(path, &request).unwrap();
         // A pre-turn retry uses the same saved request digest and changes the job key.
         for key in ["first", "retry"] {
-            journal.append(json!({"kind":"intent","step":step,"attempt":1,"key":key,
-                "request":path,"digest":sha256_hex(request.to_string())})).unwrap();
+            journal
+                .append(json!({"kind":"intent","step":step,"attempt":1,"key":key,
+                "request":path,"digest":sha256_hex(request.to_string())}))
+                .unwrap();
         }
         let (mut resumed, _) = Journal::open(&home, &id).unwrap();
         {
@@ -1750,7 +1812,12 @@ mod tests {
             "check f2",
             Ok(gateway::Step::Done(Value::Null)),
             &mut pending,
-            |_| Ok(Some(("facts contradicted", "A checked fact contradicts the research answer.".into()))),
+            |_| {
+                Ok(Some((
+                    "facts contradicted",
+                    "A checked fact contradicts the research answer.".into(),
+                )))
+            },
         )
         .unwrap();
         assert_eq!(wave.stop.unwrap().0, "facts contradicted");

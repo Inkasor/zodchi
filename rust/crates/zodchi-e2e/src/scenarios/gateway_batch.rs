@@ -55,8 +55,8 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
         "zodchi"
     });
     let fixture = std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_FIXTURE");
-    let trial_delivery = fixture.is_some()
-        || std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_DELIVERY").is_some();
+    let trial_delivery =
+        fixture.is_some() || std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_DELIVERY").is_some();
     let result = (|| {
         fs::create_dir_all(&w.repo)?;
         let repo = w.repo.clone();

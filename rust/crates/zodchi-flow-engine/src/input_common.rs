@@ -100,13 +100,20 @@ struct SecretPatterns {
     input_after_raw_left: Regex,
 }
 
-fn matched_ranges<'a>(pattern: &'a Regex, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+fn matched_ranges<'a>(
+    pattern: &'a Regex,
+    text: &'a str,
+) -> impl Iterator<Item = Range<usize>> + 'a {
     let mut at = 0;
     // Reuse a trailing delimiter when it is also the boundary before the next value.
     std::iter::from_fn(move || {
         let matched = pattern.find_at(text, at)?;
         let (last, _) = matched.as_str().char_indices().next_back()?;
-        at = if last == 0 { matched.end() } else { matched.start() + last };
+        at = if last == 0 {
+            matched.end()
+        } else {
+            matched.start() + last
+        };
         Some(matched.range())
     })
 }
@@ -119,8 +126,10 @@ fn raw_literal<'a>(text: &'a str, hashes: &str) -> Option<(&'a str, usize)> {
 
 fn reference_syntax(value: &str) -> bool {
     static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r"\A{IDENTIFIER}(?:(?:::?|\.){IDENTIFIER})*(?:::)?\z"))
-            .expect("constant identifier and member reference pattern")
+        Regex::new(&format!(
+            r"\A{IDENTIFIER}(?:(?:::?|\.){IDENTIFIER})*(?:::)?\z"
+        ))
+        .expect("constant identifier and member reference pattern")
     });
     REFERENCE.is_match(value)
 }
@@ -137,9 +146,15 @@ fn opaque_bare_value(value: &str, allow_letter_only_base64: bool) -> bool {
     // A long letters-only identifier can decode as base64.
     bytes.len() >= 24
         && (allow_letter_only_base64
-            || bytes.iter().any(|&byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'/')))
+            || bytes
+                .iter()
+                .any(|&byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'/')))
         && {
-            let engine = if value.ends_with('=') { &STANDARD } else { &STANDARD_NO_PAD };
+            let engine = if value.ends_with('=') {
+                &STANDARD
+            } else {
+                &STANDARD_NO_PAD
+            };
             engine.decode(value).is_ok()
         }
 }
@@ -176,14 +191,20 @@ fn looks_like_input_secret(value: &str, quoted: bool) -> bool {
         Regex::new(concat!(
             r"\A(?:[A-Za-z][A-Za-z0-9+.-]*://.+|(?:[A-Za-z]:)?[/\\].+|",
             r"(?:[\w.~-]+[/\\])+[\w.~-]+[/\\]?|[\w.-]+\.[A-Za-z][A-Za-z0-9]*|\.[\w.-]+)\z",
-        )).expect("constant path, file name and URL pattern")
+        ))
+        .expect("constant path, file name and URL pattern")
     });
     // A bare comparison operand can end at a Python suite colon.
-    let bare = value.strip_suffix(':').filter(|value| !value.ends_with(':')).unwrap_or(value);
+    let bare = value
+        .strip_suffix(':')
+        .filter(|value| !value.ends_with(':'))
+        .unwrap_or(value);
     (!quoted && (opaque_bare_value(bare, false) || mixed_prefixed_value(bare))
         || (value.chars().count() >= 12
             && !value.chars().any(char::is_whitespace)
-            && !value.chars().all(|c| c.is_lowercase() || matches!(c, '-' | '_'))
+            && !value
+                .chars()
+                .all(|c| c.is_lowercase() || matches!(c, '-' | '_'))
             && (quoted || !reference_syntax(bare))))
         && !PATH_OR_URL.is_match(value)
 }
@@ -207,8 +228,10 @@ fn identifier_comparison(line: &str) -> bool {
 
 fn input_literal(text: &str) -> Option<(&str, bool, usize)> {
     static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\A(?:b?r(?P<hashes>#*)"|{INPUT_QUOTED}|[^\s,;&|<>(){{}}\[\]"'`]+)"#))
-            .expect("constant input literal pattern")
+        Regex::new(&format!(
+            r#"(?i)\A(?:b?r(?P<hashes>#*)"|{INPUT_QUOTED}|[^\s,;&|<>(){{}}\[\]"'`]+)"#
+        ))
+        .expect("constant input literal pattern")
     });
     let captures = LITERAL.captures(text)?;
     let matched = captures.get(0)?;
@@ -240,12 +263,18 @@ pub(crate) fn key_or_credential_shape() -> impl FnMut(&str) -> bool {
 }
 
 pub fn private_words(contents: &str) -> Vec<String> {
-    contents.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_lowercase).collect()
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_lowercase)
+        .collect()
 }
 
 pub fn withheld_lines(text: &str) -> usize {
-    text.lines().filter(|line| matches!(*line, PRIVATE_WITHHELD | checks::WITHHELD_LINE)).count()
+    text.lines()
+        .filter(|line| matches!(*line, PRIVATE_WITHHELD | checks::WITHHELD_LINE))
+        .count()
 }
 
 fn scan_credential_options(
@@ -256,7 +285,8 @@ fn scan_credential_options(
     const PROMPT_FLAGS: &[(&str, &str)] = &[("psql", "--password"), ("psql", "-W")];
     static SHELL_WORD: LazyLock<Regex> = LazyLock::new(|| {
         // Keep quoted arguments together so a separator inside one cannot start a command.
-        let word_part = r#"[^ \t\r\n;&|<>()"'`\\]+|\\[^\r\n]|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'"#;
+        let word_part =
+            r#"[^ \t\r\n;&|<>()"'`\\]+|\\[^\r\n]|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'"#;
         Regex::new(&format!(
             concat!(
                 // A Markdown list marker can precede the command on a new line.
@@ -360,11 +390,16 @@ fn scan_credential_options(
 
     let mut offset = 0;
     while let Some(capture) = option.captures_at(text, offset) {
-        let flag = capture.name("flag").expect("matched credential option flag");
+        let flag = capture
+            .name("flag")
+            .expect("matched credential option flag");
         if !flag.as_str().eq_ignore_ascii_case("--no-password")
             && prompt_offsets.binary_search(&flag.start()).is_err()
         {
-            record(capture.get(0).expect("matched credential option").range(), text[flag.end()..].trim_start())?;
+            record(
+                capture.get(0).expect("matched credential option").range(),
+                text[flag.end()..].trim_start(),
+            )?;
         }
         // Screen the text after the switch, including credential options in an argument.
         offset = flag.end();
@@ -374,20 +409,29 @@ fn scan_credential_options(
 
 impl Scrubber {
     pub fn new(config: &Config) -> Result<Self> {
-    let denylist = std::env::var_os("ZODCHI_DENYLIST").map(PathBuf::from)
-        .unwrap_or_else(|| config.home.join("private-words.txt"));
-    let contents = match fs::read_to_string(&denylist) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return fail(format!("Cannot read the workflow private-words file: {error}")),
-    };
-        Ok(Self { words: private_words(&contents) })
+        let denylist = std::env::var_os("ZODCHI_DENYLIST")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config.home.join("private-words.txt"));
+        let contents = match fs::read_to_string(&denylist) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return fail(format!(
+                    "Cannot read the workflow private-words file: {error}"
+                ))
+            }
+        };
+        Ok(Self {
+            words: private_words(&contents),
+        })
     }
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn with_private_words(contents: &str) -> Self {
-        Self { words: private_words(contents) }
+        Self {
+            words: private_words(contents),
+        }
     }
 
     pub fn allow_words(mut self, words: &[String]) -> Self {
@@ -405,12 +449,17 @@ impl Scrubber {
 
     pub fn matching_words(&self, line: &str) -> impl Iterator<Item = &str> {
         let lower = line.to_lowercase();
-        self.words.iter().map(String::as_str).filter(move |word| lower.contains(*word))
+        self.words
+            .iter()
+            .map(String::as_str)
+            .filter(move |word| lower.contains(*word))
     }
 
     pub(crate) fn credential_shape(line: &str) -> bool {
         let lower = line.to_ascii_lowercase();
-        ["sk-", "ghp_", "github_pat_", "xoxb-", "akia", "eyj"].iter().any(|prefix| lower.contains(prefix))
+        ["sk-", "ghp_", "github_pat_", "xoxb-", "akia", "eyj"]
+            .iter()
+            .any(|prefix| lower.contains(prefix))
     }
 
     fn secret_patterns() -> &'static SecretPatterns {
@@ -438,20 +487,17 @@ impl Scrubber {
             let equals = format!(r"(?i){before_equals}={after_equals}");
             let operator = r"(?:===?|!==?)";
             let before_literal = format!(r"{before_equals}{operator}\s*");
-            let after_literal = format!(
-                r"\s*{operator}\s*(?:{setting}|[a-z_][a-z0-9_.]*{indexed})(?:$|[^\w.-])",
-            );
+            let after_literal =
+                format!(r"\s*{operator}\s*(?:{setting}|[a-z_][a-z0-9_.]*{indexed})(?:$|[^\w.-])",);
             let string_literal = format!(r"(?:br|rb|fr|rf|[bruf])?{quoted}");
             let number_literal = concat!(
                 r"[+-]?(?:0x[0-9a-f][0-9a-f_]*|0o[0-7][0-7_]*|0b[01][01_]*|",
                 r"[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:e[+-]?[0-9][0-9_]*)?)",
             );
-            let comparison = format!(
-                r"(?i){before_literal}(?:{string_literal}|{number_literal}(?:$|[^\w.]))",
-            );
-            let reversed_comparison = format!(
-                r"(?i)(?:{string_literal}|(?:^|[^\w.]){number_literal}){after_literal}",
-            );
+            let comparison =
+                format!(r"(?i){before_literal}(?:{string_literal}|{number_literal}(?:$|[^\w.]))",);
+            let reversed_comparison =
+                format!(r"(?i)(?:{string_literal}|(?:^|[^\w.]){number_literal}){after_literal}",);
             // A separate option argument can be quoted or start with a bare value character.
             let option = Regex::new(&format!(
                 r#"(?i){boundary}(?P<flag>--?{setting})[ \t]+(?:{quoted}|[^\s,;&|<>()"'`-])"#,
@@ -477,11 +523,20 @@ impl Scrubber {
                 r"(?:^|[^A-Za-z0-9])AKIA[0-9A-Z]{16}(?:$|[^A-Za-z0-9])",
                 r"(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
             ];
-            let patterns = [equals.as_str(), comparison.as_str(), reversed_comparison.as_str(), colon.as_str()]
-                .into_iter().chain(shapes).chain([PRIVATE_KEY_MARKER, CREDENTIAL_URL])
-                .collect::<Vec<_>>();
-            let alternatives = |patterns: &[&str]| Regex::new(&format!("(?:{})", patterns.join(")|(?:")))
-                .expect("constant credential patterns");
+            let patterns = [
+                equals.as_str(),
+                comparison.as_str(),
+                reversed_comparison.as_str(),
+                colon.as_str(),
+            ]
+            .into_iter()
+            .chain(shapes)
+            .chain([PRIVATE_KEY_MARKER, CREDENTIAL_URL])
+            .collect::<Vec<_>>();
+            let alternatives = |patterns: &[&str]| {
+                Regex::new(&format!("(?:{})", patterns.join(")|(?:")))
+                    .expect("constant credential patterns")
+            };
             let answer = alternatives(&patterns);
             let raw_start = Regex::new(&format!(
                 r#"(?:(?i:(?P<credential_before>{before_literal}))|(?:^|[^\w]))b?r(?P<hashes>#*)""#,
@@ -489,8 +544,10 @@ impl Scrubber {
             .expect("constant raw-string start pattern");
             let after_raw = Regex::new(&format!(r"(?i)^{after_literal}"))
                 .expect("constant raw-string comparison suffix");
-            let input_setting = Regex::new(&format!(r"(?i)(?:{before_equals}(?:{operator}|=)|{colon_prefix})"))
-                .expect("constant input setting pattern");
+            let input_setting = Regex::new(&format!(
+                r"(?i)(?:{before_equals}(?:{operator}|=)|{colon_prefix})"
+            ))
+            .expect("constant input setting pattern");
             let input_reversed = Regex::new(&format!(
                 r#"(?i){boundary}(?:{INPUT_QUOTED}|(?P<bare>[^\s,;&|<>(){{}}\[\]"'`=!]+)(?:(?P<padding>={{1,2}})\s+)?){after_literal}"#,
             )).expect("constant input comparison pattern");
@@ -508,10 +565,21 @@ impl Scrubber {
                 r#"\b(?i:authorization["'`]?[ \t]*:[ \t]*["'`]?bearer)[ \t]+{AUTHORIZATION_VALUE}"#,
             );
             let stripe = r"(?:^|[^A-Za-z0-9_])(?:sk_live_|sk_test_|rk_live_|pk_live_)[A-Za-z0-9]{16,}(?:$|[^A-Za-z0-9_])";
-            let input_shapes: Vec<_> = shapes.into_iter().chain([bearer_header.as_str(), stripe]).collect();
+            let input_shapes: Vec<_> = shapes
+                .into_iter()
+                .chain([bearer_header.as_str(), stripe])
+                .collect();
             SecretPatterns {
-                answer, option, raw_start, after_raw, input_shapes: alternatives(&input_shapes),
-                input_setting, input_reversed, input_operands, input_raw_left, input_after_raw_left,
+                answer,
+                option,
+                raw_start,
+                after_raw,
+                input_shapes: alternatives(&input_shapes),
+                input_setting,
+                input_reversed,
+                input_operands,
+                input_raw_left,
+                input_after_raw_left,
             }
         });
         &PATTERNS
@@ -528,20 +596,24 @@ impl Scrubber {
             Regex::new(r"\b(?i:basic)[ \t]+([A-Za-z0-9+/]{4,}={0,2})")
                 .expect("constant basic authentication pattern")
         });
-        AUTH_VALUE.captures_iter(text).filter_map(|capture| {
-            // Without an Authorization label, look for features of an encoded value.
-            let value = &capture["value"];
-            let token_field = capture["scheme"].eq_ignore_ascii_case("token")
-                && value
-                    .trim_end_matches('.')
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b == b'_');
-            let private = !token_field
-                && (value.bytes().any(|b| b.is_ascii_digit() || b"_~+/=".contains(&b))
-                    || (value.bytes().skip(1).any(|b| b.is_ascii_uppercase())
-                        && value.bytes().any(|b| b.is_ascii_lowercase())));
-            private.then(|| capture.get(0).expect("authorization value").range())
-        })
+        AUTH_VALUE
+            .captures_iter(text)
+            .filter_map(|capture| {
+                // Without an Authorization label, look for features of an encoded value.
+                let value = &capture["value"];
+                let token_field = capture["scheme"].eq_ignore_ascii_case("token")
+                    && value
+                        .trim_end_matches('.')
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'_');
+                let private = !token_field
+                    && (value
+                        .bytes()
+                        .any(|b| b.is_ascii_digit() || b"_~+/=".contains(&b))
+                        || (value.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+                            && value.bytes().any(|b| b.is_ascii_lowercase())));
+                private.then(|| capture.get(0).expect("authorization value").range())
+            })
             .chain(BASIC_VALUE.captures_iter(text).filter_map(|capture| {
                 // A bare Basic credential encodes a user and password separated by a colon.
                 let encoded = &capture[1];
@@ -563,16 +635,19 @@ impl Scrubber {
 
     fn raw_value_ranges(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> + '_ {
         let patterns = Self::secret_patterns();
-        patterns.raw_start.captures_iter(text).filter_map(move |capture| {
-            // An interior quote only closes a Rust raw string when the opening hashes follow it.
-            let opener = capture.get(0).expect("raw-string opener");
-            let content = &text[opener.end()..];
-            let (value, tail) = raw_literal(content, &capture["hashes"])?;
-            (!value.is_empty()
-                && (capture.name("credential_before").is_some()
-                    || patterns.after_raw.is_match(&content[tail..])))
-            .then_some((opener.start()..opener.end() + tail, value))
-        })
+        patterns
+            .raw_start
+            .captures_iter(text)
+            .filter_map(move |capture| {
+                // An interior quote only closes a Rust raw string when the opening hashes follow it.
+                let opener = capture.get(0).expect("raw-string opener");
+                let content = &text[opener.end()..];
+                let (value, tail) = raw_literal(content, &capture["hashes"])?;
+                (!value.is_empty()
+                    && (capture.name("credential_before").is_some()
+                        || patterns.after_raw.is_match(&content[tail..])))
+                .then_some((opener.start()..opener.end() + tail, value))
+            })
     }
 
     fn secret_value_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -593,61 +668,95 @@ impl Scrubber {
         // Scan shapes independently so a rejected name heuristic cannot mask a recognizable credential.
         matched_ranges(&patterns.input_shapes, text)
             .chain(Self::authorization_value_ranges(text))
-            .chain(patterns.input_raw_left.captures_iter(text).filter_map(|capture| {
-                let left = capture.name("left")?;
-                let (value, _, length) = input_literal(&text[left.start()..])?;
-                (mixed_prefixed_value(value)
-                    && patterns.input_after_raw_left.is_match(&text[left.start() + length..]))
-                    .then_some(left.start()..left.start() + length)
-            }))
+            .chain(
+                patterns
+                    .input_raw_left
+                    .captures_iter(text)
+                    .filter_map(|capture| {
+                        let left = capture.name("left")?;
+                        let (value, _, length) = input_literal(&text[left.start()..])?;
+                        (mixed_prefixed_value(value)
+                            && patterns
+                                .input_after_raw_left
+                                .is_match(&text[left.start() + length..]))
+                        .then_some(left.start()..left.start() + length)
+                    }),
+            )
             .chain(operands.flat_map(move |capture| {
-                let left = capture.name("left").filter(|_| matches!(&capture["op"], "==" | "===" | "!=" | "!=="));
+                let left = capture
+                    .name("left")
+                    .filter(|_| matches!(&capture["op"], "==" | "===" | "!=" | "!=="));
                 let raw = capture.name("raw");
-                left.into_iter().chain(capture.name("right")).chain(raw).filter_map(move |operand| {
-                    let source = if raw.is_some_and(|raw| raw.start() == operand.start()) {
-                        &text[operand.start()..]
-                    } else {
-                        operand.as_str()
-                    };
-                    let (value, length) = input_literal(source)
-                        .map_or((source, operand.len()), |(literal, _, length)| (literal, length));
-                    mixed_prefixed_value(value).then(|| operand.start()..operand.start() + length)
-                })
+                left.into_iter()
+                    .chain(capture.name("right"))
+                    .chain(raw)
+                    .filter_map(move |operand| {
+                        let source = if raw.is_some_and(|raw| raw.start() == operand.start()) {
+                            &text[operand.start()..]
+                        } else {
+                            operand.as_str()
+                        };
+                        let (value, length) = input_literal(source)
+                            .map_or((source, operand.len()), |(literal, _, length)| {
+                                (literal, length)
+                            });
+                        mixed_prefixed_value(value)
+                            .then(|| operand.start()..operand.start() + length)
+                    })
             }))
-            .chain(patterns.input_setting.find_iter(text).filter_map(|setting| {
-                let tail = &text[setting.end()..];
-                let literal = tail.trim_start();
-                let (value, quoted, length) = input_literal(literal)?;
-                let end = setting.end() + tail.len() - literal.len() + length;
-                let op = setting.as_str().trim_end();
-                let assignment = !op.ends_with("==") && !op.ends_with("!=");
-                (looks_like_input_secret(value, quoted)
-                    || (assignment && !quoted && !literal[length..].trim_start().starts_with('(')
-                        && !literal[length..].trim_start().starts_with('[')
-                        && short_mixed_setting_value(value)))
-                    .then_some(setting.start()..end)
-            }))
-            .chain(patterns.input_reversed.captures_iter(text).filter_map(|capture| {
-                let secret = if let Some(quoted) = capture.name("quoted") {
-                    let value = quoted.as_str();
-                    looks_like_input_secret(&value[1..value.len() - 1], true)
-                } else {
-                    let value = capture.name("bare").expect("bare comparison operand");
-                    let end = capture.name("padding").map_or(value.end(), |padding| padding.end());
-                    looks_like_input_secret(&text[value.start()..end], false)
-                };
-                secret.then(|| capture.get(0).expect("input comparison").range())
-            }))
-            .chain(Self::raw_value_ranges(text).filter_map(|(range, value)| {
-                looks_like_input_secret(value, true).then_some(range)
-            }))
+            .chain(
+                patterns
+                    .input_setting
+                    .find_iter(text)
+                    .filter_map(|setting| {
+                        let tail = &text[setting.end()..];
+                        let literal = tail.trim_start();
+                        let (value, quoted, length) = input_literal(literal)?;
+                        let end = setting.end() + tail.len() - literal.len() + length;
+                        let op = setting.as_str().trim_end();
+                        let assignment = !op.ends_with("==") && !op.ends_with("!=");
+                        (looks_like_input_secret(value, quoted)
+                            || (assignment
+                                && !quoted
+                                && !literal[length..].trim_start().starts_with('(')
+                                && !literal[length..].trim_start().starts_with('[')
+                                && short_mixed_setting_value(value)))
+                        .then_some(setting.start()..end)
+                    }),
+            )
+            .chain(
+                patterns
+                    .input_reversed
+                    .captures_iter(text)
+                    .filter_map(|capture| {
+                        let secret = if let Some(quoted) = capture.name("quoted") {
+                            let value = quoted.as_str();
+                            looks_like_input_secret(&value[1..value.len() - 1], true)
+                        } else {
+                            let value = capture.name("bare").expect("bare comparison operand");
+                            let end = capture
+                                .name("padding")
+                                .map_or(value.end(), |padding| padding.end());
+                            looks_like_input_secret(&text[value.start()..end], false)
+                        };
+                        secret.then(|| capture.get(0).expect("input comparison").range())
+                    }),
+            )
+            .chain(
+                Self::raw_value_ranges(text).filter_map(|(range, value)| {
+                    looks_like_input_secret(value, true).then_some(range)
+                }),
+            )
     }
 
     /// Check model output for private words and recognizable credential values.
     pub fn answer_is_private(&self, text: &str) -> bool {
         self.has_private_word(text)
             || Self::secret_value_ranges(text).next().is_some()
-            || scan_credential_options(text, &Self::secret_patterns().option, |_, _| ControlFlow::Break(())).is_break()
+            || scan_credential_options(text, &Self::secret_patterns().option, |_, _| {
+                ControlFlow::Break(())
+            })
+            .is_break()
     }
 
     pub fn value(&self, value: &mut Value, places: &[(String, &str)]) {
@@ -659,7 +768,10 @@ impl Scrubber {
         }
     }
 
-    fn screened_lines<'a>(&'a self, raw: &'a str) -> impl Iterator<Item = (&'a str, Option<Withholding>)> {
+    fn screened_lines<'a>(
+        &'a self,
+        raw: &'a str,
+    ) -> impl Iterator<Item = (&'a str, Option<Withholding>)> {
         let mut key_or_shape = key_or_credential_shape();
         raw.lines().map(move |line| {
             let withholding = if key_or_shape(line) {
@@ -686,7 +798,10 @@ impl Scrubber {
             Self::secret_value_ranges(raw).collect()
         };
         let _ = scan_credential_options(raw, &Self::secret_patterns().option, |range, argument| {
-            if !input_gate || input_literal(argument).is_some_and(|(value, quoted, _)| looks_like_input_secret(value, quoted)) {
+            if !input_gate
+                || input_literal(argument)
+                    .is_some_and(|(value, quoted, _)| looks_like_input_secret(value, quoted))
+            {
                 values.push(range);
             }
             ControlFlow::Continue(())
@@ -695,25 +810,33 @@ impl Scrubber {
         let mut values = values.into_iter().peekable();
         let mut offset = 0;
         let mut inside_block = false;
-        raw.lines().zip(raw.split_inclusive('\n')).map(move |(line, original)| {
-            let start = offset;
-            offset += original.len();
-            while values.peek().is_some_and(|value| value.end <= start) {
-                values.next();
-            }
-            let has_value = values.peek().is_some_and(|value| value.start < start + line.len());
-            let mut key_line = inside_block;
-            for marker in KEY_MARKER.captures_iter(line) {
-                key_line = true;
-                inside_block = marker[1].eq_ignore_ascii_case("BEGIN");
-            }
-            (line, key_line, has_value)
-        })
+        raw.lines()
+            .zip(raw.split_inclusive('\n'))
+            .map(move |(line, original)| {
+                let start = offset;
+                offset += original.len();
+                while values.peek().is_some_and(|value| value.end <= start) {
+                    values.next();
+                }
+                let has_value = values
+                    .peek()
+                    .is_some_and(|value| value.start < start + line.len());
+                let mut key_line = inside_block;
+                for marker in KEY_MARKER.captures_iter(line) {
+                    key_line = true;
+                    inside_block = marker[1].eq_ignore_ascii_case("BEGIN");
+                }
+                (line, key_line, has_value)
+            })
     }
 
     /// Match credentials in committed code without treating ordinary settings and references as values.
-    fn input_lines<'a>(&'a self, raw: &'a str) -> impl Iterator<Item = (&'a str, Option<Withholding>)> + 'a {
-        static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(CREDENTIAL_URL).expect("constant credential URL pattern"));
+    fn input_lines<'a>(
+        &'a self,
+        raw: &'a str,
+    ) -> impl Iterator<Item = (&'a str, Option<Withholding>)> + 'a {
+        static URL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(CREDENTIAL_URL).expect("constant credential URL pattern"));
         Self::value_lines(raw, true).map(move |(line, key_line, has_value)| {
             let withholding = if key_line {
                 Some(Withholding::KeyBlock)
@@ -731,7 +854,10 @@ impl Scrubber {
     }
 
     /// Briefs can discuss identifiers. Screen values and key blocks before considering word exceptions.
-    pub fn design_lines<'a>(&'a self, raw: &'a str) -> impl Iterator<Item = (&'a str, Option<Withholding>)> + 'a {
+    pub fn design_lines<'a>(
+        &'a self,
+        raw: &'a str,
+    ) -> impl Iterator<Item = (&'a str, Option<Withholding>)> + 'a {
         let mut key_or_shape = key_or_credential_shape();
         Self::value_lines(raw, false).map(move |(line, key_line, has_value)| {
             let withholding = if key_or_shape(line) || key_line {
@@ -747,10 +873,15 @@ impl Scrubber {
         })
     }
 
-    pub fn input_withholdings<'a>(&'a self, raw: &'a str) -> impl Iterator<Item = (usize, Withholding)> + 'a {
-        self.input_lines(raw).enumerate().filter_map(|(index, (_, withholding))| {
-            withholding.map(|withholding| (index + 1, withholding))
-        })
+    pub fn input_withholdings<'a>(
+        &'a self,
+        raw: &'a str,
+    ) -> impl Iterator<Item = (usize, Withholding)> + 'a {
+        self.input_lines(raw)
+            .enumerate()
+            .filter_map(|(index, (_, withholding))| {
+                withholding.map(|withholding| (index + 1, withholding))
+            })
     }
 
     /// An editable preview keeps the visible fragments and their original line endings.
@@ -758,7 +889,10 @@ impl Scrubber {
         let mut preview = String::new();
         let mut withheld = withheld.iter().peekable();
         for (index, (line, original)) in raw.lines().zip(raw.split_inclusive('\n')).enumerate() {
-            if withheld.peek().is_some_and(|(number, _)| *number == index + 1) {
+            if withheld
+                .peek()
+                .is_some_and(|(number, _)| *number == index + 1)
+            {
                 let (_, withholding) = withheld.next().expect("matching withheld line");
                 preview.push_str(withholding.marker());
                 preview.push_str(&original[line.len()..]);
@@ -779,12 +913,13 @@ impl Scrubber {
     pub fn repository_text(&self, raw: &str, places: &[(String, &str)]) -> String {
         // Keep the repository keyword rule except for standalone identifier comparisons.
         // The value scan still covers the complete source, including multiline literals.
-        let lines = self.screened_lines(raw).zip(self.design_lines(raw))
-            .map(|((line, keyword), (_, reason))| match keyword {
+        let lines = self.screened_lines(raw).zip(self.design_lines(raw)).map(
+            |((line, keyword), (_, reason))| match keyword {
                 Some(Withholding::Value) if reason.is_none() && identifier_comparison(line) => line,
                 Some(withholding) => withholding.marker(),
                 None => line,
-            });
+            },
+        );
         checks::screen_paths(lines, places)
     }
 }
@@ -793,9 +928,12 @@ pub fn model_context(journal: &Journal) -> Result<String> {
     let mut context = Vec::new();
     match fs::read_dir(journal.file("remarks")) {
         Ok(entries) => {
-            let mut files: Vec<_> = entries.collect::<std::io::Result<Vec<_>>>()?.into_iter()
+            let mut files: Vec<_> = entries
+                .collect::<std::io::Result<Vec<_>>>()?
+                .into_iter()
                 .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-                .map(|entry| entry.file_name()).collect();
+                .map(|entry| entry.file_name())
+                .collect();
             files.sort();
             for file in files {
                 let name = format!("remarks/{}", file.to_string_lossy());
@@ -817,7 +955,9 @@ pub fn model_context(journal: &Journal) -> Result<String> {
         if let Some(text) = event["ownerAnswer"].as_str() {
             context.push(format!("Owner answer for {step}:\n{text}"));
         } else if let Some(text) = event["ownerClarification"].as_str() {
-            context.push(format!("Owner clarification for {step} (updates earlier answers):\n{text}"));
+            context.push(format!(
+                "Owner clarification for {step} (updates earlier answers):\n{text}"
+            ));
         }
     }
     Ok(context.join("\n\n"))
@@ -836,15 +976,22 @@ mod tests {
             "fixture key body",
             concat!("-----END OPENSSH ", "PRIVATE KEY-----"),
             "After the key",
-        ].join("\r\n");
-        let key_assignment = format!(concat!("api_", "key = \"", "sk", "-live-{}\""), "fixturevalue".repeat(3));
+        ]
+        .join("\r\n");
+        let key_assignment = format!(
+            concat!("api_", "key = \"", "sk", "-live-{}\""),
+            "fixturevalue".repeat(3)
+        );
         let shaped_value = format!("ghp_{}", "fixturevalue".repeat(3));
         let adjacent_keys = format!("{}\n{shaped_value}", concat!("AKIA", "0123456789ABCDEF"));
         let mixed_value = concat!("8b4e3a2c", "D7f9A120");
         let short_mixed = concat!("aB3dE5fG", "7hJ9kL2m");
         let comparison = format!(concat!("if pass", r#"word == "{}" {{}}"#), mixed_value);
         let raw_comparison = format!(concat!(r##"if r#"{}"# == pass"##, "word {{}}"), mixed_value);
-        let multiline = format!(concat!("Notes\r\nconst to", "ken =\r\n    \"{}\";\r\nFooter"), mixed_value);
+        let multiline = format!(
+            concat!("Notes\r\nconst to", "ken =\r\n    \"{}\";\r\nFooter"),
+            mixed_value
+        );
         let bare_value = format!(concat!("to", "ken: {}"), mixed_value);
         let long_mixed = concat!("A1b2C3d4", "E5f6G7h8", "J9k0");
         let lower_hex = concat!("abcdefab", "cdefabcd", "efabcdef");
@@ -859,25 +1006,61 @@ mod tests {
             (r#"const tasks = "task-list"; // disk-usage"#, &[]),
             ("Use the API key from the vault", &[]),
             ("Literal prefixes: sk-, ghp_, AKIA, eyJ", &[]),
-            (concat!(r#"                let pa"#, r#"ss = o.get("pass").and_then(Value::as_str).unwrap_or("exit code 0");"#), &[]),
-            (concat!("                if pa", r#"ss != "exit code 0" {"#), &[]),
-            (concat!("    let au", r#"th = w.write("claude/fake-auth.json", &json!({}));"#), &[]),
+            (
+                concat!(
+                    r#"                let pa"#,
+                    r#"ss = o.get("pass").and_then(Value::as_str).unwrap_or("exit code 0");"#
+                ),
+                &[],
+            ),
+            (
+                concat!("                if pa", r#"ss != "exit code 0" {"#),
+                &[],
+            ),
+            (
+                concat!(
+                    "    let au",
+                    r#"th = w.write("claude/fake-auth.json", &json!({}));"#
+                ),
+                &[],
+            ),
             (concat!("    env.ANTHROPIC_API_", "KEY = KEY;"), &[]),
-            (concat!("  words, not of every possible se", "cret: a check that prints a private value without such a word passes it on."), &[]),
+            (
+                concat!(
+                    "  words, not of every possible se",
+                    "cret: a check that prints a private value without such a word passes it on."
+                ),
+                &[],
+            ),
             (concat!("if pass", r#"word == "fixture-value" {}"#), &[]),
-            (concat!(r#"if "ordinary-fixture-value" != pass"#, "word {}"), &[]),
+            (
+                concat!(r#"if "ordinary-fixture-value" != pass"#, "word {}"),
+                &[],
+            ),
             (concat!("let au", r#"th = "ordinary quoted phrase";"#), &[]),
             (concat!("let pass", r#"word = "a123B456c78";"#), &[]),
-            (concat!("let pass", "word = LONG_ENVIRONMENT_VALUE_123;"), &[]),
+            (
+                concat!("let pass", "word = LONG_ENVIRONMENT_VALUE_123;"),
+                &[],
+            ),
             (concat!("if pass", "word == expected_", "password:"), &[]),
             (concat!("if expected_", "password == pass", "word:"), &[]),
             (concat!("if expected_", "password===pass", "word:"), &[]),
             (concat!("if to", "ken == verify", "Clamp12345678:"), &[]),
-            (concat!("let au", "th = Settings::fixture_credential();"), &[]),
+            (
+                concat!("let au", "th = Settings::fixture_credential();"),
+                &[],
+            ),
             (concat!("to", r#"ken: "fixtures/local-2026/settings""#), &[]),
             (concat!("to", r#"ken: "fixture-settings-2026.json""#), &[]),
-            (concat!("to", r#"ken: "https:"#,
-                r#"//registry.example/@scope/package""#), &[]),
+            (
+                concat!(
+                    "to",
+                    r#"ken: "https:"#,
+                    r#"//registry.example/@scope/package""#
+                ),
+                &[],
+            ),
             ("A FIXTURE-PRIVATE-WORD appears.", &[(1, "private-word")]),
             (&key_assignment, &[(1, "credential")]),
             (&shaped_value, &[(1, "credential")]),
@@ -885,26 +1068,62 @@ mod tests {
             (&comparison, &[(1, "credential")]),
             (&raw_comparison, &[(1, "credential")]),
             (&bare_value, &[(1, "credential")]),
-            (&format!(concat!("API_", "TOKEN={}"), short_mixed), &[(1, "credential")]),
-            (&format!(concat!("to", "ken: {}"), short_mixed), &[(1, "credential")]),
-            (&format!(concat!("client_", "secret = {}"), short_mixed), &[(1, "credential")]),
-            (&format!(concat!("to", "ken = {};"), long_mixed), &[(1, "credential")]),
-            (&format!(concat!("if {} != pass", "word:"), long_mixed), &[(1, "credential")]),
-            (&format!(concat!("if pass", "word == {}:"), lower_hex), &[(1, "credential")]),
-            (&format!(concat!("to", "ken = {};"), base64), &[(1, "credential")]),
-            (&format!(concat!("if {} == to", "ken:"), padded_base64), &[(1, "credential")]),
+            (
+                &format!(concat!("API_", "TOKEN={}"), short_mixed),
+                &[(1, "credential")],
+            ),
+            (
+                &format!(concat!("to", "ken: {}"), short_mixed),
+                &[(1, "credential")],
+            ),
+            (
+                &format!(concat!("client_", "secret = {}"), short_mixed),
+                &[(1, "credential")],
+            ),
+            (
+                &format!(concat!("to", "ken = {};"), long_mixed),
+                &[(1, "credential")],
+            ),
+            (
+                &format!(concat!("if {} != pass", "word:"), long_mixed),
+                &[(1, "credential")],
+            ),
+            (
+                &format!(concat!("if pass", "word == {}:"), lower_hex),
+                &[(1, "credential")],
+            ),
+            (
+                &format!(concat!("to", "ken = {};"), base64),
+                &[(1, "credential")],
+            ),
+            (
+                &format!(concat!("if {} == to", "ken:"), padded_base64),
+                &[(1, "credential")],
+            ),
             (&github_pat, &[(1, "credential")]),
             (&slack, &[(1, "credential")]),
             (jwt, &[(1, "credential")]),
             (&bearer, &[(1, "credential")]),
-            (concat!("Authorization: Bear", "er madeup", "examplevalue"), &[(1, "credential")]),
+            (
+                concat!("Authorization: Bear", "er madeup", "examplevalue"),
+                &[(1, "credential")],
+            ),
             (&basic, &[(1, "credential")]),
-            (concat!("https:", "//fixture:fixture-value", "@localhost/"), &[(1, "credential")]),
-            (&key_block, &[(2, "credential"), (3, "credential"), (4, "credential")]),
+            (
+                concat!("https:", "//fixture:fixture-value", "@localhost/"),
+                &[(1, "credential")],
+            ),
+            (
+                &key_block,
+                &[(2, "credential"), (3, "credential"), (4, "credential")],
+            ),
             (&multiline, &[(2, "credential"), (3, "credential")]),
         ];
         for &(text, expected) in cases {
-            let found: Vec<_> = scrubber.input_withholdings(text).map(|(line, reason)| (line, reason.reason())).collect();
+            let found: Vec<_> = scrubber
+                .input_withholdings(text)
+                .map(|(line, reason)| (line, reason.reason()))
+                .collect();
             assert_eq!(found, expected, "{text:?}");
         }
     }
@@ -935,12 +1154,20 @@ mod tests {
                 format!("if expected == {value}:"),
                 format!("return {value}!==expected;"),
             ] {
-                let found: Vec<_> = scrubber.input_withholdings(&text)
-                    .map(|(line, reason)| (line, reason.reason())).collect();
+                let found: Vec<_> = scrubber
+                    .input_withholdings(&text)
+                    .map(|(line, reason)| (line, reason.reason()))
+                    .collect();
                 assert_eq!(found.as_slice(), &[(1, "credential")], "{text:?}");
             }
-            assert!(!identifier_comparison(&format!("password == {value}")), "{value:?}");
-            assert!(!identifier_comparison(&format!("{value} == password")), "{value:?}");
+            assert!(
+                !identifier_comparison(&format!("password == {value}")),
+                "{value:?}"
+            );
+            assert!(
+                !identifier_comparison(&format!("{value} == password")),
+                "{value:?}"
+            );
         }
         let value = format!("fixture_provider_{mixed_payload}");
         for text in [
@@ -965,13 +1192,28 @@ mod tests {
         }
         let uppercase_tail = concat!("aBcDeFgH", "iJkLmN2", "OPQRST");
         let value = format!("fixture_provider_{uppercase_tail}");
-        assert_eq!(scrubber.input_withholdings(&format!("item={value}")).count(), 1);
+        assert_eq!(
+            scrubber
+                .input_withholdings(&format!("item={value}"))
+                .count(),
+            1
+        );
         let penultimate_digit_tail = concat!("aBcDeFgH", "iJkLmNoP", "qRsT7T");
         let value = format!("fixture_provider_{penultimate_digit_tail}");
-        assert_eq!(scrubber.input_withholdings(&format!("item={value}")).count(), 1);
+        assert_eq!(
+            scrubber
+                .input_withholdings(&format!("item={value}"))
+                .count(),
+            1
+        );
         let final_digit_tail = concat!("aBcDeFgH", "iJkLmNoP", "qRsTuV7");
         let value = format!("fixture_provider_{final_digit_tail}");
-        assert_eq!(scrubber.input_withholdings(&format!("item={value}")).count(), 1);
+        assert_eq!(
+            scrubber
+                .input_withholdings(&format!("item={value}"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1002,7 +1244,10 @@ mod tests {
             format!("fixture_{mixed_payload} = expected"),
             format!("Document the fixture_{mixed_payload} identifier."),
         ] {
-            assert!(scrubber.input_withholdings(&text).next().is_none(), "{text:?}");
+            assert!(
+                scrubber.input_withholdings(&text).next().is_none(),
+                "{text:?}"
+            );
         }
         assert!(identifier_comparison("password == expected_password"));
         let comparison = format!("password == {}", concat!("m_Local", "PositionOffset2D"));
@@ -1090,8 +1335,14 @@ mod tests {
         }
         for answer in [
             concat!("mysql --pass", "word fixture-value"),
-            concat!("psql --no-password catalog; mysql --pass", "word fixture-value"),
-            concat!(r#"psql --no-password "log entry: mysql --pass"#, r#"word fixture-value""#),
+            concat!(
+                "psql --no-password catalog; mysql --pass",
+                "word fixture-value"
+            ),
+            concat!(
+                r#"psql --no-password "log entry: mysql --pass"#,
+                r#"word fixture-value""#
+            ),
             concat!("client --no-pass", "word=fixture-value"),
         ] {
             assert!(scrubber.answer_is_private(answer), "{answer:?}");
@@ -1105,7 +1356,10 @@ mod tests {
             concat!("psql --pass", "word catalog"),
             "psql -W catalog",
             "psql --no-password catalog",
-            concat!("Run `psql -U reader --pass", "word \"test catalog\"` to check the connection."),
+            concat!(
+                "Run `psql -U reader --pass",
+                "word \"test catalog\"` to check the connection."
+            ),
             concat!("APP_MODE=test ./psql --pass", "word catalog"),
             concat!("summary= psql --pass", "word catalog"),
             "mysql -p catalog",
@@ -1121,11 +1375,26 @@ mod tests {
             concat!("mysql -", r#"p"fixture value""#),
             concat!("client --pass", "word fixture-value"),
             concat!("psql --pass", "word=fixture-value"),
-            concat!("psql --pass", "word catalog\nif pass", "word == r#\"fixture-value\"#"),
+            concat!(
+                "psql --pass",
+                "word catalog\nif pass",
+                "word == r#\"fixture-value\"#"
+            ),
             concat!("psql --pass", "word catalog; mysql -", "pfixture-value"),
-            concat!("psql --pass", "word catalog && client --pass", "word fixture-value"),
-            concat!("psql --pass", r#"word "log entry: client --pass"#, r#"word fixture-value""#),
-            concat!(r#"mysql -e "select 1; psql catalog" --pass"#, "word fixture-value"),
+            concat!(
+                "psql --pass",
+                "word catalog && client --pass",
+                "word fixture-value"
+            ),
+            concat!(
+                "psql --pass",
+                r#"word "log entry: client --pass"#,
+                r#"word fixture-value""#
+            ),
+            concat!(
+                r#"mysql -e "select 1; psql catalog" --pass"#,
+                "word fixture-value"
+            ),
             concat!("mysql psql --pass", "word fixture-value"),
             concat!("APP=./psql mysql --pass", "word fixture-value"),
             concat!("mysql &>psql --pass", "word fixture-value"),
@@ -1140,10 +1409,23 @@ mod tests {
     fn answer_privacy_screens_credential_options_in_shell_comments() {
         let scrubber = Scrubber { words: vec![] };
         for answer in [
-            concat!("psql catalog # previously used mysql --pass", "word fixture-value"),
-            concat!("psql --pass", "word catalog # previous invocation: psql --pass", "word fixture-value"),
-            concat!("psql catalog # trailing backslash \\\nmysql --pass", "word fixture-value"),
-            concat!("mysql -h $(printf host # note; psql (ignored\n) --pass", "word fixture-value"),
+            concat!(
+                "psql catalog # previously used mysql --pass",
+                "word fixture-value"
+            ),
+            concat!(
+                "psql --pass",
+                "word catalog # previous invocation: psql --pass",
+                "word fixture-value"
+            ),
+            concat!(
+                "psql catalog # trailing backslash \\\nmysql --pass",
+                "word fixture-value"
+            ),
+            concat!(
+                "mysql -h $(printf host # note; psql (ignored\n) --pass",
+                "word fixture-value"
+            ),
             concat!("mysql catalog # -", "pfixture-value"),
         ] {
             assert!(scrubber.answer_is_private(answer), "{answer:?}");
@@ -1152,8 +1434,14 @@ mod tests {
             concat!("psql --pass", "word catalog # interactive prompt"),
             concat!(r##"psql -h "#catalog" --pass"##, "word catalog"),
             concat!(r"psql -h \#catalog --pass", "word catalog"),
-            concat!("psql catalog # interactive prompt\npsql --pass", "word catalog"),
-            concat!("Run `psql catalog # connection` and `psql --pass", "word catalog`."),
+            concat!(
+                "psql catalog # interactive prompt\npsql --pass",
+                "word catalog"
+            ),
+            concat!(
+                "Run `psql catalog # connection` and `psql --pass",
+                "word catalog`."
+            ),
         ] {
             assert!(!scrubber.answer_is_private(answer), "{answer:?}");
         }
@@ -1242,7 +1530,10 @@ mod tests {
         let scrubber = Scrubber { words: vec![] };
         assert!(!scrubber.answer_is_private("The token expires_in field is missing."));
         assert!(scrubber.answer_is_private(concat!("Bear", "er mnbvcxza_qwertyui")));
-        assert!(scrubber.answer_is_private(concat!(r#"The value was "bear"#, r#"er mnbvcxza_qwertyui"."#)));
+        assert!(scrubber.answer_is_private(concat!(
+            r#"The value was "bear"#,
+            r#"er mnbvcxza_qwertyui"."#
+        )));
     }
 
     #[test]
@@ -1266,7 +1557,11 @@ mod tests {
             "The short prefixes sk-, ghp_, AKIA and eyJ are examples.",
             concat!("An empty value is pass", "word=\"\"."),
             "Use a token.\r\nRotate it.\r\n",
-            concat!("Use https:", "//registry.example/@scope/package or https:", "//example.org/?tag=@demo."),
+            concat!(
+                "Use https:",
+                "//registry.example/@scope/package or https:",
+                "//example.org/?tag=@demo."
+            ),
             "See 1-auth:2 and attach/2-pwd:2-4.",
             "See 3-notes.auth:5.",
             "See 4-notes.pass:5.",
@@ -1275,14 +1570,19 @@ mod tests {
         }
         assert_eq!(scrubber.text("Use a token.", &[]), checks::WITHHELD_LINE);
         assert_eq!(
-            scrubber.text(concat!("Use https:", "//registry.example/@scope/package."), &[]),
+            scrubber.text(
+                concat!("Use https:", "//registry.example/@scope/package."),
+                &[]
+            ),
             checks::WITHHELD_LINE
         );
     }
 
     #[test]
     fn answer_privacy_refuses_private_words_and_credentials() {
-        let scrubber = Scrubber { words: vec!["fixture-private-word".into()] };
+        let scrubber = Scrubber {
+            words: vec!["fixture-private-word".into()],
+        };
         for answer in [
             "A FIXTURE-PRIVATE-WORD appears.".into(),
             concat!("pass", "word=hunter2xyz").into(),

@@ -1,6 +1,6 @@
 //! Read-only GitHub Actions evidence for a pinned release target.
 use super::super::levels::GithubPolicy;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use zodchi_core::process;
 
@@ -227,15 +227,13 @@ fn jobs(api: &mut impl Api, policy: &GithubPolicy, run: &Value) -> Answer<Value>
             ],
         );
         summary["checkRunId"] = json!(check_run_id(job, policy));
-        summary["steps"] = json!(
-            job["steps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|step| check.steps.iter().any(|name| step["name"] == *name))
-                .map(|step| pick(step, &["name", "number", "status", "conclusion"]))
-                .collect::<Vec<_>>()
-        );
+        summary["steps"] = json!(job["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|step| check.steps.iter().any(|name| step["name"] == *name))
+            .map(|step| pick(step, &["name", "number", "status", "conclusion"]))
+            .collect::<Vec<_>>());
         jobs.push(summary);
     }
     // Pages may return jobs in different orders while preserving their identity.
@@ -373,7 +371,7 @@ pub(super) fn observe(
 mod tests {
     use super::*;
     use crate::verify::levels::{CiCheck, ReleasePolicy};
-    use crate::verify::release::{CI_OBSERVED, Target, resume_github};
+    use crate::verify::release::{resume_github, Target, CI_OBSERVED};
     use crate::{
         git::Git,
         journal::{self, Journal},
@@ -532,13 +530,11 @@ mod tests {
         assert!(duplicate.observe(None).reason.is_some());
         let mut mismatch = Fake::ready(1);
         mismatch.commit["tree"]["sha"] = json!(OTHER);
-        assert!(
-            mismatch
-                .observe(None)
-                .reason
-                .unwrap()
-                .contains("commit and tree")
-        );
+        assert!(mismatch
+            .observe(None)
+            .reason
+            .unwrap()
+            .contains("commit and tree"));
     }
 
     #[test]
@@ -548,13 +544,11 @@ mod tests {
         let observed = race.observe(None);
         assert!(observed.reason.unwrap().contains("changed"));
         assert_eq!(observed.evidence["run"]["run_attempt"], 2);
-        assert!(
-            Fake::ready(1)
-                .observe(Some(&observed.evidence["run"]))
-                .reason
-                .unwrap()
-                .contains("older")
-        );
+        assert!(Fake::ready(1)
+            .observe(Some(&observed.evidence["run"]))
+            .reason
+            .unwrap()
+            .contains("older"));
 
         let mut queued = Fake::ready(1);
         let mut newer = queued.runs[0].clone();

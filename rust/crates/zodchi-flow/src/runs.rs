@@ -100,7 +100,9 @@ impl WorkerReceipt {
     }
 
     fn current(&self, journal: &Journal, events: &[Value]) -> Option<&Value> {
-        let Some(last) = last_state_event(events) else { return Some(&self.value) };
+        let Some(last) = last_state_event(events) else {
+            return Some(&self.value);
+        };
         if last["kind"] == "stop" && self.value["status"] == "waiting" {
             return None;
         }
@@ -116,7 +118,10 @@ impl WorkerReceipt {
             }
         }
         // Times with equal millisecond precision and legacy records without `at`.
-        let events_modified = fs::metadata(journal.file("events.jsonl")).ok()?.modified().ok()?;
+        let events_modified = fs::metadata(journal.file("events.jsonl"))
+            .ok()?
+            .modified()
+            .ok()?;
         (self.modified >= events_modified).then_some(&self.value)
     }
 }
@@ -128,8 +133,15 @@ pub(crate) fn discard_stale_receipt(id: &str, status: &mut Value) -> Result<()> 
     let (journal, _) = Journal::open(&Config::new(None)?.home, id)?;
     let receipt = WorkerReceipt::read(&journal);
     let records = journal.snapshot()?;
-    if receipt.as_ref().and_then(|receipt| receipt.current(&journal, &records)) != status.get("lastResult") {
-        status.as_object_mut().expect("status is an object").remove("lastResult");
+    if receipt
+        .as_ref()
+        .and_then(|receipt| receipt.current(&journal, &records))
+        != status.get("lastResult")
+    {
+        status
+            .as_object_mut()
+            .expect("status is an object")
+            .remove("lastResult");
         let last = last_state_event(&records).unwrap_or(&Value::Null);
         if status["event"] == last["kind"] && status["step"] == last["step"] {
             status["status"] = json!(status_outcome(last, false, journal.active(), false));
@@ -151,8 +163,19 @@ fn identify(id: &str, run: &Value, row: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn read_state(id: &str, snapshot: StageSnapshot<'_>, details: bool, row: &mut Value) -> Result<bool> {
-    let StageSnapshot { records: events, result: stored, worker, live, .. } = snapshot;
+fn read_state(
+    id: &str,
+    snapshot: StageSnapshot<'_>,
+    details: bool,
+    row: &mut Value,
+) -> Result<bool> {
+    let StageSnapshot {
+        records: events,
+        result: stored,
+        worker,
+        live,
+        ..
+    } = snapshot;
     if events.iter().any(|event| !event["kind"].is_string()) {
         return fail(format!("The journal for {id} has an event without a kind."));
     }
@@ -220,7 +243,11 @@ fn observe(home: &Path, id: &str, live: bool, details: bool, short: bool) -> Obs
             false
         }
     };
-    Observation { row, approved, line }
+    Observation {
+        row,
+        approved,
+        line,
+    }
 }
 
 struct JournalSnapshot {
@@ -235,14 +262,21 @@ impl JournalSnapshot {
         let receipt = WorkerReceipt::read(journal);
         let records = journal.snapshot()?;
         let result = read_result(journal)?;
-        Ok(Self { receipt, records, result })
+        Ok(Self {
+            receipt,
+            records,
+            result,
+        })
     }
 
     fn view(&self, journal: &Journal, live: bool, view: StageView) -> StageSnapshot<'_> {
         StageSnapshot {
             records: &self.records,
             result: self.result.as_ref(),
-            worker: self.receipt.as_ref().and_then(|receipt| receipt.current(journal, &self.records)),
+            worker: self
+                .receipt
+                .as_ref()
+                .and_then(|receipt| receipt.current(journal, &self.records)),
             live,
             view,
         }
@@ -254,14 +288,26 @@ impl JournalSnapshot {
 fn wave_owners(home: &Path, ids: &[String]) -> (HashMap<String, String>, HashMap<String, String>) {
     let (mut runs, mut labels) = (HashMap::new(), HashMap::new());
     for id in ids {
-        let Ok((journal, run)) = Journal::open(home, id) else { continue };
-        if run["workflow"] != "wave" { continue; }
-        let Ok(events) = journal.snapshot() else { continue };
+        let Ok((journal, run)) = Journal::open(home, id) else {
+            continue;
+        };
+        if run["workflow"] != "wave" {
+            continue;
+        }
+        let Ok(events) = journal.snapshot() else {
+            continue;
+        };
         for event in events {
-            if let Some(run) = event["runId"].as_str().filter(|_| event["kind"] == "wave-launch-run") {
+            if let Some(run) = event["runId"]
+                .as_str()
+                .filter(|_| event["kind"] == "wave-launch-run")
+            {
                 runs.insert(run.to_owned(), id.clone());
             }
-            if let Some(label) = event["label"].as_str().filter(|_| event["kind"] == "wave-launch-intent") {
+            if let Some(label) = event["label"]
+                .as_str()
+                .filter(|_| event["kind"] == "wave-launch-intent")
+            {
                 labels.insert(label.to_owned(), id.clone());
             }
         }
@@ -279,7 +325,10 @@ pub(crate) fn package_isolated(run: &Value) -> bool {
 
 pub(crate) fn repo_identity(path: &Path) -> Result<PathBuf> {
     if !path.is_dir() {
-        return fail(format!("Expected a Git repository directory: {}", path.display()));
+        return fail(format!(
+            "Expected a Git repository directory: {}",
+            path.display()
+        ));
     }
     let common = Git::new(path).run(&["rev-parse", "--git-common-dir"])?;
     let common = Path::new(common.trim_end_matches(['\r', '\n']));
@@ -294,15 +343,20 @@ fn filter_repo(home: &Path, ids: &mut Vec<String>, repo: Option<&Path>) {
     let Some(repo) = repo else { return };
     let mut identities = HashMap::new();
     ids.retain(|id| {
-        let Ok((_, run)) = Journal::open(home, id) else { return false };
+        let Ok((_, run)) = Journal::open(home, id) else {
+            return false;
+        };
         // A wave's frozen target identifies its row. Its launch links identify ownership.
         let path = if run["workflow"] == "wave" {
-            run["inputs"]["repo"].as_str().or_else(|| run["repo"].as_str())
+            run["inputs"]["repo"]
+                .as_str()
+                .or_else(|| run["repo"].as_str())
         } else {
             run["repo"].as_str()
         };
         let Some(path) = path else { return false };
-        let identity = identities.entry(path.to_owned())
+        let identity = identities
+            .entry(path.to_owned())
             .or_insert_with(|| repo_identity(Path::new(path)).ok());
         identity.as_deref() == Some(repo)
     });
@@ -324,37 +378,64 @@ impl Integration {
         // Older land calls left only the fast-forward in Git. Use the run's pinned
         // branch and the recorded integration commit. A base/no-op proves nothing.
         let (Some(base), Some(repo), Some(branch)) = (
-            self.legacy_base.as_deref(), run["repo"].as_str(), run["branch"].as_str(),
-        ) else { return false };
-        self.commit != base && branch.starts_with("refs/heads/") && Git::with_preview(|| {
-            Git::new(Path::new(repo)).test(&["merge-base", "--is-ancestor", &self.commit, branch])
-                .is_ok_and(|ancestor| ancestor)
-        })
+            self.legacy_base.as_deref(),
+            run["repo"].as_str(),
+            run["branch"].as_str(),
+        ) else {
+            return false;
+        };
+        self.commit != base
+            && branch.starts_with("refs/heads/")
+            && Git::with_preview(|| {
+                Git::new(Path::new(repo))
+                    .test(&["merge-base", "--is-ancestor", &self.commit, branch])
+                    .is_ok_and(|ancestor| ancestor)
+            })
     }
 }
 
 fn integration_records(home: &Path) -> HashMap<String, Vec<Integration>> {
     let mut by_run: HashMap<String, Vec<Integration>> = HashMap::new();
-    let Ok(dirs) = fs::read_dir(home.join("integrations")) else { return by_run };
+    let Ok(dirs) = fs::read_dir(home.join("integrations")) else {
+        return by_run;
+    };
     for dir in dirs.flatten() {
-        if !dir.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
-        let Some(state) = read_stored(&dir.path().join("state.json")) else { continue };
-        let (Some(reference), Some(items)) = (state["reference"].as_str(), state["integrated"].as_array())
-            else { continue };
-        let landed = state["landed"]["count"].as_u64()
+        if !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Some(state) = read_stored(&dir.path().join("state.json")) else {
+            continue;
+        };
+        let (Some(reference), Some(items)) =
+            (state["reference"].as_str(), state["integrated"].as_array())
+        else {
+            continue;
+        };
+        let landed = state["landed"]["count"]
+            .as_u64()
             .and_then(|count| usize::try_from(count).ok())
-            .filter(|count| count.checked_sub(1).and_then(|index| items.get(index))
-                .is_some_and(|item| item["commit"].is_string() && item["commit"] == state["landed"]["commit"]));
+            .filter(|count| {
+                count
+                    .checked_sub(1)
+                    .and_then(|index| items.get(index))
+                    .is_some_and(|item| {
+                        item["commit"].is_string() && item["commit"] == state["landed"]["commit"]
+                    })
+            });
         let landable = state["status"] == "green" && state["pending"].is_null();
         for (index, item) in items.iter().enumerate() {
-            let (Some(id), Some(commit)) = (item["runId"].as_str(), item["commit"].as_str())
-                else { continue };
+            let (Some(id), Some(commit)) = (item["runId"].as_str(), item["commit"].as_str()) else {
+                continue;
+            };
             by_run.entry(id.to_owned()).or_default().push(Integration {
                 reference: reference.to_owned(),
                 commit: commit.to_owned(),
                 landed: landed.is_some_and(|count| index < count),
                 landable,
-                legacy_base: landed.is_none().then(|| state["base"].as_str().map(str::to_owned)).flatten(),
+                legacy_base: landed
+                    .is_none()
+                    .then(|| state["base"].as_str().map(str::to_owned))
+                    .flatten(),
             });
         }
     }
@@ -378,23 +459,42 @@ fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<A
     for id in ids {
         let dir = flows.join(&id);
         let live = Journal::active_at(&dir);
-        let Ok((journal, run)) = Journal::open(home, &id) else { continue };
+        let Ok((journal, run)) = Journal::open(home, &id) else {
+            continue;
+        };
         let mut row = empty_row(&id);
-        if identify(&id, &run, &mut row).is_err() { continue; }
-        let Ok(data) = JournalSnapshot::read(&journal) else { continue };
+        if identify(&id, &run, &mut row).is_err() {
+            continue;
+        }
+        let Ok(data) = JournalSnapshot::read(&journal) else {
+            continue;
+        };
         let snapshot = data.view(&journal, live, StageView::Snapshot);
-        let Ok(approved) = read_state(&id, snapshot, true, &mut row) else { continue };
+        let Ok(approved) = read_state(&id, snapshot, true, &mut row) else {
+            continue;
+        };
         let last = last_state_event(snapshot.records).unwrap_or(&Value::Null);
         let receipt = snapshot.worker.unwrap_or(&Value::Null);
         let modified = journal::last_write(&dir);
         let elapsed = modified.map(|time| now.duration_since(time).unwrap_or_default());
         let age = elapsed.map(|elapsed| elapsed.as_secs());
         let status = row["status"].as_str().unwrap_or("");
-        let candidate = status == "finished" && approved && row["workflow"] == "code-package"
+        let candidate = status == "finished"
+            && approved
+            && row["workflow"] == "code-package"
             && package_isolated(&run)
-            && !snapshot.records.iter().any(|event| event["kind"] == "application finished");
+            && !snapshot
+                .records
+                .iter()
+                .any(|event| event["kind"] == "application finished");
         // Waves own the integration and landing of their packages.
-        let wave = wave_runs.get(&id).or_else(|| run["inputs"]["args"]["label"].as_str().and_then(|label| wave_labels.get(label)))
+        let wave = wave_runs
+            .get(&id)
+            .or_else(|| {
+                run["inputs"]["args"]["label"]
+                    .as_str()
+                    .and_then(|label| wave_labels.get(label))
+            })
             .filter(|_| row["workflow"] == "code-package");
         let integration = if candidate && wave.is_none() {
             let records = integrations.get(&id).map(Vec::as_slice).unwrap_or_default();
@@ -422,7 +522,11 @@ fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<A
         };
         let close = format!("zodchi flow close {id} --reason <text>");
         let commands = match (kind, integration, wave) {
-            ("waiting", _, _) => vec![format!("zodchi flow reply {id} --file <text>"), resume, close],
+            ("waiting", _, _) => vec![
+                format!("zodchi flow reply {id} --file <text>"),
+                resume,
+                close,
+            ],
             ("stopped" | "interrupted", _, _) => vec![resume, close],
             ("integrated", Some(record), _) => vec![if record.landable {
                 format!("zodchi flow land {}", record.reference)
@@ -433,34 +537,57 @@ fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<A
             ("candidate", _, None) => vec![format!("zodchi flow apply {id}")],
             _ => vec![],
         };
-        let cause = row["question"].as_str().or_else(|| last["question"].as_str())
-            .or_else(|| last["what"].as_str()).or_else(|| last["reason"].as_str())
+        let cause = row["question"]
+            .as_str()
+            .or_else(|| last["question"].as_str())
+            .or_else(|| last["what"].as_str())
+            .or_else(|| last["reason"].as_str())
             .or_else(|| last["stoppedAt"].as_str())
-            .or_else(|| receipt["reason"].as_str()).or_else(|| receipt["stoppedAt"].as_str())
-            .unwrap_or(match kind { "interrupted" => "Worker gone; run can be resumed", "candidate" => "Approved candidate awaits application", "stale" => "Live journal has not changed for over an hour", "waiting" => "Waiting for owner", _ => "Run stopped" });
+            .or_else(|| receipt["reason"].as_str())
+            .or_else(|| receipt["stoppedAt"].as_str())
+            .unwrap_or(match kind {
+                "interrupted" => "Worker gone; run can be resumed",
+                "candidate" => "Approved candidate awaits application",
+                "stale" => "Live journal has not changed for over an hour",
+                "waiting" => "Waiting for owner",
+                _ => "Run stopped",
+            });
         let cause = match (kind, integration, wave) {
             ("integrated", Some(record), _) if record.landable => {
                 format!("Integrated into {}, awaiting landing", record.reference)
             }
             ("integrated", Some(record), _) => {
-                format!("Integration into {} needs attention before landing", record.reference)
+                format!(
+                    "Integration into {} needs attention before landing",
+                    record.reference
+                )
             }
-            ("candidate", _, Some(wave)) => format!("Approved candidate belongs to wave {wave}, which integrates it"),
+            ("candidate", _, Some(wave)) => {
+                format!("Approved candidate belongs to wave {wave}, which integrates it")
+            }
             _ => cause.split_whitespace().collect::<Vec<_>>().join(" "),
         };
         let line = short.then(|| summary_line(&id, &run, snapshot, &row));
         let age_days = age.map(|seconds| seconds / SECONDS_PER_DAY);
         let old = kind == "waiting"
-            && elapsed.is_some_and(|elapsed| elapsed > Duration::from_secs(OLD_DAYS * SECONDS_PER_DAY));
+            && elapsed
+                .is_some_and(|elapsed| elapsed > Duration::from_secs(OLD_DAYS * SECONDS_PER_DAY));
         let row = json!({
             "runId": id, "workflow": row["workflow"], "label": row["label"], "kind": kind,
             "cause": cause, "secondsSinceLastWrite": age, "commands": commands,
             "lastWriteAt": modified.and_then(utc_timestamp), "ageDays": age_days, "old": old,
         });
-        rows.push(AttentionRow { modified, row, line });
+        rows.push(AttentionRow {
+            modified,
+            row,
+            line,
+        });
     }
-    rows.sort_by(|a, b| a.modified.cmp(&b.modified)
-        .then_with(|| a.row["runId"].as_str().cmp(&b.row["runId"].as_str())));
+    rows.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.row["runId"].as_str().cmp(&b.row["runId"].as_str()))
+    });
     Ok(rows)
 }
 
@@ -502,13 +629,20 @@ fn repo_arg(arg: Option<&str>) -> Result<PathBuf> {
 pub(crate) fn attention_output(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
     let options = ListOptions::parse(args, true)?;
     let text = text.filter(|_| options.short);
-    let rows = attention_rows(&Config::new(None)?.home, options.repo.as_deref(), text.is_some())?;
+    let rows = attention_rows(
+        &Config::new(None)?.home,
+        options.repo.as_deref(),
+        text.is_some(),
+    )?;
     if let Some(text) = text {
         let mut lines = Vec::new();
         for item in rows.iter().filter(|item| item.row["old"] != true) {
             render_attention(item, &mut lines);
         }
-        let mut old = rows.iter().filter(|item| item.row["old"] == true).peekable();
+        let mut old = rows
+            .iter()
+            .filter(|item| item.row["old"] == true)
+            .peekable();
         if old.peek().is_some() {
             lines.push("older than 7 days:".to_owned());
         }
@@ -527,16 +661,30 @@ fn render_attention(item: &AttentionRow, lines: &mut Vec<String>) {
     if let Some(line) = &item.line {
         let cause = item.row["cause"].as_str().unwrap_or_default();
         lines.push(format!("{line}  {cause}"));
-        lines.extend(item.row["commands"].as_array().into_iter().flatten()
-            .filter_map(Value::as_str).map(|command| format!("  {command}")));
+        lines.extend(
+            item.row["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|command| format!("  {command}")),
+        );
     }
 }
 
 fn hint(home: &Path, repo: Option<&Path>, shown: &[String]) {
     if let Ok(rows) = attention_rows(home, repo, false) {
-        let count = rows.iter().filter(|item| item.row["runId"].as_str()
-            .is_some_and(|id| !shown.iter().any(|shown| shown == id))).count();
-        if count > 0 { eprintln!("{count} runs need attention: zodchi flow attention"); }
+        let count = rows
+            .iter()
+            .filter(|item| {
+                item.row["runId"]
+                    .as_str()
+                    .is_some_and(|id| !shown.iter().any(|shown| shown == id))
+            })
+            .count();
+        if count > 0 {
+            eprintln!("{count} runs need attention: zodchi flow attention");
+        }
     }
 }
 
@@ -582,15 +730,27 @@ pub(crate) fn list_output(args: &[String], text: Option<&mut Option<String>>) ->
     rows.sort_by(|(a_time, a_id, ..), (b_time, b_id, ..)| {
         b_time.cmp(a_time).then_with(|| a_id.cmp(b_id))
     });
-    hint(&home, repo, &rows.iter().map(|(_, id, ..)| id.clone()).collect::<Vec<_>>());
+    hint(
+        &home,
+        repo,
+        &rows
+            .iter()
+            .map(|(_, id, ..)| id.clone())
+            .collect::<Vec<_>>(),
+    );
     if let Some(text) = text {
-        *text = Some(rows.iter().map(|(_, _, row, line)| {
-            line.clone().unwrap_or_else(|| {
-                let mut row = row.clone();
-                row["state"] = json!("error");
-                control::run_line(&row)
-            })
-        }).collect::<Vec<_>>().join("\n"));
+        *text = Some(
+            rows.iter()
+                .map(|(_, _, row, line)| {
+                    line.clone().unwrap_or_else(|| {
+                        let mut row = row.clone();
+                        row["state"] = json!("error");
+                        control::run_line(&row)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
     }
     Ok(Exit {
         code: 0,
@@ -709,7 +869,8 @@ impl<'a> WaitOptions<'a> {
             }
         }
         // --all takes no IDs. A named wait takes at least one ID.
-        if options.all != options.ids.is_empty() || stage_mode != options.on_stage
+        if options.all != options.ids.is_empty()
+            || stage_mode != options.on_stage
             || (!options.all && options.repo.is_some())
         {
             return fail(USAGE);
@@ -910,7 +1071,9 @@ fn public_record(
     stage: StagePoint<'_>,
     as_of_ms: Option<i128>,
 ) -> Value {
-    let label = run["label"].as_str().or_else(|| run["inputs"]["args"]["label"].as_str());
+    let label = run["label"]
+        .as_str()
+        .or_else(|| run["inputs"]["args"]["label"].as_str());
     let mut row = json!({
         "runId": id, "label": label, "workflow": run["workflow"], "state": state, "seq": seq,
     });
@@ -927,7 +1090,13 @@ fn finish_outcome<'a>(event: &'a Value, result: &'a Value) -> &'a str {
         .or_else(|| event["verdict"].as_str())
         .or_else(|| result["status"].as_str())
         .or_else(|| event["status"].as_str())
-        .unwrap_or_else(|| if !result["refused"].is_null() { "refused" } else { "finished" })
+        .unwrap_or_else(|| {
+            if !result["refused"].is_null() {
+                "refused"
+            } else {
+                "finished"
+            }
+        })
 }
 
 fn summary_line(id: &str, run: &Value, snapshot: StageSnapshot<'_>, row: &Value) -> String {
@@ -963,7 +1132,11 @@ fn stage_batch(
     let tail = records
         .last()
         .and_then(|event| event["seq"].as_u64())
-        .unwrap_or(if view == StageView::Snapshot { records.len() as u64 } else { 0 });
+        .unwrap_or(if view == StageView::Snapshot {
+            records.len() as u64
+        } else {
+            0
+        });
     if after.is_some_and(|position| position.seq > tail) {
         return fail(format!(
             "The stage cursor is ahead of the journal for {id}."
@@ -1000,12 +1173,11 @@ fn stage_batch(
     for (index, event) in records.iter().enumerate() {
         // Short status can read legacy events. Stage cursors still require explicit sequences.
         let seq = event["seq"].as_u64().or_else(|| {
-            (view == StageView::Snapshot && event["seq"].is_null()).then_some(last_seq.saturating_add(1))
+            (view == StageView::Snapshot && event["seq"].is_null())
+                .then_some(last_seq.saturating_add(1))
         });
-        let (Some(seq), Some(kind)) = (
-            seq.filter(|seq| *seq > last_seq),
-            event["kind"].as_str(),
-        ) else {
+        let (Some(seq), Some(kind)) = (seq.filter(|seq| *seq > last_seq), event["kind"].as_str())
+        else {
             return fail(format!(
                 "The journal for {id} has an event with an invalid sequence or kind."
             ));
@@ -1027,8 +1199,14 @@ fn stage_batch(
                 stage = step
                     .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts))
                     .or(current);
-                if let Some((visit, before)) = stage.zip(current).filter(|(visit, before)| visit.same_stage(*before)) {
-                    stage = Some(StageVisit { since: before.since, ..visit });
+                if let Some((visit, before)) = stage
+                    .zip(current)
+                    .filter(|(visit, before)| visit.same_stage(*before))
+                {
+                    stage = Some(StageVisit {
+                        since: before.since,
+                        ..visit
+                    });
                 }
                 if std::ptr::eq(event, last) {
                     attention_stage = stage;
@@ -1076,7 +1254,8 @@ fn stage_batch(
                 if kind == "waiting for the check slot" {
                     queued_behind = event["holder"].as_str();
                 } else if matches!(kind, "check slot acquired" | "check started" | "done")
-                    || previous.is_some_and(|before| !visit.same_stage(before)) || retry
+                    || previous.is_some_and(|before| !visit.same_stage(before))
+                    || retry
                 {
                     queued_behind = None;
                 }
@@ -1088,7 +1267,10 @@ fn stage_batch(
                     });
                     continue;
                 }
-                current = Some(StageVisit { since: event["at"].as_str(), ..visit });
+                current = Some(StageVisit {
+                    since: event["at"].as_str(),
+                    ..visit
+                });
                 stage = current;
                 "stage"
             }
@@ -1101,16 +1283,28 @@ fn stage_batch(
         let (state, outcome) = match reported {
             "question" => ("waiting", None),
             "stopped" => ("stopped", None),
-            "finished" => ("finished", result.map(|result| finish_outcome(event, result))),
+            "finished" => (
+                "finished",
+                result.map(|result| finish_outcome(event, result)),
+            ),
             _ => ("running", None),
         };
         let mut point = stage.map(StageVisit::point).unwrap_or_default();
         // Keep the legacy JSON queue field restricted to the transition into the queue.
-        if view != StageView::Events || (reported == "stage" && kind == "waiting for the check slot") {
+        if view != StageView::Events
+            || (reported == "stage" && kind == "waiting for the check slot")
+        {
             point.queued_behind = queued_behind;
         }
-        let mut row = public_record(id, run, state, seq, outcome, point,
-            event["at"].as_str().and_then(parse_iso_ms));
+        let mut row = public_record(
+            id,
+            run,
+            state,
+            seq,
+            outcome,
+            point,
+            event["at"].as_str().and_then(parse_iso_ms),
+        );
         if view != StageView::Text {
             row["at"] = event["at"].clone();
             row["kind"] = json!(reported);
@@ -1144,7 +1338,14 @@ fn stage_batch(
             _ => unreachable!(),
         }
         let receipt = worker.filter(|_| std::ptr::eq(event, last));
-        batch.push(row, run, &records[..=index], result.filter(|_| reported == "finished"), receipt, view);
+        batch.push(
+            row,
+            run,
+            &records[..=index],
+            result.filter(|_| reported == "finished"),
+            receipt,
+            view,
+        );
         batch.position.seq = batch.position.seq.max(seq);
     }
     let seq = last["seq"].as_u64().unwrap_or(0);
@@ -1157,7 +1358,8 @@ fn stage_batch(
         let visit = match state {
             "finished" => finish_stage,
             "waiting" | "stopped" => attention_stage.or(current),
-            "ready" => last["step"].as_str()
+            "ready" => last["step"]
+                .as_str()
                 .and_then(|step| stage_visit(workflow, run, last, step, current, &attempts))
                 .or(current),
             _ => current,
@@ -1166,7 +1368,9 @@ fn stage_batch(
         if state != "finished" {
             point.queued_behind = queued_behind;
         }
-        let outcome = finish.zip(result).map(|(event, result)| finish_outcome(event, result));
+        let outcome = finish
+            .zip(result)
+            .map(|(event, result)| finish_outcome(event, result));
         let as_of_ms = match finish {
             Some(event) => event["at"].as_str().and_then(parse_iso_ms),
             None => Some(now_ms()),
@@ -1183,8 +1387,15 @@ fn stage_batch(
         if view != StageView::Events {
             point.queued_behind = queued_behind;
         }
-        let mut row = public_record(id, run, "stopped", seq, None, point,
-            last["at"].as_str().and_then(parse_iso_ms));
+        let mut row = public_record(
+            id,
+            run,
+            "stopped",
+            seq,
+            None,
+            point,
+            last["at"].as_str().and_then(parse_iso_ms),
+        );
         if view != StageView::Text {
             row["at"] = last["at"].clone();
             row["kind"] = json!("stopped");
@@ -1203,7 +1414,15 @@ fn stage_batch(
 }
 
 impl StageBatch {
-    fn push(&mut self, mut row: Value, run: &Value, records: &[Value], result: Option<&Value>, worker: Option<&Value>, view: StageView) {
+    fn push(
+        &mut self,
+        mut row: Value,
+        run: &Value,
+        records: &[Value],
+        result: Option<&Value>,
+        worker: Option<&Value>,
+        view: StageView,
+    ) {
         if view == StageView::Events {
             // Preserve the wire field order as well as the fields of the existing watcher.
             let mut event = json!({
@@ -1213,7 +1432,16 @@ impl StageBatch {
             if !has_stage_table(run["workflow"].as_str().unwrap_or_default()) {
                 event["stageCoverage"] = json!("generic");
             }
-            for field in ["stage", "round", "attempt", "previousStage", "queuedBehind", "question", "outcome", "stoppedAt"] {
+            for field in [
+                "stage",
+                "round",
+                "attempt",
+                "previousStage",
+                "queuedBehind",
+                "question",
+                "outcome",
+                "stoppedAt",
+            ] {
                 if let Some(value) = row.get(field) {
                     event[field] = value.clone();
                 }
@@ -1253,7 +1481,11 @@ pub(crate) fn short_status(id: &str, handoff: bool) -> Result<Exit> {
     })
 }
 
-fn wait_stages(options: WaitOptions<'_>, started: Instant, text: Option<&mut Option<String>>) -> Result<Exit> {
+fn wait_stages(
+    options: WaitOptions<'_>,
+    started: Instant,
+    text: Option<&mut Option<String>>,
+) -> Result<Exit> {
     let (view, text) = match (options.json, text) {
         (true, _) => (StageView::Events, None),
         (false, Some(text)) => (StageView::Text, Some(text)),
@@ -1541,7 +1773,10 @@ mod stage_wait_tests {
             assert!(next.events.is_empty());
             assert_eq!(next.position, stopped.position);
 
-            let text_view = StageSnapshot { view: StageView::Text, ..inactive };
+            let text_view = StageSnapshot {
+                view: StageView::Text,
+                ..inactive
+            };
             let text = stage_batch("run", &run, text_view, after).unwrap();
             assert_eq!(text.position, stopped.position);
             assert_eq!(text.needs_attention, stopped.needs_attention);
@@ -1552,7 +1787,10 @@ mod stage_wait_tests {
             assert!(next.text.is_empty());
             assert_eq!(next.position, text.position);
 
-            let detail_view = StageSnapshot { view: StageView::DetailedEvents, ..inactive };
+            let detail_view = StageSnapshot {
+                view: StageView::DetailedEvents,
+                ..inactive
+            };
             let detail = stage_batch("run", &run, detail_view, after).unwrap();
             assert_eq!(detail.position, stopped.position);
             assert_eq!(detail.events[0]["state"], "stopped");
@@ -1601,13 +1839,25 @@ mod stage_wait_tests {
                 assert!(pending.events.is_empty());
                 assert_eq!(pending.position, batch.position);
 
-                let finished =
-                    scan("run", &run, &records, Some(&confirmed), Some(pending.position)).unwrap();
+                let finished = scan(
+                    "run",
+                    &run,
+                    &records,
+                    Some(&confirmed),
+                    Some(pending.position),
+                )
+                .unwrap();
                 assert_eq!(kinds(&finished), [("finished", Some("writer"), 2)]);
                 assert!(finished.position.finished && !finished.needs_attention);
                 assert_eq!(finished.position.seq, 3);
-                let consumed =
-                    scan("run", &run, &records, Some(&confirmed), Some(finished.position)).unwrap();
+                let consumed = scan(
+                    "run",
+                    &run,
+                    &records,
+                    Some(&confirmed),
+                    Some(finished.position),
+                )
+                .unwrap();
                 assert!(consumed.events.is_empty());
             }
         }

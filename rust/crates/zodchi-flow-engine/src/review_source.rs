@@ -44,7 +44,14 @@ pub struct Omission<'a> {
 
 fn hunk_start(header: &str) -> Option<(usize, usize)> {
     let mut fields = header.strip_prefix("@@ ")?.split_ascii_whitespace();
-    let start = |field: &str, prefix: char| field.strip_prefix(prefix)?.split(',').next()?.parse::<usize>().ok();
+    let start = |field: &str, prefix: char| {
+        field
+            .strip_prefix(prefix)?
+            .split(',')
+            .next()?
+            .parse::<usize>()
+            .ok()
+    };
     let base = start(fields.next()?, '-')?;
     let candidate = start(fields.next()?, '+')?;
     (fields.next()? == "@@").then_some((base, candidate))
@@ -133,15 +140,16 @@ pub fn screen_with_locations<'a>(
         } else if line.starts_with("@@ ") {
             position = hunk_start(line);
         }
-        let file_line = position.as_mut().and_then(|position| hunk_line(position, line));
-        let reason =
-            if key_or_shape(line) || checks::credential_url(line) {
-                Some("credential")
-            } else if scrubber.has_private_word(line) {
-                Some("private-word")
-            } else {
-                None
-            };
+        let file_line = position
+            .as_mut()
+            .and_then(|position| hunk_line(position, line));
+        let reason = if key_or_shape(line) || checks::credential_url(line) {
+            Some("credential")
+        } else if scrubber.has_private_word(line) {
+            Some("private-word")
+        } else {
+            None
+        };
         let record = |reason, scope| Omission {
             file: file.map(|entry| entry.path),
             diff_line: index + 1,
@@ -204,11 +212,8 @@ fn format_slot(text: &str) -> bool {
 fn http_template(value: &str) -> Option<String> {
     let mut lines = value.split(r"\r\n");
     let request = lines.next()?.split_ascii_whitespace().collect::<Vec<_>>();
-    let [
-        method @ ("GET" | "POST" | "PUT" | "PATCH" | "DELETE"),
-        target,
-        "HTTP/1.1",
-    ] = request.as_slice()
+    let [method @ ("GET" | "POST" | "PUT" | "PATCH" | "DELETE"), target, "HTTP/1.1"] =
+        request.as_slice()
     else {
         return None;
     };

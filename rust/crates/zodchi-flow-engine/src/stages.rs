@@ -28,7 +28,10 @@ impl StagePoint<'_> {
             row["queuedBehind"] = json!(holder);
         }
         row["stageSince"] = json!(self.since);
-        row["elapsedSec"] = json!(self.since.and_then(parse_iso_ms).zip(as_of_ms)
+        row["elapsedSec"] = json!(self
+            .since
+            .and_then(parse_iso_ms)
+            .zip(as_of_ms)
             .map(|(since, end)| (end.saturating_sub(since).max(0) / 1000) as u64));
     }
 }

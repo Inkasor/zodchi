@@ -1,11 +1,5 @@
 //! Render the approved wording of each timed cue as speech, then place the cues in a WAV.
 
-use zodchi_flow_engine::{
-    boundary::Launch,
-    input_common,
-    journal::{new_run_id, Journal},
-    video_media as media, Exit,
-};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -16,6 +10,12 @@ use zodchi_core::{
     config::Config,
     realtime::{self, SpeechRequest, MODEL, SAMPLE_RATE, VOICES},
     util::{fail, sha256_hex, GatewayError, Result},
+};
+use zodchi_flow_engine::{
+    boundary::Launch,
+    input_common,
+    journal::{new_run_id, Journal},
+    video_media as media, Exit,
 };
 
 pub const NAME: &str = "voiceover";

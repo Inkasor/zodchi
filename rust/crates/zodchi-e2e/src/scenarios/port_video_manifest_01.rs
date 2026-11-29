@@ -280,7 +280,10 @@ fn with_fixture(
     let dir = root.join("video");
     let helper = world
         .checkout()?
-        .join("scripts").join("e2e").join("fixtures").join("video-manifest-v1.mjs");
+        .join("scripts")
+        .join("e2e")
+        .join("fixtures")
+        .join("video-manifest-v1.mjs");
     let cwd = env::current_dir()?;
     let digest_file = world.dir.join("digest-input.json");
     fs::create_dir(&root)?;

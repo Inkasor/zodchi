@@ -108,10 +108,7 @@ fn rows(value: &Value) -> io::Result<&[Value]> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected a fixture array"))
 }
 
-fn found(
-    entries: &[Value],
-    predicate: impl FnMut(&&Value) -> bool,
-) -> io::Result<&Value> {
+fn found(entries: &[Value], predicate: impl FnMut(&&Value) -> bool) -> io::Result<&Value> {
     entries
         .iter()
         .find(predicate)

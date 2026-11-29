@@ -872,7 +872,9 @@ fn approvals(diffs: &[Applied]) -> Vec<Option<&str>> {
 }
 
 fn first_applied(diffs: &[Applied]) -> io::Result<&Applied> {
-    diffs.first().ok_or_else(|| error("expected an applied diff"))
+    diffs
+        .first()
+        .ok_or_else(|| error("expected an applied diff"))
 }
 
 fn approved_by(expectation: Value, diffs: &[Difference]) -> io::Result<Option<String>> {

@@ -381,7 +381,9 @@ mod owned_process {
                 Ok(exit) => format!("release-acceptance exited with {exit}"),
                 Err(error) => error.to_string(),
             };
-            return Err(format!("{outcome}. Could not settle the smoke process job: {error}").into());
+            return Err(
+                format!("{outcome}. Could not settle the smoke process job: {error}").into(),
+            );
         }
         status
     }
@@ -413,7 +415,10 @@ mod owned_process {
         let deadline = Instant::now() + Duration::from_secs(1);
         while active_processes(job)? != 0 {
             if Instant::now() >= deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "processes still active"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "processes still active",
+                ));
             }
             thread::sleep(Duration::from_millis(25));
         }

@@ -10,7 +10,10 @@ use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::time::Duration;
-use zodchi_core::{config::Config, util::{fail, GatewayError, Result}};
+use zodchi_core::{
+    config::Config,
+    util::{fail, GatewayError, Result},
+};
 
 #[path = "release_ci.rs"]
 mod ci;
@@ -83,7 +86,14 @@ impl Receipt {
 }
 
 fn resolve(git: &Git, reference: &str, kind: &str) -> Result<String> {
-    let id = git.run(&["--no-replace-objects", "rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{reference}^{{{kind}}}")])?;
+    let id = git.run(&[
+        "--no-replace-objects",
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &format!("{reference}^{{{kind}}}"),
+    ])?;
     let id = id.trim();
     if !oid(id) {
         return fail(format!("Cannot resolve {reference:?} to a Git {kind} ID."));
@@ -94,35 +104,54 @@ fn resolve(git: &Git, reference: &str, kind: &str) -> Result<String> {
 impl Target {
     pub fn resolve(reference: &str, repo: Option<&Path>) -> Result<Self> {
         let git = repository(repo)?;
-        let trust = resolve(&git, TRUSTED_REF, "commit").map_err(|_| GatewayError(format!(
-            "Release verification requires the locally available trusted commit {TRUSTED_REF}."
-        )))?;
+        let trust = resolve(&git, TRUSTED_REF, "commit").map_err(|_| {
+            GatewayError(format!(
+                "Release verification requires the locally available trusted commit {TRUSTED_REF}."
+            ))
+        })?;
         let commit = resolve(&git, reference, "commit")?;
         Self::pinned(git, commit, trust)
     }
 
     fn pinned(git: Git, commit: String, policy_commit: String) -> Result<Self> {
-        if !oid(&commit) || !oid(&policy_commit) || resolve(&git, &commit, "commit")? != commit
+        if !oid(&commit)
+            || !oid(&policy_commit)
+            || resolve(&git, &commit, "commit")? != commit
             || resolve(&git, &policy_commit, "commit")? != policy_commit
         {
             return fail("Release verification requires pinned commit IDs.");
         }
         let tree = resolve(&git, &commit, "tree")?;
         let (policy_blob, policy, config) = Policy::for_release(&git, &policy_commit)?;
-        Ok(Self { git, commit, tree, policy_commit, policy_blob, policy, config })
+        Ok(Self {
+            git,
+            commit,
+            tree,
+            policy_commit,
+            policy_blob,
+            policy,
+            config,
+        })
     }
 
     fn plan(&self) -> Value {
         let mut plan = self.policy.to_json();
-        plan["version"] = json!(if matches!(&self.policy, ReleasePolicy::Ci(Some(_))) { 2 } else { 1 });
+        plan["version"] = json!(if matches!(&self.policy, ReleasePolicy::Ci(Some(_))) {
+            2
+        } else {
+            1
+        });
         plan["policyCommit"] = json!(self.policy_commit);
         plan["policyBlob"] = json!(self.policy_blob);
         plan
     }
 
     fn matches(&self, run: &Value, id: &str) -> bool {
-        run["workflow"] == NAME && run["version"] == VERSION && run["runId"] == id
-            && run["commit"] == self.commit && run["tree"] == self.tree
+        run["workflow"] == NAME
+            && run["version"] == VERSION
+            && run["runId"] == id
+            && run["commit"] == self.commit
+            && run["tree"] == self.tree
             && run["releasePlan"] == self.plan()
     }
 
@@ -131,13 +160,21 @@ impl Target {
     /// against the committed policy and the durable verification records.
     pub fn require_receipt(&self, home: &Path, id: &str) -> Result<Receipt> {
         let (journal, run) = Journal::open(home, id)?;
-        if !self.matches(&run, id) || fs::canonicalize(pinned_string(&run, "repo")?)? != fs::canonicalize(&self.git.root)? {
-            return fail(format!("Run {id} does not match the release checkout, commit, tree and policy."));
+        if !self.matches(&run, id)
+            || fs::canonicalize(pinned_string(&run, "repo")?)? != fs::canonicalize(&self.git.root)?
+        {
+            return fail(format!(
+                "Run {id} does not match the release checkout, commit, tree and policy."
+            ));
         }
         let events = journal.snapshot()?;
         let result = journal.read_value("result.json").unwrap_or(Value::Null);
-        if !journal::finished_event(&events, Some(&result)).is_some_and(|e| e["step"] == STEP && e["verdict"] == "passed") {
-            return fail(format!("Run {id} has no completed passing release receipt."));
+        if !journal::finished_event(&events, Some(&result))
+            .is_some_and(|e| e["step"] == STEP && e["verdict"] == "passed")
+        {
+            return fail(format!(
+                "Run {id} has no completed passing release receipt."
+            ));
         }
         self.validate_result(id, &events, &result)
     }
@@ -146,9 +183,13 @@ impl Target {
         let missing = || GatewayError(format!("Run {id} has no valid passing release receipt."));
         let receipt = self.receipt(id, events).ok_or_else(missing)?;
         let report = receipt.to_json();
-        if result["releaseReceipt"] != report || result["verdict"] != "passed"
-            || result["runId"] != id || result["commit"] != self.commit || result["tree"] != self.tree
-            || result["releasePlan"] != self.plan() || result["commands"] != report["outcomes"]
+        if result["releaseReceipt"] != report
+            || result["verdict"] != "passed"
+            || result["runId"] != id
+            || result["commit"] != self.commit
+            || result["tree"] != self.tree
+            || result["releasePlan"] != self.plan()
+            || result["commands"] != report["outcomes"]
             || result.get("ciEvidence") != report.get("ciEvidence")
         {
             return Err(missing());
@@ -160,10 +201,14 @@ impl Target {
         let (outcomes, ci_evidence) = match &self.policy {
             ReleasePolicy::Local { commands } => (self.command_outcomes(commands, events)?, None),
             ReleasePolicy::Ci(Some(policy)) => {
-                let event = events.iter().rfind(|e| e["step"] == STEP && e["kind"] == CI_OBSERVED)?;
+                let event = events
+                    .iter()
+                    .rfind(|e| e["step"] == STEP && e["kind"] == CI_OBSERVED)?;
                 let evidence = &event["evidence"];
-                if event["commit"] != self.commit || event["tree"] != self.tree
-                    || event["releasePlan"] != self.plan() || event["reason"] != Value::Null
+                if event["commit"] != self.commit
+                    || event["tree"] != self.tree
+                    || event["releasePlan"] != self.plan()
+                    || event["reason"] != Value::Null
                     || event["latestRun"] != evidence["run"]
                 {
                     return None;
@@ -173,29 +218,53 @@ impl Target {
             }
             ReleasePolicy::Ci(None) => return None,
         };
-        Some(Receipt { run_id: id.into(), commit: self.commit.clone(), tree: self.tree.clone(),
-            policy_commit: self.policy_commit.clone(), policy_blob: self.policy_blob.clone(),
-            outcomes, plan: self.plan(), ci_evidence })
+        Some(Receipt {
+            run_id: id.into(),
+            commit: self.commit.clone(),
+            tree: self.tree.clone(),
+            policy_commit: self.policy_commit.clone(),
+            policy_blob: self.policy_blob.clone(),
+            outcomes,
+            plan: self.plan(),
+            ci_evidence,
+        })
     }
 
-    fn command_outcomes(&self, commands: &[String], events: &[Value]) -> Option<Vec<CommandOutcome>> {
-        let last_rerun = events.iter().rposition(|e| e["kind"] == "rerun" && e["step"] == STEP);
+    fn command_outcomes(
+        &self,
+        commands: &[String],
+        events: &[Value],
+    ) -> Option<Vec<CommandOutcome>> {
+        let last_rerun = events
+            .iter()
+            .rposition(|e| e["kind"] == "rerun" && e["step"] == STEP);
         let current = &events[last_rerun.map_or(0, |i| i + 1)..];
-        let intent = current.iter().find(|e| e["kind"] == "intent" && e["step"] == STEP)?;
+        let intent = current
+            .iter()
+            .find(|e| e["kind"] == "intent" && e["step"] == STEP)?;
         if intent["head"] != self.commit || intent["tree"] != self.tree {
             return None;
         }
-        let mut checks = current.iter().filter(|e| e["step"] == STEP && e["attempt"] == intent["attempt"]
-            && matches!(e["kind"].as_str(), Some("check started" | "check ended")));
+        let mut checks = current.iter().filter(|e| {
+            e["step"] == STEP
+                && e["attempt"] == intent["attempt"]
+                && matches!(e["kind"].as_str(), Some("check started" | "check ended"))
+        });
         let mut outcomes = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             let (start, end) = (checks.next()?, checks.next()?);
             let row = &end["result"];
             let outcome = CommandOutcome::from_event(row)?;
-            if start["kind"] != "check started" || end["kind"] != "check ended"
-                || start["pid"].as_u64().is_none() || start["pid"] != end["pid"]
-                || [start, end].iter().any(|e| e["tree"] != self.tree || e["commandIndex"] != index + 1)
-                || &outcome.command != command || outcome.exit_code != 0 || outcome.to_json() != *row
+            if start["kind"] != "check started"
+                || end["kind"] != "check ended"
+                || start["pid"].as_u64().is_none()
+                || start["pid"] != end["pid"]
+                || [start, end]
+                    .iter()
+                    .any(|e| e["tree"] != self.tree || e["commandIndex"] != index + 1)
+                || &outcome.command != command
+                || outcome.exit_code != 0
+                || outcome.to_json() != *row
             {
                 return None;
             }
@@ -215,15 +284,29 @@ pub fn prepare(reference: &str, repo: Option<&Path>) -> Result<(String, Journal)
     let flows = journal::flows_dir(&home);
     fs::create_dir_all(&flows)?;
     // Serialize discovery and creation. The normal run lock covers execution.
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
         .open(flows.join(".release-verify.lock"))?;
     lock.lock()?;
     let repo = fs::canonicalize(&target.git.root)?;
     for entry in fs::read_dir(&flows)? {
         let entry = entry?;
-        let Ok(id) = entry.file_name().into_string() else { continue };
-        let Ok((journal, run)) = Journal::open(&home, &id) else { continue };
-        if !target.matches(&run, &id) || run["repo"].as_str().and_then(|p| fs::canonicalize(p).ok()).as_ref() != Some(&repo) {
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok((journal, run)) = Journal::open(&home, &id) else {
+            continue;
+        };
+        if !target.matches(&run, &id)
+            || run["repo"]
+                .as_str()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .as_ref()
+                != Some(&repo)
+        {
             continue;
         }
         // A new explicit invocation can try again after a known red result
@@ -238,27 +321,49 @@ pub fn prepare(reference: &str, repo: Option<&Path>) -> Result<(String, Journal)
         }
         return Ok((id, journal));
     }
-    new_run(&home, &target.git, &target.commit, &target.tree, json!({
-        "releasePlan": target.plan(), "inputs": { "args": {} },
-    }))
+    new_run(
+        &home,
+        &target.git,
+        &target.commit,
+        &target.tree,
+        json!({
+            "releasePlan": target.plan(), "inputs": { "args": {} },
+        }),
+    )
 }
 
 fn pinned_string<'a>(object: &'a Value, field: &str) -> Result<&'a str> {
-    object[field].as_str().ok_or_else(|| GatewayError(format!("The release run has no pinned {field}.")))
+    object[field]
+        .as_str()
+        .ok_or_else(|| GatewayError(format!("The release run has no pinned {field}.")))
 }
 
-pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Value, id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Exit> {
+pub(super) fn resume(
+    cfg: &Config,
+    home: &Path,
+    journal: &mut Journal,
+    run: &Value,
+    id: &str,
+    given: Option<&Value>,
+    retry: Option<&str>,
+) -> Result<Exit> {
     if given.is_some() {
         return fail("Release verification accepts no --args overrides.");
     }
     let git = Git::new(Path::new(pinned_string(run, "repo")?));
-    let target = Target::pinned(git, pinned_string(run, "commit")?.to_owned(), pinned_string(&run["releasePlan"], "policyCommit")?.to_owned())?;
+    let target = Target::pinned(
+        git,
+        pinned_string(run, "commit")?.to_owned(),
+        pinned_string(&run["releasePlan"], "policyCommit")?.to_owned(),
+    )?;
     if !target.matches(run, id) {
         return fail(format!("Run {id} has an inconsistent pinned release plan."));
     }
     if let Some(result) = journal.read_value("result.json") {
         if retry.is_some() {
-            return fail(format!("Run {id} has finished. Start a new release verification to retry a failed result."));
+            return fail(format!(
+                "Run {id} has finished. Start a new release verification to retry a failed result."
+            ));
         }
         if result["verdict"] == "passed" {
             target.validate_result(id, journal.events(), &result)?;
@@ -275,7 +380,14 @@ pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Val
             if retry.is_some() {
                 return fail("Resume a CI release run without --rerun. Flow reads the current provider attempt.");
             }
-            return resume_github(&target, policy, journal, id, result, &mut ci::Github(&target.git.root));
+            return resume_github(
+                &target,
+                policy,
+                journal,
+                id,
+                result,
+                &mut ci::Github(&target.git.root),
+            );
         }
         ReleasePolicy::Ci(None) => {
             if retry.is_some() {
@@ -285,7 +397,11 @@ pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Val
         }
     };
     if let Some(step) = retry {
-        if step != STEP || !journal.last_event().is_some_and(|e| e["kind"] == "stop" && e["step"] == step) {
+        if step != STEP
+            || !journal
+                .last_event()
+                .is_some_and(|e| e["kind"] == "stop" && e["step"] == step)
+        {
             return fail("--rerun verify requires a stopped release verification.");
         }
         journal.append(json!({ "kind": "rerun", "step": STEP }))?;
@@ -294,8 +410,12 @@ pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Val
     let attempt = journal.attempt(STEP);
     let paths = ProjectPaths::new(home, &target.git)?;
     let mut project = super::ProjectSettings::configured(&target.config, &paths.cache)?;
-    project.select_tools(&target.config, std::env::consts::OS, commands.iter().map(String::as_str),
-        |env| super::rust_host(&target.git, &target.commit, &paths, env));
+    project.select_tools(
+        &target.config,
+        std::env::consts::OS,
+        commands.iter().map(String::as_str),
+        |env| super::rust_host(&target.git, &target.commit, &paths, env),
+    );
     let run_checks = |journal: &mut Journal| {
         checks::preflight()?;
         checks::preflight_tools(&project.tools)?;
@@ -303,15 +423,32 @@ pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Val
         checks::reap_unended(journal)?;
         let logs = journal.file(&format!("logs/release-{attempt}"));
         let batch = CheckBatch {
-            step: STEP, round: 1, attempt, tree: &target.tree, head: Some(&target.commit),
-            logs: &logs, limit: Duration::from_secs(3600),
-            environment: CommandEnvironment { repo: Some(&target.git.root), extra: Some(&project.env) },
-            checks: (SOURCE, commands), verify: ("verify", &[]),
+            step: STEP,
+            round: 1,
+            attempt,
+            tree: &target.tree,
+            head: Some(&target.commit),
+            logs: &logs,
+            limit: Duration::from_secs(3600),
+            environment: CommandEnvironment {
+                repo: Some(&target.git.root),
+                extra: Some(&project.env),
+            },
+            checks: (SOURCE, commands),
+            verify: ("verify", &[]),
         };
         batch.run(&mut slot, journal, &paths, &project.cache, |staging| {
             let snapshot = target.git.init_snapshot(staging)?;
-            snapshot.run(&["--no-replace-objects", "-c", "core.hooksPath=/dev/null",
-                "checkout", "--detach", "--quiet", "--no-recurse-submodules", &target.commit])?;
+            snapshot.run(&[
+                "--no-replace-objects",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "checkout",
+                "--detach",
+                "--quiet",
+                "--no-recurse-submodules",
+                &target.commit,
+            ])?;
             if resolve(&snapshot, "HEAD", "commit")? != target.commit {
                 return fail("The release verification checkout does not match the pinned commit.");
             }
@@ -322,14 +459,23 @@ pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Val
     let mut places = input_common::places(cfg, &[json!({ "root": target.git.root })]);
     places.extend(paths.private_places());
     let scrubber = input_common::Scrubber::new(cfg)?;
-    let evidence = || journal.all("check ended", STEP, attempt).into_iter()
-        .filter_map(|e| e.get("result").cloned()).collect::<Vec<_>>();
+    let evidence = || {
+        journal
+            .all("check ended", STEP, attempt)
+            .into_iter()
+            .filter_map(|e| e.get("result").cloned())
+            .collect::<Vec<_>>()
+    };
     match checked {
-        Ok(CheckOutcome::Finished { evidence, .. }) if evidence.len() == commands.len()
-            && evidence.iter().all(|row| row["exitCode"].is_i64()) => {
+        Ok(CheckOutcome::Finished { evidence, .. })
+            if evidence.len() == commands.len()
+                && evidence.iter().all(|row| row["exitCode"].is_i64()) =>
+        {
             result["commands"] = json!(evidence);
             if checks::passed(&evidence) {
-                let receipt = target.receipt(id, journal.events()).ok_or_else(|| GatewayError("Release command records are incomplete or inconsistent.".into()))?;
+                let receipt = target.receipt(id, journal.events()).ok_or_else(|| {
+                    GatewayError("Release command records are incomplete or inconsistent.".into())
+                })?;
                 result["verdict"] = json!("passed");
                 result["releaseReceipt"] = receipt.to_json();
             } else {
@@ -348,35 +494,54 @@ pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Val
     }
 }
 
-fn resume_github(target: &Target, policy: &GithubPolicy, journal: &mut Journal,
-    id: &str, mut result: Value, api: &mut impl ci::Api) -> Result<Exit> {
+fn resume_github(
+    target: &Target,
+    policy: &GithubPolicy,
+    journal: &mut Journal,
+    id: &str,
+    mut result: Value,
+    api: &mut impl ci::Api,
+) -> Result<Exit> {
     let plan = target.plan();
     let previous = journal.events().iter().rfind(|event| {
-        event["kind"] == CI_OBSERVED && event["step"] == STEP && event["releasePlan"] == plan
-            && event["commit"] == target.commit && event["tree"] == target.tree
+        event["kind"] == CI_OBSERVED
+            && event["step"] == STEP
+            && event["releasePlan"] == plan
+            && event["commit"] == target.commit
+            && event["tree"] == target.tree
     });
-    let latest = previous.and_then(|event| event.get("latestRun")).filter(|run| ci::order(run).is_some());
+    let latest = previous
+        .and_then(|event| event.get("latestRun"))
+        .filter(|run| ci::order(run).is_some());
     let observation = ci::observe(api, policy, &target.commit, &target.tree, latest);
     let inspected = &observation.evidence["run"];
     let latest = match latest {
         Some(run) if ci::regressed(inspected, run) => run,
         _ => inspected,
     };
-    if !previous.is_some_and(|event| event["evidence"] == observation.evidence
-        && event["reason"] == json!(observation.reason) && event["latestRun"] == *latest)
-    {
-        journal.append(json!({ "kind": CI_OBSERVED, "step": STEP, "releasePlan": plan,
+    if !previous.is_some_and(|event| {
+        event["evidence"] == observation.evidence
+            && event["reason"] == json!(observation.reason)
+            && event["latestRun"] == *latest
+    }) {
+        journal.append(
+            json!({ "kind": CI_OBSERVED, "step": STEP, "releasePlan": plan,
             "commit": target.commit, "tree": target.tree, "latestRun": latest,
-            "evidence": observation.evidence, "reason": observation.reason }))?;
+            "evidence": observation.evidence, "reason": observation.reason }),
+        )?;
     }
     result["ciEvidence"] = observation.evidence;
     if let Some(reason) = observation.reason {
-        return stop(journal, result, "waiting-ci", &format!(
-            "{reason} Resume with zodchi flow verify --resume {id}."
-        ));
+        return stop(
+            journal,
+            result,
+            "waiting-ci",
+            &format!("{reason} Resume with zodchi flow verify --resume {id}."),
+        );
     }
-    let receipt = target.receipt(id, journal.events())
-        .ok_or_else(|| GatewayError("GitHub release evidence records are incomplete or inconsistent.".into()))?;
+    let receipt = target.receipt(id, journal.events()).ok_or_else(|| {
+        GatewayError("GitHub release evidence records are incomplete or inconsistent.".into())
+    })?;
     result["verdict"] = json!("passed");
     result["releaseReceipt"] = receipt.to_json();
     finish(journal, result, false)
@@ -386,8 +551,12 @@ fn stop(journal: &mut Journal, mut result: Value, verdict: &str, reason: &str) -
     result["verdict"] = json!(verdict);
     result["stoppedAt"] = json!(STEP);
     result["infra"] = json!(reason);
-    if !journal.last_event().is_some_and(|e| e["kind"] == "stop" && e["step"] == STEP && e["what"] == reason) {
-        journal.append(json!({ "kind": "stop", "step": STEP, "stoppedAt": STEP, "what": reason }))?;
+    if !journal
+        .last_event()
+        .is_some_and(|e| e["kind"] == "stop" && e["step"] == STEP && e["what"] == reason)
+    {
+        journal
+            .append(json!({ "kind": "stop", "step": STEP, "stoppedAt": STEP, "what": reason }))?;
     }
     Ok(Exit { result, code: 2 })
 }

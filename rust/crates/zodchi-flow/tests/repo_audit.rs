@@ -11,7 +11,10 @@ use zodchi_flow_engine::{boundary::CUT_EXIT, journal::new_run_id};
 mod fixture_binaries;
 
 fn checkout() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
 }
 
 const PATH: &str = "src/parse[1].txt";
@@ -211,7 +214,11 @@ fn preview_and_comparison_use_pinned_blobs() {
         .env("ZODCHI_HOME", fixture.root.join("zodchi"))
         .output()
         .unwrap();
-    assert!(help.status.success(), "{}", String::from_utf8_lossy(&help.stderr));
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
     let entry: Value = serde_json::from_slice(&help.stdout).unwrap();
     assert_eq!(entry["required"], json!(["left", "right", "questions"]));
     let preview = result(fixture.start(&fixture.args, true, None), 0);

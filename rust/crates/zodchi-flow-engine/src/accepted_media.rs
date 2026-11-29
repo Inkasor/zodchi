@@ -1,6 +1,9 @@
 //! Validate and reopen the frozen files shared by video and its upload consumer.
 
-use crate::{journal::{Journal, RunLock}, video_media as media};
+use crate::{
+    journal::{Journal, RunLock},
+    video_media as media,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use zodchi_core::{
@@ -37,7 +40,16 @@ pub fn open(id: &str) -> Result<(VideoFiles, RunLock)> {
     journal.load()?;
     let manifest = load_manifest(&journal, &run, &dir)?;
     let cfg = Config::context(&dir)?;
-    Ok((VideoFiles { journal, run, dir, cfg, manifest }, lock))
+    Ok((
+        VideoFiles {
+            journal,
+            run,
+            dir,
+            cfg,
+            manifest,
+        },
+        lock,
+    ))
 }
 
 pub fn encoded(value: &Value) -> String {
@@ -81,9 +93,15 @@ pub fn assert_artifact(dir: &Path, artifact: &Value) -> Result<()> {
 
 pub fn accepted_upload(id: &str) -> Result<(PathBuf, Value)> {
     let (video, _lock) = open(id)?;
-    let result = video.journal.read_value("result.json")
+    let result = video
+        .journal
+        .read_value("result.json")
         .filter(|result| result["verdict"] == "approved" && video.manifest["status"] == "accepted")
-        .ok_or_else(|| GatewayError("Choose an approved video run with an accepted, unpublished final MP4.".into()))?;
+        .ok_or_else(|| {
+            GatewayError(
+                "Choose an approved video run with an accepted, unpublished final MP4.".into(),
+            )
+        })?;
     let artifact = &result["final"];
     if artifact["render"] != video.manifest["chosen"] {
         return fail("The accepted render does not match the video manifest.");

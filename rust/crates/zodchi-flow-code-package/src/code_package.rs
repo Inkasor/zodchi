@@ -50,13 +50,18 @@ const PATCH_SCHEMA_V1: &str = include_str!("../flows/code-package/v1/patch.schem
 const PATCH_SCHEMA_V2: &str = include_str!("../flows/code-package/v2/patch.schema.json");
 pub(crate) const REVIEW_SCHEMA: &str = include_str!("../flows/code-package/v1/review.schema.json");
 const WAVE_INTEGRATION: &str = "wave-integration";
-const WAVE_WRITER_RULE: &str = "The lead builds and runs end-to-end verification after wave integration.";
+const WAVE_WRITER_RULE: &str =
+    "The lead builds and runs end-to-end verification after wave integration.";
 const WRITER_NO_PROGRESS: &str = "writer no progress";
 const WRITER_PROGRESS_REPLIES: [&str; 2] = ["continue", "rerun"];
 const MAX_STALLED_TURNS: u64 = 2;
 
 fn exit_of(result: Value) -> Exit {
-    let code = if result["approved"] == json!(true) { 0 } else { 2 };
+    let code = if result["approved"] == json!(true) {
+        0
+    } else {
+        2
+    };
     Exit { result, code }
 }
 
@@ -64,7 +69,10 @@ pub fn credits(run: &Value, events: &[Value], result: &mut Value) {
     if let Some(credits) = gateway::credits_report(events, None) {
         result["credits"] = credits;
     }
-    if events.iter().any(|event| event["kind"] == "findings ledger") {
+    if events
+        .iter()
+        .any(|event| event["kind"] == "findings ledger")
+    {
         result["findings"] = json!(findings_ledger(events));
     }
     if result["status"] == "waiting" {
@@ -95,13 +103,23 @@ impl<'a> PinnedClaim<'a> {
             .or_else(|| run["label"].as_str())
             .filter(|label| {
                 !label.is_empty()
-                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             })
-            .ok_or_else(|| GatewayError(format!("Run {id} has no valid package label in its run.json.")))?;
+            .ok_or_else(|| {
+                GatewayError(format!(
+                    "Run {id} has no valid package label in its run.json."
+                ))
+            })?;
         let repo = run["repo"]
             .as_str()
             .filter(|repo| Path::new(repo).is_absolute())
-            .ok_or_else(|| GatewayError(format!("Run {id} has no absolute repository in its run.json.")))?;
+            .ok_or_else(|| {
+                GatewayError(format!(
+                    "Run {id} has no absolute repository in its run.json."
+                ))
+            })?;
         let dir = claims::claims_dir(&claims::norm(repo)?);
         Ok(Some(Self { dir, label }))
     }
@@ -118,60 +136,96 @@ impl<'a> PinnedClaim<'a> {
 pub fn recorded_findings(events: &[Value]) -> Option<Vec<String>> {
     let (index, review) = events.iter().enumerate().rfind(|(_, event)| {
         event["kind"] == "done"
-            && event["step"].as_str().is_some_and(|step| step.starts_with("review "))
+            && event["step"]
+                .as_str()
+                .is_some_and(|step| step.starts_with("review "))
             && event["result"]["findings"].is_array()
     })?;
     let findings = review["result"]["findings"].as_array()?;
     if !findings.is_empty() || review["result"]["verdict"] != "blocked" {
-        return Some(findings.iter().map(|finding| finding_text(finding, severity(finding["severity"].as_str().unwrap_or("")))).collect());
+        return Some(
+            findings
+                .iter()
+                .map(|finding| {
+                    finding_text(
+                        finding,
+                        severity(finding["severity"].as_str().unwrap_or("")),
+                    )
+                })
+                .collect(),
+        );
     }
     let gaps = events[index + 1..].iter().find(|event| {
-        event["kind"] == "gaps" && event["step"] == review["step"] && event["attempt"] == review["attempt"]
+        event["kind"] == "gaps"
+            && event["step"] == review["step"]
+            && event["attempt"] == review["attempt"]
     });
-    Some(gaps.into_iter().flat_map(|event| event["gaps"].as_array().into_iter().flatten())
-        .filter(|gap| gap["state"] == "finding")
-        .map(|gap| gap_finding_text(
-            gap["id"].as_str().unwrap_or(""), gap["what"].as_str().unwrap_or(""), gap["why"].as_str().unwrap_or(""),
-        )).collect())
+    Some(
+        gaps.into_iter()
+            .flat_map(|event| event["gaps"].as_array().into_iter().flatten())
+            .filter(|gap| gap["state"] == "finding")
+            .map(|gap| {
+                gap_finding_text(
+                    gap["id"].as_str().unwrap_or(""),
+                    gap["what"].as_str().unwrap_or(""),
+                    gap["why"].as_str().unwrap_or(""),
+                )
+            })
+            .collect(),
+    )
 }
 
 // Each ledger event is a complete snapshot. This makes replay independent of review files, which
 // are attachments rather than journal receipts, and lets a cut between reviews resume exactly.
 fn findings_ledger(events: &[Value]) -> Vec<Value> {
-    events.iter().rev().find(|event| event["kind"] == "findings ledger")
-        .and_then(|event| event["findings"].as_array()).cloned().unwrap_or_default()
+    events
+        .iter()
+        .rev()
+        .find(|event| event["kind"] == "findings ledger")
+        .and_then(|event| event["findings"].as_array())
+        .cloned()
+        .unwrap_or_default()
 }
 
 // A zero-context Git diff reports the new-side range of each hunk. A deletion-only
 // hunk has length zero and therefore introduces no changed line in the candidate.
 fn changed_line_in_diff(diff: &str, line: u64) -> bool {
-    diff.lines().filter_map(|text| {
-        let hunk = text.strip_prefix("@@ ")?;
-        let new_range = hunk.split_ascii_whitespace().nth(1)?.strip_prefix('+')?;
-        let (start, count) = match new_range.split_once(',') {
-            Some((start, count)) => (start.parse::<u64>().ok()?, count.parse::<u64>().ok()?),
-            None => (new_range.parse::<u64>().ok()?, 1),
-        };
-        Some((start, count))
-    }).any(|(start, count)| line >= start && line - start < count)
+    diff.lines()
+        .filter_map(|text| {
+            let hunk = text.strip_prefix("@@ ")?;
+            let new_range = hunk.split_ascii_whitespace().nth(1)?.strip_prefix('+')?;
+            let (start, count) = match new_range.split_once(',') {
+                Some((start, count)) => (start.parse::<u64>().ok()?, count.parse::<u64>().ok()?),
+                None => (new_range.parse::<u64>().ok()?, 1),
+            };
+            Some((start, count))
+        })
+        .any(|(start, count)| line >= start && line - start < count)
 }
 
 fn finding_location(location: &str) -> Option<(&str, u64)> {
     let (path, line) = location.rsplit_once(':')?;
     let line = line.parse::<u64>().ok()?;
-    if path.is_empty() || line == 0 { return None; }
+    if path.is_empty() || line == 0 {
+        return None;
+    }
     Some((path, line))
 }
 
 // `changed` identifies a location in the latest fix, not the cumulative package diff. A finding
 // once deferred stays deferred: repeating it in a later review must not turn it into a blocker.
 fn advance_findings_ledger(
-    previous: &[Value], round: u32, findings: &[Value], changed: impl Fn(&str) -> bool,
+    previous: &[Value],
+    round: u32,
+    findings: &[Value],
+    changed: impl Fn(&str) -> bool,
 ) -> Vec<Value> {
     let mut ledger = previous.to_vec();
     for entry in &mut ledger {
         let id = entry["id"].as_str().unwrap_or("");
-        let current = findings.iter().find(|finding| finding["id"].as_str() == Some(id));
+        let current = findings
+            .iter()
+            .find(|finding| finding["id"].as_str() == Some(id));
         let state = if current.is_some() { "open" } else { "closed" };
         if let Some(finding) = current {
             entry["finding"] = finding.clone();
@@ -186,9 +240,11 @@ fn advance_findings_ledger(
         if ledger.iter().any(|entry| entry["id"].as_str() == Some(id)) {
             continue;
         }
-        let blocker = finding["blocker"]["reason"].as_str().is_some_and(|reason| !reason.trim().is_empty());
-        let deferred = round > 1 && !blocker
-            && !changed(finding["location"].as_str().unwrap_or(""));
+        let blocker = finding["blocker"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty());
+        let deferred =
+            round > 1 && !blocker && !changed(finding["location"].as_str().unwrap_or(""));
         ledger.push(json!({
             "id": id, "firstRound": round, "severity": finding["severity"],
             "finding": finding, "deferred": deferred,
@@ -202,27 +258,57 @@ const REVIEW_GAPS: &str = "review gaps";
 const NOT_CONVERGING: &str = "not-converging";
 
 fn open_important(ledger: &[Value]) -> Vec<Value> {
-    ledger.iter().filter(|entry| entry["deferred"] != true
-        && severity(entry["severity"].as_str().unwrap_or("")) == "important"
-        && entry["history"].as_array().and_then(|history| history.last())
-            .is_some_and(|item| item["state"] != "closed")).cloned().collect()
+    ledger
+        .iter()
+        .filter(|entry| {
+            entry["deferred"] != true
+                && severity(entry["severity"].as_str().unwrap_or("")) == "important"
+                && entry["history"]
+                    .as_array()
+                    .and_then(|history| history.last())
+                    .is_some_and(|item| item["state"] != "closed")
+        })
+        .cloned()
+        .collect()
 }
 
 fn not_converging(events: &[Value], round: u32) -> bool {
-    if round < 3 { return false; }
-    let counts: Option<Vec<usize>> = (round - 2..=round).map(|n| {
-        events.iter().rev().find(|event| event["kind"] == "findings ledger" && event["round"] == n && event["assessed"] != false)
-            .and_then(|event| event["findings"].as_array()).map(|ledger| open_important(ledger).len())
-    }).collect();
+    if round < 3 {
+        return false;
+    }
+    let counts: Option<Vec<usize>> = (round - 2..=round)
+        .map(|n| {
+            events
+                .iter()
+                .rev()
+                .find(|event| {
+                    event["kind"] == "findings ledger"
+                        && event["round"] == n
+                        && event["assessed"] != false
+                })
+                .and_then(|event| event["findings"].as_array())
+                .map(|ledger| open_important(ledger).len())
+        })
+        .collect();
     counts.is_some_and(|counts| counts[2] > 0 && counts[1] >= counts[0] && counts[2] >= counts[1])
 }
 
 fn continued_before_round(events: &[Value], round: u32) -> bool {
-    events.iter().rev().find_map(|event| {
-        if event["kind"] != "rerun" { return None; }
-        let decision_round = event["step"].as_str()?.strip_prefix("not-converging ")?.parse::<u32>().ok()?;
-        (decision_round < round).then_some(event["ownerAnswer"] == "continue")
-    }).unwrap_or(false)
+    events
+        .iter()
+        .rev()
+        .find_map(|event| {
+            if event["kind"] != "rerun" {
+                return None;
+            }
+            let decision_round = event["step"]
+                .as_str()?
+                .strip_prefix("not-converging ")?
+                .parse::<u32>()
+                .ok()?;
+            (decision_round < round).then_some(event["ownerAnswer"] == "continue")
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,12 +335,20 @@ impl GapOption {
 }
 
 fn gap_ids(gaps: &[Value]) -> impl Iterator<Item = &str> {
-    gaps.iter().map(|gap| gap["id"].as_str().expect("waiting review gap has an id"))
+    gaps.iter()
+        .map(|gap| gap["id"].as_str().expect("waiting review gap has an id"))
 }
 
 fn gap_template(gaps: &[Value]) -> String {
-    gap_ids(gaps).map(|id| format!("{id}: {}\n<one or more lines of explanation>", GapOption::Accept.label()))
-        .collect::<Vec<_>>().join("\n")
+    gap_ids(gaps)
+        .map(|id| {
+            format!(
+                "{id}: {}\n<one or more lines of explanation>",
+                GapOption::Accept.label()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn scope_template(paths: &Value) -> String {
@@ -262,8 +356,13 @@ fn scope_template(paths: &Value) -> String {
 }
 
 fn is_apply_refusal(waiting: &Value) -> bool {
-    waiting["step"].as_str().is_some_and(|step| step.starts_with("apply "))
-        && matches!(waiting["reason"].as_str(), Some("claim conflict" | "patch refused" | "stale patch" | "patch outside the claim"))
+    waiting["step"]
+        .as_str()
+        .is_some_and(|step| step.starts_with("apply "))
+        && matches!(
+            waiting["reason"].as_str(),
+            Some("claim conflict" | "patch refused" | "stale patch" | "patch outside the claim")
+        )
 }
 
 fn resume_command(id: &str) -> String {
@@ -298,12 +397,16 @@ fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
         return Some(form);
     }
     let options = word_reply_options(run, waiting)?;
-    Some(json!({ "kind": "choice", "command": text_command, "options": options, "template": "continue" }))
+    Some(
+        json!({ "kind": "choice", "command": text_command, "options": options, "template": "continue" }),
+    )
 }
 
 fn word_reply_options(run: &Value, waiting: &Value) -> Option<&'static [&'static str]> {
     match waiting["reason"].as_str()? {
-        NOT_CONVERGING if run["inputs"]["args"]["isolated"] == true => Some(&["accept", "continue", "close"]),
+        NOT_CONVERGING if run["inputs"]["args"]["isolated"] == true => {
+            Some(&["accept", "continue", "close"])
+        }
         NOT_CONVERGING => Some(&["continue", "close"]),
         WRITER_NO_PROGRESS => Some(&WRITER_PROGRESS_REPLIES),
         _ => None,
@@ -316,7 +419,10 @@ fn reply_word(text: &str) -> String {
 
 fn invalid_gap_reply(gaps: &[Value], error: GatewayError) -> GatewayError {
     let options = GapOption::ALL.map(GapOption::label).join(", ");
-    let choices = gap_ids(gaps).map(|id| format!("{id}: {options}")).collect::<Vec<_>>().join("\n");
+    let choices = gap_ids(gaps)
+        .map(|id| format!("{id}: {options}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     // The CLI recognizes the `Reply needs` prefix as a wrong call in agent mode.
     GatewayError(format!(
         "Reply needs a decision for every open review gap. {}\n\nOpen gaps and accepted options:\n{choices}\n\nAnswer file template:\n{}",
@@ -358,14 +464,22 @@ fn gap_decisions(text: &str, gaps: &[Value]) -> Result<Vec<GapDecision>> {
                 return fail(format!("Line {number}: Repeated review gap {id}."));
             }
             let option = GapOption::parse(option.trim()).ok_or_else(|| {
-                GatewayError(format!("Line {number}: Unrecognized option for review gap {id}."))
+                GatewayError(format!(
+                    "Line {number}: Unrecognized option for review gap {id}."
+                ))
             })?;
-            decisions.push(GapDecision { id: id.to_string(), option, material: String::new() });
+            decisions.push(GapDecision {
+                id: id.to_string(),
+                option,
+                material: String::new(),
+            });
         } else if let Some(decision) = decisions.last_mut() {
             decision.material.push_str(line);
             decision.material.push('\n');
         } else if !line.trim().is_empty() {
-            return fail(format!("Line {number}: Start the reply with a line of the form <gap id>: <option>."));
+            return fail(format!(
+                "Line {number}: Start the reply with a line of the form <gap id>: <option>."
+            ));
         }
     }
     for id in gap_ids(gaps) {
@@ -377,23 +491,30 @@ fn gap_decisions(text: &str, gaps: &[Value]) -> Result<Vec<GapDecision>> {
 }
 
 fn is_gap_id(id: &str) -> bool {
-    id.strip_prefix('g').and_then(|rest| rest.split_once('-'))
-        .is_some_and(|(review, index)| [review, index].into_iter().all(|part| {
-            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-        }))
+    id.strip_prefix('g')
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(review, index)| {
+            [review, index]
+                .into_iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 pub fn queue_remark(journal: &Journal, name: &str, text: &str, result: &mut Value) -> Result<bool> {
     let live = journal.active();
     let events = journal.snapshot()?;
     let last = journal::last_state_event(&events).unwrap_or(&Value::Null);
-    let awaiting_model = last["kind"] == "submitted" || (last["kind"] == "intent" && last["effect"] == "gateway job");
+    let awaiting_model = last["kind"] == "submitted"
+        || (last["kind"] == "intent" && last["effect"] == "gateway job");
     result["step"] = json!("next model step");
     if live || awaiting_model {
         result["afterStep"] = last["step"].clone();
-        journal.write_value(&format!("{}/{name}.json", journal::PENDING_REMARKS), &json!({
-            "text": text, "afterStep": last["step"],
-        }))?;
+        journal.write_value(
+            &format!("{}/{name}.json", journal::PENDING_REMARKS),
+            &json!({
+                "text": text, "afterStep": last["step"],
+            }),
+        )?;
         return Ok(true);
     }
     Ok(false)
@@ -424,7 +545,9 @@ pub fn handle_reply(
     input: &ReplyHooks,
     record_standard_reply: impl FnOnce(&mut Journal, &str, Option<Value>) -> Result<Exit>,
 ) -> Result<Exit> {
-    let ReplyInput { id, config, run, .. } = reply;
+    let ReplyInput {
+        id, config, run, ..
+    } = reply;
     let events = journal.snapshot()?;
     let wait = journal::last_state_event(&events).filter(|event| event["kind"] == "waiting");
     let gap_wait = wait.filter(|event| event["reason"] == REVIEW_GAPS);
@@ -432,17 +555,26 @@ pub fn handle_reply(
     let protected_wait = wait.filter(|event| event["reason"] == "protected change");
     (input.check_reply_open)(journal, id)?;
     if let Some(waiting) = wait.filter(|event| is_apply_refusal(event)) {
-        let reason = waiting["reason"].as_str().expect("apply refusal has a reason");
+        let reason = waiting["reason"]
+            .as_str()
+            .expect("apply refusal has a reason");
         if let Some(next) = waiting["next"].as_str() {
             return fail(format!("Reply needs an owner question. {next}"));
         }
-        return fail(format!("Reply needs an owner question. Resolve the {reason}, then run {} or close the run.", resume_command(id)));
+        return fail(format!(
+            "Reply needs an owner question. Resolve the {reason}, then run {} or close the run.",
+            resume_command(id)
+        ));
     }
-    let scope = reply.allow_files.map(|scope| -> Result<_> {
-        let wait = wait.ok_or_else(|| (input.no_scope_wait)(id))?;
-        Ok((wait, scope_paths(run, wait, scope)?))
-    }).transpose()?;
-    let approval = |journal: &Journal| scope.map(|(wait, files)| scope_approval(journal, wait, files));
+    let scope = reply
+        .allow_files
+        .map(|scope| -> Result<_> {
+            let wait = wait.ok_or_else(|| (input.no_scope_wait)(id))?;
+            Ok((wait, scope_paths(run, wait, scope)?))
+        })
+        .transpose()?;
+    let approval =
+        |journal: &Journal| scope.map(|(wait, files)| scope_approval(journal, wait, files));
     let Some(file) = reply.file else {
         journal.load()?;
         let mut approval = approval(journal).expect("reply has an answer or a scope file");
@@ -458,7 +590,9 @@ pub fn handle_reply(
             result["remainingGaps"] = json!(gap_ids(gaps).collect::<Vec<_>>());
         } else if !awaiting_reply {
             result["answeredQuestions"] = json!([1]);
-        } else if word_options.is_some() || wait.is_some_and(|event| event["questionCount"].as_u64() == Some(1)) {
+        } else if word_options.is_some()
+            || wait.is_some_and(|event| event["questionCount"].as_u64() == Some(1))
+        {
             result["remainingQuestions"] = json!([1]);
         } else if let Some(question) = wait.and_then(|event| event["question"].as_str()) {
             result["remainingQuestion"] = json!(question);
@@ -490,7 +624,10 @@ pub fn handle_reply(
         }
         let answer = reply_word(&(input.read_input)(file, false)?);
         if !options.contains(&answer.as_str()) {
-            return fail(format!("Reply needs one of {}.\n\nAnswer file template:\ncontinue", options.join(", ")));
+            return fail(format!(
+                "Reply needs one of {}.\n\nAnswer file template:\ncontinue",
+                options.join(", ")
+            ));
         }
         let mut event = json!({ "kind": "rerun", "step": waiting["step"], "ownerAnswer": answer });
         if waiting["reason"] == NOT_CONVERGING {
@@ -509,8 +646,8 @@ pub fn handle_reply(
         }
         let gaps = waiting["gaps"].as_array().expect("waiting review gaps");
         let answer = (input.read_input)(file, false)?;
-        let mut decisions = gap_decisions(&answer, gaps)
-            .map_err(|error| invalid_gap_reply(gaps, error))?;
+        let mut decisions =
+            gap_decisions(&answer, gaps).map_err(|error| invalid_gap_reply(gaps, error))?;
         let scrubber = Scrubber::new(config)?;
         let places = (input.private_places)(config, run);
         for decision in &mut decisions {
@@ -524,7 +661,10 @@ pub fn handle_reply(
         });
         let approval = approval(journal);
         let mut result = (input.record_answer)(journal, id, event, approval)?;
-        result.result["answeredGaps"] = json!(decisions.iter().map(|decision| &decision.id).collect::<Vec<_>>());
+        result.result["answeredGaps"] = json!(decisions
+            .iter()
+            .map(|decision| &decision.id)
+            .collect::<Vec<_>>());
         cut("review gap reply");
         return Ok(result);
     }
@@ -535,7 +675,9 @@ pub fn handle_reply(
 
 fn scope_paths(run: &Value, wait: &Value, file: &str) -> Result<Value> {
     let mut raw = String::new();
-    std::fs::File::open(file)?.take(32769).read_to_string(&mut raw)?;
+    std::fs::File::open(file)?
+        .take(32769)
+        .read_to_string(&mut raw)?;
     let mut keys = HashSet::new();
     let fold = |path: &str| claims::fold(run["repo"].as_str().unwrap_or(""), path);
     let names: Vec<String> = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
@@ -543,8 +685,15 @@ fn scope_paths(run: &Value, wait: &Value, file: &str) -> Result<Value> {
             && names.iter().all(|path| patch::plain(path) && keys.insert(fold(path))))
         .ok_or_else(|| GatewayError("Reply needs a scope decision file containing a JSON array of distinct relative file paths.".into()))?;
     if let Some(pending) = wait["scope"].as_array() {
-        if names.len() != pending.len() || pending.iter().any(|path| path.as_str().is_none_or(|path| !keys.contains(&fold(path)))) {
-            return fail(format!("Reply needs approval for precisely these paths:\n{}", scope_template(&wait["scope"])));
+        if names.len() != pending.len()
+            || pending
+                .iter()
+                .any(|path| path.as_str().is_none_or(|path| !keys.contains(&fold(path))))
+        {
+            return fail(format!(
+                "Reply needs approval for precisely these paths:\n{}",
+                scope_template(&wait["scope"])
+            ));
         }
         Ok(wait["scope"].clone())
     } else {
@@ -570,19 +719,29 @@ pub fn unknown_shutdown_files<'a>(journal: &'a Journal, run: &Value) -> Option<(
 
 pub fn shutdown_candidate(run: &Value, id: &str) -> Option<Value> {
     let repo = run["repo"].as_str()?;
-    candidate::latest(&Git::new(Path::new(repo)), id).ok().flatten()
+    candidate::latest(&Git::new(Path::new(repo)), id)
+        .ok()
+        .flatten()
 }
 
 /// A saved result provides the verdict after the claim can be closed. Keep it for a later resume if closure fails.
 fn finish_result(journal: &mut Journal, args: &Args, id: &str, mut result: Value) -> Result<Exit> {
-    let finished = journal.events().iter().any(|entry| entry["kind"] == json!("finished"));
+    let finished = journal
+        .events()
+        .iter()
+        .any(|entry| entry["kind"] == json!("finished"));
     if finished && result.get("claimLeftOpen").is_none() {
         if let Some(application) = application_status(journal.events()) {
             result["application"] = application;
         }
         return Ok(exit_of(result));
     }
-    if let Some(closing) = journal.events().iter().rev().find(|entry| entry["kind"] == json!("closing")) {
+    if let Some(closing) = journal
+        .events()
+        .iter()
+        .rev()
+        .find(|entry| entry["kind"] == json!("closing"))
+    {
         if closing["close"] == json!(true) {
             let dir = claims::claims_dir(&args.repo_norm);
             let path = claims::file(&dir, &args.label);
@@ -598,12 +757,17 @@ fn finish_result(journal: &mut Journal, args: &Args, id: &str, mut result: Value
                 result["stoppedAt"] = json!("infrastructure at close claim");
                 result["infra"] = json!(why);
                 result["claimLeftOpen"] = json!(path.display().to_string());
-                result["next"] = json!("Resolve the claim error, then resume this run to finish closing it.");
+                result["next"] =
+                    json!("Resolve the claim error, then resume this run to finish closing it.");
                 return Ok(exit_of(result));
             }
         }
     }
-    if result.as_object_mut().and_then(|out| out.remove("claimLeftOpen")).is_some() {
+    if result
+        .as_object_mut()
+        .and_then(|out| out.remove("claimLeftOpen"))
+        .is_some()
+    {
         journal.write_value("result.json", &result)?;
     }
     if !finished {
@@ -613,7 +777,9 @@ fn finish_result(journal: &mut Journal, args: &Args, id: &str, mut result: Value
 }
 
 fn refused(label: &str, why: String) -> Exit {
-    exit_of(json!({ "label": label, "mode": "expert", "workflow": WORKFLOW, "version": VERSION, "rounds": [], "openFindings": [], "verifiedBy": "none", "refused": why }))
+    exit_of(
+        json!({ "label": label, "mode": "expert", "workflow": WORKFLOW, "version": VERSION, "rounds": [], "openFindings": [], "verifiedBy": "none", "refused": why }),
+    )
 }
 
 fn claim_keys(files: &[String]) -> Vec<String> {
@@ -672,19 +838,29 @@ struct GapEvidence {
 }
 
 fn review_gap_evidence(review: &Value) -> std::result::Result<Vec<GapEvidence>, String> {
-    let Some(gaps) = review.get("gaps") else { return Ok(Vec::new()) };
+    let Some(gaps) = review.get("gaps") else {
+        return Ok(Vec::new());
+    };
     let gaps = gaps.as_array().ok_or("gaps is a list")?;
-    gaps.iter().map(|gap| {
-        let (Some(what), Some(why), Some(writer_closeable)) = (
-            gap["what"].as_str(), gap["why"].as_str(), gap["writerCloseable"].as_bool(),
-        ) else {
-            return Err("a gap needs what and why text and a writerCloseable boolean".into());
-        };
-        if gap.as_object().is_none_or(|fields| fields.len() != 3) {
-            return Err("a gap has unexpected fields".into());
-        }
-        Ok(GapEvidence { what: what.into(), why: why.into(), writer_closeable })
-    }).collect()
+    gaps.iter()
+        .map(|gap| {
+            let (Some(what), Some(why), Some(writer_closeable)) = (
+                gap["what"].as_str(),
+                gap["why"].as_str(),
+                gap["writerCloseable"].as_bool(),
+            ) else {
+                return Err("a gap needs what and why text and a writerCloseable boolean".into());
+            };
+            if gap.as_object().is_none_or(|fields| fields.len() != 3) {
+                return Err("a gap has unexpected fields".into());
+            }
+            Ok(GapEvidence {
+                what: what.into(),
+                why: why.into(),
+                writer_closeable,
+            })
+        })
+        .collect()
 }
 
 fn check_package_review(review: &Value) -> std::result::Result<(), String> {
@@ -697,15 +873,24 @@ fn package_review_schema(reviewer: &Pick) -> Value {
     if reviewer.provider == "claude" {
         // The text executor validates locally before handing the answer to the package decoder.
         // Only the structured output request needs every property to be required.
-        schema["required"].as_array_mut().expect("review schema required fields").retain(|field| field != "gaps");
-        schema["properties"]["findings"]["items"]["required"].as_array_mut().expect("finding required fields").retain(|field| field != "blocker");
+        schema["required"]
+            .as_array_mut()
+            .expect("review schema required fields")
+            .retain(|field| field != "gaps");
+        schema["properties"]["findings"]["items"]["required"]
+            .as_array_mut()
+            .expect("finding required fields")
+            .retain(|field| field != "blocker");
     }
     schema
 }
 
 // Match an open gap across reviews by its "what", ignoring case and runs of whitespace.
 fn gap_identity(what: &str) -> String {
-    what.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    what.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -807,55 +992,101 @@ struct Run {
 // ------------------------------------------------------------------------------------------------- start, resume
 
 fn input_lines_with_bytes<'a>(
-    scrubber: &'a Scrubber, text: &'a str, bytes: &'a [u8],
+    scrubber: &'a Scrubber,
+    text: &'a str,
+    bytes: &'a [u8],
 ) -> impl Iterator<Item = (usize, &'a [u8], Withholding)> + 'a {
     // Screen decoded text, but hash the exact bytes of the line, excluding LF or CRLF.
     let mut lines = bytes.split_inclusive(|&b| b == b'\n').enumerate();
-    scrubber.input_withholdings(text).map(move |(number, reason)| {
-        let (_, original) = lines.find(|(index, _)| *index + 1 == number)
-            .expect("decoded text preserves line boundaries");
-        let content = original.strip_suffix(b"\r\n").or_else(|| original.strip_suffix(b"\n")).unwrap_or(original);
-        (number, content, reason)
-    })
+    scrubber
+        .input_withholdings(text)
+        .map(move |(number, reason)| {
+            let (_, original) = lines
+                .find(|(index, _)| *index + 1 == number)
+                .expect("decoded text preserves line boundaries");
+            let content = original
+                .strip_suffix(b"\r\n")
+                .or_else(|| original.strip_suffix(b"\n"))
+                .unwrap_or(original);
+            (number, content, reason)
+        })
 }
 
-fn withheld_input_lines(scrubber: &Scrubber, bytes: &[u8], allowed: &HashSet<String>) -> Vec<(usize, Withholding)> {
-    input_lines_with_bytes(scrubber, &String::from_utf8_lossy(bytes), bytes).filter_map(|(line, content, reason)| {
-        let exempt = reason.allows_input_exception() && !allowed.is_empty() && allowed.contains(&sha256_hex(content));
-        (!exempt).then_some((line, reason))
-    }).collect()
+fn withheld_input_lines(
+    scrubber: &Scrubber,
+    bytes: &[u8],
+    allowed: &HashSet<String>,
+) -> Vec<(usize, Withholding)> {
+    input_lines_with_bytes(scrubber, &String::from_utf8_lossy(bytes), bytes)
+        .filter_map(|(line, content, reason)| {
+            let exempt = reason.allows_input_exception()
+                && !allowed.is_empty()
+                && allowed.contains(&sha256_hex(content));
+            (!exempt).then_some((line, reason))
+        })
+        .collect()
 }
 
 fn input_locations<'a>(
-    name: &'a str, suffix: &'a str, lines: Vec<(usize, Withholding)>,
+    name: &'a str,
+    suffix: &'a str,
+    lines: Vec<(usize, Withholding)>,
 ) -> impl Iterator<Item = String> + 'a {
-    lines.into_iter().map(move |(line, reason)| format!("{name}:{line}{suffix} ({})", reason.reason()))
+    lines
+        .into_iter()
+        .map(move |(line, reason)| format!("{name}:{line}{suffix} ({})", reason.reason()))
 }
 
-fn pin_input_allowances(git: &Git, base: &str, repo: &str, value: &Value, scrubber: &Scrubber) -> Result<Vec<Value>> {
-    let entries = value.as_array()
-        .ok_or_else(|| GatewayError("args.allowInputLines must be an array of path:line strings.".into()))?;
+fn pin_input_allowances(
+    git: &Git,
+    base: &str,
+    repo: &str,
+    value: &Value,
+    scrubber: &Scrubber,
+) -> Result<Vec<Value>> {
+    let entries = value.as_array().ok_or_else(|| {
+        GatewayError("args.allowInputLines must be an array of path:line strings.".into())
+    })?;
     let mut receipts = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let at = format!("args.allowInputLines entry {}", index + 1);
-        let invalid = || GatewayError(format!("{at} must name a repository file and positive line number as path:line."));
-        let (path, line) = entry.as_str().and_then(|s| s.rsplit_once(':')).ok_or_else(invalid)?;
+        let invalid = || {
+            GatewayError(format!(
+                "{at} must name a repository file and positive line number as path:line."
+            ))
+        };
+        let (path, line) = entry
+            .as_str()
+            .and_then(|s| s.rsplit_once(':'))
+            .ok_or_else(invalid)?;
         let path = args::rel(repo, path).map_err(|_| invalid())?;
-        let line = line.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(invalid)?;
+        let line = line
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
         if scrubber.input_withholdings(&path).next().is_some() {
             return fail(format!("{at} names a file whose path would be withheld."));
         }
-        let bytes = git.show(base, &path)?
+        let bytes = git
+            .show(base, &path)?
             .filter(|bytes| !bytes.contains(&0))
-            .ok_or_else(|| GatewayError(format!("{at} does not name a regular text file in the base commit.")))?;
+            .ok_or_else(|| {
+                GatewayError(format!(
+                    "{at} does not name a regular text file in the base commit."
+                ))
+            })?;
         let text = String::from_utf8_lossy(&bytes);
         if text.lines().nth(line - 1).is_none() {
             return fail(format!("{at} is outside the file in the base commit."));
         }
-        let (_, content, reason) = input_lines_with_bytes(scrubber, &text, &bytes).find(|(number, _, _)| *number == line)
+        let (_, content, reason) = input_lines_with_bytes(scrubber, &text, &bytes)
+            .find(|(number, _, _)| *number == line)
             .ok_or_else(|| GatewayError(format!("{at} names a line the input gate would pass.")))?;
         if !reason.allows_input_exception() {
-            return fail(format!("{at} names a private word or private-key block. These lines cannot be allowed."));
+            return fail(format!(
+                "{at} names a private word or private-key block. These lines cannot be allowed."
+            ));
         }
         receipts.push(json!({ "path": path, "line": line, "sha256": sha256_hex(content) }));
     }
@@ -863,16 +1094,36 @@ fn pin_input_allowances(git: &Git, base: &str, repo: &str, value: &Value, scrubb
 }
 
 fn input_allowance_digests(receipts: &[Value]) -> Result<HashSet<String>> {
-    receipts.iter().map(|receipt| {
-        receipt["sha256"].as_str().filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(String::from).ok_or_else(|| GatewayError("The journal has an invalid input line allowance digest.".into()))
-    }).collect()
+    receipts
+        .iter()
+        .map(|receipt| {
+            receipt["sha256"]
+                .as_str()
+                .filter(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(String::from)
+                .ok_or_else(|| {
+                    GatewayError("The journal has an invalid input line allowance digest.".into())
+                })
+        })
+        .collect()
 }
 
 fn input_omissions(
-    git: &Git, base: &str, files: &[String], brief: &str, scrubber: &Scrubber, allowed: &HashSet<String>,
+    git: &Git,
+    base: &str,
+    files: &[String],
+    brief: &str,
+    scrubber: &Scrubber,
+    allowed: &HashSet<String>,
 ) -> Result<Vec<String>> {
-    let mut omissions: Vec<_> = input_locations("the brief", "", withheld_input_lines(scrubber, brief.as_bytes(), allowed)).collect();
+    let mut omissions: Vec<_> = input_locations(
+        "the brief",
+        "",
+        withheld_input_lines(scrubber, brief.as_bytes(), allowed),
+    )
+    .collect();
     for (index, file) in files.iter().enumerate() {
         let private_name = scrubber.input_withholdings(file).next();
         let display = if let Some((_, reason)) = private_name {
@@ -884,7 +1135,11 @@ fn input_omissions(
         };
         // NUL-containing blobs cannot be sent as text attachments.
         if let Some(bytes) = git.show(base, file)?.filter(|bytes| !bytes.contains(&0)) {
-            omissions.extend(input_locations(&display, "", withheld_input_lines(scrubber, &bytes, allowed)));
+            omissions.extend(input_locations(
+                &display,
+                "",
+                withheld_input_lines(scrubber, &bytes, allowed),
+            ));
         }
     }
     Ok(omissions)
@@ -898,7 +1153,11 @@ fn screen_attachment(scrubber: &Scrubber, bytes: Vec<u8>, places: &[(String, &st
     }
     let text = String::from_utf8_lossy(&bytes);
     let screened = scrubber.text(&text, places);
-    if text.lines().eq(screened.split('\n')) { bytes } else { screened.into_bytes() }
+    if text.lines().eq(screened.split('\n')) {
+        bytes
+    } else {
+        screened.into_bytes()
+    }
 }
 
 /// The gate has already checked this input. Keep the original text and line endings around path substitutions.
@@ -908,14 +1167,48 @@ fn input_attachment(text: &str, places: &[(String, &str)]) -> Vec<u8> {
 
 /// The checks are named by source and number in the prompt, since a command may contain private material.
 fn check_rules(args: &Args, plan: &verify::Plan) -> String {
-    let list = |v: &[String]| v.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().join(", ");
-    let mut cmds: Vec<String> = (1..=plan.checks.len()).map(|i| format!("{} #{i}", plan.check_source)).collect();
+    let list = |v: &[String]| {
+        v.iter()
+            .map(|x| format!("{x:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut cmds: Vec<String> = (1..=plan.checks.len())
+        .map(|i| format!("{} #{i}", plan.check_source))
+        .collect();
     cmds.extend((1..=plan.verify.len()).map(|i| format!("{} #{i} (verify)", plan.verify_source)));
-    render(CHECK_RULES, &[
-        ("protect", if args.protect.is_empty() { String::new() } else { format!(", or under {}", list(&args.protect)) }),
-        ("allowed", if args.allow_check_changes.is_empty() { String::new() } else { format!(", except {}, which the lead allowed", list(&args.allow_check_changes)) }),
-        ("checks", if cmds.is_empty() { "none are given, so nothing is verified by running".into() } else { format!("{} (the brief may say what they are; the engine does not pass their command lines)", cmds.join(", ")) }),
-    ])
+    render(
+        CHECK_RULES,
+        &[
+            (
+                "protect",
+                if args.protect.is_empty() {
+                    String::new()
+                } else {
+                    format!(", or under {}", list(&args.protect))
+                },
+            ),
+            (
+                "allowed",
+                if args.allow_check_changes.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", except {}, which the lead allowed",
+                        list(&args.allow_check_changes)
+                    )
+                },
+            ),
+            (
+                "checks",
+                if cmds.is_empty() {
+                    "none are given, so nothing is verified by running".into()
+                } else {
+                    format!("{} (the brief may say what they are; the engine does not pass their command lines)", cmds.join(", "))
+                },
+            ),
+        ],
+    )
 }
 
 fn expert_rules(args: &Args) -> String {
@@ -929,27 +1222,51 @@ fn expert_rules(args: &Args) -> String {
 
 fn agent_rules(wave: bool) -> String {
     if wave {
-        AGENT_RULES.replace(agent::NO_BUILD_RULE, &format!("{} {WAVE_WRITER_RULE}", agent::NO_BUILD_RULE))
+        AGENT_RULES.replace(
+            agent::NO_BUILD_RULE,
+            &format!("{} {WAVE_WRITER_RULE}", agent::NO_BUILD_RULE),
+        )
     } else {
         AGENT_RULES.to_owned()
     }
 }
 
 fn expert_preamble(
-    template: &str, step: &str, id: &str, files: String, rules: &str, checks: &str, vars: Vec<(&str, String)>,
+    template: &str,
+    step: &str,
+    id: &str,
+    files: String,
+    rules: &str,
+    checks: &str,
+    vars: Vec<(&str, String)>,
 ) -> String {
     let rules = format!("{rules}\n{checks}");
-    let mut all = vec![("step", step.to_string()), ("run", id.to_string()), ("files", files), ("rules", rules)];
+    let mut all = vec![
+        ("step", step.to_string()),
+        ("run", id.to_string()),
+        ("files", files),
+        ("rules", rules),
+    ];
     all.extend(vars);
     render(template, &all)
 }
 
 fn agent_boundary(files: &[String]) -> String {
-    files.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+    files
+        .iter()
+        .map(|p| format!("- {p}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn agent_preamble(
-    turn: &str, id: &str, boundary: &str, notes: &str, browser: &Value, args: &Args, plan: &verify::Plan,
+    turn: &str,
+    id: &str,
+    boundary: &str,
+    notes: &str,
+    browser: &Value,
+    args: &Args,
+    plan: &verify::Plan,
 ) -> String {
     let checks = check_rules(args, plan);
     let rules = agent_rules(args.wave);
@@ -973,7 +1290,9 @@ fn writer_file_line(path: &str, blob: Option<&str>, note: &str) -> String {
 fn writer_worktree_path(git: &Git, head: &str, path: &str) -> Result<PathBuf> {
     // On a checkout with core.symlinks=false, the file can look regular but actually hold a link's target.
     if !patch::no_links(&git.root, path) {
-        return fail(format!("{path}: a link or reparse point lies on its way, so it is not read"));
+        return fail(format!(
+            "{path}: a link or reparse point lies on its way, so it is not read"
+        ));
     }
     if git.tracked_link(head, path)? {
         return fail(format!("{path}: Git keeps it as a link, so it is not read"));
@@ -981,22 +1300,35 @@ fn writer_worktree_path(git: &Git, head: &str, path: &str) -> Result<PathBuf> {
     Ok(git.root.join(path))
 }
 
-fn expert_file_sizes(git: &Git, seed: &str, args: &Args, attachments: &mut Vec<Value>) -> Result<String> {
+fn expert_file_sizes(
+    git: &Git,
+    seed: &str,
+    args: &Args,
+    attachments: &mut Vec<Value>,
+) -> Result<String> {
     let mut lines = Vec::new();
     for path in &args.files {
         let file = if args.isolated {
             // The future private checkout does not exist during preview. Read source sizes from its pinned tree.
-            let entry = git.entry_at(seed, path)?.filter(|(mode, kind, _)| mode.starts_with("100") && kind == "blob");
+            let entry = git
+                .entry_at(seed, path)?
+                .filter(|(mode, kind, _)| mode.starts_with("100") && kind == "blob");
             if let Some((_, _, blob)) = entry {
-                let size = git.run(&["cat-file", "-s", &blob])?.trim().parse::<u64>()
-                    .map_err(|_| GatewayError(format!("Git could not report the size of {path}.")))?;
+                let size = git
+                    .run(&["cat-file", "-s", &blob])?
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| {
+                        GatewayError(format!("Git could not report the size of {path}."))
+                    })?;
                 Some(size)
             } else {
                 None
             }
         } else {
             // A file the writer cannot read has no attachment to size.
-            writer_worktree_path(git, seed, path).ok()
+            writer_worktree_path(git, seed, path)
+                .ok()
                 .and_then(|path| path.metadata().ok())
                 .filter(std::fs::Metadata::is_file)
                 .map(|file| file.len())
@@ -1014,12 +1346,21 @@ fn expert_file_sizes(git: &Git, seed: &str, args: &Args, attachments: &mut Vec<V
 
 #[allow(clippy::too_many_arguments)]
 fn preview_writer_prompt(
-    args: &Args, plan: &verify::Plan, id: &str, browser: &Value, git: &Git, seed: &str,
-    brief: &str, history: &Value, places: &[(String, &str)],
+    args: &Args,
+    plan: &verify::Plan,
+    id: &str,
+    browser: &Value,
+    git: &Git,
+    seed: &str,
+    brief: &str,
+    history: &Value,
+    places: &[(String, &str)],
 ) -> Result<Value> {
-    let mut attachments = vec![json!({ "path": "brief", "bytes": input_attachment(brief, places).len() })];
+    let mut attachments =
+        vec![json!({ "path": "brief", "bytes": input_attachment(brief, places).len() })];
     if history.is_object() {
-        attachments.push(json!({ "path": "previous-package.json", "bytes": history.to_string().len() }));
+        attachments
+            .push(json!({ "path": "previous-package.json", "bytes": history.to_string().len() }));
     }
     let checks = check_rules(args, plan);
     let (preamble, files, rules) = if args.agent {
@@ -1030,7 +1371,11 @@ fn preview_writer_prompt(
         let files = expert_file_sizes(git, seed, args, &mut attachments)?;
         let size = files.len();
         let rules = expert_rules(args);
-        (expert_preamble(WRITE, "write", id, files, &rules, &checks, vec![]), size, rules.len())
+        (
+            expert_preamble(WRITE, "write", id, files, &rules, &checks, vec![]),
+            size,
+            rules.len(),
+        )
     };
     let instructions = preamble.len().saturating_sub(files + rules + checks.len());
     Ok(json!({
@@ -1052,7 +1397,10 @@ fn preview_server(url: &str) -> Option<(String, String)> {
         return None;
     }
     let (authority, suffix) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    if authority.bytes().any(|byte| !byte.is_ascii_graphic() || matches!(byte, b'\\' | b'\'' | b'"')) {
+    if authority
+        .bytes()
+        .any(|byte| !byte.is_ascii_graphic() || matches!(byte, b'\\' | b'\'' | b'"'))
+    {
         return None;
     }
     let host = match authority.split_once('@') {
@@ -1078,7 +1426,11 @@ fn preview_pick(pick: &Pick, origin: Option<&str>) -> Value {
 }
 
 fn private_places(
-    cfg: &Config, args: &Args, journal: &Path, check_paths: &checks::ProjectPaths, browser: &Value,
+    cfg: &Config,
+    args: &Args,
+    journal: &Path,
+    check_paths: &checks::ProjectPaths,
+    browser: &Value,
 ) -> Vec<(String, &'static str)> {
     let mut v = vec![
         (std::env::temp_dir().display().to_string(), "<tmp>"),
@@ -1105,19 +1457,34 @@ fn review_context(git: &Git, commit: &str, files: &[String]) -> Result<Vec<(Stri
     let mut size = 0;
     let limit = LIMIT_PROMPT / 2;
     for file in files {
-        let (_, _, blob) = git.entry_at(commit, file)?
+        let (_, _, blob) = git
+            .entry_at(commit, file)?
             .filter(|(mode, kind, _)| mode.starts_with("100") && kind == "blob")
-            .ok_or_else(|| GatewayError(format!("The review context file {file} is not a regular file in {commit}.")))?;
-        let length = git.run(&["cat-file", "-s", &blob])?.trim().parse::<usize>()
+            .ok_or_else(|| {
+                GatewayError(format!(
+                    "The review context file {file} is not a regular file in {commit}."
+                ))
+            })?;
+        let length = git
+            .run(&["cat-file", "-s", &blob])?
+            .trim()
+            .parse::<usize>()
             .map_err(|_| GatewayError(format!("Git could not report the size of {file}.")))?;
         if length > limit - size {
             return fail(format!("The review context exceeds {limit} bytes at {file}. Supply smaller regular text sources."));
         }
         size += length;
-        let bytes = git.show(commit, file)?
-            .ok_or_else(|| GatewayError(format!("The review context file {file} is no longer readable in {commit}.")))?;
-        let text = String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
-            .ok_or_else(|| GatewayError(format!("The review context file {file} is not UTF-8 text.")))?;
+        let bytes = git.show(commit, file)?.ok_or_else(|| {
+            GatewayError(format!(
+                "The review context file {file} is no longer readable in {commit}."
+            ))
+        })?;
+        let text = String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .ok_or_else(|| {
+                GatewayError(format!("The review context file {file} is not UTF-8 text."))
+            })?;
         context.push((file.clone(), text));
     }
     Ok(context)
@@ -1157,7 +1524,9 @@ pub(crate) fn start_run(
     let label = raw["label"].as_str().unwrap_or("").to_string();
     // Resolve this gate-specific field against Git before journaling the normal execution args.
     let mut package_args = raw.clone();
-    let allowances = package_args.as_object_mut().and_then(|args| args.remove("allowInputLines"));
+    let allowances = package_args
+        .as_object_mut()
+        .and_then(|args| args.remove("allowInputLines"));
     let mut args = match args::parse(&package_args) {
         Ok(a) => a,
         Err(why) => return Ok(refused(&label, why)),
@@ -1165,43 +1534,80 @@ pub(crate) fn start_run(
     let repo = PathBuf::from(&args.repo);
     let git = Git::new(&repo);
     let Ok(brief) = std::fs::read_to_string(&args.brief) else {
-        return Ok(refused(&label, format!("Cannot read the brief {}", args.brief)));
+        return Ok(refused(
+            &label,
+            format!("Cannot read the brief {}", args.brief),
+        ));
     };
     let top_raw = git.run(&["rev-parse", "--show-toplevel"]).ok();
     let top = top_raw.as_deref().and_then(|t| claims::norm(t.trim()).ok());
     // The same folder can have two spellings: a short 8.3 name on Windows (RUNNER~1), a linked /var on macOS
     // (/private/var). Compare the canonical paths when the spelled ones differ.
     let same_canonical = top_raw.as_deref().is_some_and(|t| {
-        match (std::fs::canonicalize(t.trim()), std::fs::canonicalize(&repo)) { (Ok(a), Ok(b)) => a == b, _ => false }
+        match (
+            std::fs::canonicalize(t.trim()),
+            std::fs::canonicalize(&repo),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     });
-    if !same_canonical && top.as_deref().map(|t| claims::fold(&args.repo_norm, t)) != Some(claims::fold(&args.repo_norm, &args.repo_norm)) {
+    if !same_canonical
+        && top.as_deref().map(|t| claims::fold(&args.repo_norm, t))
+            != Some(claims::fold(&args.repo_norm, &args.repo_norm))
+    {
         return Ok(refused(&label, format!("{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.", args.repo)));
     }
     let base = match &args.base {
         Some(base) => match git.rev(&format!("{base}^{{commit}}")) {
             Ok(base) => base,
-            Err(_) => return Ok(refused(&label, format!("args.base {base} is not a commit of {}.", args.repo))),
+            Err(_) => {
+                return Ok(refused(
+                    &label,
+                    format!("args.base {base} is not a commit of {}.", args.repo),
+                ))
+            }
         },
         None => match git.rev("HEAD^{commit}") {
             Ok(base) => base,
-            Err(_) => return Ok(refused(&label, format!("{} has no commit yet: commit the current state first.", args.repo))),
+            Err(_) => {
+                return Ok(refused(
+                    &label,
+                    format!(
+                        "{} has no commit yet: commit the current state first.",
+                        args.repo
+                    ),
+                ))
+            }
         },
     };
     if let Err(error) = require_workflow(&git, &base, WORKFLOW) {
         return Ok(refused(&label, error.0));
     }
     let Some(branch) = git.branch()? else {
-        return Ok(refused(&label, "HEAD is detached: check out the branch the package commits on.".into()));
+        return Ok(refused(
+            &label,
+            "HEAD is detached: check out the branch the package commits on.".into(),
+        ));
     };
     let cfg = Config::new(Some(&repo))?;
     let scrubber = match Scrubber::new(&cfg) {
         Ok(scrubber) => scrubber,
         Err(error) => return Ok(refused(&label, error.0)),
     };
-    let allowances = allowances.as_ref()
-        .map(|value| pin_input_allowances(&git, &base, &args.repo_norm, value, &scrubber)).transpose()?;
+    let allowances = allowances
+        .as_ref()
+        .map(|value| pin_input_allowances(&git, &base, &args.repo_norm, value, &scrubber))
+        .transpose()?;
     let allowed_input_digests = input_allowance_digests(allowances.as_deref().unwrap_or_default())?;
-    let omissions = match input_omissions(&git, &base, &args.files, &brief, &scrubber, &allowed_input_digests) {
+    let omissions = match input_omissions(
+        &git,
+        &base,
+        &args.files,
+        &brief,
+        &scrubber,
+        &allowed_input_digests,
+    ) {
         Ok(omissions) => omissions,
         Err(error) => return Ok(refused(&label, error.0)),
     };
@@ -1218,7 +1624,13 @@ pub(crate) fn start_run(
                 let seed = source.seed(&git, &base, &branch, &args.files)?;
                 let mut context = source.review_context();
                 context["originalBrief"] = json!(String::from_utf8_lossy(source.initial_brief()));
-                scrubber.value(&mut context, &[(args.repo_norm.clone(), "<repo>"), (cfg.home.display().to_string(), "<zodchi-home>")]);
+                scrubber.value(
+                    &mut context,
+                    &[
+                        (args.repo_norm.clone(), "<repo>"),
+                        (cfg.home.display().to_string(), "<zodchi-home>"),
+                    ],
+                );
                 Ok((seed, context, source.writers()?))
             };
             match load() {
@@ -1238,18 +1650,37 @@ pub(crate) fn start_run(
         _ => return Ok(refused(&label, "Git could not check the ignore rules of the repository.".into())),
     }
     let dirty = git.dirty()?;
-    let overlap: Vec<String> = dirty.iter().filter(|d| args.files.iter().any(|f| f.to_lowercase() == d.to_lowercase())).cloned().collect();
+    let overlap: Vec<String> = dirty
+        .iter()
+        .filter(|d| {
+            args.files
+                .iter()
+                .any(|f| f.to_lowercase() == d.to_lowercase())
+        })
+        .cloned()
+        .collect();
     if !overlap.is_empty() {
-        return Ok(refused(&label, format!("Uncommitted changes in package files: {}. Commit or stash them first.", overlap.join(", "))));
+        return Ok(refused(
+            &label,
+            format!(
+                "Uncommitted changes in package files: {}. Commit or stash them first.",
+                overlap.join(", ")
+            ),
+        ));
     }
     // A claim names files, each by itself: a folder would take in whatever lies under it.
     for f in &args.files {
-        let folder = std::fs::symlink_metadata(repo.join(f)).is_ok_and(|m| m.is_dir()) || git.entry_at(&base, f)?.is_some_and(|(_, kind, _)| kind == "tree");
+        let folder = std::fs::symlink_metadata(repo.join(f)).is_ok_and(|m| m.is_dir())
+            || git
+                .entry_at(&base, f)?
+                .is_some_and(|(_, kind, _)| kind == "tree");
         if folder {
             return Ok(refused(&label, format!("args.files names files only; {f} is a folder. List the files of the package one by one.")));
         }
     }
-    let review_md = git.show(&base, "REVIEW.md")?.map(|b| String::from_utf8_lossy(&b).into_owned());
+    let review_md = git
+        .show(&base, "REVIEW.md")?
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
     // With a flow server the Codex steps run there: the local Codex sign-in and roles are not needed for them, and
     // the server's roles and sign-in are asked below, before the claim.
     let server = executor::flow_server(&cfg);
@@ -1264,25 +1695,51 @@ pub(crate) fn start_run(
         None => models::local_codex_usable(&cfg),
         Some(_) => Ok(()),
     };
-    let (writer, reviewer, skipped) = match models::resolve_pair(&table, &codex, args.writer_role(), args.agent, &prior_writers, dry_run) {
+    let (writer, reviewer, skipped) = match models::resolve_pair(
+        &table,
+        &codex,
+        args.writer_role(),
+        args.agent,
+        &prior_writers,
+        dry_run,
+    ) {
         Ok(p) => p,
         Err(models::ResolveError::Unavailable(why)) => return Ok(refused(&label, why)),
-        Err(models::ResolveError::PreflightRequired(why)) => return Ok(Exit { code: 1, ..refused(&label, why) }),
+        Err(models::ResolveError::PreflightRequired(why)) => {
+            return Ok(Exit {
+                code: 1,
+                ..refused(&label, why)
+            })
+        }
     };
-    let writer_gateway_role = if args.agent { agent::ROLE } else { WRITER_GATEWAY_ROLE };
+    let writer_gateway_role = if args.agent {
+        agent::ROLE
+    } else {
+        WRITER_GATEWAY_ROLE
+    };
     let on_server = |p: &Pick| server.is_some() && p.provider == "codex";
     if !(on_server(&writer) && on_server(&reviewer)) {
         for name in [writer_gateway_role, REVIEWER_GATEWAY_ROLE] {
             let role = load_role(&cfg, name, &Overrides::default()).and_then(|role| {
-                if name == agent::ROLE { agent::check_writer_role(&role) } else { Ok(()) }
+                if name == agent::ROLE {
+                    agent::check_writer_role(&role)
+                } else {
+                    Ok(())
+                }
             });
             if let Err(e) = role {
-                return Ok(refused(&label, format!("The gateway role {name} is unavailable for this package: {e}")));
+                return Ok(refused(
+                    &label,
+                    format!("The gateway role {name} is unavailable for this package: {e}"),
+                ));
             }
         }
     }
     let mut preview_origin = None;
-    if let Some(url) = server.as_ref().filter(|_| on_server(&writer) || on_server(&reviewer)) {
+    if let Some(url) = server
+        .as_ref()
+        .filter(|_| on_server(&writer) || on_server(&reviewer))
+    {
         let url = if dry_run {
             let Some((endpoint, origin)) = preview_server(url) else {
                 return Ok(refused(&label, "The flow server named in flow.json (\"server\") needs an HTTP or HTTPS origin.".into()));
@@ -1301,7 +1758,11 @@ pub(crate) fn start_run(
             return Ok(refused(&label, why));
         }
     }
-    let executors = if server.is_some() { "codex via server" } else { "codex only" };
+    let executors = if server.is_some() {
+        "codex via server"
+    } else {
+        "codex only"
+    };
     let id = match mode {
         StartMode::Child(id) => id.to_string(),
         _ => journal::new_run_id(),
@@ -1315,10 +1776,18 @@ pub(crate) fn start_run(
     };
     let screening = json!({ "brief": "screened", "files": "screened", "agentWorkspace": args.agent.then_some("not screened") });
     let is_child = matches!(mode, StartMode::Child(_));
-    let explicit = if dry_run { None } else { automatic_branch::explicit(&cfg.home, &args, &base, is_child)? };
+    let explicit = if dry_run {
+        None
+    } else {
+        automatic_branch::explicit(&cfg.home, &args, &base, is_child)?
+    };
     let scope = (!dry_run && explicit.is_none())
-        .then(|| automatic_branch::Scope::new(&cfg.home, &git, &branch)).transpose()?;
-    let admission_lock = scope.as_ref().map(automatic_branch::Scope::lock).transpose()?;
+        .then(|| automatic_branch::Scope::new(&cfg.home, &git, &branch))
+        .transpose()?;
+    let admission_lock = scope
+        .as_ref()
+        .map(automatic_branch::Scope::lock)
+        .transpose()?;
     let (admission, peers) = match &scope {
         Some(scope) => scope.decide(&git, &id)?,
         None => (explicit.unwrap_or(Value::Null), vec![]),
@@ -1336,18 +1805,22 @@ pub(crate) fn start_run(
         args = args::parse(&package_args).map_err(GatewayError)?;
     }
     let check_paths = checks::ProjectPaths::new(&cfg.home, &git)?;
-    let (levels, mut verify_plan) = match verify::levels::Policy::admit(&git, &base, &seed, &args, &check_paths)
-        .and_then(|admitted| match admitted {
-            Some((policy, plan)) => Ok((Some(policy), plan)),
-            None if grouped && !git.exists_at(&base, verify::CONFIG)? => Ok((None, verify::Plan::legacy(&args))),
-            None => {
-                let trust = if grouped { &base } else { &seed };
-                verify::Plan::load(&git, trust, &args, &check_paths).map(|plan| (None, plan))
-            }
-        }) {
-        Ok(plan) => plan,
-        Err(error) => return Ok(refused(&label, error.0)),
-    };
+    let (levels, mut verify_plan) =
+        match verify::levels::Policy::admit(&git, &base, &seed, &args, &check_paths).and_then(
+            |admitted| match admitted {
+                Some((policy, plan)) => Ok((Some(policy), plan)),
+                None if grouped && !git.exists_at(&base, verify::CONFIG)? => {
+                    Ok((None, verify::Plan::legacy(&args)))
+                }
+                None => {
+                    let trust = if grouped { &base } else { &seed };
+                    verify::Plan::load(&git, trust, &args, &check_paths).map(|plan| (None, plan))
+                }
+            },
+        ) {
+            Ok(plan) => plan,
+            Err(error) => return Ok(refused(&label, error.0)),
+        };
     if grouped {
         verify_plan.setup.clear();
     }
@@ -1356,7 +1829,11 @@ pub(crate) fn start_run(
         verify_plan.full_local.clear();
         verify_plan.full_in_ci = false;
     }
-    if !verify_plan.setup.is_empty() || !verify_plan.checks.is_empty() || !verify_plan.verify.is_empty() || !verify_plan.full_local.is_empty() {
+    if !verify_plan.setup.is_empty()
+        || !verify_plan.checks.is_empty()
+        || !verify_plan.verify.is_empty()
+        || !verify_plan.full_local.is_empty()
+    {
         if let Err(error) = checks::preflight() {
             return Ok(refused(&label, error.0));
         }
@@ -1374,18 +1851,37 @@ pub(crate) fn start_run(
             exit.result["conflicts"] = json!(conflicts);
             return Ok(exit);
         }
-        let places = private_places(&cfg, &args, &journal::flows_dir(&cfg.home).join(&id), &check_paths, &browser);
-        let prompt = preview_writer_prompt(&args, &verify_plan, &id, &browser, &git, &seed, &brief, &history, &places)?;
-        return Ok(Exit { code: 0, result: json!({
-            "dryRun": true, "label": args.label, "repo": args.repo, "branch": branch, "base": base,
-            "files": args.files, "protected": args.protected_paths(), "allowCheckChanges": args.allow_check_changes,
-            "models": {
-                (args.writer_role()): preview_pick(&writer, preview_origin.as_deref()),
-                "reviewer": preview_pick(&reviewer, preview_origin.as_deref()),
-            },
-            "prompt": prompt, "screening": screening, "checks": verify_plan.checks, "verify": verify_plan.verify,
-            "budget": { "rounds": args.rounds, "fixes": args.fixes, "continuations": args.continuations },
-        }) });
+        let places = private_places(
+            &cfg,
+            &args,
+            &journal::flows_dir(&cfg.home).join(&id),
+            &check_paths,
+            &browser,
+        );
+        let prompt = preview_writer_prompt(
+            &args,
+            &verify_plan,
+            &id,
+            &browser,
+            &git,
+            &seed,
+            &brief,
+            &history,
+            &places,
+        )?;
+        return Ok(Exit {
+            code: 0,
+            result: json!({
+                "dryRun": true, "label": args.label, "repo": args.repo, "branch": branch, "base": base,
+                "files": args.files, "protected": args.protected_paths(), "allowCheckChanges": args.allow_check_changes,
+                "models": {
+                    (args.writer_role()): preview_pick(&writer, preview_origin.as_deref()),
+                    "reviewer": preview_pick(&reviewer, preview_origin.as_deref()),
+                },
+                "prompt": prompt, "screening": screening, "checks": verify_plan.checks, "verify": verify_plan.verify,
+                "budget": { "rounds": args.rounds, "fixes": args.fixes, "continuations": args.continuations },
+            }),
+        });
     }
     let mut inputs = json!({ "args": package_args, "brief": args.brief, "briefSha256": sha256_hex(&brief), "reviewMd": review_md.is_some() });
     if let Some(receipts) = allowances {
@@ -1414,17 +1910,24 @@ pub(crate) fn start_run(
         run["verificationPolicy"] = policy.pin();
     }
     let mut journal = Journal::create(&cfg.home, &id, &run)?;
-    if is_child { cut("code-package context"); }
+    if is_child {
+        cut("code-package context");
+    }
     journal.write_text("brief.md", &brief)?;
     if let Some(text) = &review_md {
         journal.write_text("REVIEW.base.md", text)?;
     }
-    if is_child { journal.write_text("initialized", "1\n")?; }
+    if is_child {
+        journal.write_text("initialized", "1\n")?;
+    }
     if let Some(scope) = &scope {
         scope.record_overlap(peers)?;
     }
-    eprintln!("zodchi flow: package {id} admission is {} ({})",
-        admission["mode"].as_str().unwrap_or_default(), admission["reason"].as_str().unwrap_or_default());
+    eprintln!(
+        "zodchi flow: package {id} admission is {} ({})",
+        admission["mode"].as_str().unwrap_or_default(),
+        admission["reason"].as_str().unwrap_or_default()
+    );
     if let StartMode::Detached(launch) = mode {
         let mut exit = launch(&journal, &id)?;
         exit.result["branchAdmission"] = admission;
@@ -1445,22 +1948,34 @@ pub(crate) fn start_run(
 
 fn restore_child_context(journal: &Journal, run: &Value, git: &Git, id: &str) -> Result<()> {
     let inputs = &run["inputs"];
-    let brief_path = inputs["brief"].as_str()
+    let brief_path = inputs["brief"]
+        .as_str()
         .ok_or_else(|| GatewayError(format!("Run {id} has no brief path in its run.json.")))?;
-    let brief_problem = || format!("The brief of run {id} ({brief_path}) has changed or gone missing since the run started");
+    let brief_problem = || {
+        format!("The brief of run {id} ({brief_path}) has changed or gone missing since the run started")
+    };
     let brief = std::fs::read_to_string(brief_path)
         .map_err(|error| GatewayError(format!("{} ({error}).", brief_problem())))?;
     if inputs["briefSha256"] != sha256_hex(&brief) {
         return fail(format!("{}.", brief_problem()));
     }
     let review_md = if inputs["reviewMd"] == json!(true) {
-        let base = run["base"].as_str().filter(|base| !base.is_empty())
-            .ok_or_else(|| GatewayError(format!("Run {id} has no base commit for REVIEW.md in its run.json.")))?;
-        let cannot_read = |reason: &str| GatewayError(format!(
-            "The base REVIEW.md of run {id} in commit {base} ({}) cannot be read ({reason}).",
-            git.root.display(),
-        ));
-        let bytes = git.show(base, "REVIEW.md")
+        let base = run["base"]
+            .as_str()
+            .filter(|base| !base.is_empty())
+            .ok_or_else(|| {
+                GatewayError(format!(
+                    "Run {id} has no base commit for REVIEW.md in its run.json."
+                ))
+            })?;
+        let cannot_read = |reason: &str| {
+            GatewayError(format!(
+                "The base REVIEW.md of run {id} in commit {base} ({}) cannot be read ({reason}).",
+                git.root.display(),
+            ))
+        };
+        let bytes = git
+            .show(base, "REVIEW.md")
             .map_err(|error| cannot_read(&error.0))?
             .ok_or_else(|| cannot_read("no regular REVIEW.md in the commit"))?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -1482,7 +1997,10 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     let home = Config::new(None).map(|c| c.home)?;
     let (mut journal, run) = Journal::open(&home, id)?;
     if run["workflow"] != json!(WORKFLOW) || run["version"] != json!(VERSION) {
-        return Err(GatewayError(format!("Run {id} is {} v{}; this engine runs {WORKFLOW} v{VERSION}.", run["workflow"], run["version"])));
+        return Err(GatewayError(format!(
+            "Run {id} is {} v{}; this engine runs {WORKFLOW} v{VERSION}.",
+            run["workflow"], run["version"]
+        )));
     }
     let raw = run["inputs"]["args"].clone();
     if let Some(g) = given {
@@ -1494,14 +2012,21 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     journal.load()?;
     // The repository is the one the run pinned (an absolute path), whatever folder the resume is started from.
     let mut pinned = raw.clone();
-    let Some(repo) = run["repo"].as_str().filter(|r| std::path::Path::new(r).is_absolute()) else {
-        return Err(GatewayError(format!("Run {id} has no absolute repository in its run.json.")));
+    let Some(repo) = run["repo"]
+        .as_str()
+        .filter(|r| std::path::Path::new(r).is_absolute())
+    else {
+        return Err(GatewayError(format!(
+            "Run {id} has no absolute repository in its run.json."
+        )));
     };
     pinned["repo"] = json!(repo);
     let args = args::parse(&pinned).map_err(GatewayError)?;
     if let Some(done) = journal.read_value("result.json") {
         if rerun.is_some() {
-            return Err(GatewayError(format!("Run {id} has finished; there is nothing to run again.")));
+            return Err(GatewayError(format!(
+                "Run {id} has finished; there is nothing to run again."
+            )));
         }
         let exit = finish_result(&mut journal, &args, id, done);
         drop(lock);
@@ -1510,7 +2035,12 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     if let Some(step) = rerun {
         let last = journal.last_event().cloned().unwrap_or(Value::Null);
         if last["kind"] != json!("stop") || last["step"] != json!(step) {
-            return Err(GatewayError(format!("--rerun names the step the run stopped at ({}); {step:?} is not it.", last["step"].as_str().unwrap_or("none: the run did not stop at a step"))));
+            return Err(GatewayError(format!(
+                "--rerun names the step the run stopped at ({}); {step:?} is not it.",
+                last["step"]
+                    .as_str()
+                    .unwrap_or("none: the run did not stop at a step")
+            )));
         }
         journal.append(json!({ "kind": "rerun", "step": step }))?;
     }
@@ -1519,20 +2049,36 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     let git = Git::new(&repo);
     let brief_file = journal.file("brief.md");
     let missing = |path: &Path| {
-        std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     };
     // A child can be cut after the journal was created, before it wrote its context.
-    if journal.events().is_empty() && missing(&brief_file) && missing(&journal.file("initialized")) {
+    if journal.events().is_empty() && missing(&brief_file) && missing(&journal.file("initialized"))
+    {
         restore_child_context(&journal, &run, &git, id)?;
     }
-    let brief = std::fs::read_to_string(&brief_file).map_err(|e| GatewayError(format!("The brief of run {id} ({}) cannot be read: {e}", brief_file.display())))?;
+    let brief = std::fs::read_to_string(&brief_file).map_err(|e| {
+        GatewayError(format!(
+            "The brief of run {id} ({}) cannot be read: {e}",
+            brief_file.display()
+        ))
+    })?;
     let review_md = if run["inputs"]["reviewMd"] == json!(true) {
         let file = journal.file("REVIEW.base.md");
         Some(std::fs::read_to_string(&file).map_err(|e| GatewayError(format!("The base REVIEW.md of run {id} ({}) cannot be read: {e}; the review would lose the owner's criteria.", file.display())))?)
     } else {
         None
     };
-    let r = Run::new(id.to_string(), args, cfg, git, journal, &run, brief, review_md)?;
+    let r = Run::new(
+        id.to_string(),
+        args,
+        cfg,
+        git,
+        journal,
+        &run,
+        brief,
+        review_md,
+    )?;
     let exit = r.machine();
     drop(lock);
     automatic_branch::finish(&home, &run, id, exit?)
@@ -1542,7 +2088,16 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
 
 impl Run {
     #[allow(clippy::too_many_arguments)]
-    fn new(id: String, mut args: Args, cfg: Config, git: Git, journal: Journal, run: &Value, brief: String, review_md: Option<String>) -> Result<Run> {
+    fn new(
+        id: String,
+        mut args: Args,
+        cfg: Config,
+        git: Git,
+        journal: Journal,
+        run: &Value,
+        brief: String,
+        review_md: Option<String>,
+    ) -> Result<Run> {
         args.allow_owner_check_changes(journal.events());
         let base = run["base"].as_str().unwrap_or("").to_string();
         let seed = run["seed"].as_str().unwrap_or(&base).to_string();
@@ -1573,10 +2128,11 @@ impl Run {
         out.insert("openFindings".into(), json!([]));
         out.insert("verifiedBy".into(), json!("none"));
         let check_paths = checks::ProjectPaths::new(&cfg.home, &git)?;
-        let (levels, verify_plan) = match verify::levels::Policy::from_run(&git, &base, &seed, run, &args, &check_paths)? {
-            Some((policy, plan)) => (Some(policy), plan),
-            None => (None, verify::Plan::from_run(run, &args)?),
-        };
+        let (levels, verify_plan) =
+            match verify::levels::Policy::from_run(&git, &base, &seed, run, &args, &check_paths)? {
+                Some((policy, plan)) => (Some(policy), plan),
+                None => (None, verify::Plan::from_run(run, &args)?),
+            };
         let (git, project, branch) = if args.isolated {
             let stage = candidate_workspace(&cfg.home, &id);
             out.insert("workspace".into(), json!(stage));
@@ -1586,8 +2142,9 @@ impl Run {
             (git, None, run["branch"].as_str().unwrap_or("").to_string())
         };
         let allowed_input_digests = match run["inputs"].get("allowInputLines") {
-            Some(value) => input_allowance_digests(value.as_array()
-                .ok_or_else(|| GatewayError("The journal has invalid input line allowances.".into()))?)?,
+            Some(value) => input_allowance_digests(value.as_array().ok_or_else(|| {
+                GatewayError("The journal has invalid input line allowances.".into())
+            })?)?,
             None => HashSet::new(),
         };
         Ok(Run {
@@ -1595,10 +2152,30 @@ impl Run {
             claimed: args.files.clone(),
             head: seed.clone(),
             branch,
-            patch_schema: if run["patchSchema"] == json!(2) { PATCH_SCHEMA_V2 } else { PATCH_SCHEMA_V1 },
-            verify_plan, levels, check_paths, allowed_input_digests,
+            patch_schema: if run["patchSchema"] == json!(2) {
+                PATCH_SCHEMA_V2
+            } else {
+                PATCH_SCHEMA_V1
+            },
+            verify_plan,
+            levels,
+            check_paths,
+            allowed_input_digests,
             browser: run["browser"].clone(),
-            id, args, cfg, git, project, journal, base, seed, history, brief, review_md, writer, reviewer, out,
+            id,
+            args,
+            cfg,
+            git,
+            project,
+            journal,
+            base,
+            seed,
+            history,
+            brief,
+            review_md,
+            writer,
+            reviewer,
+            out,
             review_number: 0,
             gaps: vec![],
             keep_claim: false,
@@ -1621,11 +2198,20 @@ impl Run {
         };
         if !conflicts.is_empty() {
             self.out.insert("conflicts".into(), json!(conflicts));
-            self.out.insert("refused".into(), json!(claim_refusal(&self.claims_dir, &conflicts)));
+            self.out.insert(
+                "refused".into(),
+                json!(claim_refusal(&self.claims_dir, &conflicts)),
+            );
             return self.finish(false);
         }
         if let Some(project) = &self.project {
-            let prepared = if !self.git.root.exists() && self.journal.events().iter().any(|e| e["effect"] == "apply patch") {
+            let prepared = if !self.git.root.exists()
+                && self
+                    .journal
+                    .events()
+                    .iter()
+                    .any(|e| e["effect"] == "apply patch")
+            {
                 fail("The private checkout is missing. Recover it before continuing this run.")
             } else {
                 candidate::prepare(project, &self.git, &self.seed)
@@ -1645,7 +2231,8 @@ impl Run {
     /// the claim, instead of reading its own closed claim as a conflict.
     fn finish(mut self, close: bool) -> Result<Exit> {
         if let Some(budget) = self.args.budget() {
-            self.out.insert("budget".into(), budget.report(self.journal.events()));
+            self.out
+                .insert("budget".into(), budget.report(self.journal.events()));
         }
         let events = self.journal.events();
         if let Some(saved) = journal::saved_write(events) {
@@ -1655,13 +2242,19 @@ impl Run {
             self.out.insert("credits".into(), credits);
             if let Some(Value::Array(rounds)) = self.out.get_mut("rounds") {
                 for round in rounds {
-                    if let Some(credits) = round["n"].as_u64().and_then(|n| gateway::credits_report(events, Some(n))) {
+                    if let Some(credits) = round["n"]
+                        .as_u64()
+                        .and_then(|n| gateway::credits_report(events, Some(n)))
+                    {
                         round["credits"] = credits;
                     }
                 }
             }
         }
-        let open = self.out["openFindings"].as_array().map(|a| a.len()).unwrap_or(0);
+        let open = self.out["openFindings"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
         if open > 0 && !self.out.contains_key("next") {
             self.out.insert("next".into(), json!(format!("The last review left {open} finding(s) open (openFindings): close them with the writer, or decide on them.")));
         }
@@ -1672,7 +2265,8 @@ impl Run {
         // The intent first: a cut before the saved result runs the machine again from the journal with the claim
         // still open; a cut after it finds both.
         let result = Value::Object(self.out);
-        self.journal.append(json!({ "kind": "closing", "close": close, "status": self.claim_status }))?;
+        self.journal
+            .append(json!({ "kind": "closing", "close": close, "status": self.claim_status }))?;
         self.journal.write_value("result.json", &result)?;
         cut("result");
         finish_result(&mut self.journal, &self.args, &self.id, result)
@@ -1682,16 +2276,25 @@ impl Run {
         if !self.args.agent {
             return Ok(());
         }
-        let replacements: HashSet<_> = self.journal.events().iter()
+        let replacements: HashSet<_> = self
+            .journal
+            .events()
+            .iter()
             .filter(|event| event["kind"] == "intent" && event["role"] == agent::ROLE)
-            .filter_map(|event| event["model"].as_str().filter(|model| *model != self.writer.model.as_str()))
+            .filter_map(|event| {
+                event["model"]
+                    .as_str()
+                    .filter(|model| *model != self.writer.model.as_str())
+            })
             .collect();
         if replacements.is_empty() {
             return Ok(());
         }
         // A successor must keep its reviewer independent of everyone who could have edited its seed.
         // Preserve the pinned pair for replay and include the other authors in the existing provenance list.
-        let mut run = self.journal.read_value("run.json")
+        let mut run = self
+            .journal
+            .read_value("run.json")
             .ok_or_else(|| GatewayError("The run pin is missing.".into()))?;
         let mut authors = strings(&run["priorWriters"]);
         let mut replacements: Vec<_> = replacements.into_iter().collect();
@@ -1711,12 +2314,21 @@ impl Run {
         let keys = claim_keys(&self.claimed);
         if let Some(done) = self.done("claim") {
             let conflicts = strings(&done["conflicts"]);
-            if conflicts.is_empty() && !claims::holds(&self.claims_dir, &self.args.label, &self.id, &keys) {
+            if conflicts.is_empty()
+                && !claims::holds(&self.claims_dir, &self.args.label, &self.id, &keys)
+            {
                 return Ok(vec![format!("{}: the claim is no longer the open claim of run {} (it was closed or taken over meanwhile)", self.args.label, self.id)]);
             }
             return Ok(conflicts);
         }
-        let conflicts = claims::open(&self.claims_dir, &self.args.label, &self.id, &keys, &self.args.brief, &self.base)?;
+        let conflicts = claims::open(
+            &self.claims_dir,
+            &self.args.label,
+            &self.id,
+            &keys,
+            &self.args.brief,
+            &self.base,
+        )?;
         self.record_done("claim", 0, json!({ "conflicts": conflicts, "file": claims::file(&self.claims_dir, &self.args.label).display().to_string() }))?;
         Ok(conflicts)
     }
@@ -1737,53 +2349,114 @@ impl Run {
         for n in 1..=self.args.rounds {
             let checks = self.checked(n)?;
             if let Some(integration) = checks.get("integration") {
-                self.out.insert("integrationVerification".into(), integration.clone());
+                self.out
+                    .insert("integrationVerification".into(), integration.clone());
             }
             let evidence: Vec<Value> = checks["evidence"].as_array().cloned().unwrap_or_default();
             if checks["ok"] != json!(true) {
                 if let (Some(project), Some(tree)) = (&self.project, checks["tree"].as_str()) {
-                    let pin = candidate::pin(project, &self.git, &self.id, n, &self.base, tree, &self.args.label);
+                    let pin = candidate::pin(
+                        project,
+                        &self.git,
+                        &self.id,
+                        n,
+                        &self.base,
+                        tree,
+                        &self.args.label,
+                    );
                     let retained = self.infra("pin candidate", pin)?;
                     self.out.insert("candidate".into(), retained);
                 }
-                let first = evidence.iter().find(|e| e["exitCode"] != json!(0)).cloned().unwrap_or(Value::Null);
+                let first = evidence
+                    .iter()
+                    .find(|e| e["exitCode"] != json!(0))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 let verification = json!({ "verifiedBy": "none", "evidence": evidence, "note": format!("not verified by running: the checks of round {n} failed"), "stamp": "Verified: none" });
                 self.push_round(json!({ "n": n, "checks": checks }));
                 self.out.insert("verifiedBy".into(), json!("none"));
                 self.out.insert("verification".into(), verification);
-                let failed = format!("{} exit {}", first["source"].as_str().unwrap_or("?"), if first["exitCode"].is_null() { "none".to_string() } else { first["exitCode"].to_string() });
-                self.out.insert("stoppedAt".into(), json!(if checks["noProgress"] == true { format!("checks (same failure on unchanged candidate: {failed})") } else { format!("checks ({failed})") }));
+                let failed = format!(
+                    "{} exit {}",
+                    first["source"].as_str().unwrap_or("?"),
+                    if first["exitCode"].is_null() {
+                        "none".to_string()
+                    } else {
+                        first["exitCode"].to_string()
+                    }
+                );
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(if checks["noProgress"] == true {
+                        format!("checks (same failure on unchanged candidate: {failed})")
+                    } else {
+                        format!("checks ({failed})")
+                    }),
+                );
                 self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed; the work stays in the work tree. Fix it, or decide that the check is flaky (args.allowCheckChanges).", failed)));
                 return Err(Halt);
             }
             let verification = verification(&checks, &self.verify_plan, self.args.wave);
-            self.out.insert("verifiedBy".into(), verification["verifiedBy"].clone());
+            self.out
+                .insert("verifiedBy".into(), verification["verifiedBy"].clone());
             self.out.insert("verification".into(), verification.clone());
-            let mut receipt = self.commit(n, &checks, verification["stamp"].as_str().unwrap_or("Verified: none"))?;
+            let mut receipt = self.commit(
+                n,
+                &checks,
+                verification["stamp"].as_str().unwrap_or("Verified: none"),
+            )?;
             let reviewed = if let Some(project) = &self.project {
                 let tree = checks["tree"].as_str().expect("checked tree");
-                let pin = candidate::pin(project, &self.git, &self.id, n, &self.base, tree, &self.args.label);
+                let pin = candidate::pin(
+                    project,
+                    &self.git,
+                    &self.id,
+                    n,
+                    &self.base,
+                    tree,
+                    &self.args.label,
+                );
                 let pinned = self.infra("pin candidate", pin)?;
-                let commit = pinned["commit"].as_str().expect("pinned commit").to_string();
+                let commit = pinned["commit"]
+                    .as_str()
+                    .expect("pinned commit")
+                    .to_string();
                 receipt = json!({ "commit": commit, "tree": tree, "parent": self.base, "staging": receipt });
                 self.out.insert("candidate".into(), pinned);
                 commit
             } else {
                 self.head.clone()
             };
-            let RoundVerdict { review, findings, important, mut verdict } = self.review_round(&ReviewRound {
-                n, candidate: &reviewed, summary: &summary, unverified: &unverified,
-                verification: &verification, checks: &checks, commit: &receipt,
+            let RoundVerdict {
+                review,
+                findings,
+                important,
+                mut verdict,
+            } = self.review_round(&ReviewRound {
+                n,
+                candidate: &reviewed,
+                summary: &summary,
+                unverified: &unverified,
+                verification: &verification,
+                checks: &checks,
+                commit: &receipt,
             })?;
             let word = review["verdict"].as_str().unwrap_or("");
             let mut accepted_open = false;
             if self.gaps.iter().all(|gap| gap.state != GapState::Open)
                 && (word != "blocked" || self.gaps.iter().all(|gap| gap.state != GapState::Finding))
-                && verdict == "changes_requested" && n < self.args.rounds
+                && verdict == "changes_requested"
+                && n < self.args.rounds
                 && (continued_before_round(self.journal.events(), n)
-                    || (word != "blocked" && not_converging(self.journal.events(), n))) {
+                    || (word != "blocked" && not_converging(self.journal.events(), n)))
+            {
                 match self.convergence_reply(n)?.as_str() {
-                    "accept" => { verdict = "approved"; accepted_open = true; self.out.insert("verdict".into(), json!("approved")); self.out.insert("ownerDecision".into(), json!("accept")); }
+                    "accept" => {
+                        verdict = "approved";
+                        accepted_open = true;
+                        self.out.insert("verdict".into(), json!("approved"));
+                        self.out.insert("ownerDecision".into(), json!("accept"));
+                    }
                     "close" => {
                         self.out.insert("ownerDecision".into(), json!("close"));
                         self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
@@ -1794,7 +2467,8 @@ impl Run {
             }
             if verdict == "approved" {
                 if self.verify_plan.full_in_ci {
-                    self.out.insert("fullVerification".into(), json!({ "status": "pending_ci" }));
+                    self.out
+                        .insert("fullVerification".into(), json!({ "status": "pending_ci" }));
                 }
                 if !self.verify_plan.full_local.is_empty() {
                     let tree = checks["tree"].as_str().expect("checked tree");
@@ -1815,27 +2489,60 @@ impl Run {
                 } else if !findings.is_empty() {
                     self.out.insert("next".into(), json!(format!("Approved with {} open finding(s) in openFindings (none is important): read them and decide, or close them in a new package.", findings.len())));
                 }
-                if self.args.isolated && self.out.get("branchAdmission").is_none_or(|pin| pin["mode"] != "grouped") {
+                if self.args.isolated
+                    && self
+                        .out
+                        .get("branchAdmission")
+                        .is_none_or(|pin| pin["mode"] != "grouped")
+                {
                     self.out.insert("application".into(), json!({ "status": "pending", "command": format!("zodchi flow apply {}", self.id) }));
                 }
                 return Ok(());
             }
             if verdict == "blocked" {
-                let stopped_at = if word == "blocked" { "review verdict blocked" } else { "review verdict changes_requested without findings" };
+                let stopped_at = if word == "blocked" {
+                    "review verdict blocked"
+                } else {
+                    "review verdict changes_requested without findings"
+                };
                 self.out.insert("stoppedAt".into(), json!(stopped_at));
                 self.out.insert("question".into(), json!(format!("The reviewer could not approve or name what to change ({word}): {} See {}.", review["summary"].as_str().unwrap_or(""), review["reviewFile"].as_str().unwrap_or(""))));
                 return Err(Halt);
             }
             if n == self.args.rounds {
-                self.out.insert("stoppedAt".into(), json!(format!("stop rule: {} review rounds without approval", self.args.rounds)));
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(format!(
+                        "stop rule: {} review rounds without approval",
+                        self.args.rounds
+                    )),
+                );
                 self.out.insert("question".into(), json!(format!("The package has important findings after {} rounds: {}. Decide: accept as is, change the brief, or start again with another writer.", self.args.rounds, important.join(" | "))));
                 return Err(Halt);
             }
             let step = format!("close {n}");
             let review_number = self.review_number;
-            let vars = vec![("round", review_number.to_string()), ("findings", important.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"))];
-            let review_file = std::fs::read(review["reviewFile"].as_str().unwrap_or("")).unwrap_or_default();
-            let fix = self.writer_turn(&step, n, CLOSE, vars, vec![(format!("review-{review_number}.json"), review_file)], None)?;
+            let vars = vec![
+                ("round", review_number.to_string()),
+                (
+                    "findings",
+                    important
+                        .iter()
+                        .map(|f| format!("- {f}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+            ];
+            let review_file =
+                std::fs::read(review["reviewFile"].as_str().unwrap_or("")).unwrap_or_default();
+            let fix = self.writer_turn(
+                &step,
+                n,
+                CLOSE,
+                vars,
+                vec![(format!("review-{review_number}.json"), review_file)],
+                None,
+            )?;
             if fix.status != "done" {
                 return self.stop_blocked(&step, n, &fix);
             }
@@ -1855,15 +2562,28 @@ impl Run {
 
     fn convergence_reply(&mut self, round: u32) -> Step<String> {
         let step = format!("{NOT_CONVERGING} {round}");
-        if let Some(answer) = self.journal.events().iter().rev().find(|event| event["kind"] == "rerun" && event["step"] == step)
-            .and_then(|event| event["ownerAnswer"].as_str()).map(String::from) {
+        if let Some(answer) = self
+            .journal
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event["kind"] == "rerun" && event["step"] == step)
+            .and_then(|event| event["ownerAnswer"].as_str())
+            .map(String::from)
+        {
             return Ok(answer);
         }
         let open = open_important(&findings_ledger(self.journal.events()));
         let question = format!("Open important findings and history: {}. Reply with accept (isolated candidate only), continue (one more round), or close.", json!(open));
-        if !self.journal.last_event().is_some_and(|event| event["kind"] == "waiting" && event["step"] == step) {
+        if !self
+            .journal
+            .last_event()
+            .is_some_and(|event| event["kind"] == "waiting" && event["step"] == step)
+        {
             let attempt = self.attempt(&step);
-            let record = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round,
+            let record =
+                self.journal
+                    .append(json!({ "kind": "waiting", "step": step, "round": round,
                 "attempt": attempt, "reason": NOT_CONVERGING, "question": question,
                 "findings": open, "options": ["accept", "continue", "close"] }));
             self.infra(&step, record)?;
@@ -1871,28 +2591,60 @@ impl Run {
         self.out.insert("status".into(), json!("waiting"));
         self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
         self.out.insert("question".into(), json!(question));
-        self.out.insert("next".into(), json!(format!("Use zodchi flow reply {} --file <text>, then resume.", self.id)));
+        self.out.insert(
+            "next".into(),
+            json!(format!(
+                "Use zodchi flow reply {} --file <text>, then resume.",
+                self.id
+            )),
+        );
         self.keep_claim = true;
         Err(Halt)
     }
 
     fn stop_blocked<T>(&mut self, step: &str, round: u32, patch: &Patch) -> Step<T> {
-        self.out.insert("stoppedAt".into(), json!(if step == "write" { "write".to_string() } else { step.split(' ').next().unwrap_or(step).to_string() }));
-        let q = if patch.questions.is_empty() { patch.summary.clone() } else { patch.questions.join(" | ") };
+        self.out.insert(
+            "stoppedAt".into(),
+            json!(if step == "write" {
+                "write".to_string()
+            } else {
+                step.split(' ').next().unwrap_or(step).to_string()
+            }),
+        );
+        let q = if patch.questions.is_empty() {
+            patch.summary.clone()
+        } else {
+            patch.questions.join(" | ")
+        };
         self.out.insert("question".into(), json!(q));
         if self.args.agent {
-            let checks = self.journal.events().iter().filter(|event| event["kind"] == "done" && event["step"] == self.step
-                && event["attempt"].as_u64() == Some(u64::from(self.attempt(&self.step))))
+            let checks = self
+                .journal
+                .events()
+                .iter()
+                .filter(|event| {
+                    event["kind"] == "done"
+                        && event["step"] == self.step
+                        && event["attempt"].as_u64() == Some(u64::from(self.attempt(&self.step)))
+                })
                 .flat_map(|event| event["result"]["checks"].as_array().into_iter().flatten())
                 .filter(|check| check["exitCode"].as_i64().is_some_and(|code| code != 0));
             for check in checks {
                 let result = check["result"].as_str().unwrap_or("");
                 let hint = if result.contains("ERR_MODULE_NOT_FOUND") {
                     Some("A recorded writer check reported ERR_MODULE_NOT_FOUND. Install the project's Node dependencies using its configured setup, then reply to the blocked writer before resuming, or use the candidate acceptance runner.")
-                } else if result.lines().any(|line| line.split_once("browserType.launch:")
-                    .is_some_and(|(_, diagnostic)| diagnostic.trim_start().starts_with("Executable doesn't exist at "))) {
+                } else if result.lines().any(|line| {
+                    line.split_once("browserType.launch:")
+                        .is_some_and(|(_, diagnostic)| {
+                            diagnostic
+                                .trim_start()
+                                .starts_with("Executable doesn't exist at ")
+                        })
+                }) {
                     Some("A recorded writer check reports a missing browser executable. Restore the configured executable, then reply to the blocked writer before resuming, or use the candidate acceptance runner.")
-                } else { None };
+                } else {
+                    None
+                };
                 if let Some(hint) = hint {
                     self.out.insert("prerequisiteHint".into(), json!(hint));
                     break;
@@ -1901,7 +2653,11 @@ impl Run {
         }
         self.out.insert("status".into(), json!("waiting"));
         self.keep_claim = true;
-        let waiting_step = if self.args.agent { self.step.clone() } else { step.to_string() };
+        let waiting_step = if self.args.agent {
+            self.step.clone()
+        } else {
+            step.to_string()
+        };
         let step = waiting_step.as_str();
         let attempt = self.attempt(step);
         if self.journal.last("waiting", step, attempt).is_none() {
@@ -1914,16 +2670,30 @@ impl Run {
         Err(Halt)
     }
 
-    fn scope_decision<T>(&mut self, step: &str, writer_step: &str, round: u32, paths: &[String]) -> Step<T> {
+    fn scope_decision<T>(
+        &mut self,
+        step: &str,
+        writer_step: &str,
+        round: u32,
+        paths: &[String],
+    ) -> Step<T> {
         if let Some(path) = paths.iter().find(|path| !patch::plain(path)) {
-            return self.wait_apply_refusal(step, round, "patch refused",
-                &format!("{path:?} is not a plain path relative to the repository."), None);
+            return self.wait_apply_refusal(
+                step,
+                round,
+                "patch refused",
+                &format!("{path:?} is not a plain path relative to the repository."),
+                None,
+            );
         }
         let protected = self.out.contains_key("protectedChanged");
         let question = if protected {
             format!("Accept the protected changes to exactly these paths: {}? Reply drop to discard those edits.", paths.join(", "))
         } else {
-            format!("Accept the saved changes to exactly these additional paths: {}?", paths.join(", "))
+            format!(
+                "Accept the saved changes to exactly these additional paths: {}?",
+                paths.join(", ")
+            )
         };
         let next = format!(
             "To accept, use zodchi flow reply {} --allow-files <file.json> with exactly the proposed paths, then resume. To change the patch, close this run and start a new package.",
@@ -1931,18 +2701,25 @@ impl Run {
         );
         if protected {
             self.out.insert("protectedChanged".into(), json!(paths));
-            self.out.insert("stoppedAt".into(), json!(format!("protected checks changed at {step}")));
+            self.out.insert(
+                "stoppedAt".into(),
+                json!(format!("protected checks changed at {step}")),
+            );
         } else {
             self.out.insert("outsideClaim".into(), json!(paths));
-            self.out.insert("stoppedAt".into(), json!(format!("patch outside the claim at {step}")));
+            self.out.insert(
+                "stoppedAt".into(),
+                json!(format!("patch outside the claim at {step}")),
+            );
         }
         self.out.insert("status".into(), json!("waiting"));
         self.out.insert("question".into(), json!(question));
         self.out.insert("next".into(), json!(next));
         self.keep_claim = true;
         let attempt = self.attempt(step);
-        let already_waiting = self.journal.last_event().is_some_and(|event|
-            event["kind"] == "waiting" && event["step"] == step && event["scope"] == json!(paths));
+        let already_waiting = self.journal.last_event().is_some_and(|event| {
+            event["kind"] == "waiting" && event["step"] == step && event["scope"] == json!(paths)
+        });
         if !already_waiting {
             let event = self.journal.append(json!({
                 "kind": "waiting", "step": step, "writerStep": writer_step, "round": round, "attempt": attempt,
@@ -1954,7 +2731,14 @@ impl Run {
     }
 
     /// A refusal is not an apply receipt: retain the writer result and retry planning on resume.
-    fn wait_apply_refusal<T>(&mut self, step: &str, round: u32, reason: &str, detail: &str, claim: Option<(Vec<String>, Vec<String>)>) -> Step<T> {
+    fn wait_apply_refusal<T>(
+        &mut self,
+        step: &str,
+        round: u32,
+        reason: &str,
+        detail: &str,
+        claim: Option<(Vec<String>, Vec<String>)>,
+    ) -> Step<T> {
         let question = format!("{detail} Nothing of this patch was applied.");
         let resume = resume_command(&self.id);
         let next = if claim.is_some() {
@@ -1965,7 +2749,10 @@ impl Run {
             "To change the patch, close this run and start a new package.".to_string()
         };
         self.out.insert("status".into(), json!("waiting"));
-        self.out.insert("stoppedAt".into(), json!(format!("{reason} at {step}: {detail}")));
+        self.out.insert(
+            "stoppedAt".into(),
+            json!(format!("{reason} at {step}: {detail}")),
+        );
         self.out.insert("question".into(), json!(question));
         self.out.insert("next".into(), json!(next));
         self.keep_claim = true;
@@ -1974,14 +2761,20 @@ impl Run {
             "attempt": attempt, "reason": reason, "question": question, "next": next });
         if let Some((conflicts, owners)) = claim {
             waiting["conflicts"] = json!(conflicts);
-            self.out.insert("conflicts".into(), waiting["conflicts"].clone());
+            self.out
+                .insert("conflicts".into(), waiting["conflicts"].clone());
             if !owners.is_empty() {
                 waiting["owningRuns"] = json!(owners);
-                self.out.insert("owningRuns".into(), waiting["owningRuns"].clone());
+                self.out
+                    .insert("owningRuns".into(), waiting["owningRuns"].clone());
             }
         }
         if !self.journal.last_event().is_some_and(|event| {
-            waiting.as_object().expect("waiting event").iter().all(|(key, value)| event.get(key) == Some(value))
+            waiting
+                .as_object()
+                .expect("waiting event")
+                .iter()
+                .all(|(key, value)| event.get(key) == Some(value))
         }) {
             let recorded = self.journal.append(waiting);
             self.infra(step, recorded)?;
@@ -1989,17 +2782,38 @@ impl Run {
         Err(Halt)
     }
 
-    fn wait_for_claim<T>(&mut self, step: &str, round: u32, conflicts: Vec<String>, owners: Vec<String>) -> Step<T> {
+    fn wait_for_claim<T>(
+        &mut self,
+        step: &str,
+        round: u32,
+        conflicts: Vec<String>,
+        owners: Vec<String>,
+    ) -> Step<T> {
         let detail = format!("Open packages claim these files: {}.", conflicts.join("; "));
-        self.wait_apply_refusal(step, round, "claim conflict", &detail, Some((conflicts, owners)))
+        self.wait_apply_refusal(
+            step,
+            round,
+            "claim conflict",
+            &detail,
+            Some((conflicts, owners)),
+        )
     }
 
-    fn record_saved_write(&mut self, turn: &str, round: u32, mut handle: Value, workspace_digest: Option<String>) -> Step<()> {
+    fn record_saved_write(
+        &mut self,
+        turn: &str,
+        round: u32,
+        mut handle: Value,
+        workspace_digest: Option<String>,
+    ) -> Step<()> {
         let attempt = self.attempt(turn);
         if self.journal.last("writer saved", turn, attempt).is_some() {
             return Ok(());
         }
-        let receipt = self.journal.last("done", turn, attempt).expect("saved write has a writer result");
+        let receipt = self
+            .journal
+            .last("done", turn, attempt)
+            .expect("saved write has a writer result");
         handle["runId"] = json!(self.id);
         handle["step"] = json!(turn);
         handle["attempt"] = json!(attempt);
@@ -2023,7 +2837,9 @@ impl Run {
 
     fn scope_allows(&self, approval: &[String], path: &str) -> bool {
         let key = claims::fold(&self.args.repo_norm, path);
-        approval.iter().any(|p| claims::fold(&self.args.repo_norm, p) == key)
+        approval
+            .iter()
+            .any(|p| claims::fold(&self.args.repo_norm, p) == key)
     }
 
     fn writer_files(&self, round: u32) -> Vec<String> {
@@ -2049,7 +2865,11 @@ impl Run {
     }
 
     fn set_changed(&mut self) {
-        let root = if self.args.isolated { self.git.root.to_string_lossy() } else { self.args.repo_norm.as_str().into() };
+        let root = if self.args.isolated {
+            self.git.root.to_string_lossy()
+        } else {
+            self.args.repo_norm.as_str().into()
+        };
         let abs: Vec<String> = self.changed.iter().map(|p| format!("{root}/{p}")).collect();
         if let Some(w) = self.out.get_mut("write") {
             w["changed"] = json!(abs);
@@ -2066,7 +2886,9 @@ impl Run {
     }
 
     fn done(&self, step: &str) -> Option<Value> {
-        self.journal.last("done", step, self.attempt(step)).map(|e| e["result"].clone())
+        self.journal
+            .last("done", step, self.attempt(step))
+            .map(|e| e["result"].clone())
     }
 
     fn record_done(&mut self, step: &str, round: u32, result: Value) -> Result<()> {
@@ -2074,7 +2896,14 @@ impl Run {
         self.journal.append(json!({ "kind": "done", "step": step, "round": round, "attempt": attempt, "result": result }))
     }
 
-    fn record_intent(&mut self, step: &str, round: u32, effect: &str, digest: &str, extra: Value) -> Result<()> {
+    fn record_intent(
+        &mut self,
+        step: &str,
+        round: u32,
+        effect: &str,
+        digest: &str,
+        extra: Value,
+    ) -> Result<()> {
         let attempt = self.attempt(step);
         let mut e = json!({ "kind": "intent", "step": step, "round": round, "attempt": attempt, "effect": effect, "digest": digest });
         if let (Some(m), Some(x)) = (e.as_object_mut(), extra.as_object()) {
@@ -2109,13 +2938,24 @@ impl Run {
         })
     }
 
-    fn stop_screening<T>(&mut self, step: &str, description: &str, locations: &[String]) -> Step<T> {
+    fn stop_screening<T>(
+        &mut self,
+        step: &str,
+        description: &str,
+        locations: &[String],
+    ) -> Step<T> {
         self.out.insert("verdict".into(), json!("blocked"));
-        self.out.insert("stoppedAt".into(), json!(format!("privacy screening at {step}")));
-        self.out.insert("question".into(), json!(format!(
-            "{description}: {}. Can you remove the marked material and start a new package?",
-            locations.join(", "),
-        )));
+        self.out.insert(
+            "stoppedAt".into(),
+            json!(format!("privacy screening at {step}")),
+        );
+        self.out.insert(
+            "question".into(),
+            json!(format!(
+                "{description}: {}. Can you remove the marked material and start a new package?",
+                locations.join(", "),
+            )),
+        );
         Err(Halt)
     }
 
@@ -2123,7 +2963,10 @@ impl Run {
 
     fn attach_remarks(&mut self, step: &str, round: u32, prompt: &mut String) -> Result<()> {
         let attempt = self.attempt(step);
-        if ["intent", "done", "safety blocked"].iter().any(|kind| self.journal.last(kind, step, attempt).is_some()) {
+        if ["intent", "done", "safety blocked"]
+            .iter()
+            .any(|kind| self.journal.last(kind, step, attempt).is_some())
+        {
             return Ok(());
         }
         let pending = self.journal.pending_remarks(self.journal.events())?;
@@ -2132,31 +2975,47 @@ impl Run {
         }
         let scrubber = Scrubber::new(&self.cfg)?;
         let places = self.private_places();
-        prompt.push_str("\n\nOwner remarks for this step. Use them as context within the agreed scope.");
+        prompt.push_str(
+            "\n\nOwner remarks for this step. Use them as context within the agreed scope.",
+        );
         for remark in &pending {
             prompt.push_str("\n\nOwner remark:\n");
             prompt.push_str(&scrubber.text(&remark.text, &places));
         }
         let ids = json!(pending.iter().map(|remark| &remark.id).collect::<Vec<_>>());
-        if !self.journal.last("remarks attached", step, attempt).is_some_and(|event| event["remarkIds"] == ids) {
+        if !self
+            .journal
+            .last("remarks attached", step, attempt)
+            .is_some_and(|event| event["remarkIds"] == ids)
+        {
             self.journal.append(json!({ "kind": "remarks attached", "step": step, "round": round, "attempt": attempt, "remarkIds": ids }))?;
         }
         Ok(())
     }
 
     fn withheld_brief(&self, scrubber: &Scrubber) -> Vec<String> {
-        let withheld = withheld_input_lines(scrubber, self.brief.as_bytes(), &self.allowed_input_digests);
+        let withheld =
+            withheld_input_lines(scrubber, self.brief.as_bytes(), &self.allowed_input_digests);
         input_locations("the brief", "", withheld).collect()
     }
 
     /// The claimed paths and current blob IDs, editable attachments, and any omissions that block sending them.
-    fn files_view(&self, scrubber: &Scrubber, failed_tree: Option<&str>, files: &[String]) -> Result<(String, Attachments, Vec<String>)> {
+    fn files_view(
+        &self,
+        scrubber: &Scrubber,
+        failed_tree: Option<&str>,
+        files: &[String],
+    ) -> Result<(String, Attachments, Vec<String>)> {
         let mut lines = Vec::new();
         let mut attached = Vec::new();
         let mut omissions = Vec::new();
         for (index, p) in files.iter().enumerate() {
             if let Some((_, reason)) = scrubber.input_withholdings(p).next() {
-                omissions.push(format!("claimed file #{} (file name, {})", index + 1, reason.reason()));
+                omissions.push(format!(
+                    "claimed file #{} (file name, {})",
+                    index + 1,
+                    reason.reason()
+                ));
                 continue;
             }
             match std::fs::read(writer_worktree_path(&self.git, &self.head, p)?) {
@@ -2172,16 +3031,19 @@ impl Run {
                     } else {
                         // A fix can use a screened preview of the exact file whose check failed.
                         let matches_failed_tree = match failed_tree {
-                            Some(tree) => self.git.entry_at(tree, p)?.is_some_and(|(mode, kind, id)| {
-                                mode.starts_with("100") && kind == "blob" && id == blob
-                            }),
+                            Some(tree) => {
+                                self.git.entry_at(tree, p)?.is_some_and(|(mode, kind, id)| {
+                                    mode.starts_with("100") && kind == "blob" && id == blob
+                                })
+                            }
                             None => false,
                         };
                         if !matches_failed_tree {
                             omissions.extend(input_locations(p, "", withheld));
                             continue;
                         }
-                        let preview = Scrubber::redact_lines(&String::from_utf8_lossy(&bytes), &withheld);
+                        let preview =
+                            Scrubber::redact_lines(&String::from_utf8_lossy(&bytes), &withheld);
                         (preview.into_bytes(), " (screened preview. Use only visible text in exact old fragments. \
                             Give complete replacement content to remove or replace withheld lines.)")
                     };
@@ -2196,34 +3058,61 @@ impl Run {
 
     /// The private folders a check's output may name, each with the word a model sees instead.
     fn private_places(&self) -> Vec<(String, &'static str)> {
-        private_places(&self.cfg, &self.args, &self.journal.dir, &self.check_paths, &self.browser)
+        private_places(
+            &self.cfg,
+            &self.args,
+            &self.journal.dir,
+            &self.check_paths,
+            &self.browser,
+        )
     }
 
     /// One writer turn: the prompt from its template, the brief, the claimed files and `extra` attachments; the
     /// answer is a patch by this version's schema.
-    fn writer_turn(&mut self, step: &str, round: u32, template: &str, vars: Vec<(&str, String)>, mut extra: Vec<(String, Vec<u8>)>, failed_tree: Option<&str>) -> Step<Patch> {
+    fn writer_turn(
+        &mut self,
+        step: &str,
+        round: u32,
+        template: &str,
+        vars: Vec<(&str, String)>,
+        mut extra: Vec<(String, Vec<u8>)>,
+        failed_tree: Option<&str>,
+    ) -> Step<Patch> {
         self.step = step.to_string();
         if step == "write" && self.history.is_object() {
-            extra.push(("previous-package.json".into(), self.history.to_string().into_bytes()));
+            extra.push((
+                "previous-package.json".into(),
+                self.history.to_string().into_bytes(),
+            ));
         }
         if self.args.agent {
             return self.agent_turn(step, round, vars, extra);
         }
         // A recorded answer or request is replayed or polled before anything is read from the live work tree.
         let attempt = self.attempt(step);
-        let recorded = self.done(step).is_some() || !self.journal.all("intent", step, attempt).is_empty();
+        let recorded =
+            self.done(step).is_some() || !self.journal.all("intent", step, attempt).is_empty();
         let built = if recorded {
             Ok(ScreenedPrompt::Prompt(String::new()))
         } else {
             (|| -> Result<ScreenedPrompt> {
                 let scrubber = Scrubber::new(&self.cfg)?;
                 let places = self.private_places();
-                let (files, attached, mut omissions) = self.files_view(&scrubber, failed_tree, &self.writer_files(round))?;
+                let (files, attached, mut omissions) =
+                    self.files_view(&scrubber, failed_tree, &self.writer_files(round))?;
                 omissions.extend(self.withheld_brief(&scrubber));
                 if !omissions.is_empty() {
                     return Ok(ScreenedPrompt::Withheld(omissions));
                 }
-                let text = expert_preamble(template, step, &self.id, files, &expert_rules(&self.args), &check_rules(&self.args, &self.verify_plan), vars);
+                let text = expert_preamble(
+                    template,
+                    step,
+                    &self.id,
+                    files,
+                    &expert_rules(&self.args),
+                    &check_rules(&self.args, &self.verify_plan),
+                    vars,
+                );
                 let brief = input_attachment(&self.brief, &places);
                 let mut attachments = vec![("brief".to_string(), brief)];
                 attachments.extend(extra);
@@ -2234,22 +3123,39 @@ impl Run {
         let prompt = match built {
             Ok(ScreenedPrompt::Prompt(prompt)) => prompt,
             Ok(ScreenedPrompt::Withheld(locations)) => {
-                return self.stop_screening(step, "The brief or claimed working files contain material that would be withheld", &locations);
+                return self.stop_screening(
+                    step,
+                    "The brief or claimed working files contain material that would be withheld",
+                    &locations,
+                );
             }
             Err(e) => {
                 // A binary claimed file cannot be shown to the expert.
-                self.out.insert("stoppedAt".into(), json!(format!("context at {step}: {e}")));
+                self.out
+                    .insert("stoppedAt".into(), json!(format!("context at {step}: {e}")));
                 return Err(Halt);
             }
         };
         let writer = self.writer.clone();
-        let data = self.ask(step, round, WRITER_GATEWAY_ROLE, &writer, &schema(self.patch_schema), prompt, None, |v| patch::parse(v).map(|_| ()))?;
+        let data = self.ask(
+            step,
+            round,
+            WRITER_GATEWAY_ROLE,
+            &writer,
+            &schema(self.patch_schema),
+            prompt,
+            None,
+            |v| patch::parse(v).map(|_| ()),
+        )?;
         let p = patch::parse(&data).expect("validated");
         if p.status == "done" && !p.changes.is_empty() {
             let mut paths = Vec::new();
             let mut baseline = Map::new();
             for change in &p.changes {
-                for path in std::iter::once(&change.path).chain(change.from.iter()).filter(|path| patch::plain(path)) {
+                for path in std::iter::once(&change.path)
+                    .chain(change.from.iter())
+                    .filter(|path| patch::plain(path))
+                {
                     if !paths.contains(path) {
                         paths.push(path.clone());
                     }
@@ -2259,7 +3165,12 @@ impl Run {
                     baseline.insert(original.clone(), json!(change.base_blob));
                 }
             }
-            self.record_saved_write(step, round, json!({ "paths": paths, "baselineBlobs": baseline }), None)?;
+            self.record_saved_write(
+                step,
+                round,
+                json!({ "paths": paths, "baselineBlobs": baseline }),
+                None,
+            )?;
         }
         for q in &p.questions {
             if !self.questions.contains(q) {
@@ -2287,43 +3198,89 @@ impl Run {
         let id = format!("{}-{:08x}", gateway::slug(step), rand::random::<u32>());
         let workspace = self.cfg.home.join("flow-writers").join(&self.id).join(id);
         let scratch = self.journal.file("tmp");
-        let prepared = agent::prepare(&self.git, &workspace, &self.head, &self.claimed, &self.exec, &scratch);
+        let prepared = agent::prepare(
+            &self.git,
+            &workspace,
+            &self.head,
+            &self.claimed,
+            &self.exec,
+            &scratch,
+        );
         let prepared = self.infra(step, prepared)?;
         let mut event = json!({ "kind": "writer prepared", "step": step, "round": round, "attempt": 1, "snapshot": prepared });
         if has_setup {
             // One receipt admits both the snapshot and the setup. A continuation only reuses a prepared workspace.
-            event["setup"] = self.run_writer_setup(&setup_step, round, &workspace, &prepared["tree"])?;
+            event["setup"] =
+                self.run_writer_setup(&setup_step, round, &workspace, &prepared["tree"])?;
         }
         let recorded = self.journal.append(event);
         self.infra(step, recorded)?;
         Ok(prepared)
     }
 
-    fn run_writer_setup(&mut self, step: &str, round: u32, workspace: &Path, tree: &Value) -> Step<Value> {
+    fn run_writer_setup(
+        &mut self,
+        step: &str,
+        round: u32,
+        workspace: &Path,
+        tree: &Value,
+    ) -> Step<Value> {
         let git = Git::new(workspace);
         let baseline = self.infra(step, git.rev("HEAD"))?;
         let attempt = self.attempt(step);
         let slot = checks::CheckSlot::acquire(&self.cfg.home, &mut self.journal, step, attempt);
         let mut slot = self.infra(step, slot)?;
         self.reap_checks(step)?;
-        let env_cache = self.check_paths.create_env_cache(&self.verify_plan.project().env);
+        let env_cache = self
+            .check_paths
+            .create_env_cache(&self.verify_plan.project().env);
         self.infra(step, env_cache)?;
         let writer_cache = agent::create_writer_cache(self.verify_plan.writer());
         self.infra(step, writer_cache)?;
-        let start = self.journal.events().iter().filter(|e| e["kind"] == "intent" && e["step"] == step).count() + 1;
-        let logs = self.journal.file(&format!("logs/{}-{start}", gateway::slug(step)));
-        let intended = self.record_intent(step, round, "run writer setup", &sha256_hex(tree.to_string()),
-            json!({ "tree": tree, "workspace": workspace, "logs": logs }));
+        let start = self
+            .journal
+            .events()
+            .iter()
+            .filter(|e| e["kind"] == "intent" && e["step"] == step)
+            .count()
+            + 1;
+        let logs = self
+            .journal
+            .file(&format!("logs/{}-{start}", gateway::slug(step)));
+        let intended = self.record_intent(
+            step,
+            round,
+            "run writer setup",
+            &sha256_hex(tree.to_string()),
+            json!({ "tree": tree, "workspace": workspace, "logs": logs }),
+        );
         self.infra(step, intended)?;
         let limit = Duration::from_secs_f64(self.args.check_timeout_min * 60.0);
         let journal = &mut self.journal;
-        let mut on = |phase, pid, job: Option<&str>| slot.record(journal, step, attempt, phase, pid, job);
+        let mut on =
+            |phase, pid, job: Option<&str>| slot.record(journal, step, attempt, phase, pid, job);
         let setup_env = self.verify_plan.setup_environment();
-        let environment = checks::CommandEnvironment { repo: None, extra: Some(&setup_env) };
+        let environment = checks::CommandEnvironment {
+            repo: None,
+            extra: Some(&setup_env),
+        };
         let (evidence, recorded) = checks::run_commands(
-            &self.verify_plan.setup, self.verify_plan.setup_source, workspace, &logs, limit, &environment, true, &mut on);
+            &self.verify_plan.setup,
+            self.verify_plan.setup_source,
+            workspace,
+            &logs,
+            limit,
+            &environment,
+            true,
+            &mut on,
+        );
         if !recorded {
-            return self.infra(step, fail("The journal could not record the start or the end of a writer setup command."));
+            return self.infra(
+                step,
+                fail(
+                    "The journal could not record the start or the end of a writer setup command.",
+                ),
+            );
         }
         let workspace_clean = || -> Result<()> {
             if git.rev("HEAD")? != baseline {
@@ -2336,11 +3293,26 @@ impl Run {
             }
             Ok(())
         };
-        let why = if let Some((i, failed)) = evidence.iter().enumerate().find(|(_, e)| e["exitCode"] != 0) {
-            let exit = failed["exitCode"].as_i64().map(|code| format!("exit {code}")).unwrap_or_else(|| {
-                failed["note"].as_str().filter(|s| !s.is_empty()).unwrap_or("no exit status").to_string()
-            });
-            Some(format!("{} failed ({exit}). See {}.", checks::name(&evidence, i), failed["log"].as_str().unwrap_or("the setup log")))
+        let why = if let Some((i, failed)) = evidence
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e["exitCode"] != 0)
+        {
+            let exit = failed["exitCode"]
+                .as_i64()
+                .map(|code| format!("exit {code}"))
+                .unwrap_or_else(|| {
+                    failed["note"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("no exit status")
+                        .to_string()
+                });
+            Some(format!(
+                "{} failed ({exit}). See {}.",
+                checks::name(&evidence, i),
+                failed["log"].as_str().unwrap_or("the setup log")
+            ))
         } else {
             workspace_clean().err().map(|error| error.0)
         };
@@ -2354,14 +3326,22 @@ impl Run {
     }
 
     fn stop_writer_setup(&mut self, step: &str, failure: Value) -> Step<Value> {
-        let why = failure["why"].as_str().unwrap_or("See the writer setup evidence.").to_string();
+        let why = failure["why"]
+            .as_str()
+            .unwrap_or("See the writer setup evidence.")
+            .to_string();
         self.halt_infra(step, format!("writer setup failed ({step})"), why);
         self.out.insert("setupFailure".into(), failure);
         self.out.insert("next".into(), json!(format!("Fix the environment, then run zodchi flow code-package --resume {} --rerun \"{step}\". Start a new run to change its pinned commands.", self.id)));
         Err(Halt)
     }
 
-    fn wait_for_writer_progress<T>(&mut self, turn: &str, round: u32, note: Option<&str>) -> Step<T> {
+    fn wait_for_writer_progress<T>(
+        &mut self,
+        turn: &str,
+        round: u32,
+        note: Option<&str>,
+    ) -> Step<T> {
         let options = ["continue", "close", "rerun"];
         let mut question = format!(
             "The writer made no progress in two consecutive turns at {turn}. Choose continue to reset the counter, \
@@ -2371,7 +3351,10 @@ impl Run {
             question.push_str(&format!(" {note}"));
         }
         self.out.insert("status".into(), json!("waiting"));
-        self.out.insert("stoppedAt".into(), json!(format!("{WRITER_NO_PROGRESS} at {turn}")));
+        self.out.insert(
+            "stoppedAt".into(),
+            json!(format!("{WRITER_NO_PROGRESS} at {turn}")),
+        );
         self.out.insert("question".into(), json!(question));
         self.out.insert("options".into(), json!(options));
         self.out.insert("next".into(), json!(format!(
@@ -2380,7 +3363,11 @@ impl Run {
         )));
         self.keep_claim = true;
         let attempt = self.attempt(turn);
-        if !self.journal.last("waiting", turn, attempt).is_some_and(|event| event["reason"] == WRITER_NO_PROGRESS) {
+        if !self
+            .journal
+            .last("waiting", turn, attempt)
+            .is_some_and(|event| event["reason"] == WRITER_NO_PROGRESS)
+        {
             let recorded = self.journal.append(json!({
                 "kind": "waiting", "step": turn, "round": round, "attempt": attempt, "reason": WRITER_NO_PROGRESS,
                 "noProgress": MAX_STALLED_TURNS, "question": question, "options": options, "note": note,
@@ -2390,8 +3377,18 @@ impl Run {
         Err(Halt)
     }
 
-    fn resume_stalled_writer(&mut self, step: &str, turn: &str, round: u32, writer: &mut Pick) -> Step<()> {
-        let resumed = self.journal.events().iter().rfind(|event| event["kind"] == "writer resumed" && event["step"] == turn);
+    fn resume_stalled_writer(
+        &mut self,
+        step: &str,
+        turn: &str,
+        round: u32,
+        writer: &mut Pick,
+    ) -> Step<()> {
+        let resumed = self
+            .journal
+            .events()
+            .iter()
+            .rfind(|event| event["kind"] == "writer resumed" && event["step"] == turn);
         let resumed_seq = if let Some(event) = resumed {
             *writer = Pick::from_json(&event["writer"]);
             event["seq"].as_u64().unwrap_or(0)
@@ -2399,15 +3396,25 @@ impl Run {
             0
         };
         let Some(waiting) = self.journal.events().iter().rfind(|event| {
-            event["kind"] == "waiting" && event["step"] == turn && event["reason"] == WRITER_NO_PROGRESS
+            event["kind"] == "waiting"
+                && event["step"] == turn
+                && event["reason"] == WRITER_NO_PROGRESS
                 && event["seq"].as_u64().unwrap_or(0) > resumed_seq
         }) else {
             return Ok(());
         };
         let waiting_seq = waiting["seq"].as_u64().unwrap_or(0);
-        let answer = self.journal.events().iter().rfind(|event| event["kind"] == "rerun" && event["step"] == turn
-            && event["seq"].as_u64().unwrap_or(0) > waiting_seq)
-            .and_then(|event| event["ownerAnswer"].as_str()).map(reply_word);
+        let answer = self
+            .journal
+            .events()
+            .iter()
+            .rfind(|event| {
+                event["kind"] == "rerun"
+                    && event["step"] == turn
+                    && event["seq"].as_u64().unwrap_or(0) > waiting_seq
+            })
+            .and_then(|event| event["ownerAnswer"].as_str())
+            .map(reply_word);
         let choice = match answer.as_deref() {
             Some("continue") => "continue",
             Some("rerun") => {
@@ -2417,7 +3424,13 @@ impl Run {
                 }
                 "rerun"
             }
-            Some(_) => return self.wait_for_writer_progress(turn, round, Some("Reply with continue or rerun, or close the run with flow close.")),
+            Some(_) => {
+                return self.wait_for_writer_progress(
+                    turn,
+                    round,
+                    Some("Reply with continue or rerun, or close the run with flow close."),
+                )
+            }
             None => {
                 let note = waiting["note"].as_str().map(String::from);
                 return self.wait_for_writer_progress(turn, round, note.as_deref());
@@ -2433,25 +3446,47 @@ impl Run {
 
     fn replacement_writer(&self, current: &Pick) -> std::result::Result<Pick, String> {
         let table = models::table(&self.cfg, Path::new(&self.args.repo), &self.args.models)?;
-        models::candidates(&table, self.args.writer_role())?.into_iter().find(|pick| {
-            pick.provider == "codex" && !pick.model.is_empty() && pick.model != current.model
-                && (pick.provider != self.reviewer.provider || pick.model != self.reviewer.model)
-        }).ok_or_else(|| "The role table has no other local Codex writer distinct from the reviewer.".into())
+        models::candidates(&table, self.args.writer_role())?
+            .into_iter()
+            .find(|pick| {
+                pick.provider == "codex"
+                    && !pick.model.is_empty()
+                    && pick.model != current.model
+                    && (pick.provider != self.reviewer.provider
+                        || pick.model != self.reviewer.model)
+            })
+            .ok_or_else(|| {
+                "The role table has no other local Codex writer distinct from the reviewer.".into()
+            })
     }
 
-    fn record_writer_start(&mut self, step: &str, turn: &str, round: u32, root: &Path, allowed: &[String]) -> Step<()> {
+    fn record_writer_start(
+        &mut self,
+        step: &str,
+        turn: &str,
+        round: u32,
+        root: &Path,
+        allowed: &[String],
+    ) -> Step<()> {
         let captured = agent::workspace_snapshot(root, allowed);
         let snapshot = self.infra(turn, captured)?;
         let attempt = self.attempt(turn);
         // A stop before scheduling a job can leave a start receipt. Refresh it only if its bytes changed.
-        if !self.journal.last("writer turn started", turn, attempt).is_some_and(|event| event["snapshot"] == snapshot) {
+        if !self
+            .journal
+            .last("writer turn started", turn, attempt)
+            .is_some_and(|event| event["snapshot"] == snapshot)
+        {
             let mut event = json!({
                 "kind": "writer turn started", "step": turn, "writerStep": step, "round": round, "attempt": attempt,
                 "snapshot": snapshot,
             });
-            if self.last_writer_answer(turn).is_some_and(|done|
-                done["result"]["status"] != "more" || done["result"]["questions"].as_array().is_some_and(|questions| !questions.is_empty())
-            ) {
+            if self.last_writer_answer(turn).is_some_and(|done| {
+                done["result"]["status"] != "more"
+                    || done["result"]["questions"]
+                        .as_array()
+                        .is_some_and(|questions| !questions.is_empty())
+            }) {
                 event["noProgress"] = json!(0);
             }
             let recorded = self.journal.append(event);
@@ -2461,25 +3496,54 @@ impl Run {
     }
 
     fn last_writer_answer(&self, turn: &str) -> Option<&Value> {
-        self.journal.events().iter().rfind(|event| event["kind"] == "done" && event["step"] == turn)
+        self.journal
+            .events()
+            .iter()
+            .rfind(|event| event["kind"] == "done" && event["step"] == turn)
     }
 
-    fn writer_progress(&mut self, step: &str, turn: &str, round: u32, root: &Path, allowed: &[String], continuation: bool) -> Step<u64> {
+    fn writer_progress(
+        &mut self,
+        step: &str,
+        turn: &str,
+        round: u32,
+        root: &Path,
+        allowed: &[String],
+        continuation: bool,
+    ) -> Step<u64> {
         let attempt = self.attempt(turn);
         if let Some(event) = self.journal.last("writer progress", turn, attempt) {
             return Ok(event["noProgress"].as_u64().unwrap_or(0));
         }
         // An earlier engine may have submitted a turn without its starting snapshot. Its work is still replayable.
-        if self.journal.last("writer turn started", turn, attempt).is_none() {
+        if self
+            .journal
+            .last("writer turn started", turn, attempt)
+            .is_none()
+        {
             return Ok(0);
         }
         let captured = agent::workspace_snapshot(root, allowed);
         let snapshot = self.infra(turn, captured)?;
-        let prior: Vec<_> = self.journal.events().iter().filter(|event| event["writerStep"] == step).collect();
-        let start = self.journal.last("writer turn started", turn, attempt).expect("writer start");
+        let prior: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["writerStep"] == step)
+            .collect();
+        let start = self
+            .journal
+            .last("writer turn started", turn, attempt)
+            .expect("writer start");
         let changed = start["snapshot"] != snapshot;
-        let no_progress = if !continuation || changed { 0 } else {
-            1 + prior.iter().rev().find_map(|event| event["noProgress"].as_u64()).unwrap_or(0)
+        let no_progress = if !continuation || changed {
+            0
+        } else {
+            1 + prior
+                .iter()
+                .rev()
+                .find_map(|event| event["noProgress"].as_u64())
+                .unwrap_or(0)
         };
         let recorded = self.journal.append(json!({
             "kind": "writer progress", "step": turn, "writerStep": step, "round": round, "attempt": attempt,
@@ -2489,12 +3553,21 @@ impl Run {
         Ok(no_progress)
     }
 
-    fn agent_turn(&mut self, step: &str, round: u32, vars: Vec<(&str, String)>, extra: Vec<(String, Vec<u8>)>) -> Step<Patch> {
+    fn agent_turn(
+        &mut self,
+        step: &str,
+        round: u32,
+        vars: Vec<(&str, String)>,
+        extra: Vec<(String, Vec<u8>)>,
+    ) -> Step<Patch> {
         let apply_step = format!("apply {step}");
         // A recorded plan is already validated. Reconcile it without collecting
         // changes against a checkout that the interrupted apply may have updated.
         let planned = self.done(&apply_step).is_some()
-            || self.journal.last("intent", &apply_step, self.attempt(&apply_step)).is_some();
+            || self
+                .journal
+                .last("intent", &apply_step, self.attempt(&apply_step))
+                .is_some();
         let snapshot = self.writer_snapshot(step, round)?;
         let root = if planned {
             PathBuf::new()
@@ -2506,29 +3579,50 @@ impl Run {
         let output_schema = schema(agent::SCHEMA);
         let allowed = self.writer_files(round);
         let boundary = agent_boundary(&allowed);
-        let notes = vars.into_iter().map(|(_, note)| note).collect::<Vec<_>>().join("\n\n");
+        let notes = vars
+            .into_iter()
+            .map(|(_, note)| note)
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let mut previous_summary: Option<String> = None;
-        let continuations = if self.args.budget().is_some() { u32::MAX } else { self.args.continuations };
+        let continuations = if self.args.budget().is_some() {
+            u32::MAX
+        } else {
+            self.args.continuations
+        };
         let mut n = 0u32;
         let mut used = 0u32;
         loop {
-            let turn = if n == 0 { step.to_string() } else { format!("{step} continue {n}") };
+            let turn = if n == 0 {
+                step.to_string()
+            } else {
+                format!("{step} continue {n}")
+            };
             if !planned {
                 self.resume_stalled_writer(step, &turn, round, &mut writer)?;
             }
             let attempt = self.attempt(&turn);
-            let prompt = if self.done(&turn).is_some() || !self.journal.all("intent", &turn, attempt).is_empty() {
+            let prompt = if self.done(&turn).is_some()
+                || !self.journal.all("intent", &turn, attempt).is_empty()
+            {
                 String::new()
             } else {
                 if attempt > 1 {
-                    if let Some(summary) = self.last_writer_answer(&turn)
+                    if let Some(summary) = self
+                        .last_writer_answer(&turn)
                         .and_then(|done| done["result"]["summary"].as_str())
                     {
                         previous_summary = Some(summary.to_string());
                     }
                 }
                 let mut preamble = agent_preamble(
-                    &turn, &self.id, &boundary, &notes, &self.browser, &self.args, &self.verify_plan,
+                    &turn,
+                    &self.id,
+                    &boundary,
+                    &notes,
+                    &self.browser,
+                    &self.args,
+                    &self.verify_plan,
                 );
                 if n > 0 || attempt > 1 {
                     preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
@@ -2542,7 +3636,11 @@ impl Run {
                 }
                 let omissions = self.withheld_brief(&scrubber);
                 if !omissions.is_empty() {
-                    return self.stop_screening(&turn, "The brief contains material that would be withheld", &omissions);
+                    return self.stop_screening(
+                        &turn,
+                        "The brief contains material that would be withheld",
+                        &omissions,
+                    );
                 }
                 let brief = input_attachment(&self.brief, &places);
                 let mut attachments = vec![("brief".into(), brief)];
@@ -2552,18 +3650,36 @@ impl Run {
                 self.record_writer_start(step, &turn, round, &root, &allowed)?;
                 prompt
             };
-            let data = self.ask(&turn, round, agent::ROLE, &writer, &output_schema, prompt,
-                Some(&root), agent::validate)?;
-            let mut questions: Vec<String> = data["questions"].as_array().into_iter().flatten().filter_map(|q| {
-                let text = q["text"].as_str()?;
-                let options = strings(&q["options"]);
-                Some(if options.is_empty() { text.to_string() } else { format!("{text}\n{}", options.join("\n")) })
-            }).collect();
+            let data = self.ask(
+                &turn,
+                round,
+                agent::ROLE,
+                &writer,
+                &output_schema,
+                prompt,
+                Some(&root),
+                agent::validate,
+            )?;
+            let mut questions: Vec<String> = data["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|q| {
+                    let text = q["text"].as_str()?;
+                    let options = strings(&q["options"]);
+                    Some(if options.is_empty() {
+                        text.to_string()
+                    } else {
+                        format!("{text}\n{}", options.join("\n"))
+                    })
+                })
+                .collect();
             let summary = data["summary"].as_str().unwrap_or("").to_string();
             let status = data["status"].as_str().unwrap_or("");
             if status == "more" && questions.is_empty() {
                 if !planned {
-                    let stalled = self.writer_progress(step, &turn, round, &root, &allowed, n > 0)?;
+                    let stalled =
+                        self.writer_progress(step, &turn, round, &root, &allowed, n > 0)?;
                     if n > 0 && stalled == 0 {
                         used = used.saturating_add(1);
                     }
@@ -2574,8 +3690,11 @@ impl Run {
                     // Replay the same budget decisions after the patch has already been applied.
                     // The workspace may have been removed, so use the recorded progress receipt.
                     let progress = self.journal.last("writer progress", &turn, attempt);
-                    if progress.is_none_or(|event| event["changed"].as_bool()
-                        .unwrap_or_else(|| event["noProgress"].as_u64() == Some(0))) {
+                    if progress.is_none_or(|event| {
+                        event["changed"]
+                            .as_bool()
+                            .unwrap_or_else(|| event["noProgress"].as_u64() == Some(0))
+                    }) {
                         used = used.saturating_add(1);
                     }
                 }
@@ -2587,41 +3706,80 @@ impl Run {
             }
             let mut changes = Vec::new();
             if status == "done" && questions.is_empty() && !planned {
-                let before = self.infra(&turn, snapshot["before"].as_object()
-                    .ok_or_else(|| GatewayError("The saved writer baseline is missing.".into())))?;
+                let before = self.infra(
+                    &turn,
+                    snapshot["before"].as_object().ok_or_else(|| {
+                        GatewayError("The saved writer baseline is missing.".into())
+                    }),
+                )?;
                 let baseline_paths: Vec<_> = before.keys().cloned().collect();
                 let state = candidate::writer_state(&root, &baseline_paths);
                 let (dirty, digest) = self.infra(&turn, state)?;
                 if let Some(saved) = self.journal.last("writer saved", &turn, attempt) {
                     if saved["workspaceDigest"] != digest {
-                        return self.wait_apply_refusal(&apply_step, round, "patch refused",
-                            "The retained writer workspace differs from the saved proposal.", None);
+                        return self.wait_apply_refusal(
+                            &apply_step,
+                            round,
+                            "patch refused",
+                            "The retained writer workspace differs from the saved proposal.",
+                            None,
+                        );
                     }
                 } else {
-                    let baseline: Map<_, _> = before.iter().map(|(path, entry)|
-                        (path.clone(), entry["original"].clone())).collect();
-                    let workspace_seq = self.journal.last("writer prepared", step, 1)
-                        .map(|event| event["seq"].clone()).unwrap_or(Value::Null);
+                    let baseline: Map<_, _> = before
+                        .iter()
+                        .map(|(path, entry)| (path.clone(), entry["original"].clone()))
+                        .collect();
+                    let workspace_seq = self
+                        .journal
+                        .last("writer prepared", step, 1)
+                        .map(|event| event["seq"].clone())
+                        .unwrap_or(Value::Null);
                     let paths: Vec<_> = dirty.iter().filter(|path| patch::plain(path)).collect();
-                    self.record_saved_write(&turn, round, json!({
-                        "paths": paths, "baselineBlobs": baseline,
-                        "workspaceSeq": workspace_seq, "baselineTree": snapshot["tree"],
-                    }), Some(digest))?;
+                    self.record_saved_write(
+                        &turn,
+                        round,
+                        json!({
+                            "paths": paths, "baselineBlobs": baseline,
+                            "workspaceSeq": workspace_seq, "baselineTree": snapshot["tree"],
+                        }),
+                        Some(digest),
+                    )?;
                 }
-                let outside: Vec<_> = dirty.iter().filter(|path| patch::claimed_as(&self.claimed, path).is_none()).cloned().collect();
+                let outside: Vec<_> = dirty
+                    .iter()
+                    .filter(|path| patch::claimed_as(&self.claimed, path).is_none())
+                    .cloned()
+                    .collect();
                 let keys = claim_keys(&outside);
-                let (conflicts, owners) = candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
+                let (conflicts, owners) =
+                    candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
                 if !conflicts.is_empty() {
                     return self.wait_for_claim(&apply_step, round, conflicts, owners);
                 }
                 let approval = self.approved_paths(round);
                 let mut paths = self.claimed.clone();
-                paths.extend(outside.into_iter().filter(|path| self.scope_allows(&approval, path)));
-                let observed = Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &paths));
+                paths.extend(
+                    outside
+                        .into_iter()
+                        .filter(|path| self.scope_allows(&approval, path)),
+                );
+                let observed =
+                    Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &paths));
                 match observed {
                     Ok(agent::Changes::Scoped(scoped)) => changes = scoped,
-                    Ok(agent::Changes::Outside(paths)) => return self.scope_decision(&apply_step, &turn, round, &paths),
-                    Err(error) => return self.wait_apply_refusal(&apply_step, round, "patch refused", &error.0, None),
+                    Ok(agent::Changes::Outside(paths)) => {
+                        return self.scope_decision(&apply_step, &turn, round, &paths)
+                    }
+                    Err(error) => {
+                        return self.wait_apply_refusal(
+                            &apply_step,
+                            round,
+                            "patch refused",
+                            &error.0,
+                            None,
+                        )
+                    }
                 }
             }
             if status == "more" && questions.is_empty() {
@@ -2636,26 +3794,69 @@ impl Run {
                 self.out.insert("questions".into(), json!(self.questions));
             }
             let done = status == "done" && questions.is_empty();
-            return Ok(Patch { status: if done { "done" } else { "blocked" }.into(), summary, changes, unverified: vec![], questions });
+            return Ok(Patch {
+                status: if done { "done" } else { "blocked" }.into(),
+                summary,
+                changes,
+                unverified: vec![],
+                questions,
+            });
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ask(&mut self, step: &str, round: u32, role: &str, pick: &Pick, schema: &Value, mut prompt: String, writer_workspace: Option<&Path>, validate: impl Fn(&Value) -> std::result::Result<(), String>) -> Step<Value> {
+    fn ask(
+        &mut self,
+        step: &str,
+        round: u32,
+        role: &str,
+        pick: &Pick,
+        schema: &Value,
+        mut prompt: String,
+        writer_workspace: Option<&Path>,
+        validate: impl Fn(&Value) -> std::result::Result<(), String>,
+    ) -> Step<Value> {
         self.step = step.to_string();
         let attached = self.attach_remarks(step, round, &mut prompt);
         self.infra(step, attached)?;
-        let call = gateway::Call { id: &self.id, step, round, role, pick, schema, prompt, writer_workspace };
-        let browser = if writer_workspace.is_some() { Some(&self.browser) } else { None };
-        let owner_private_places: Vec<_> = ["configuredPath", "path"].into_iter()
+        let call = gateway::Call {
+            id: &self.id,
+            step,
+            round,
+            role,
+            pick,
+            schema,
+            prompt,
+            writer_workspace,
+        };
+        let browser = if writer_workspace.is_some() {
+            Some(&self.browser)
+        } else {
+            None
+        };
+        let owner_private_places: Vec<_> = ["configuredPath", "path"]
+            .into_iter()
             .filter_map(|key| self.browser[key].as_str().filter(|path| !path.is_empty()))
             .map(|path| (path.to_string(), "<browser>"))
             .collect();
-        let result = gateway::ask_budgeted(&mut self.journal, &self.cfg, call, self.args.budget(), browser, &owner_private_places, validate);
+        let result = gateway::ask_budgeted(
+            &mut self.journal,
+            &self.cfg,
+            call,
+            self.args.budget(),
+            browser,
+            &owner_private_places,
+            validate,
+        );
         self.call_result(step, round, result)
     }
 
-    fn call_result(&mut self, step: &str, round: u32, result: std::result::Result<Value, gateway::CallError>) -> Step<Value> {
+    fn call_result(
+        &mut self,
+        step: &str,
+        round: u32,
+        result: std::result::Result<Value, gateway::CallError>,
+    ) -> Step<Value> {
         match result {
             Ok(data) => Ok(data),
             Err(gateway::CallError::Stop { at, reason }) if at == format!("budget at {step}") => {
@@ -2664,13 +3865,17 @@ impl Run {
                 self.out.insert("status".into(), json!("waiting"));
                 self.out.insert("question".into(), json!(reason));
                 self.out.insert("next".into(), json!(format!("Extend the budget with zodchi flow budget {} --add-calls <n> or --add-minutes <n>, then resume.", self.id)));
-                if !self.journal.last_event().is_some_and(|e| e["kind"] == "waiting" && e["reason"] == "budget" && e["step"] == step) {
+                if !self.journal.last_event().is_some_and(|e| {
+                    e["kind"] == "waiting" && e["reason"] == "budget" && e["step"] == step
+                }) {
                     let record = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round, "reason": "budget", "question": reason }));
                     self.infra(step, record)?;
                 }
                 Err(Halt)
             }
-            Err(gateway::CallError::Stop { at, reason }) if at == format!("provider safety at {step}") => {
+            Err(gateway::CallError::Stop { at, reason })
+                if at == format!("provider safety at {step}") =>
+            {
                 self.out.insert("verdict".into(), json!("blocked"));
                 self.out.insert("stoppedAt".into(), json!(at));
                 self.out.insert("reason".into(), json!(reason));
@@ -2681,7 +3886,10 @@ impl Run {
                 Err(Halt)
             }
             Err(gateway::CallError::Context { bytes }) => {
-                self.out.insert("stoppedAt".into(), json!(format!("context too large at {step}")));
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(format!("context too large at {step}")),
+                );
                 self.out.insert("next".into(), json!(format!("The request of {step} is {} KB with its required attachments, over the gateway's {} KB: split the package or claim fewer files. Nothing was submitted.", bytes / 1024, LIMIT_PROMPT / 1024)));
                 Err(Halt)
             }
@@ -2699,8 +3907,13 @@ impl Run {
         if let Some(intent) = self.journal.last("intent", step, attempt).cloned() {
             // The saved plan must be the one the intent names, whole: a lost plan is never read as an empty patch.
             let file = intent["plan"].as_str().unwrap_or("").to_string();
-            let plan = self.journal.read_value(&file).and_then(|v| patch::Plan::from_json(&v))
-                .filter(|p| sha256_hex(p.to_json().to_string()) == intent["digest"].as_str().unwrap_or(""));
+            let plan = self
+                .journal
+                .read_value(&file)
+                .and_then(|v| patch::Plan::from_json(&v))
+                .filter(|p| {
+                    sha256_hex(p.to_json().to_string()) == intent["digest"].as_str().unwrap_or("")
+                });
             let Some(plan) = plan else {
                 self.halt_infra(step, format!("unknown outcome at {step}"), format!("the saved plan {file} of the interrupted apply is missing or does not match the digest of its intent"));
                 return Err(Halt);
@@ -2732,50 +3945,103 @@ impl Run {
         // Outside the claim: refused, or the claim is extended under its lock before anything is written.
         let outside = patch::outside(p, &self.claimed);
         let mut added = Vec::new();
-        if let Some(folder) = outside.iter().find(|o| plain_ok(o) && self.git.root.join(o.as_str()).is_dir()) {
-            return self.wait_apply_refusal(step, round, "patch refused", &format!("{folder} is a folder; a patch names files."), None);
+        if let Some(folder) = outside
+            .iter()
+            .find(|o| plain_ok(o) && self.git.root.join(o.as_str()).is_dir())
+        {
+            return self.wait_apply_refusal(
+                step,
+                round,
+                "patch refused",
+                &format!("{folder} is a folder; a patch names files."),
+                None,
+            );
         }
-        if !outside.is_empty() && p.changes.iter().all(|c| plain_ok(&c.path) && c.from.as_deref().is_none_or(plain_ok)) {
+        if !outside.is_empty()
+            && p.changes
+                .iter()
+                .all(|c| plain_ok(&c.path) && c.from.as_deref().is_none_or(plain_ok))
+        {
             let keys = claim_keys(&outside);
-            let (conflicts, owners) = candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
+            let (conflicts, owners) =
+                candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
             if !conflicts.is_empty() {
                 return self.wait_for_claim(step, round, conflicts, owners);
             }
             let approval = self.approved_paths(round);
             if !self.args.extend_claim {
-                let requested: Vec<_> = outside.iter().filter(|path| !self.scope_allows(&approval, path)).cloned().collect();
+                let requested: Vec<_> = outside
+                    .iter()
+                    .filter(|path| !self.scope_allows(&approval, path))
+                    .cloned()
+                    .collect();
                 if !requested.is_empty() {
-                    return self.scope_decision(step, step.strip_prefix("apply ").unwrap_or(step), round, &requested);
+                    return self.scope_decision(
+                        step,
+                        step.strip_prefix("apply ").unwrap_or(step),
+                        round,
+                        &requested,
+                    );
                 }
             }
             let dirty = Git::with_preview(|| self.git.dirty());
-            if let Some(path) = self.infra(step, dirty)?.into_iter().find(|path| patch::claimed_as(&outside, path).is_some()) {
-                return self.wait_apply_refusal(step, round, "stale patch", &format!("The new claim would overwrite local work at {path}."), None);
+            if let Some(path) = self
+                .infra(step, dirty)?
+                .into_iter()
+                .find(|path| patch::claimed_as(&outside, path).is_some())
+            {
+                return self.wait_apply_refusal(
+                    step,
+                    round,
+                    "stale patch",
+                    &format!("The new claim would overwrite local work at {path}."),
+                    None,
+                );
             }
             let ext = claims::extend(&self.claims_dir, &self.args.label, &self.id, &keys);
             let conflicts = self.infra(step, ext)?;
             if !conflicts.is_empty() {
-                let (current, owners) = candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
+                let (current, owners) =
+                    candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
                 let owners = if current == conflicts { owners } else { vec![] };
                 return self.wait_for_claim(step, round, conflicts, owners);
             }
             self.claimed.extend(outside.iter().cloned());
             added = outside;
         }
-        let dropped: Vec<String> = self.journal.events().iter()
-            .filter(|event| event["kind"] == "protected dropped" && event["step"] == step && event["round"] == round)
+        let dropped: Vec<String> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "protected dropped"
+                    && event["step"] == step
+                    && event["round"] == round
+            })
             .flat_map(|event| strings(&event["paths"]))
             .collect();
         let mut retained = p.clone();
-        retained.changes.retain(|change| !self.scope_allows(&dropped, &change.path)
-            && change.from.as_deref().is_none_or(|path| !self.scope_allows(&dropped, path)));
-        let planned = Git::with_preview(|| patch::plan(&self.git, &self.args, &self.seed, &retained, &self.claimed));
+        retained.changes.retain(|change| {
+            !self.scope_allows(&dropped, &change.path)
+                && change
+                    .from
+                    .as_deref()
+                    .is_none_or(|path| !self.scope_allows(&dropped, path))
+        });
+        let planned = Git::with_preview(|| {
+            patch::plan(&self.git, &self.args, &self.seed, &retained, &self.claimed)
+        });
         let planned = self.infra(step, planned)?;
         let plan = match planned {
             Ok(plan) => plan,
             Err(Refusal::Protected(paths)) => {
                 self.out.insert("protectedChanged".into(), json!(paths));
-                return self.scope_decision(step, step.strip_prefix("apply ").unwrap_or(step), round, &paths);
+                return self.scope_decision(
+                    step,
+                    step.strip_prefix("apply ").unwrap_or(step),
+                    round,
+                    &paths,
+                );
             }
             Err(refusal) => {
                 let (reason, detail) = match refusal {
@@ -2792,9 +4058,15 @@ impl Run {
         let w = self.journal.write_value(&file, &plan.to_json());
         self.infra(step, w)?;
         let digest = sha256_hex(plan.to_json().to_string());
-        let r = self.record_intent(step, round, "apply patch", &digest, json!({
-            "plan": file, "claimAdded": added, "paths": plan.after.keys().collect::<Vec<_>>(),
-        }));
+        let r = self.record_intent(
+            step,
+            round,
+            "apply patch",
+            &digest,
+            json!({
+                "plan": file, "claimAdded": added, "paths": plan.after.keys().collect::<Vec<_>>(),
+            }),
+        );
         self.infra(step, r)?;
         let a = patch::apply(&self.git.root, &plan);
         self.infra(step, a)?;
@@ -2811,13 +4083,24 @@ impl Run {
         let on = self.git.branch();
         let on = self.infra(step, on)?;
         if on.as_deref() != Some(self.branch.as_str()) {
-            let what = format!("the run writes on {}, but {} is checked out: check it out again", self.branch, on.unwrap_or_else(|| "a detached HEAD".into()));
-            self.halt_infra(step, format!("{step} (the branch of the run is not checked out)"), what);
+            let what = format!(
+                "the run writes on {}, but {} is checked out: check it out again",
+                self.branch,
+                on.unwrap_or_else(|| "a detached HEAD".into())
+            );
+            self.halt_infra(
+                step,
+                format!("{step} (the branch of the run is not checked out)"),
+                what,
+            );
             return Err(Halt);
         }
         let keys: Vec<String> = self.claimed.iter().map(|c| c.to_lowercase()).collect();
         if !claims::holds(&self.claims_dir, &self.args.label, &self.id, &keys) {
-            self.out.insert("stoppedAt".into(), json!(format!("{step} (the claim is not open)")));
+            self.out.insert(
+                "stoppedAt".into(),
+                json!(format!("{step} (the claim is not open)")),
+            );
             self.out.insert("next".into(), json!(format!("The claim {} is no longer the open claim of this run with all its files (closed or taken over meanwhile). Nothing of {step} was written.", claims::file(&self.claims_dir, &self.args.label).display())));
             return Err(Halt);
         }
@@ -2856,7 +4139,10 @@ impl Run {
             "outside" => {
                 let paths = strings(&done["paths"]);
                 self.out.insert("outsideClaim".into(), json!(paths));
-                self.out.insert("stoppedAt".into(), json!(format!("patch outside the claim at {step}")));
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(format!("patch outside the claim at {step}")),
+                );
                 self.out.insert("next".into(), json!(format!("The writer's patch names files outside the claim: {}. {nothing}; {patch_note}. Add them to args.files (or run with args.extendClaim true) and start a new run.", paths.join(", "))));
             }
             "conflict" => {
@@ -2868,13 +4154,27 @@ impl Run {
             "protected" => {
                 let paths = strings(&done["paths"]);
                 self.out.insert("protectedChanged".into(), json!(paths));
-                self.out.insert("stoppedAt".into(), json!(format!("protected checks changed at {step}")));
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(format!("protected checks changed at {step}")),
+                );
                 self.out.insert("next".into(), json!(format!("The patch changes or deletes existing checks: {}. A change must not edit the checks that judge it, so the package stopped before review. {nothing}; {patch_note}. If the change is right, start again with args.allowCheckChanges listing those paths.", paths.join(", "))));
             }
             _ => {
                 let why = done["why"].as_str().unwrap_or("");
-                self.out.insert("stoppedAt".into(), json!(format!("{} at {step}: {why}", if kind == "stale" { "stale patch" } else { "patch refused" })));
-                self.out.insert("next".into(), json!(format!("{nothing}; {patch_note}.")));
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(format!(
+                        "{} at {step}: {why}",
+                        if kind == "stale" {
+                            "stale patch"
+                        } else {
+                            "patch refused"
+                        }
+                    )),
+                );
+                self.out
+                    .insert("next".into(), json!(format!("{nothing}; {patch_note}.")));
             }
         }
         Err(Halt)
@@ -2896,14 +4196,40 @@ impl Run {
             if let Some(export) = res["checkout"].as_str() {
                 places.push((export.to_string(), "<tmp>"));
             }
-            let failures: Vec<String> = evidence.iter().enumerate().filter(|(_, e)| e["exitCode"] != json!(0)).map(|(i, e)| {
-                format!("{} exit {}{}\n```\n{}\n```", checks::name(&evidence, i),
-                    if e["exitCode"].is_null() { "none".into() } else { e["exitCode"].to_string() },
-                    e["note"].as_str().filter(|s| !s.is_empty()).map(|s| format!(" ({})", checks::sanitize(s, &places))).unwrap_or_default(),
-                    checks::sanitize(&checks::tail(e["log"].as_str().unwrap_or(""), 8 * 1024), &places))
-            }).collect();
+            let failures: Vec<String> = evidence
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e["exitCode"] != json!(0))
+                .map(|(i, e)| {
+                    format!(
+                        "{} exit {}{}\n```\n{}\n```",
+                        checks::name(&evidence, i),
+                        if e["exitCode"].is_null() {
+                            "none".into()
+                        } else {
+                            e["exitCode"].to_string()
+                        },
+                        e["note"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!(" ({})", checks::sanitize(s, &places)))
+                            .unwrap_or_default(),
+                        checks::sanitize(
+                            &checks::tail(e["log"].as_str().unwrap_or(""), 8 * 1024),
+                            &places
+                        )
+                    )
+                })
+                .collect();
             let step = format!("fix {n}.{f}");
-            let fix = self.writer_turn(&step, n, FIX, vec![("failures", failures.join("\n\n"))], vec![], res["tree"].as_str())?;
+            let fix = self.writer_turn(
+                &step,
+                n,
+                FIX,
+                vec![("failures", failures.join("\n\n"))],
+                vec![],
+                res["tree"].as_str(),
+            )?;
             if fix.status != "done" {
                 return self.stop_blocked(&step, n, &fix);
             }
@@ -2915,11 +4241,28 @@ impl Run {
                 if let Some(export) = result["checkout"].as_str() {
                     places.push((export.to_string(), "<tmp>"));
                 }
-                result["evidence"].as_array().into_iter().flatten().filter(|e| e["exitCode"] != 0)
-                    .map(|e| (e["command"].clone(), e["exitCode"].clone(), checks::sanitize(&checks::tail(e["log"].as_str().unwrap_or(""), 8192), &places))).collect()
+                result["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e["exitCode"] != 0)
+                    .map(|e| {
+                        (
+                            e["command"].clone(),
+                            e["exitCode"].clone(),
+                            checks::sanitize(
+                                &checks::tail(e["log"].as_str().unwrap_or(""), 8192),
+                                &places,
+                            ),
+                        )
+                    })
+                    .collect()
             };
-            if self.args.budget().is_some() && next["ok"] == false && next["tree"].is_string()
-                && next["tree"] == res["tree"] && failure_shape(&next) == failure_shape(&res)
+            if self.args.budget().is_some()
+                && next["ok"] == false
+                && next["tree"].is_string()
+                && next["tree"] == res["tree"]
+                && failure_shape(&next) == failure_shape(&res)
             {
                 res = next;
                 res["noProgress"] = json!(true);
@@ -2944,7 +4287,10 @@ impl Run {
                 let selected = self.integration_plan(step, round, d["tree"].as_str().unwrap_or(""));
                 let (plan, _) = self.infra(step, selected)?;
                 if d["integration"]["plan"] != plan {
-                    return self.infra(step, fail("The completed checks do not match the saved integration plan."));
+                    return self.infra(
+                        step,
+                        fail("The completed checks do not match the saved integration plan."),
+                    );
                 }
             }
             return self.checks_result(step, d);
@@ -2953,16 +4299,23 @@ impl Run {
         let tree = match full_tree {
             Some(tree) => tree.to_string(),
             None => {
-                let tree = self.git.candidate_tree(&self.head, &self.claimed, &self.exec, &scratch);
+                let tree = self
+                    .git
+                    .candidate_tree(&self.head, &self.claimed, &self.exec, &scratch);
                 self.infra(step, tree)?
             }
         };
         let changed = self.git.changes(&self.seed, &tree);
         let changed = self.infra(step, changed)?;
-        let protected: Vec<String> = changed.into_iter()
-            .filter(|(status, p)| (status != "A" || args::is_project_configuration(p))
-                && is_protected(&self.args, p) && !self.args.allow_check_changes.contains(&p.to_lowercase()))
-            .map(|(_, p)| p).collect();
+        let protected: Vec<String> = changed
+            .into_iter()
+            .filter(|(status, p)| {
+                (status != "A" || args::is_project_configuration(p))
+                    && is_protected(&self.args, p)
+                    && !self.args.allow_check_changes.contains(&p.to_lowercase())
+            })
+            .map(|(_, p)| p)
+            .collect();
         if !protected.is_empty() {
             let result = json!({ "ok": false, "tree": tree, "evidence": [], "refused": "protected", "paths": protected });
             let r = self.record_done(step, round, result.clone());
@@ -2977,7 +4330,11 @@ impl Run {
             None
         };
         let integration_checks = integration.as_ref().map(|(_, commands)| {
-            if self.args.wave { &[][..] } else { commands.as_slice() }
+            if self.args.wave {
+                &[][..]
+            } else {
+                commands.as_slice()
+            }
         });
         let has_commands = if full {
             !self.verify_plan.full_local.is_empty()
@@ -2998,29 +4355,57 @@ impl Run {
         let slot = checks::CheckSlot::acquire(&self.cfg.home, &mut self.journal, step, attempt);
         let mut slot = self.infra(step, slot)?;
         self.reap_checks(step)?;
-        let prior_runs = self.journal.events().iter().filter(|e| e["kind"] == "intent" && e["step"] == step
-            && e["effect"] == "run checks" && e["attempt"] != attempt).count();
+        let prior_runs = self
+            .journal
+            .events()
+            .iter()
+            .filter(|e| {
+                e["kind"] == "intent"
+                    && e["step"] == step
+                    && e["effect"] == "run checks"
+                    && e["attempt"] != attempt
+            })
+            .count();
         let name = gateway::slug(step);
-        let name = if prior_runs == 0 { name } else { format!("{name}-retry-{}", prior_runs + 1) };
+        let name = if prior_runs == 0 {
+            name
+        } else {
+            format!("{name}-retry-{}", prior_runs + 1)
+        };
         let logs = self.journal.file(&format!("logs/{name}"));
         let batch = checks::CheckBatch {
-            step, round, attempt, tree: &tree, head: None, logs: &logs,
+            step,
+            round,
+            attempt,
+            tree: &tree,
+            head: None,
+            logs: &logs,
             limit: Duration::from_secs_f64(self.args.check_timeout_min * 60.0),
             environment: checks::CommandEnvironment {
                 repo: Some(Path::new(&self.args.repo)),
                 extra: Some(&self.verify_plan.project().env),
             },
-            checks: if full { ("project.full", &self.verify_plan.full_local) } else {
+            checks: if full {
+                ("project.full", &self.verify_plan.full_local)
+            } else {
                 (self.verify_plan.check_source, &self.verify_plan.checks)
             },
             verify: match integration_checks {
                 Some(commands) => (verify::levels::INTEGRATION_SOURCE, commands),
                 None if full => (self.verify_plan.verify_source, &[]),
-                None => (self.verify_plan.verify_source, self.verify_plan.verify.as_slice()),
+                None => (
+                    self.verify_plan.verify_source,
+                    self.verify_plan.verify.as_slice(),
+                ),
             },
         };
-        let run = batch.run(&mut slot, &mut self.journal, &self.check_paths, &self.verify_plan.project().cache,
-            |staging| self.git.checkout_for_checks(&tree, staging));
+        let run = batch.run(
+            &mut slot,
+            &mut self.journal,
+            &self.check_paths,
+            &self.verify_plan.project().cache,
+            |staging| self.git.checkout_for_checks(&tree, staging),
+        );
         let (checkout, evidence) = match self.infra(step, run)? {
             checks::CheckOutcome::Finished { checkout, evidence } => (checkout, evidence),
             checks::CheckOutcome::Unknown(why) => {
@@ -3030,11 +4415,20 @@ impl Run {
         };
         let mut result = json!({ "ok": checks::passed(&evidence), "tree": tree, "checkout": checkout, "evidence": evidence });
         if let Some((plan, commands)) = integration {
-            let receipts: Vec<_> = evidence.iter().filter(|entry| entry["source"] == verify::levels::INTEGRATION_SOURCE).cloned().collect();
-            let status = if self.args.wave { "deferred" }
-                else if receipts.is_empty() { "not_run" }
-                else if receipts.len() == commands.len() && checks::passed(&receipts) { "passed" }
-                else { "failed" };
+            let receipts: Vec<_> = evidence
+                .iter()
+                .filter(|entry| entry["source"] == verify::levels::INTEGRATION_SOURCE)
+                .cloned()
+                .collect();
+            let status = if self.args.wave {
+                "deferred"
+            } else if receipts.is_empty() {
+                "not_run"
+            } else if receipts.len() == commands.len() && checks::passed(&receipts) {
+                "passed"
+            } else {
+                "failed"
+            };
             result["integration"] = json!({ "status": status, "plan": plan, "evidence": receipts });
         }
         let r = self.record_done(step, round, result.clone());
@@ -3044,24 +4438,38 @@ impl Run {
     }
 
     /// One immutable selection per checks step, including across attempts of that step.
-    fn integration_plan(&mut self, step: &str, round: u32, tree: &str) -> Result<(Value, Vec<String>)> {
+    fn integration_plan(
+        &mut self,
+        step: &str,
+        round: u32,
+        tree: &str,
+    ) -> Result<(Value, Vec<String>)> {
         let policy = self.levels.as_ref().expect("managed verification");
         let events = self.journal.events();
-        let mut saved = events.iter().filter(|event| event["step"] == step && event["kind"] == "integration plan");
+        let mut saved = events
+            .iter()
+            .filter(|event| event["step"] == step && event["kind"] == "integration plan");
         if let Some(event) = saved.next() {
             let plan = &event["plan"];
-            if saved.next().is_some() || event["round"] != round || event["digest"] != sha256_hex(plan.to_string()) {
+            if saved.next().is_some()
+                || event["round"] != round
+                || event["digest"] != sha256_hex(plan.to_string())
+            {
                 return fail(format!("The saved integration plan for {step} is inconsistent. Recover the original journal before resuming."));
             }
             return Ok((plan.clone(), policy.replay(tree, plan)?));
         }
-        if events.iter().any(|event| event["step"] == step && (event["effect"] == "run checks" || event["kind"] == "done")) {
+        if events.iter().any(|event| {
+            event["step"] == step && (event["effect"] == "run checks" || event["kind"] == "done")
+        }) {
             return fail(format!("The saved integration plan for {step} is missing. Recover the original journal before resuming."));
         }
         let plan = policy.select(&self.git, tree)?;
         let commands = policy.replay(tree, &plan)?;
-        self.journal.append(json!({ "kind": "integration plan", "step": step, "round": round,
-            "digest": sha256_hex(plan.to_string()), "plan": plan }))?;
+        self.journal.append(
+            json!({ "kind": "integration plan", "step": step, "round": round,
+            "digest": sha256_hex(plan.to_string()), "plan": plan }),
+        )?;
         cut(&format!("integration plan {step}"));
         Ok((plan, commands))
     }
@@ -3073,7 +4481,10 @@ impl Run {
         }
         let paths = strings(&d["paths"]);
         self.out.insert("protectedChanged".into(), json!(paths));
-        self.out.insert("stoppedAt".into(), json!(format!("protected checks changed at {step}")));
+        self.out.insert(
+            "stoppedAt".into(),
+            json!(format!("protected checks changed at {step}")),
+        );
         self.out.insert("next".into(), json!(format!("The candidate tree changes or deletes existing checks: {}. A change must not edit the checks that judge it, so the package stopped before the checks ran and before review; nothing was committed. Restore them in the work tree, or, if the change is right, start again with args.allowCheckChanges listing those paths.", paths.join(", "))));
         Err(Halt)
     }
@@ -3102,11 +4513,25 @@ impl Run {
         let attempt = self.attempt(&step);
         let tree = checks["tree"].as_str().unwrap_or("").to_string();
         let events = self.journal.events();
-        let intent = events.iter().rev().find(|e| e["kind"] == "intent" && e["step"] == step).cloned();
-        let made = events.iter().rev().find(|e| e["kind"] == "made" && e["step"] == step)
-            .and_then(|e| e["commit"].as_str()).map(String::from);
-        let pending_index = events.iter().rev().find(|e| e["step"] == step && (e["kind"] == "index planned" || e["kind"] == "index restored"))
-            .filter(|e| e["kind"] == "index planned").map(|e| strings(&e["paths"]));
+        let intent = events
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "intent" && e["step"] == step)
+            .cloned();
+        let made = events
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "made" && e["step"] == step)
+            .and_then(|e| e["commit"].as_str())
+            .map(String::from);
+        let pending_index = events
+            .iter()
+            .rev()
+            .find(|e| {
+                e["step"] == step && (e["kind"] == "index planned" || e["kind"] == "index restored")
+            })
+            .filter(|e| e["kind"] == "index planned")
+            .map(|e| strings(&e["paths"]));
         if let Some(intent) = &intent {
             let parent = intent["parent"].as_str().unwrap_or("");
             let tip = self.git.rev(&self.branch);
@@ -3129,21 +4554,28 @@ impl Run {
         let on = self.git.branch();
         let on = self.infra(&step, on)?;
         if tip != self.head || on.as_deref() != Some(self.branch.as_str()) {
-            self.out.insert("stoppedAt".into(), json!("commit (the branch moved)"));
+            self.out
+                .insert("stoppedAt".into(), json!("commit (the branch moved)"));
             self.out.insert("next".into(), json!(format!("{} is at {tip} (checked out: {}), not at {}: somebody else committed or switched branches during the run. Nothing of round {n} was committed; the work stays in the work tree.", self.branch, on.unwrap_or_else(|| "detached".into()), self.head)));
             return Err(Halt);
         }
         let keys: Vec<String> = self.claimed.iter().map(|c| c.to_lowercase()).collect();
         if !claims::holds(&self.claims_dir, &self.args.label, &self.id, &keys) {
-            self.out.insert("stoppedAt".into(), json!("commit (the claim is not open)"));
+            self.out
+                .insert("stoppedAt".into(), json!("commit (the claim is not open)"));
             self.out.insert("next".into(), json!(format!("The claim {} is no longer the open claim of this run with all its files. Nothing of round {n} was committed.", claims::file(&self.claims_dir, &self.args.label).display())));
             return Err(Halt);
         }
         let scratch = self.journal.file("tmp");
-        let now = self.git.candidate_tree(&self.head, &self.claimed, &self.exec, &scratch);
+        let now = self
+            .git
+            .candidate_tree(&self.head, &self.claimed, &self.exec, &scratch);
         let now = self.infra(&step, now)?;
         if now != tree {
-            self.out.insert("stoppedAt".into(), json!("commit (the work tree changed after the checks)"));
+            self.out.insert(
+                "stoppedAt".into(),
+                json!("commit (the work tree changed after the checks)"),
+            );
             self.out.insert("next".into(), json!(format!("A claimed file changed in the work tree after the checks of round {n} ran: the checked tree {tree} is not the tree now ({now}). Nothing was committed.")));
             return Err(Halt);
         }
@@ -3158,13 +4590,23 @@ impl Run {
         let parent = self.head.clone();
         let message = format!("{}: round {n}\n\n{stamp}\n", self.args.label);
         if intent.is_none() {
-            let r = self.record_intent(&step, n, "commit", &sha256_hex(format!("{parent}{tree}{message}")), json!({ "parent": parent, "tree": tree, "ref": self.branch, "message": message }));
+            let r = self.record_intent(
+                &step,
+                n,
+                "commit",
+                &sha256_hex(format!("{parent}{tree}{message}")),
+                json!({ "parent": parent, "tree": tree, "ref": self.branch, "message": message }),
+            );
             self.infra(&step, r)?;
         }
         let commit = match made {
             Some(commit) => commit,
             None => {
-                let made = self.git.run_env(&["commit-tree", &tree, "-p", &parent, "-F", "-"], &[], Some(message.as_bytes()));
+                let made = self.git.run_env(
+                    &["commit-tree", &tree, "-p", &parent, "-F", "-"],
+                    &[],
+                    Some(message.as_bytes()),
+                );
                 let commit = self.infra(&step, made)?.trim().to_string();
                 let r = self.journal.append(json!({ "kind": "made", "step": step, "round": n, "attempt": attempt, "commit": commit }));
                 self.infra(&step, r)?;
@@ -3181,9 +4623,16 @@ impl Run {
         let from_parent = self.infra(&step, from_parent)?;
         let from_commit = self.git.staged_paths(&commit, &paths);
         let from_commit = self.infra(&step, from_commit)?;
-        let conflicts: Vec<_> = from_commit.iter().filter(|p| from_parent.contains(p)).cloned().collect();
+        let conflicts: Vec<_> = from_commit
+            .iter()
+            .filter(|p| from_parent.contains(p))
+            .cloned()
+            .collect();
         if !conflicts.is_empty() {
-            let why = format!("staged changes in {} are neither the parent's nor the round's commit", conflicts.join(", "));
+            let why = format!(
+                "staged changes in {} are neither the parent's nor the round's commit",
+                conflicts.join(", ")
+            );
             self.halt_infra(&step, format!("{step} (staged work in claimed files)"), why);
             return Err(Halt);
         }
@@ -3194,12 +4643,26 @@ impl Run {
         let changed = self.git.reset_index_paths(&commit, &from_commit);
         self.infra(&step, changed)?;
         cut(&format!("index {n}"));
-        let moved = self.git.run(&["update-ref", "-m", &format!("zodchi flow {}: round {n}", self.args.label), &self.branch, &commit, &parent]);
+        let moved = self.git.run(&[
+            "update-ref",
+            "-m",
+            &format!("zodchi flow {}: round {n}", self.args.label),
+            &self.branch,
+            &commit,
+            &parent,
+        ]);
         if let Err(error) = moved {
             let tip = match self.git.rev(&self.branch) {
                 Ok(tip) => tip,
                 Err(read_error) => {
-                    self.halt_infra(&step, format!("unknown outcome at {step}"), format!("{}; could not verify the branch tip: {}", error.0, read_error.0));
+                    self.halt_infra(
+                        &step,
+                        format!("unknown outcome at {step}"),
+                        format!(
+                            "{}; could not verify the branch tip: {}",
+                            error.0, read_error.0
+                        ),
+                    );
                     return Err(Halt);
                 }
             };
@@ -3209,9 +4672,16 @@ impl Run {
             let restored = self.restore_index(&step, n, &parent, &commit, &tip, &from_commit);
             let why = match restored {
                 Ok(()) => error.0,
-                Err(rollback) => format!("{}; restoring the run's index entries failed: {}", error.0, rollback.0),
+                Err(rollback) => format!(
+                    "{}; restoring the run's index entries failed: {}",
+                    error.0, rollback.0
+                ),
             };
-            let stop = if tip == parent { "infrastructure" } else { "unknown outcome" };
+            let stop = if tip == parent {
+                "infrastructure"
+            } else {
+                "unknown outcome"
+            };
             self.halt_infra(&step, format!("{stop} at {step}"), why);
             return Err(Halt);
         }
@@ -3220,14 +4690,31 @@ impl Run {
     }
 
     /// Restore the run's index entries while keeping any staging and branch changes made by someone else.
-    fn restore_index(&mut self, step: &str, round: u32, parent: &str, candidate: &str, tip: &str, paths: &[String]) -> Result<()> {
+    fn restore_index(
+        &mut self,
+        step: &str,
+        round: u32,
+        parent: &str,
+        candidate: &str,
+        tip: &str,
+        paths: &[String],
+    ) -> Result<()> {
         if !paths.is_empty() {
             if self.git.branch()?.as_deref() != Some(self.branch.as_str()) {
                 return fail("the checked-out branch changed; its index was left in place");
             }
             let externally_staged = self.git.staged_paths(candidate, paths)?;
-            let published_changes: Vec<_> = self.git.changes(parent, tip)?.into_iter().map(|(_, path)| path).collect();
-            let ours: Vec<_> = paths.iter().filter(|p| !externally_staged.contains(p) && !published_changes.contains(p)).cloned().collect();
+            let published_changes: Vec<_> = self
+                .git
+                .changes(parent, tip)?
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect();
+            let ours: Vec<_> = paths
+                .iter()
+                .filter(|p| !externally_staged.contains(p) && !published_changes.contains(p))
+                .cloned()
+                .collect();
             self.git.reset_index_paths(parent, &ours)?;
         }
         self.journal.append(json!({ "kind": "index restored", "step": step, "round": round, "attempt": self.attempt(step) }))?;
@@ -3249,10 +4736,20 @@ impl Run {
     /// here (its entries followed the commit before the branch moved); claimed entries that differ from the commit
     /// now are somebody's staging since, left as they are and named in the receipt. The claim, with every path it was
     /// extended by, must still be this run's.
-    fn commit_receipt(&mut self, step: &str, n: u32, parent: &str, commit: &str, tree: &str) -> Step<Value> {
+    fn commit_receipt(
+        &mut self,
+        step: &str,
+        n: u32,
+        parent: &str,
+        commit: &str,
+        tree: &str,
+    ) -> Step<Value> {
         let keys: Vec<String> = self.claimed.iter().map(|c| c.to_lowercase()).collect();
         if !claims::holds(&self.claims_dir, &self.args.label, &self.id, &keys) {
-            self.out.insert("stoppedAt".into(), json!(format!("{step} (the claim is not open)")));
+            self.out.insert(
+                "stoppedAt".into(),
+                json!(format!("{step} (the claim is not open)")),
+            );
             self.out.insert("next".into(), json!(format!("The round's commit {commit} is on {}, but the claim {} is no longer the open claim of this run with all its files (closed, narrowed or taken over meanwhile). The index was left as it is; nothing was reviewed.", self.branch, claims::file(&self.claims_dir, &self.args.label).display())));
             return Err(Halt);
         }
@@ -3265,9 +4762,12 @@ impl Run {
             let staged = self.git.staged_paths(commit, &paths);
             left = self.infra(step, staged)?;
         }
-        let files = self.git.run(&["diff", "--name-only", "--no-renames", parent, commit]);
+        let files = self
+            .git
+            .run(&["diff", "--name-only", "--no-renames", parent, commit]);
         let files: Vec<String> = self.infra(step, files)?.lines().map(String::from).collect();
-        let mut receipt = json!({ "commit": commit, "parent": parent, "tree": tree, "files": files });
+        let mut receipt =
+            json!({ "commit": commit, "parent": parent, "tree": tree, "files": files });
         if !left.is_empty() {
             receipt["indexLeft"] = json!(left);
             self.out.insert("indexLeft".into(), json!(format!("Staged entries of {} differ from the round's commit {commit} and were left as they are: they are somebody's staging (git diff --cached shows them).", left.join(", "))));
@@ -3286,31 +4786,64 @@ impl Run {
         loop {
             self.review_number += 1;
             let step = format!("review {}", self.review_number);
-            let (review, reported) = self.review(round, &step, previous_writer_review, reply.as_ref())?;
+            let (review, reported) =
+                self.review(round, &step, previous_writer_review, reply.as_ref())?;
             let findings = strings(&review["findings"]);
-            let raw = self.journal.read_value(&format!("reviews/review-{}.json", self.review_number))
+            let raw = self
+                .journal
+                .read_value(&format!("reviews/review-{}.json", self.review_number))
                 .ok_or_else(|| GatewayError("The recorded review is missing.".into()));
             let raw = self.infra(&step, raw)?;
-            let saved = self.journal.events().iter().find(|event| event["kind"] == "findings ledger" && event["step"] == step).cloned();
+            let saved = self
+                .journal
+                .events()
+                .iter()
+                .find(|event| event["kind"] == "findings ledger" && event["step"] == step)
+                .cloned();
             let ledger = if let Some(event) = saved {
                 event["findings"].as_array().cloned().unwrap_or_default()
             } else {
                 let previous = findings_ledger(self.journal.events());
-                let staging = if round.commit["staging"].is_object() { &round.commit["staging"] } else { round.commit };
+                let staging = if round.commit["staging"].is_object() {
+                    &round.commit["staging"]
+                } else {
+                    round.commit
+                };
                 let parent = staging["parent"].as_str().unwrap_or("");
                 let commit = staging["commit"].as_str().unwrap_or(parent);
                 let mut changed = HashSet::new();
                 for finding in raw["findings"].as_array().into_iter().flatten() {
-                    if let Some((path, line)) = finding_location(finding["location"].as_str().unwrap_or("")) {
-                        let diff = self.git.run(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0", "--inter-hunk-context=0", parent, commit, "--", path]);
+                    if let Some((path, line)) =
+                        finding_location(finding["location"].as_str().unwrap_or(""))
+                    {
+                        let diff = self.git.run(&[
+                            "diff",
+                            "--no-color",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-renames",
+                            "--unified=0",
+                            "--inter-hunk-context=0",
+                            parent,
+                            commit,
+                            "--",
+                            path,
+                        ]);
                         let diff = self.infra(&step, diff)?;
-                        if changed_line_in_diff(&diff, line) { changed.insert(finding["location"].as_str().unwrap_or("").to_string()); }
+                        if changed_line_in_diff(&diff, line) {
+                            changed.insert(finding["location"].as_str().unwrap_or("").to_string());
+                        }
                     }
                 }
                 let ledger = if raw["verdict"] == "blocked" && findings.is_empty() {
                     previous
                 } else {
-                    advance_findings_ledger(&previous, round.n, raw["findings"].as_array().map(Vec::as_slice).unwrap_or(&[]), |location| changed.contains(location))
+                    advance_findings_ledger(
+                        &previous,
+                        round.n,
+                        raw["findings"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                        |location| changed.contains(location),
+                    )
                 };
                 let assessed = !(raw["verdict"] == "blocked" && findings.is_empty());
                 let record = self.journal.append(json!({ "kind": "findings ledger", "step": step, "round": round.n, "assessed": assessed, "findings": ledger }));
@@ -3318,23 +4851,50 @@ impl Run {
                 ledger
             };
             self.out.insert("findings".into(), json!(ledger));
-            let important: Vec<String> = ledger.iter().filter(|entry| {
-                entry["deferred"] != true && severity(entry["severity"].as_str().unwrap_or("")) == "important"
-                    && entry["history"].as_array().and_then(|h| h.last()).is_some_and(|h| h["state"] != "closed")
-            }).map(|entry| finding_text(&entry["finding"], "important")).collect();
+            let important: Vec<String> = ledger
+                .iter()
+                .filter(|entry| {
+                    entry["deferred"] != true
+                        && severity(entry["severity"].as_str().unwrap_or("")) == "important"
+                        && entry["history"]
+                            .as_array()
+                            .and_then(|h| h.last())
+                            .is_some_and(|h| h["state"] != "closed")
+                })
+                .map(|entry| finding_text(&entry["finding"], "important"))
+                .collect();
             let word = review["verdict"].as_str().unwrap_or("");
             let blocked_on_gaps = word == "blocked" && findings.is_empty();
-            let verdict = if word == "blocked" || (word == "changes_requested" && findings.is_empty()) {
-                "blocked"
-            } else if !important.is_empty() {
-                "changes_requested"
-            } else {
-                "approved"
+            let verdict =
+                if word == "blocked" || (word == "changes_requested" && findings.is_empty()) {
+                    "blocked"
+                } else if !important.is_empty() {
+                    "changes_requested"
+                } else {
+                    "approved"
+                };
+            let active_findings = ledger
+                .iter()
+                .filter(|entry| {
+                    entry["deferred"] != true
+                        && entry["history"]
+                            .as_array()
+                            .and_then(|h| h.last())
+                            .is_some_and(|h| h["state"] != "closed")
+                })
+                .map(|entry| {
+                    finding_text(
+                        &entry["finding"],
+                        severity(entry["severity"].as_str().unwrap_or("")),
+                    )
+                })
+                .collect();
+            let mut outcome = RoundVerdict {
+                review,
+                findings: active_findings,
+                important,
+                verdict,
             };
-            let active_findings = ledger.iter().filter(|entry| entry["deferred"] != true
-                && entry["history"].as_array().and_then(|h| h.last()).is_some_and(|h| h["state"] != "closed"))
-                .map(|entry| finding_text(&entry["finding"], severity(entry["severity"].as_str().unwrap_or("")))).collect();
-            let mut outcome = RoundVerdict { review, findings: active_findings, important, verdict };
             let reported = blocked_on_gaps.then_some(reported);
             let writer_findings = self.track_gaps(round.n, &step, &outcome.review, reported)?;
             let mut waiting = false;
@@ -3346,17 +4906,29 @@ impl Run {
                 } else if self.gaps.iter().any(|gap| gap.state == GapState::Open) {
                     waiting = true;
                 } else {
-                    outcome.verdict = if outcome.important.is_empty() { "approved" } else { "changes_requested" };
+                    outcome.verdict = if outcome.important.is_empty() {
+                        "approved"
+                    } else {
+                        "changes_requested"
+                    };
                 }
             }
             self.show_review_round(round, &outcome);
             if waiting {
                 let answer = self.review_gap_reply(round.n, &step)?;
-                if answer.decisions.iter().any(|decision| decision.option != GapOption::Accept) {
+                if answer
+                    .decisions
+                    .iter()
+                    .any(|decision| decision.option != GapOption::Accept)
+                {
                     reply = Some(answer);
                     continue;
                 }
-                outcome.verdict = if outcome.important.is_empty() { "approved" } else { "changes_requested" };
+                outcome.verdict = if outcome.important.is_empty() {
+                    "approved"
+                } else {
+                    "changes_requested"
+                };
                 self.show_review_round(round, &outcome);
             }
             return Ok(outcome);
@@ -3364,7 +4936,8 @@ impl Run {
     }
 
     fn show_review_round(&mut self, round: &ReviewRound<'_>, outcome: &RoundVerdict) {
-        self.out.insert("openFindings".into(), json!(outcome.findings));
+        self.out
+            .insert("openFindings".into(), json!(outcome.findings));
         self.out.insert("verdict".into(), json!(outcome.verdict));
         self.push_round(json!({
             "n": round.n, "checks": round.checks, "commit": round.commit, "review": outcome.review,
@@ -3382,16 +4955,26 @@ impl Run {
         Ok(())
     }
 
-    fn track_gaps(&mut self, round: u32, step: &str, review: &Value, reported: Option<Vec<GapEvidence>>) -> Step<Vec<String>> {
+    fn track_gaps(
+        &mut self,
+        round: u32,
+        step: &str,
+        review: &Value,
+        reported: Option<Vec<GapEvidence>>,
+    ) -> Step<Vec<String>> {
         let (mut accepted, mut previous): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gaps)
-            .into_iter().partition(|gap| gap.state == GapState::Accepted);
+            .into_iter()
+            .partition(|gap| gap.state == GapState::Accepted);
         let mut current = Vec::new();
         if let Some(reported) = reported {
             if reported.is_empty() {
                 current.push(ReviewGap {
                     id: format!("g{}-0", self.review_number),
                     evidence: GapEvidence {
-                        what: review["summary"].as_str().unwrap_or("The reviewer could not establish enough evidence.").to_string(),
+                        what: review["summary"]
+                            .as_str()
+                            .unwrap_or("The reviewer could not establish enough evidence.")
+                            .to_string(),
                         why: "The reviewer did not name a specific evidence gap.".into(),
                         writer_closeable: false,
                     },
@@ -3402,9 +4985,17 @@ impl Run {
             // including one sent to a writer or re-review that has yet to settle it.
             for (index, evidence) in reported.into_iter().enumerate() {
                 let identity = gap_identity(&evidence.what);
-                let id = match previous.iter().position(|gap| gap_identity(&gap.evidence.what) == identity) {
+                let id = match previous
+                    .iter()
+                    .position(|gap| gap_identity(&gap.evidence.what) == identity)
+                {
                     Some(index) => previous.remove(index).id,
-                    None if accepted.iter().any(|gap| gap_identity(&gap.evidence.what) == identity) => continue,
+                    None if accepted
+                        .iter()
+                        .any(|gap| gap_identity(&gap.evidence.what) == identity) =>
+                    {
+                        continue
+                    }
                     None => format!("g{}-{}", self.review_number, index + 1),
                 };
                 let state = if evidence.writer_closeable && round < self.args.rounds {
@@ -3412,17 +5003,28 @@ impl Run {
                 } else {
                     GapState::Open
                 };
-                current.push(ReviewGap { id, evidence, state });
+                current.push(ReviewGap {
+                    id,
+                    evidence,
+                    state,
+                });
             }
         }
         for gap in &mut previous {
             gap.state = GapState::Superseded;
         }
-        let writer_findings = current.iter().filter(|gap| gap.state == GapState::Finding).map(|gap| {
-            gap_finding_text(&gap.id, &gap.evidence.what, &gap.evidence.why)
-        }).collect();
+        let writer_findings = current
+            .iter()
+            .filter(|gap| gap.state == GapState::Finding)
+            .map(|gap| gap_finding_text(&gap.id, &gap.evidence.what, &gap.evidence.why))
+            .collect();
         if !current.is_empty() || !previous.is_empty() {
-            let snapshot = current.iter().chain(&previous).chain(&accepted).map(ReviewGap::to_json).collect();
+            let snapshot = current
+                .iter()
+                .chain(&previous)
+                .chain(&accepted)
+                .map(ReviewGap::to_json)
+                .collect();
             self.record_gaps(step, round, self.attempt(step), snapshot)?;
         }
         accepted.extend(current);
@@ -3435,13 +5037,23 @@ impl Run {
         let attempt = self.attempt(review_step);
         if let Some(event) = self.journal.last("rerun", &step, attempt) {
             let seq = event["seq"].as_u64().expect("journal sequence");
-            let decisions = event["ownerAnswer"].as_array()
-                .and_then(|answers| answers.iter().map(GapDecision::from_json).collect::<Option<Vec<_>>>())
+            let decisions = event["ownerAnswer"]
+                .as_array()
+                .and_then(|answers| {
+                    answers
+                        .iter()
+                        .map(GapDecision::from_json)
+                        .collect::<Option<Vec<_>>>()
+                })
                 .ok_or_else(|| GatewayError("The saved review gap reply is unreadable.".into()));
             let decisions = self.infra(&step, decisions)?;
             let mut changed = Vec::with_capacity(decisions.len());
             for decision in &decisions {
-                let gap = self.gaps.iter_mut().find(|gap| gap.id == decision.id).expect("validated gap id");
+                let gap = self
+                    .gaps
+                    .iter_mut()
+                    .find(|gap| gap.id == decision.id)
+                    .expect("validated gap id");
                 gap.state = match decision.option {
                     GapOption::Accept => GapState::Accepted,
                     GapOption::Attach => GapState::ContextAttached,
@@ -3452,8 +5064,20 @@ impl Run {
             self.record_gaps(&step, round, attempt, changed)?;
             return Ok(GapReply { seq, decisions });
         }
-        let gaps: Vec<_> = self.gaps.iter().filter(|gap| gap.state == GapState::Open).collect();
-        let items = gaps.iter().map(|gap| format!("- {}  {}\n  {}", gap.id, gap.evidence.what, gap.evidence.why)).collect::<Vec<_>>();
+        let gaps: Vec<_> = self
+            .gaps
+            .iter()
+            .filter(|gap| gap.state == GapState::Open)
+            .collect();
+        let items = gaps
+            .iter()
+            .map(|gap| {
+                format!(
+                    "- {}  {}\n  {}",
+                    gap.id, gap.evidence.what, gap.evidence.why
+                )
+            })
+            .collect::<Vec<_>>();
         let question = format!(
             "The reviewer needs a decision on each of these evidence gaps.\n{}\n\n\
              For each gap, use `<gap id>: accept`, `<gap id>: attach context or verification`, or `<gap id>: review again`. \
@@ -3461,7 +5085,10 @@ impl Run {
         );
         let gaps: Vec<_> = gaps.into_iter().map(ReviewGap::to_json).collect();
         if !self.journal.last_event().is_some_and(|event| {
-            event["kind"] == "waiting" && event["step"] == step && event["attempt"] == attempt && event["reason"] == REVIEW_GAPS
+            event["kind"] == "waiting"
+                && event["step"] == step
+                && event["attempt"] == attempt
+                && event["reason"] == REVIEW_GAPS
         }) {
             let record = self.journal.append(json!({
                 "kind": "waiting", "step": step, "round": round, "attempt": attempt, "reason": REVIEW_GAPS,
@@ -3473,7 +5100,13 @@ impl Run {
         self.out.insert("stoppedAt".into(), json!(REVIEW_GAPS));
         self.out.insert("question".into(), json!(question));
         self.out.insert("openGaps".into(), json!(gaps));
-        self.out.insert("next".into(), json!(format!("Use zodchi flow reply {} --file <text>, then resume.", self.id)));
+        self.out.insert(
+            "next".into(),
+            json!(format!(
+                "Use zodchi flow reply {} --file <text>, then resume.",
+                self.id
+            )),
+        );
         self.keep_claim = true;
         Err(Halt)
     }
@@ -3481,45 +5114,89 @@ impl Run {
     /// The owner requested one new review of the same candidate. Save the reply's sequence on the
     /// gateway intent, reserve its budget once per attempt, and keep the same key across dispatch and recovery.
     /// An explicit rerun after a stop starts a new attempt with the same reply.
-    fn call_gap_review(&mut self, step: &str, round: u32, pick: &Pick, mut prompt: String, reply_seq: u64) -> std::result::Result<Value, gateway::CallError> {
+    fn call_gap_review(
+        &mut self,
+        step: &str,
+        round: u32,
+        pick: &Pick,
+        mut prompt: String,
+        reply_seq: u64,
+    ) -> std::result::Result<Value, gateway::CallError> {
         let attempt = self.attempt(step);
         let schema = package_review_schema(pick);
-        let stop = |at, reason| gateway::CallError::Stop { at: format!("{at} at {step}"), reason };
+        let stop = |at, reason| gateway::CallError::Stop {
+            at: format!("{at} at {step}"),
+            reason,
+        };
         let infra = |error: GatewayError| stop("infrastructure", error.0);
-        if self.done(step).is_none() && self.journal.last("safety blocked", step, attempt).is_none() {
+        if self.done(step).is_none() && self.journal.last("safety blocked", step, attempt).is_none()
+        {
             let intent = self.journal.last("intent", step, attempt);
-            if intent.is_none() && self.args.budget().is_some_and(|budget| budget.exhausted(&self.journal)) {
-                return Err(stop("budget", "The package budget for new model calls is exhausted.".into()));
+            if intent.is_none()
+                && self
+                    .args
+                    .budget()
+                    .is_some_and(|budget| budget.exhausted(&self.journal))
+            {
+                return Err(stop(
+                    "budget",
+                    "The package budget for new model calls is exhausted.".into(),
+                ));
             }
             let key = gateway::base_key(&self.id, step, attempt);
-            let exec = executor::for_pick(&self.cfg, pick).map_err(|reason| stop("infrastructure", reason))?;
+            let exec = executor::for_pick(&self.cfg, pick)
+                .map_err(|reason| stop("infrastructure", reason))?;
             let dispatch = if let Some(intent) = intent {
                 if intent["gapReplySeq"] != reply_seq || intent["key"] != key {
-                    return Err(stop("unknown outcome", format!("The saved review intent does not match gap reply {reply_seq}.")));
+                    return Err(stop(
+                        "unknown outcome",
+                        format!("The saved review intent does not match gap reply {reply_seq}."),
+                    ));
                 }
                 // The server executor has its own account-bound recovery for an intent with a missing key.
                 // For a local executor, recover an absent key only inside the gateway's retention window
                 // and before a submission receipt. A known job is always reattached below.
                 const RECOVERY_WINDOW_MS: i128 = 6 * 86_400_000;
-                let recent = intent["at"].as_str().and_then(parse_iso_ms).is_some_and(|at| now_ms() - at < RECOVERY_WINDOW_MS);
+                let recent = intent["at"]
+                    .as_str()
+                    .and_then(parse_iso_ms)
+                    .is_some_and(|at| now_ms() - at < RECOVERY_WINDOW_MS);
                 let submitted = self.journal.last("submitted", step, attempt).is_some();
-                if matches!(exec.name(), "local-gateway" | "claude") && intent["executor"] == exec.name()
-                    && recent && !submitted && !exec.exists(&key)
+                if matches!(exec.name(), "local-gateway" | "claude")
+                    && intent["executor"] == exec.name()
+                    && recent
+                    && !submitted
+                    && !exec.exists(&key)
                 {
-                    let stored = intent["request"].as_str().and_then(|file| self.journal.read_value(file))
+                    let stored = intent["request"]
+                        .as_str()
+                        .and_then(|file| self.journal.read_value(file))
                         .filter(|stored| intent["digest"] == sha256_hex(stored.to_string()))
-                        .ok_or_else(|| stop("unknown outcome", format!("The saved request for {key} is missing or changed.")))?;
+                        .ok_or_else(|| {
+                            stop(
+                                "unknown outcome",
+                                format!("The saved request for {key} is missing or changed."),
+                            )
+                        })?;
                     Some(stored)
                 } else {
                     None
                 }
             } else {
-                self.attach_remarks(step, round, &mut prompt).map_err(infra)?;
-                prompt.push_str(&gateway::owner_suffix(&self.journal, &self.cfg, &self.private_places()).map_err(infra)?);
+                self.attach_remarks(step, round, &mut prompt)
+                    .map_err(infra)?;
+                prompt.push_str(
+                    &gateway::owner_suffix(&self.journal, &self.cfg, &self.private_places())
+                        .map_err(infra)?,
+                );
                 if prompt.len() > LIMIT_PROMPT {
-                    return Err(gateway::CallError::Context { bytes: prompt.len() });
+                    return Err(gateway::CallError::Context {
+                        bytes: prompt.len(),
+                    });
                 }
-                let role = exec.role(REVIEWER_GATEWAY_ROLE, pick, &schema).map_err(infra)?;
+                let role = exec
+                    .role(REVIEWER_GATEWAY_ROLE, pick, &schema)
+                    .map_err(infra)?;
                 let mut stored = json!({ "role": role, "prompt": prompt });
                 if stored["role"]["mode"] == "work" {
                     stored["keepThread"] = json!(false);
@@ -3535,7 +5212,10 @@ impl Run {
             };
             if let Some(stored) = dispatch {
                 cut(&format!("intent {step}"));
-                eprintln!("{}: {step} · {}/{} {} · {key}", self.id, pick.provider, pick.model, pick.effort);
+                eprintln!(
+                    "{}: {step} · {}/{} {} · {key}",
+                    self.id, pick.provider, pick.model, pick.effort
+                );
                 let created = exec.submit(&key, &stored).map_err(infra)?;
                 cut(&format!("submit {step}"));
                 self.journal.append(json!({
@@ -3544,19 +5224,33 @@ impl Run {
             }
         }
         let call = gateway::Call {
-            id: &self.id, step, round, role: REVIEWER_GATEWAY_ROLE, pick, schema: &schema,
-            prompt: String::new(), writer_workspace: None,
+            id: &self.id,
+            step,
+            round,
+            role: REVIEWER_GATEWAY_ROLE,
+            pick,
+            schema: &schema,
+            prompt: String::new(),
+            writer_workspace: None,
         };
         gateway::ask_without_resubmission(&mut self.journal, &self.cfg, call, check_package_review)
     }
 
-    fn review(&mut self, round: &ReviewRound<'_>, step: &str, previous_writer_review: u32, reply: Option<&GapReply>) -> Step<(Value, Vec<GapEvidence>)> {
+    fn review(
+        &mut self,
+        round: &ReviewRound<'_>,
+        step: &str,
+        previous_writer_review: u32,
+        reply: Option<&GapReply>,
+    ) -> Step<(Value, Vec<GapEvidence>)> {
         let n = self.review_number;
         self.step = step.to_string();
         let reviews = format!("reviews/review-{n}.json");
         let review_file = self.journal.file(&reviews).display().to_string();
         let attempt = self.attempt(step);
-        let prompt = if self.done(step).is_some() || self.journal.last("intent", step, attempt).is_some() {
+        let prompt = if self.done(step).is_some()
+            || self.journal.last("intent", step, attempt).is_some()
+        {
             String::new()
         } else {
             let built = self.review_prompt(round, step, previous_writer_review, reply);
@@ -3570,7 +5264,12 @@ impl Run {
                     let commit = round.candidate;
                     let n = round.n;
                     let location = if self.args.isolated {
-                        format!("is retained at {}", self.out["candidate"]["ref"].as_str().expect("pinned candidate ref"))
+                        format!(
+                            "is retained at {}",
+                            self.out["candidate"]["ref"]
+                                .as_str()
+                                .expect("pinned candidate ref")
+                        )
                     } else {
                         format!("is on {}", self.branch)
                     };
@@ -3587,7 +5286,16 @@ impl Run {
             let call = self.call_gap_review(step, round.n, &reviewer, prompt, reply.seq);
             self.call_result(step, round.n, call)?
         } else {
-            self.ask(step, round.n, REVIEWER_GATEWAY_ROLE, &reviewer, &package_review_schema(&reviewer), prompt, None, check_package_review)?
+            self.ask(
+                step,
+                round.n,
+                REVIEWER_GATEWAY_ROLE,
+                &reviewer,
+                &package_review_schema(&reviewer),
+                prompt,
+                None,
+                check_package_review,
+            )?
         };
         let w = self.journal.write_value(&reviews, &data);
         self.infra(step, w)?;
@@ -3603,10 +5311,18 @@ impl Run {
             }
             findings.push(line);
         }
-        Ok((json!({ "verdict": data["verdict"], "summary": data["summary"], "findings": findings, "important": important, "blocking": important.len(), "reviewFile": review_file }), gaps))
+        Ok((
+            json!({ "verdict": data["verdict"], "summary": data["summary"], "findings": findings, "important": important, "blocking": important.len(), "reviewFile": review_file }),
+            gaps,
+        ))
     }
 
-    fn review_verification(&self, candidate: &str, verification: &Value, evidence: &[Value]) -> Result<Vec<u8>> {
+    fn review_verification(
+        &self,
+        candidate: &str,
+        verification: &Value,
+        evidence: &[Value],
+    ) -> Result<Vec<u8>> {
         let tree = self.git.rev(&format!("{candidate}^{{tree}}"))?;
         if verification["tree"].as_str() != Some(tree.as_str()) {
             return fail("The reviewed commit does not have the tree recorded by checks.");
@@ -3618,20 +5334,29 @@ impl Run {
         let scrubber = Scrubber::new(&self.cfg)?;
         let logs = self.journal.file("logs");
         let output_budget = (24 * 1024 / evidence.len().max(1)).min(4096);
-        let commands: Vec<Value> = evidence.iter().enumerate().map(|(i, entry)| {
-            let command = scrubber.text(entry["command"].as_str().unwrap_or(""), &places);
-            let mut chars = command.chars();
-            let mut description: String = chars.by_ref().take(512).collect();
-            if chars.next().is_some() {
-                description.push_str("...");
-            }
-            let output = entry["log"].as_str().map(Path::new).filter(|log| log.starts_with(&logs))
-                .map(|log| checks::review_output(log, output_budget, |raw| scrubber.text(raw, &places)));
-            json!({
-                "check": checks::name(evidence, i), "command": description,
-                "exitCode": entry["exitCode"], "ms": entry["ms"], "output": output,
+        let commands: Vec<Value> = evidence
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let command = scrubber.text(entry["command"].as_str().unwrap_or(""), &places);
+                let mut chars = command.chars();
+                let mut description: String = chars.by_ref().take(512).collect();
+                if chars.next().is_some() {
+                    description.push_str("...");
+                }
+                let output = entry["log"]
+                    .as_str()
+                    .map(Path::new)
+                    .filter(|log| log.starts_with(&logs))
+                    .map(|log| {
+                        checks::review_output(log, output_budget, |raw| scrubber.text(raw, &places))
+                    });
+                json!({
+                    "check": checks::name(evidence, i), "command": description,
+                    "exitCode": entry["exitCode"], "ms": entry["ms"], "output": output,
+                })
             })
-        }).collect();
+            .collect();
         serde_json::to_vec_pretty(&json!({
             "commit": candidate, "tree": tree, "verifiedBy": verification["verifiedBy"], "commands": commands,
         })).map_err(|error| GatewayError(format!("Cannot encode the verification attachment: {error}")))
@@ -3642,30 +5367,53 @@ impl Run {
             return Ok(None);
         }
         let previous_review = format!("review {previous_writer_review}");
-        let mut reported: Vec<_> = self.journal.events().iter().rev()
+        let mut reported: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .rev()
             .filter(|event| event["kind"] == "done")
             .take_while(|event| event["step"] != previous_review)
             .filter_map(|event| {
                 let step = event["step"].as_str()?;
                 let checks = event["result"]["checks"].as_array()?;
-                (event["attempt"].as_u64() == Some(u64::from(self.attempt(step)))).then_some((step, checks))
+                (event["attempt"].as_u64() == Some(u64::from(self.attempt(step))))
+                    .then_some((step, checks))
             })
             .flat_map(|(step, checks)| checks.iter().rev().map(move |check| (step, check)))
-            .filter_map(|(step, check)| Some((step, check["command"].as_str()?, check["exitCode"].as_i64(), check["result"].as_str()?)))
-            .take(12).collect();
+            .filter_map(|(step, check)| {
+                Some((
+                    step,
+                    check["command"].as_str()?,
+                    check["exitCode"].as_i64(),
+                    check["result"].as_str()?,
+                ))
+            })
+            .take(12)
+            .collect();
         if reported.is_empty() {
             return Ok(None);
         }
         let scrubber = Scrubber::new(&self.cfg)?;
         let places = self.private_places();
         reported.reverse();
-        let checks: Vec<_> = reported.into_iter().map(|(step, command, exit, result)| {
-            let command: String = scrubber.text(command, &places).chars().take(400).collect();
-            let result: String = scrubber.text(result, &places).chars().take(400).collect();
-            json!({ "step": step, "command": command, "exitCode": exit, "result": result })
-        }).collect();
-        serde_json::to_vec_pretty(&json!({ "source": "writer report from the private workspace", "checks": checks }))
-            .map(Some).map_err(|error| GatewayError(format!("Cannot encode the writer checks attachment: {error}")))
+        let checks: Vec<_> = reported
+            .into_iter()
+            .map(|(step, command, exit, result)| {
+                let command: String = scrubber.text(command, &places).chars().take(400).collect();
+                let result: String = scrubber.text(result, &places).chars().take(400).collect();
+                json!({ "step": step, "command": command, "exitCode": exit, "result": result })
+            })
+            .collect();
+        serde_json::to_vec_pretty(
+            &json!({ "source": "writer report from the private workspace", "checks": checks }),
+        )
+        .map(Some)
+        .map_err(|error| {
+            GatewayError(format!(
+                "Cannot encode the writer checks attachment: {error}"
+            ))
+        })
     }
 
     fn review_files(
@@ -3680,7 +5428,11 @@ impl Run {
         let mut omissions = Vec::new();
         for (index, file) in self.claimed.iter().enumerate() {
             if let Some((_, reason)) = scrubber.input_withholdings(file).next() {
-                omissions.push(format!("claimed file #{} (file name, {})", index + 1, reason.reason()));
+                omissions.push(format!(
+                    "claimed file #{} (file name, {})",
+                    index + 1,
+                    reason.reason()
+                ));
                 continue;
             }
             // The diff can include both deleted lines and unchanged context. Screen the whole blobs so
@@ -3690,7 +5442,8 @@ impl Run {
                     if bytes.contains(&0) {
                         binary.push(file.as_str());
                     } else {
-                        let withheld = withheld_input_lines(scrubber, &bytes, &self.allowed_input_digests);
+                        let withheld =
+                            withheld_input_lines(scrubber, &bytes, &self.allowed_input_digests);
                         omissions.extend(input_locations(file, " in the base", withheld));
                     }
                 }
@@ -3699,10 +5452,14 @@ impl Run {
                 if bytes.contains(&0) {
                     binary.push(file.as_str());
                 } else {
-                    let withheld = withheld_input_lines(scrubber, &bytes, &self.allowed_input_digests);
+                    let withheld =
+                        withheld_input_lines(scrubber, &bytes, &self.allowed_input_digests);
                     omissions.extend(input_locations(file, "", withheld));
                     if patch::claimed_as(&self.args.review_context, file).is_none() {
-                        attachments.push((file.clone(), input_attachment(&String::from_utf8_lossy(&bytes), places)));
+                        attachments.push((
+                            file.clone(),
+                            input_attachment(&String::from_utf8_lossy(&bytes), places),
+                        ));
                     }
                 }
             }
@@ -3716,7 +5473,16 @@ impl Run {
         scrubber: &Scrubber,
         places: &[(String, &str)],
     ) -> Result<(String, Attachments, Vec<String>)> {
-        let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", &self.base, candidate, "--"];
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            &self.base,
+            candidate,
+            "--",
+        ];
         args.extend(self.claimed.iter().map(String::as_str));
         let diff = self.git.run(&args)?;
         args.splice(1..1, ["--raw", "-z"]);
@@ -3729,50 +5495,76 @@ impl Run {
             let regular = matches!(header.next(), Some(":000000" | ":100644" | ":100755"))
                 && matches!(header.next(), Some("000000" | "100644" | "100755"));
             Some(review_source::File { path, regular })
-        }).collect();
-        let (attachments, binary, mut locations) = self.review_files(candidate, &files, scrubber, places)?;
+        })
+        .collect();
+        let (attachments, binary, mut locations) =
+            self.review_files(candidate, &files, scrubber, places)?;
         if !locations.is_empty() {
             return Ok((String::new(), attachments, locations));
         }
         // Keep the outbound rule for any diff payload that did not come from a screened text blob.
-        let needs_screening = |path| binary.contains(&path)
-            || !self.claimed.iter().any(|claimed| claimed.as_str() == path)
-            || !files.iter().any(|file| file.path == path && file.regular);
+        let needs_screening = |path| {
+            binary.contains(&path)
+                || !self.claimed.iter().any(|claimed| claimed.as_str() == path)
+                || !files.iter().any(|file| file.path == path && file.regular)
+        };
         if files.iter().any(|file| needs_screening(file.path)) {
-            let (_, omissions) = review_source::screen_with_locations(&diff, &files, scrubber, places);
+            let (_, omissions) =
+                review_source::screen_with_locations(&diff, &files, scrubber, places);
             let lines: Vec<_> = diff.lines().collect();
-            locations.extend(omissions.into_iter()
-                .filter(|omission| {
-                    let Some(file) = omission.file else { return true };
-                    if !needs_screening(file) {
-                        return false;
-                    }
-                    // These headers contain only paths, which have already passed the input gate.
-                    omission.file_line.is_some() || !self.claimed.iter().any(|p| p.as_str() == file)
-                        || !["diff --git ", "--- ", "+++ ", "Binary files "].iter()
-                            .any(|prefix| lines[omission.diff_line - 1].starts_with(prefix))
-                })
-                .map(|omission| {
-                    let file = match omission.file {
-                        Some(file) if scrubber.input_withholdings(file).next().is_none() => file,
-                        Some(_) => "claimed file",
-                        None => "candidate diff",
-                    };
-                    let location = match omission.file_line {
-                        Some(FileLine::Base(line)) => format!("{file}:{line} in the base"),
-                        Some(FileLine::Candidate(line)) => format!("{file}:{line}"),
-                        None => format!("{file} at diff line {}", omission.diff_line),
-                    };
-                    format!("{location} ({})", omission.reason)
-                }));
+            locations.extend(
+                omissions
+                    .into_iter()
+                    .filter(|omission| {
+                        let Some(file) = omission.file else {
+                            return true;
+                        };
+                        if !needs_screening(file) {
+                            return false;
+                        }
+                        // These headers contain only paths, which have already passed the input gate.
+                        omission.file_line.is_some()
+                            || !self.claimed.iter().any(|p| p.as_str() == file)
+                            || !["diff --git ", "--- ", "+++ ", "Binary files "]
+                                .iter()
+                                .any(|prefix| lines[omission.diff_line - 1].starts_with(prefix))
+                    })
+                    .map(|omission| {
+                        let file = match omission.file {
+                            Some(file) if scrubber.input_withholdings(file).next().is_none() => {
+                                file
+                            }
+                            Some(_) => "claimed file",
+                            None => "candidate diff",
+                        };
+                        let location = match omission.file_line {
+                            Some(FileLine::Base(line)) => format!("{file}:{line} in the base"),
+                            Some(FileLine::Candidate(line)) => format!("{file}:{line}"),
+                            None => format!("{file} at diff line {}", omission.diff_line),
+                        };
+                        format!("{location} ({})", omission.reason)
+                    }),
+            );
         }
         let diff = checks::screen_paths(diff.split('\n'), places);
         Ok((diff, attachments, locations))
     }
 
-    fn review_prompt(&self, round: &ReviewRound<'_>, step: &str, previous_writer_review: u32, reply: Option<&GapReply>) -> Result<ScreenedPrompt> {
+    fn review_prompt(
+        &self,
+        round: &ReviewRound<'_>,
+        step: &str,
+        previous_writer_review: u32,
+        reply: Option<&GapReply>,
+    ) -> Result<ScreenedPrompt> {
         let n = self.review_number;
-        let ReviewRound { candidate, summary, unverified, verification, .. } = *round;
+        let ReviewRound {
+            candidate,
+            summary,
+            unverified,
+            verification,
+            ..
+        } = *round;
         let scrubber = Scrubber::new(&self.cfg)?;
         let places = self.private_places();
         let omissions = self.withheld_brief(&scrubber);
@@ -3783,13 +5575,29 @@ impl Run {
         if !omissions.is_empty() {
             return Ok(ScreenedPrompt::Withheld(omissions));
         }
-        let evidence = verification["evidence"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let how = format!("{}{}{}{}", verification["stamp"].as_str().unwrap_or(""),
-            verification["note"].as_str().filter(|s| !s.is_empty()).map(|s| format!(": {s}")).unwrap_or_default(),
-            if evidence.is_empty() { "" } else { ". Per-command results are attached as verification.json" },
-            if self.verify_plan.full_local.is_empty() { "" } else {
+        let evidence = verification["evidence"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let how = format!(
+            "{}{}{}{}",
+            verification["stamp"].as_str().unwrap_or(""),
+            verification["note"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(": {s}"))
+                .unwrap_or_default(),
+            if evidence.is_empty() {
+                ""
+            } else {
+                ". Per-command results are attached as verification.json"
+            },
+            if self.verify_plan.full_local.is_empty() {
+                ""
+            } else {
                 ". The configured Full verification will run on this candidate tree after an approving review"
-            });
+            }
+        );
         let history = if reply.is_some() {
             format!("This is review {n} of the same candidate. Read the previous review (review-{}.json) and the owner's gap decisions (owner-gap-reply.json). Reassess the open gaps using the evidence provided.", n - 1)
         } else if n > 1 {
@@ -3803,66 +5611,133 @@ impl Run {
             "The base commit has no REVIEW.md: judge by the brief."
         };
         let summary = scrubber.text(summary, &places);
-        let text = render(REVIEW, &[
-            ("step", step.to_string()), ("run", self.id.clone()), ("base", self.base.clone()), ("summary", summary),
-            ("unverified", if unverified.is_empty() { "nothing named".into() } else { unverified.join("; ") }),
-            ("verification", how), ("history", history), ("focus", focus.to_string()),
-            ("wave", if self.args.wave {
-                "End-to-end verification runs at wave integration. Missing local end-to-end evidence alone is not an important finding.\n".into()
-            } else { String::new() }),
-        ]);
+        let text = render(
+            REVIEW,
+            &[
+                ("step", step.to_string()),
+                ("run", self.id.clone()),
+                ("base", self.base.clone()),
+                ("summary", summary),
+                (
+                    "unverified",
+                    if unverified.is_empty() {
+                        "nothing named".into()
+                    } else {
+                        unverified.join("; ")
+                    },
+                ),
+                ("verification", how),
+                ("history", history),
+                ("focus", focus.to_string()),
+                (
+                    "wave",
+                    if self.args.wave {
+                        "End-to-end verification runs at wave integration. Missing local end-to-end evidence alone is not an important finding.\n".into()
+                    } else {
+                        String::new()
+                    },
+                ),
+            ],
+        );
         let brief = input_attachment(&self.brief, &places);
-        let mut required = vec![("change.diff".to_string(), diff.into_bytes()), ("brief".to_string(), brief)];
+        let mut required = vec![
+            ("change.diff".to_string(), diff.into_bytes()),
+            ("brief".to_string(), brief),
+        ];
         let ledger = findings_ledger(self.journal.events());
-        let used_ids: Vec<_> = ledger.iter().filter_map(|entry| entry["id"].as_str()).collect();
+        let used_ids: Vec<_> = ledger
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
         if !used_ids.is_empty() {
-            required.push(("used-finding-ids.json".into(), screen_attachment(&scrubber, json!(used_ids).to_string().into_bytes(), &places)));
+            required.push((
+                "used-finding-ids.json".into(),
+                screen_attachment(&scrubber, json!(used_ids).to_string().into_bytes(), &places),
+            ));
         }
-        let open: Vec<_> = ledger.into_iter().filter(|entry|
-            entry["history"].as_array().and_then(|history| history.last()).is_some_and(|item| item["state"] != "closed")
-        ).collect();
+        let open: Vec<_> = ledger
+            .into_iter()
+            .filter(|entry| {
+                entry["history"]
+                    .as_array()
+                    .and_then(|history| history.last())
+                    .is_some_and(|item| item["state"] != "closed")
+            })
+            .collect();
         if !open.is_empty() {
-            required.push(("open-findings.json".into(), screen_attachment(&scrubber, json!(open).to_string().into_bytes(), &places)));
+            required.push((
+                "open-findings.json".into(),
+                screen_attachment(&scrubber, json!(open).to_string().into_bytes(), &places),
+            ));
         }
         if self.history.is_object() {
-            required.push(("previous-package.json".into(), self.history.to_string().into_bytes()));
+            required.push((
+                "previous-package.json".into(),
+                self.history.to_string().into_bytes(),
+            ));
             let changes = self.git.changes(&self.seed, candidate)?;
-            let unchanged: Vec<_> = self.git.changes(&self.base, &self.seed)?.into_iter()
+            let unchanged: Vec<_> = self
+                .git
+                .changes(&self.base, &self.seed)?
+                .into_iter()
                 .map(|(_, path)| path)
-                .filter(|path| !changes.iter().any(|(_, changed)| changed == path)).collect();
+                .filter(|path| !changes.iter().any(|(_, changed)| changed == path))
+                .collect();
             let delta = json!({ "seed": self.seed, "candidate": candidate,
                 "changedSinceSeed": changes.iter().map(|(status, path)| json!({ "status": status, "path": path })).collect::<Vec<_>>(),
                 "inheritedUnchanged": unchanged });
             required.push(("source-delta.json".into(), delta.to_string().into_bytes()));
         }
         if !evidence.is_empty() {
-            required.push(("verification.json".into(), self.review_verification(candidate, verification, evidence)?));
+            required.push((
+                "verification.json".into(),
+                self.review_verification(candidate, verification, evidence)?,
+            ));
         }
         if let Some(r) = &self.review_md {
-            required.push(("REVIEW.base.md".into(), screen_attachment(&scrubber, r.as_bytes().to_vec(), &places)));
+            required.push((
+                "REVIEW.base.md".into(),
+                screen_attachment(&scrubber, r.as_bytes().to_vec(), &places),
+            ));
         }
         if n > 1 {
-            let prev = std::fs::read(self.journal.file(&format!("reviews/review-{}.json", n - 1))).unwrap_or_default();
+            let prev = std::fs::read(self.journal.file(&format!("reviews/review-{}.json", n - 1)))
+                .unwrap_or_default();
             required.push((format!("review-{}.json", n - 1), prev));
         }
         if let Some(reply) = reply {
-            let decisions: Vec<_> = reply.decisions.iter().map(|decision| {
-                let gap = self.gaps.iter().find(|gap| gap.id == decision.id).expect("validated gap id");
-                let mut detail = json!({
-                    "id": gap.id,
-                    "what": gap.evidence.what,
-                    "why": gap.evidence.why,
-                    "option": decision.option.label(),
-                });
-                if decision.option == GapOption::Attach {
-                    detail["material"] = json!(scrubber.text(&decision.material, &places));
-                }
-                detail
-            }).collect();
-            required.push(("owner-gap-reply.json".into(), json!({ "decisions": decisions }).to_string().into_bytes()));
+            let decisions: Vec<_> = reply
+                .decisions
+                .iter()
+                .map(|decision| {
+                    let gap = self
+                        .gaps
+                        .iter()
+                        .find(|gap| gap.id == decision.id)
+                        .expect("validated gap id");
+                    let mut detail = json!({
+                        "id": gap.id,
+                        "what": gap.evidence.what,
+                        "why": gap.evidence.why,
+                        "option": decision.option.label(),
+                    });
+                    if decision.option == GapOption::Attach {
+                        detail["material"] = json!(scrubber.text(&decision.material, &places));
+                    }
+                    detail
+                })
+                .collect();
+            required.push((
+                "owner-gap-reply.json".into(),
+                json!({ "decisions": decisions }).to_string().into_bytes(),
+            ));
         }
         if !self.args.review_context.is_empty() {
-            for (number, (file, text)) in review_context(&self.git, candidate, &self.args.review_context)?.into_iter().enumerate() {
+            for (number, (file, text)) in
+                review_context(&self.git, candidate, &self.args.review_context)?
+                    .into_iter()
+                    .enumerate()
+            {
                 if self.claimed.contains(&file) {
                     required.push((file, input_attachment(&text, &places)));
                     continue;
@@ -3883,31 +5758,53 @@ impl Run {
         optional.extend(files);
         let mut dropped: Vec<String> = Vec::new();
         loop {
-            let note = if dropped.is_empty() { String::new() } else { format!("\n\nNot attached for size: {}", dropped.join(", ")) };
+            let note = if dropped.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nNot attached for size: {}", dropped.join(", "))
+            };
             let mut all = required.clone();
             all.extend(optional.iter().cloned());
             let prompt = compose_prompt(&format!("{text}{note}"), &all)?;
             if prompt.len() <= LIMIT_PROMPT || optional.is_empty() {
                 return Ok(ScreenedPrompt::Prompt(prompt));
             }
-            let largest = optional.iter().enumerate().max_by_key(|(_, (_, b))| b.len()).map(|(i, _)| i).unwrap();
+            let largest = optional
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, (_, b))| b.len())
+                .map(|(i, _)| i)
+                .unwrap();
             dropped.push(optional.remove(largest).0);
         }
     }
 }
 
 fn plain_ok(p: &str) -> bool {
-    !p.is_empty() && !p.contains("..") && !p.starts_with('/') && !p.contains('\\') && !p.contains(':')
+    !p.is_empty()
+        && !p.contains("..")
+        && !p.starts_with('/')
+        && !p.contains('\\')
+        && !p.contains(':')
 }
 
 fn strings(v: &Value) -> Vec<String> {
-    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// What verified a round: the slowest source that ran and passed, from the real exit codes. The stamp names the
 /// sources and exit codes only, never a command.
 fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> Value {
-    let evidence = checks["evidence"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let evidence = checks["evidence"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let receipts = !evidence.is_empty() && evidence.iter().all(|e| e["exitCode"].is_i64());
     let mut sources: Vec<(String, Vec<i64>)> = Vec::new();
     if receipts {
@@ -3924,14 +5821,34 @@ fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> Value {
             }
         }
     }
-    let by = if !receipts { "none" } else {
-        sources.iter().rev().find(|(s, _)| s.ends_with(".verify")).or_else(|| sources.first())
-            .map(|(s, _)| s.as_str()).unwrap_or("none")
+    let by = if !receipts {
+        "none"
+    } else {
+        sources
+            .iter()
+            .rev()
+            .find(|(s, _)| s.ends_with(".verify"))
+            .or_else(|| sources.first())
+            .map(|(s, _)| s.as_str())
+            .unwrap_or("none")
     };
     let stamp = if by == "none" {
         "Verified: none".to_string()
     } else {
-        format!("Verified: {}", sources.iter().map(|(s, c)| format!("{s} exit {}", c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("/"))).collect::<Vec<_>>().join("; "))
+        format!(
+            "Verified: {}",
+            sources
+                .iter()
+                .map(|(s, c)| format!(
+                    "{s} exit {}",
+                    c.iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
     };
     let note = if wave {
         "End-to-end verification is deferred to wave integration."
@@ -3942,24 +5859,39 @@ fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> Value {
     } else {
         "not verified by running: a command has no exit code"
     };
-    let by = if wave && checks.get("integration").is_none() { WAVE_INTEGRATION } else { by };
+    let by = if wave && checks.get("integration").is_none() {
+        WAVE_INTEGRATION
+    } else {
+        by
+    };
     json!({ "verifiedBy": by, "evidence": evidence, "note": note, "stamp": stamp, "tree": checks["tree"], "checkout": checks["checkout"] })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{advance_findings_ledger, changed_line_in_diff, finding_location, findings_ledger, not_converging, open_important, package_review_schema, preview_server, Pick};
+    use super::{
+        advance_findings_ledger, changed_line_in_diff, finding_location, findings_ledger,
+        not_converging, open_important, package_review_schema, preview_server, Pick,
+    };
     use serde_json::{json, Value};
     use zodchi_core::claude::conforms;
 
     #[test]
     fn ledger_tracks_open_closed_and_deferred_findings() {
-        let finding = |id, location| json!({ "id": id, "severity": "important", "location": location });
+        let finding =
+            |id, location| json!({ "id": id, "severity": "important", "location": location });
         let first = advance_findings_ledger(&[], 1, &[finding("F1", "a:1")], |_| false);
-        let second = advance_findings_ledger(&first, 2, &[
-            finding("F1", "a:1"), finding("F2", "b:2"), finding("F3", "a:3"),
-            json!({ "id": "F4", "severity": "important", "location": "b:4", "blocker": { "reason": "boundary" } }),
-        ], |location| location == "a:3");
+        let second = advance_findings_ledger(
+            &first,
+            2,
+            &[
+                finding("F1", "a:1"),
+                finding("F2", "b:2"),
+                finding("F3", "a:3"),
+                json!({ "id": "F4", "severity": "important", "location": "b:4", "blocker": { "reason": "boundary" } }),
+            ],
+            |location| location == "a:3",
+        );
         assert_eq!(second[1]["deferred"], true);
         assert_eq!(second[2]["deferred"], false);
         assert_eq!(second[3]["deferred"], false);
@@ -3967,14 +5899,21 @@ mod tests {
         assert_eq!(third[0]["history"][2]["state"], "closed");
         assert_eq!(third[1]["history"][1]["state"], "open");
         assert_eq!(third[1]["deferred"], true);
-        assert_eq!(findings_ledger(&[json!({ "kind": "findings ledger", "findings": third })]), third);
+        assert_eq!(
+            findings_ledger(&[json!({ "kind": "findings ledger", "findings": third })]),
+            third
+        );
     }
 
     #[test]
     fn latest_fix_changed_lines_use_new_hunk_ranges() {
         let diff = "@@ -1,2 +1,3 @@\n@@ -8 +9 @@\n@@ -12,2 +12,0 @@\n";
-        for line in [1, 2, 3, 9] { assert!(changed_line_in_diff(diff, line)); }
-        for line in [4, 8, 10, 12] { assert!(!changed_line_in_diff(diff, line)); }
+        for line in [1, 2, 3, 9] {
+            assert!(changed_line_in_diff(diff, line));
+        }
+        for line in [4, 8, 10, 12] {
+            assert!(!changed_line_in_diff(diff, line));
+        }
         assert_eq!(finding_location("src/a.rs:9"), Some(("src/a.rs", 9)));
         assert_eq!(finding_location("a_symbol"), None);
         assert_eq!(finding_location("src/a.rs:0"), None);
@@ -3982,11 +5921,19 @@ mod tests {
 
     #[test]
     fn convergence_requires_two_consecutive_non_decreases() {
-        let snapshot = |round, count| json!({ "kind": "findings ledger", "round": round,
+        let snapshot = |round, count| {
+            json!({ "kind": "findings ledger", "round": round,
             "findings": (0..count).map(|id| json!({ "id": id, "severity": "important", "deferred": false,
-                "history": [{ "round": round, "state": "open" }] })).collect::<Vec<_>>() });
-        assert!(not_converging(&[snapshot(1, 1), snapshot(2, 1), snapshot(3, 2)], 3));
-        assert!(!not_converging(&[snapshot(1, 2), snapshot(2, 1), snapshot(3, 1)], 3));
+                "history": [{ "round": round, "state": "open" }] })).collect::<Vec<_>>() })
+        };
+        assert!(not_converging(
+            &[snapshot(1, 1), snapshot(2, 1), snapshot(3, 2)],
+            3
+        ));
+        assert!(!not_converging(
+            &[snapshot(1, 2), snapshot(2, 1), snapshot(3, 1)],
+            3
+        ));
         assert!(!not_converging(&[snapshot(1, 1), snapshot(2, 1)], 3));
         let mut gap = snapshot(3, 1);
         gap["assessed"] = json!(false);
@@ -3995,16 +5942,30 @@ mod tests {
 
     #[test]
     fn repeated_finding_uses_latest_severity() {
-        let first = advance_findings_ledger(&[], 1, &[json!({"id":"F1", "severity":"nit"})], |_| false);
-        let raised = advance_findings_ledger(&first, 2, &[json!({"id":"F1", "severity":"important"})], |_| false);
+        let first =
+            advance_findings_ledger(&[], 1, &[json!({"id":"F1", "severity":"nit"})], |_| false);
+        let raised = advance_findings_ledger(
+            &first,
+            2,
+            &[json!({"id":"F1", "severity":"important"})],
+            |_| false,
+        );
         assert_eq!(open_important(&raised).len(), 1);
-        let lowered = advance_findings_ledger(&raised, 3, &[json!({"id":"F1", "severity":"nit"})], |_| false);
+        let lowered =
+            advance_findings_ledger(&raised, 3, &[json!({"id":"F1", "severity":"nit"})], |_| {
+                false
+            });
         assert!(open_important(&lowered).is_empty());
     }
 
     #[test]
     fn review_schema_requires_nullable_blocker_only_for_structured_output() {
-        let pick = |provider: &str| Pick { provider: provider.into(), model: String::new(), effort: String::new(), account: String::new() };
+        let pick = |provider: &str| Pick {
+            provider: provider.into(),
+            model: String::new(),
+            effort: String::new(),
+            account: String::new(),
+        };
         let strict = package_review_schema(&pick("codex"));
         let text = package_review_schema(&pick("claude"));
         let mut answer = json!({"verdict":"changes_requested", "summary":"s", "findings":[{"id":"F1", "severity":"important", "location":"a:1", "problem":"p", "consequence":"c", "fix":"f"}], "notVerified":[], "gaps":[]});
@@ -4016,31 +5977,69 @@ mod tests {
 
     #[test]
     fn the_flow_schemas_are_checked() {
-        let patch: Value = serde_json::from_str(include_str!("../flows/code-package/v1/patch.schema.json")).unwrap();
+        let patch: Value =
+            serde_json::from_str(include_str!("../flows/code-package/v1/patch.schema.json"))
+                .unwrap();
         let ok = json!({ "status": "done", "summary": "s", "unverified": [], "questions": [],
             "changes": [{ "op": "modify", "path": "a", "from": null, "baseBlob": "b", "content": "c" }] });
         assert!(conforms(&ok, &patch, "answer").is_ok());
         let mut bad = ok.clone();
         bad["changes"][0]["op"] = json!("chmod");
-        assert!(conforms(&bad, &patch, "answer").unwrap_err().contains("answer.changes[0].op"));
+        assert!(conforms(&bad, &patch, "answer")
+            .unwrap_err()
+            .contains("answer.changes[0].op"));
     }
 
     #[test]
     fn server_preview_routes() {
         let cases = [
-            ("https://gw.example.org", "https://gw.example.org", "https://gw.example.org"),
-            ("https://gw.example.org/prefix/route", "https://gw.example.org/prefix/route", "https://gw.example.org"),
-            ("http://[::1]:8080/?a=1#b", "http://[::1]:8080/", "http://[::1]:8080"),
-            (concat!("https://fixture:pass", "@", "gw.example.org:8443/prefix?query#fragment"), "https://gw.example.org:8443/prefix", "https://gw.example.org:8443"),
-            ("https://gw.example.org?query", "https://gw.example.org", "https://gw.example.org"),
-            ("https://gw.example.org#fragment", "https://gw.example.org", "https://gw.example.org"),
+            (
+                "https://gw.example.org",
+                "https://gw.example.org",
+                "https://gw.example.org",
+            ),
+            (
+                "https://gw.example.org/prefix/route",
+                "https://gw.example.org/prefix/route",
+                "https://gw.example.org",
+            ),
+            (
+                "http://[::1]:8080/?a=1#b",
+                "http://[::1]:8080/",
+                "http://[::1]:8080",
+            ),
+            (
+                concat!(
+                    "https://fixture:pass",
+                    "@",
+                    "gw.example.org:8443/prefix?query#fragment"
+                ),
+                "https://gw.example.org:8443/prefix",
+                "https://gw.example.org:8443",
+            ),
+            (
+                "https://gw.example.org?query",
+                "https://gw.example.org",
+                "https://gw.example.org",
+            ),
+            (
+                "https://gw.example.org#fragment",
+                "https://gw.example.org",
+                "https://gw.example.org",
+            ),
         ];
         for (url, endpoint, origin) in cases {
             assert_eq!(preview_server(url), Some((endpoint.into(), origin.into())));
         }
         let user_info = format!("https://fixture:{}@/", "pass");
         let escaped_at = format!("https://bad\\{}example.org", "@");
-        for url in ["", "ftp://gw.example.org", "https:///prefix", user_info.as_str(), escaped_at.as_str()] {
+        for url in [
+            "",
+            "ftp://gw.example.org",
+            "https:///prefix",
+            user_info.as_str(),
+            escaped_at.as_str(),
+        ] {
             assert_eq!(preview_server(url), None);
         }
     }

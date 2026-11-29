@@ -6,12 +6,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::{io, path::{Path, PathBuf}};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 use zodchi_core::util::{fail, GatewayError, Result};
 
 pub const ROLE: &str = "flow-work";
 pub const SCHEMA: &str = include_str!("../../../../roles/package-result.schema.json");
-pub const NO_BUILD_RULE: &str = "Do not build or run tests. Flow runs the configured verification after handoff.";
+pub const NO_BUILD_RULE: &str =
+    "Do not build or run tests. Flow runs the configured verification after handoff.";
 
 pub fn check_writer_role(role: &Value) -> Result<()> {
     if role["mode"] != "work"
@@ -47,7 +51,9 @@ pub(crate) fn describe_writer_environment(
         .collect::<Vec<_>>();
     if !names.is_empty() {
         let names = names.join(", ");
-        prompt.push_str(&format!("\n\nConfigured writer shell variables are {names}."));
+        prompt.push_str(&format!(
+            "\n\nConfigured writer shell variables are {names}."
+        ));
     }
 }
 
@@ -134,12 +140,18 @@ pub fn workspace_snapshot(root: &Path, files: &[String]) -> Result<Value> {
             match fs::symlink_metadata(&file) {
                 Ok(info) if info.is_file() => {
                     let mut digest = Sha256::new();
-                    io::copy(&mut fs::File::open(file)?, &mut digest)
-                        .map_err(|error| GatewayError(format!("Cannot snapshot writer path {path}: {error}")))?;
+                    io::copy(&mut fs::File::open(file)?, &mut digest).map_err(|error| {
+                        GatewayError(format!("Cannot snapshot writer path {path}: {error}"))
+                    })?;
                     format!("{:x}", digest.finalize())
                 }
                 Ok(_) => "non-file".into(),
-                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     "missing".into()
                 }
                 Err(error) => return fail(format!("Cannot snapshot writer path {path}: {error}")),

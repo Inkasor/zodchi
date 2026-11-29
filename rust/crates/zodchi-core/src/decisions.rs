@@ -27,7 +27,11 @@ pub fn decision_tokens(usage: &Value) -> Value {
     if !usage.is_object() {
         return Value::Null;
     }
-    let count = |v: Option<&Value>| v.and_then(Value::as_u64).filter(|n| *n <= 9_007_199_254_740_991).unwrap_or(0);
+    let count = |v: Option<&Value>| {
+        v.and_then(Value::as_u64)
+            .filter(|n| *n <= 9_007_199_254_740_991)
+            .unwrap_or(0)
+    };
     let input = count(usage.get("input_tokens"));
     let output = count(usage.get("output_tokens"));
     let total = match count(usage.get("total_tokens")) {
@@ -48,7 +52,11 @@ struct Scrubber {
 impl Scrubber {
     /// Removes the key itself.
     fn hide(&self, text: &str) -> String {
-        if self.key.is_empty() { text.to_string() } else { text.replace(&self.key, "***") }
+        if self.key.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(&self.key, "***")
+        }
     }
     /// For the text of an error: also what looks like a key written short ("sk-ab...yz").
     fn quiet(&self, text: &str) -> String {
@@ -56,10 +64,18 @@ impl Scrubber {
         let mut out = String::new();
         let mut rest = hidden.as_str();
         while let Some(at) = rest.find("sk-") {
-            let boundary = at == 0 || !rest[..at].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let boundary = at == 0
+                || !rest[..at]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
             out.push_str(&rest[..at]);
             let tail = &rest[at + 3..];
-            let len = tail.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '*' | '.' | '-')).map(char::len_utf8).sum::<usize>();
+            let len = tail
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '*' | '.' | '-'))
+                .map(char::len_utf8)
+                .sum::<usize>();
             if boundary && len >= 4 {
                 out.push_str("***");
                 rest = &tail[len..];
@@ -76,7 +92,11 @@ impl Scrubber {
         match value {
             Value::String(s) => Value::String(self.hide(s)),
             Value::Array(a) => Value::Array(a.iter().map(|v| self.scrub(v)).collect()),
-            Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (self.hide(k), self.scrub(v))).collect::<Map<_, _>>()),
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .map(|(k, v)| (self.hide(k), self.scrub(v)))
+                    .collect::<Map<_, _>>(),
+            ),
             other => other.clone(),
         }
     }
@@ -85,7 +105,9 @@ impl Scrubber {
 pub fn call(call: &Call) -> Result<Value, TurnFailed> {
     let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
     // The worker asks again what `submit` asked: the request on disk is what spends, whoever wrote it there.
-    if call.request.get("paid") != Some(&json!(true)) || call.state.get().get("paid") != Some(&json!(true)) {
+    if call.request.get("paid") != Some(&json!(true))
+        || call.state.get().get("paid") != Some(&json!(true))
+    {
         return Err(TurnFailed::new("failed", "This decisions job was not stored with --paid; the API was not asked and nothing was spent."));
     }
     if key.is_empty() {
@@ -93,22 +115,41 @@ pub fn call(call: &Call) -> Result<Value, TurnFailed> {
     }
     let s = Scrubber { key: key.clone() };
     let mut content = vec![json!({ "type": "input_text", "text": call.request["prompt"] })];
-    for image in call.request.get("images").and_then(Value::as_array).cloned().unwrap_or_default() {
+    for image in call
+        .request
+        .get("images")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
         let ext = image["ext"].as_str().unwrap_or("png");
-        let bytes = std::fs::read(call.dir.join(format!("in-{}.{ext}", image["index"]))).map_err(|e| TurnFailed::new("failed", e.to_string()))?;
+        let bytes = std::fs::read(call.dir.join(format!("in-{}.{ext}", image["index"])))
+            .map_err(|e| TurnFailed::new("failed", e.to_string()))?;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         content.push(json!({ "type": "input_image", "image_url": format!("data:{};base64,{data}", mime(ext)) }));
     }
     let mut input = Vec::new();
-    if let Some(frame) = call.role.get("instructions").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-        input.push(json!({ "role": "developer", "content": [{ "type": "input_text", "text": frame }] }));
+    if let Some(frame) = call
+        .role
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        input.push(
+            json!({ "role": "developer", "content": [{ "type": "input_text", "text": frame }] }),
+        );
     }
     input.push(json!({ "role": "user", "content": content }));
     let body = json!({ "model": call.role["model"], "input": input, "questions": asked_questions(&call.role["questions"]) });
     if call.state.decided() {
-        return Err(TurnFailed::new("timeout", "The call was cut off before the API was asked."));
+        return Err(TurnFailed::new(
+            "timeout",
+            "The call was cut off before the API was asked.",
+        ));
     }
-    call.state.save(json!({ "turnRequestedAt": iso() })).map_err(|e| TurnFailed::new("failed", e.0))?;
+    call.state
+        .save(json!({ "turnRequestedAt": iso() }))
+        .map_err(|e| TurnFailed::new("failed", e.0))?;
     let started = Instant::now();
     let (status, text) = post(call, &key, &body.to_string(), &s)?;
     let accepted = (200..=299).contains(&status);
@@ -126,24 +167,41 @@ pub fn call(call: &Call) -> Result<Value, TurnFailed> {
                 None if text.is_empty() => "no message".into(),
                 None => "a body that is not JSON. It is not kept".into(),
                 Some(answer) => {
-                    let message = answer.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).map(String::from).unwrap_or_else(|| answer.to_string());
+                    let message = answer
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| answer.to_string());
                     s.quiet(&message).chars().take(400).collect()
                 }
             }
         };
-        let code = if refused { "auth_required" } else if status == 429 { "limited" } else { "failed" };
-        return Err(TurnFailed::new(code, format!("The Decisions API answered {status}: {said}")));
+        let code = if refused {
+            "auth_required"
+        } else if status == 429 {
+            "limited"
+        } else {
+            "failed"
+        };
+        return Err(TurnFailed::new(
+            code,
+            format!("The Decisions API answered {status}: {said}"),
+        ));
     }
     let answer = parsed.unwrap_or(Value::Null);
     let Some(answers) = answer.get("answers").and_then(Value::as_array).cloned() else {
         return Err(TurnFailed::new("failed", "The Decisions API answered without answers. It accepted the request: count it as charged."));
     };
-    let mut data = json!({ "model": answer.get("model").cloned().unwrap_or(Value::Null), "answers": answers });
+    let mut data =
+        json!({ "model": answer.get("model").cloned().unwrap_or(Value::Null), "answers": answers });
     if let Some(judged) = verdict(&call.role["questions"], &answers) {
         data["verdict"] = judged;
     }
-    Ok(json!({ "tokens": decision_tokens(answer.get("usage").unwrap_or(&Value::Null)),
-        "result": { "text": Value::Array(answers.clone()).to_string(), "data": data, "images": [], "durationMs": started.elapsed().as_millis() as u64 } }))
+    Ok(
+        json!({ "tokens": decision_tokens(answer.get("usage").unwrap_or(&Value::Null)),
+        "result": { "text": Value::Array(answers.clone()).to_string(), "data": data, "images": [], "durationMs": started.elapsed().as_millis() as u64 } }),
+    )
 }
 
 /// One POST through the system `curl` (Windows 10 and later, macOS and Linux have it), so the gateway carries no
@@ -151,17 +209,36 @@ pub fn call(call: &Call) -> Result<Value, TurnFailed> {
 /// the job folder that holds no key. HTTPS only, no redirect. Returns the HTTP status and the body.
 fn post(call: &Call, key: &str, body: &str, s: &Scrubber) -> Result<(u16, String), TurnFailed> {
     let body_file = call.dir.join("decisions-request.json");
-    std::fs::write(&body_file, body).map_err(|e| TurnFailed::new("failed", format!("{e}; the API was not asked.")))?;
+    std::fs::write(&body_file, body)
+        .map_err(|e| TurnFailed::new("failed", format!("{e}; the API was not asked.")))?;
     let seconds = (call.timeout_ms / 1000).max(1).to_string();
     let mut command = Command::new("curl");
     // --disable first: no curlrc of the user (retries, tracing, proxies of its own) takes part.
     command
-        .args(["--disable", "-sS", "--proto", "=https", "--max-redirs", "0", "--max-time", &seconds, "-X", "POST", DECISIONS_URL,
-            "-H", "@-", "-H", "content-type: application/json", "--data-binary"])
+        .args([
+            "--disable",
+            "-sS",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--max-time",
+            &seconds,
+            "-X",
+            "POST",
+            DECISIONS_URL,
+            "-H",
+            "@-",
+            "-H",
+            "content-type: application/json",
+            "--data-binary",
+        ])
         .arg(format!("@{}", body_file.display()))
         .args(["-w", "\n%{http_code}"])
         .env_remove("OPENAI_API_KEY")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -174,7 +251,10 @@ fn post(call: &Call, key: &str, body: &str, s: &Scrubber) -> Result<(u16, String
     }
     let unspent = |e: String| {
         let _ = std::fs::remove_file(&body_file);
-        TurnFailed::new("failed", format!("{e}; the API was not asked and nothing was spent."))
+        TurnFailed::new(
+            "failed",
+            format!("{e}; the API was not asked and nothing was spent."),
+        )
     };
     // curl is recorded like Codex: whoever settles a dead worker stops it by pid and start before deciding.
     // The cancellation check, the spawn, the identity and the registration happen under the helper lock. Call::stop
@@ -183,9 +263,12 @@ fn post(call: &Call, key: &str, body: &str, s: &Scrubber) -> Result<(u16, String
     let (pid, stdin, mut stdout, mut stderr) = {
         let mut slot = call.helper.lock().unwrap();
         if call.abort.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(unspent("The call was cut off before the API was asked".into()));
+            return Err(unspent(
+                "The call was cut off before the API was asked".into(),
+            ));
         }
-        call.note_spawn(&call.state).map_err(|e| unspent(e.message))?;
+        call.note_spawn(&call.state)
+            .map_err(|e| unspent(e.message))?;
         let mut child = command.spawn().map_err(|e| {
             let _ = Call::note_pid(&call.state, None);
             unspent(format!("curl could not be started: {e}"))
@@ -198,7 +281,10 @@ fn post(call: &Call, key: &str, body: &str, s: &Scrubber) -> Result<(u16, String
         if let Err(e) = Call::note_pid(&call.state, Some(pid)) {
             drop(slot);
             call.stop();
-            return Err(unspent(format!("curl could not be recorded: {}", e.message)));
+            return Err(unspent(format!(
+                "curl could not be recorded: {}",
+                e.message
+            )));
         }
         (pid, stdin, stdout, stderr)
     };
@@ -206,8 +292,16 @@ fn post(call: &Call, key: &str, body: &str, s: &Scrubber) -> Result<(u16, String
     if let Some(mut stdin) = stdin {
         let _ = stdin.write_all(format!("authorization: Bearer {key}\n").as_bytes());
     }
-    let out_reader = std::thread::spawn(move || { let mut b = Vec::new(); let _ = std::io::Read::read_to_end(&mut stdout, &mut b); b });
-    let err_reader = std::thread::spawn(move || { let mut b = Vec::new(); let _ = std::io::Read::read_to_end(&mut stderr, &mut b); b });
+    let out_reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut b);
+        b
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut b);
+        b
+    });
     // Waits for curl while stop() can still reach it: the child stays in the shared slot until it has exited.
     let status = loop {
         {
@@ -234,7 +328,10 @@ fn post(call: &Call, key: &str, body: &str, s: &Scrubber) -> Result<(u16, String
     };
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let (text, code) = match stdout.rfind('\n') {
-        Some(at) => (stdout[..at].to_string(), stdout[at + 1..].trim().parse::<u16>().unwrap_or(0)),
+        Some(at) => (
+            stdout[..at].to_string(),
+            stdout[at + 1..].trim().parse::<u16>().unwrap_or(0),
+        ),
         None => (String::new(), stdout.trim().parse::<u16>().unwrap_or(0)),
     };
     match output.status.code() {

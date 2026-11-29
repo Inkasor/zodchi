@@ -121,24 +121,30 @@ fn browser_plan(raw: &Value, cfg: &Config, repo: &Path, managed: bool) -> Result
     {
         return fail("Choose headless, or private-desktop on Windows.");
     }
-    let base_url = if managed { "" } else { media::text(&raw["baseUrl"], "baseUrl")? };
+    let base_url = if managed {
+        ""
+    } else {
+        media::text(&raw["baseUrl"], "baseUrl")?
+    };
     let host = base_url
         .strip_prefix("https://")
         .or_else(|| base_url.strip_prefix("http://"));
-    if !managed && !host.is_some_and(|h| {
-        let h = h.strip_suffix('/').unwrap_or(h);
-        !h.is_empty()
-            && !h.contains(['@', '/', '\\', '?', '#'])
-            && !h.chars().any(char::is_whitespace)
-            && (base_url.starts_with("https://")
-                || ["127.0.0.1", "localhost", "[::1]"].iter().any(|local| {
-                    h == *local
-                        || h.strip_prefix(local).is_some_and(|rest| {
-                            rest.strip_prefix(':')
-                                .is_some_and(|p| p.parse::<u16>().is_ok())
-                        })
-                }))
-    }) {
+    if !managed
+        && !host.is_some_and(|h| {
+            let h = h.strip_suffix('/').unwrap_or(h);
+            !h.is_empty()
+                && !h.contains(['@', '/', '\\', '?', '#'])
+                && !h.chars().any(char::is_whitespace)
+                && (base_url.starts_with("https://")
+                    || ["127.0.0.1", "localhost", "[::1]"].iter().any(|local| {
+                        h == *local
+                            || h.strip_prefix(local).is_some_and(|rest| {
+                                rest.strip_prefix(':')
+                                    .is_some_and(|p| p.parse::<u16>().is_ok())
+                            })
+                    }))
+        })
+    {
         return fail("baseUrl needs an HTTPS product origin, or HTTP on loopback.");
     }
     let health = &raw["health"];
@@ -178,10 +184,20 @@ fn conditions(value: &Value, at: &str) -> Result<()> {
         std::slice::from_ref(value)
     };
     for rule in rules {
-        media::fields(rule, &["selector", "text", "count", "normalizeWhitespace"], at)?;
-        if rule.get("count").is_some() && !rule["count"].as_u64().is_some_and(|n| n <= 10000) { return fail(format!("{at}.count needs an integer from 0 to 10000.")); }
-        if rule.get("normalizeWhitespace").is_some() && !rule["normalizeWhitespace"].is_boolean() { return fail(format!("{at}.normalizeWhitespace must be boolean.")); }
-        if rule.get("text").is_some() && rule.get("count").is_some_and(|n| n != 1) { return fail(format!("{at}.text requires count 1.")); }
+        media::fields(
+            rule,
+            &["selector", "text", "count", "normalizeWhitespace"],
+            at,
+        )?;
+        if rule.get("count").is_some() && !rule["count"].as_u64().is_some_and(|n| n <= 10000) {
+            return fail(format!("{at}.count needs an integer from 0 to 10000."));
+        }
+        if rule.get("normalizeWhitespace").is_some() && !rule["normalizeWhitespace"].is_boolean() {
+            return fail(format!("{at}.normalizeWhitespace must be boolean."));
+        }
+        if rule.get("text").is_some() && rule.get("count").is_some_and(|n| n != 1) {
+            return fail(format!("{at}.text requires count 1."));
+        }
         media::text(&rule["selector"], &format!("{at}.selector"))?;
         if let Some(text) = rule.get("text") {
             media::text(text, &format!("{at}.text"))?;
@@ -193,7 +209,13 @@ fn conditions(value: &Value, at: &str) -> Result<()> {
 fn browser_scenario(scenario: &Value, steps: &[Value], managed: bool) -> Result<Value> {
     let mut downloads = Vec::new();
     if let Some(ready) = scenario.get("ready") {
-        conditions(ready, "scenario.ready").map_err(|error| GatewayError(format!("Scenario {}: {}", scenario["id"].as_str().unwrap_or("?"), error.0)))?;
+        conditions(ready, "scenario.ready").map_err(|error| {
+            GatewayError(format!(
+                "Scenario {}: {}",
+                scenario["id"].as_str().unwrap_or("?"),
+                error.0
+            ))
+        })?;
     }
     for (index, step) in steps.iter().enumerate() {
         (|| -> Result<()> {
@@ -383,13 +405,18 @@ fn acceptor_pick(
     skipped: &mut Vec<String>,
     codex: impl Fn() -> std::result::Result<(), String>,
 ) -> Result<models::Pick> {
-    models::ClaudeGate::of(table).one_shot(table, "acceptor", None, skipped, |pick| {
-        match pick.provider.as_str() {
-            "claude" => Err("the acceptor needs image input; the Claude executor does not send images".into()),
-            "codex" => codex(),
-            _ => Ok(()),
-        }
-    }).map_err(GatewayError)
+    models::ClaudeGate::of(table)
+        .one_shot(table, "acceptor", None, skipped, |pick| {
+            match pick.provider.as_str() {
+                "claude" => Err(
+                    "the acceptor needs image input; the Claude executor does not send images"
+                        .into(),
+                ),
+                "codex" => codex(),
+                _ => Ok(()),
+            }
+        })
+        .map_err(GatewayError)
 }
 
 fn role(raw: &Value, cfg: &Config, repo: &Path, skipped: &mut Vec<String>) -> Result<Value> {
@@ -426,7 +453,11 @@ fn role(raw: &Value, cfg: &Config, repo: &Path, skipped: &mut Vec<String>) -> Re
     Ok(role)
 }
 
-pub(super) fn prepare(workflow: &str, raw: &Value, require_workflow: ProjectGate) -> Result<(Config, Value)> {
+pub(super) fn prepare(
+    workflow: &str,
+    raw: &Value,
+    require_workflow: ProjectGate,
+) -> Result<(Config, Value)> {
     let common = [
         "repo",
         "head",
@@ -459,7 +490,11 @@ pub(super) fn prepare(workflow: &str, raw: &Value, require_workflow: ProjectGate
     } else if workflow == PLAYER {
         git.rev("HEAD^{commit}")?
     } else {
-        return fail(if workflow == RELEASE { "release-acceptance requires the deployed commit in head." } else { "candidate-acceptance requires an explicit commit in head." });
+        return fail(if workflow == RELEASE {
+            "release-acceptance requires the deployed commit in head."
+        } else {
+            "candidate-acceptance requires an explicit commit in head."
+        });
     };
     require_workflow(&git, &head, workflow)?;
     if workflow == PLAYER && !cfg!(windows) {
@@ -504,21 +539,44 @@ pub(super) fn prepare(workflow: &str, raw: &Value, require_workflow: ProjectGate
     }
     let mut skipped = Vec::new();
     let role = role(raw, &cfg, &repo, &mut skipped)?;
-    let setup = if workflow == CANDIDATE { candidate::setup(raw)? } else { Value::Null };
-    let tree = if workflow == CANDIDATE { json!(git.rev(&format!("{head}^{{tree}}"))?) } else { Value::Null };
+    let setup = if workflow == CANDIDATE {
+        candidate::setup(raw)?
+    } else {
+        Value::Null
+    };
+    let tree = if workflow == CANDIDATE {
+        json!(git.rev(&format!("{head}^{{tree}}"))?)
+    } else {
+        Value::Null
+    };
     let mut plan = json!({ "scenarios": scenarios, "browser": browser, "choose": raw["choose"], "review": raw["review"], "role": role });
     if workflow == CANDIDATE {
         plan["setup"] = setup;
         plan["tree"] = tree;
         if managed {
             let mut fixture_raw = raw["fixture"].clone();
-            let writes = fixture_raw.as_object_mut().and_then(|o| o.remove("allowedWrites")).unwrap_or(json!([]));
+            let writes = fixture_raw
+                .as_object_mut()
+                .and_then(|o| o.remove("allowedWrites"))
+                .unwrap_or(json!([]));
             for write in list(&writes, "fixture.allowedWrites", 0, 32)? {
                 media::fields(write, &["method", "path"], "fixture.allowedWrites entry")?;
                 let method = media::text(&write["method"], "fixture.allowedWrites.method")?;
-                if !["POST", "PUT", "PATCH", "DELETE"].contains(&method) { return fail("fixture.allowedWrites.method must be POST, PUT, PATCH or DELETE."); }
+                if !["POST", "PUT", "PATCH", "DELETE"].contains(&method) {
+                    return fail(
+                        "fixture.allowedWrites.method must be POST, PUT, PATCH or DELETE.",
+                    );
+                }
                 url_path(&write["path"], "fixture.allowedWrites.path")?;
-                if write["path"].as_str().unwrap().split('/').any(|part| part == "." || part == "..") || write["path"].as_str().unwrap().contains(['?', '%', '*']) { return fail("fixture.allowedWrites.path must be an exact unescaped pathname."); }
+                if write["path"]
+                    .as_str()
+                    .unwrap()
+                    .split('/')
+                    .any(|part| part == "." || part == "..")
+                    || write["path"].as_str().unwrap().contains(['?', '%', '*'])
+                {
+                    return fail("fixture.allowedWrites.path must be an exact unescaped pathname.");
+                }
             }
             plan["fixture"] = fixture::plan(&fixture_raw, &repo, &git, &head)?;
             plan["fixture"]["allowedWrites"] = writes;
@@ -552,7 +610,10 @@ mod tests {
             assert_eq!(pick.provider, "codex");
             assert_eq!(skipped, [format!("acceptor claude/opus: {refusal}")]);
 
-            table.get_mut("acceptor").unwrap()["candidates"].as_array_mut().unwrap().truncate(1);
+            table.get_mut("acceptor").unwrap()["candidates"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
             let error = acceptor_pick(&table, &mut Vec::new(), || panic!("no Codex candidate"))
                 .unwrap_err();
             assert!(error.0.contains(refusal), "{}", error.0);

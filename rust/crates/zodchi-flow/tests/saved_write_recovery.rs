@@ -49,15 +49,24 @@ impl Fixture {
             "rounds": 1, "checks": [], "verify": [],
         });
         let claims = claims::claims_dir(&args::parse(&raw).unwrap().repo_norm);
-        let mut journal = Journal::create(home, &id, &json!({
-            "workflow": "code-package", "version": "1", "base": base,
-            "repo": repo, "branch": "refs/heads/main", "inputs": { "args": raw },
-        })).unwrap();
-        journal.write_text("brief.md", "Apply the proposed edit.").unwrap();
+        let mut journal = Journal::create(
+            home,
+            &id,
+            &json!({
+                "workflow": "code-package", "version": "1", "base": base,
+                "repo": repo, "branch": "refs/heads/main", "inputs": { "args": raw },
+            }),
+        )
+        .unwrap();
+        journal
+            .write_text("brief.md", "Apply the proposed edit.")
+            .unwrap();
         let result = if agent_mode {
             let workspace = home.join("flow-writers").join(&id).join("write");
             let claimed: Vec<_> = files.iter().map(|path| path.to_string()).collect();
-            let snapshot = agent::prepare(&git, &workspace, &base, &claimed, &[], &journal.file("tmp")).unwrap();
+            let snapshot =
+                agent::prepare(&git, &workspace, &base, &claimed, &[], &journal.file("tmp"))
+                    .unwrap();
             journal.append(json!({
                 "kind": "writer prepared", "step": "write", "attempt": 1, "round": 0, "snapshot": snapshot,
             })).unwrap();
@@ -72,18 +81,38 @@ impl Fixture {
         };
         for (step, result) in [
             ("write", result),
-            ("review 1", json!({ "verdict": "approved", "summary": "Approved", "findings": [] })),
+            (
+                "review 1",
+                json!({ "verdict": "approved", "summary": "Approved", "findings": [] }),
+            ),
         ] {
-            journal.append(json!({ "kind": "done", "step": step, "attempt": 1, "result": result })).unwrap();
+            journal
+                .append(json!({ "kind": "done", "step": step, "attempt": 1, "result": result }))
+                .unwrap();
         }
-        Self { git, journal, id, base, claims }
+        Self {
+            git,
+            journal,
+            id,
+            base,
+            claims,
+        }
     }
 
     fn resume(&self) -> Exit {
         let exit = resume(&self.id, None, None).unwrap();
         let events = self.journal.snapshot().unwrap();
-        assert_eq!(events.iter().filter(|event| event["kind"] == "done" && event["step"] == "write").count(), 1);
-        assert!(!events.iter().any(|event| event["effect"] == "gateway job"), "{events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "done" && event["step"] == "write")
+                .count(),
+            1
+        );
+        assert!(
+            !events.iter().any(|event| event["effect"] == "gateway job"),
+            "{events:?}"
+        );
         exit
     }
 
@@ -101,8 +130,11 @@ impl Fixture {
         }
         let events = self.journal.snapshot().unwrap();
         let receipt = &exit.result["savedWrite"];
-        assert!(events.iter().any(|event| event["seq"] == receipt["resultSeq"]
-            && event["kind"] == "done" && event["step"] == receipt["step"]));
+        assert!(events
+            .iter()
+            .any(|event| event["seq"] == receipt["resultSeq"]
+                && event["kind"] == "done"
+                && event["step"] == receipt["step"]));
         assert!(!events.iter().any(|event| event["effect"] == "apply patch"));
         assert_eq!(self.git.rev("HEAD").unwrap(), self.base);
         assert_eq!(fs::read(self.git.root.join(".git/index")).unwrap(), index);
@@ -132,7 +164,11 @@ fn saved_write_is_inspectable_and_replayed_after_refusal() {
         let root = std::env::temp_dir().join(format!("saved-write-{}", new_run_id()));
         fs::create_dir_all(root.join("home")).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "saved_write_is_inspectable_and_replayed_after_refusal", "--nocapture"])
+            .args([
+                "--exact",
+                "saved_write_is_inspectable_and_replayed_after_refusal",
+                "--nocapture",
+            ])
             .env(CHILD, &root)
             .env("HOME", root.join("home"))
             .env("USERPROFILE", root.join("home"))
@@ -145,9 +181,15 @@ fn saved_write_is_inspectable_and_replayed_after_refusal() {
             .env("GIT_COMMITTER_NAME", "Fixture")
             .env("GIT_AUTHOR_EMAIL", "fixture@localhost")
             .env("GIT_COMMITTER_EMAIL", "fixture@localhost")
-            .output().unwrap();
+            .output()
+            .unwrap();
         checks::remove(&root);
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         return;
     };
@@ -159,20 +201,45 @@ fn saved_write_is_inspectable_and_replayed_after_refusal() {
             "outside" => {
                 let f = Fixture::new(&workspace, &home, &[CODE], EXTRA, true);
                 let owner = new_run_id();
-                assert!(claims::open(&f.claims, "owner", &owner, &[EXTRA.into()], "other.md", &f.base).unwrap().is_empty());
+                assert!(claims::open(
+                    &f.claims,
+                    "owner",
+                    &owner,
+                    &[EXTRA.into()],
+                    "other.md",
+                    &f.base
+                )
+                .unwrap()
+                .is_empty());
                 let held = f.refused("claim conflict", EXTRA);
                 assert_eq!(held["owningRuns"], json!([owner]));
-                assert!(held["next"].as_str().unwrap().contains("Wait for the other package"));
+                assert!(held["next"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Wait for the other package"));
                 assert!(claims::close(&f.claims, "owner", &owner, "closed").unwrap());
                 let legacy = claims::file(&f.claims, "legacy");
-                fs::write(&legacy, json!({"label": "legacy", "status": "open", "files": [EXTRA]}).to_string()).unwrap();
-                assert!(f.refused("claim conflict", EXTRA).get("owningRuns").is_none());
+                fs::write(
+                    &legacy,
+                    json!({"label": "legacy", "status": "open", "files": [EXTRA]}).to_string(),
+                )
+                .unwrap();
+                assert!(f
+                    .refused("claim conflict", EXTRA)
+                    .get("owningRuns")
+                    .is_none());
                 fs::remove_file(legacy).unwrap();
                 let waiting = f.refused("scope", EXTRA);
                 assert_eq!(waiting["savedWrite"], held["savedWrite"]);
                 assert!(waiting.get("owningRuns").is_none());
-                assert!(waiting["next"].as_str().unwrap().contains("exactly the proposed paths"));
-                assert_eq!(f.refused("scope", EXTRA)["savedWrite"], waiting["savedWrite"]);
+                assert!(waiting["next"]
+                    .as_str()
+                    .unwrap()
+                    .contains("exactly the proposed paths"));
+                assert_eq!(
+                    f.refused("scope", EXTRA)["savedWrite"],
+                    waiting["savedWrite"]
+                );
                 f.accept(EXTRA);
                 f.applied(EXTRA, &held["savedWrite"]);
             }
@@ -180,7 +247,10 @@ fn saved_write_is_inspectable_and_replayed_after_refusal() {
                 let f = Fixture::new(&workspace, &home, &[PROTECTED], PROTECTED, true);
                 let waiting = f.refused("protected change", PROTECTED);
                 assert_eq!(waiting["protectedChanged"], json!([PROTECTED]));
-                assert_eq!(waiting["savedWrite"]["baselineBlobs"][PROTECTED], json!(f.git.blob_of(BASE).unwrap()));
+                assert_eq!(
+                    waiting["savedWrite"]["baselineBlobs"][PROTECTED],
+                    json!(f.git.blob_of(BASE).unwrap())
+                );
                 f.accept(PROTECTED);
                 f.applied(PROTECTED, &waiting["savedWrite"]);
             }
@@ -189,7 +259,10 @@ fn saved_write_is_inspectable_and_replayed_after_refusal() {
                 fs::write(f.git.root.join(CODE), "local work\n").unwrap();
                 let waiting = f.refused("stale patch", CODE);
                 assert!(waiting.get("owningRuns").is_none());
-                assert!(waiting["next"].as_str().unwrap().contains("To change the patch"));
+                assert!(waiting["next"]
+                    .as_str()
+                    .unwrap()
+                    .contains("To change the patch"));
                 fs::write(f.git.root.join(CODE), BASE).unwrap();
                 f.applied(CODE, &waiting["savedWrite"]);
             }

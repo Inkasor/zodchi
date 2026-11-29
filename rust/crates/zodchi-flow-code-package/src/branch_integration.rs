@@ -54,7 +54,10 @@ fn direct_commit(git: &Git, reference: &str) -> Result<Option<String>> {
     ])?;
     let prefix = format!("{reference}\t");
     match refs.lines().find_map(|line| line.strip_prefix(&prefix)) {
-        Some(fields) => fields.strip_prefix("commit\t\t").map(str::to_owned).map(Some)
+        Some(fields) => fields
+            .strip_prefix("commit\t\t")
+            .map(str::to_owned)
+            .map(Some)
             .ok_or_else(|| GatewayError(format!("{reference} must point directly to a commit."))),
         None => Ok(None),
     }
@@ -123,7 +126,13 @@ fn approved_entry(
         return fail("The retained candidate has been replaced since approval.");
     }
     let tip = target_tip(git, target)?;
-    if !git.test(&["--no-replace-objects", "merge-base", "--is-ancestor", &approved.base, &tip])? {
+    if !git.test(&[
+        "--no-replace-objects",
+        "merge-base",
+        "--is-ancestor",
+        &approved.base,
+        &tip,
+    ])? {
         return fail("The approved base is no longer an ancestor of the target branch.");
     }
     let entry = json!({
@@ -175,7 +184,10 @@ impl<'a> Queue<'a> {
     }
 
     fn lock_existing(&self) -> Result<LockedQueue<'_, 'a>> {
-        let file = OpenOptions::new().read(true).write(true).open(self.dir.join("lock"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.dir.join("lock"));
         match file {
             Ok(file) => self.lock_file(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -210,8 +222,12 @@ impl<'a> Queue<'a> {
             || state["gitCommonDir"] != self.common
             || state["target"] != self.target
             || !state["entries"].is_array()
-            || state.get("ownerDecisions").is_some_and(|decisions| !decisions.is_array())
-            || state.get("landed").is_some_and(|receipts| !receipts.is_array())
+            || state
+                .get("ownerDecisions")
+                .is_some_and(|decisions| !decisions.is_array())
+            || state
+                .get("landed")
+                .is_some_and(|receipts| !receipts.is_array())
         {
             return fail(format!(
                 "Invalid branch integration queue {}.",
@@ -228,9 +244,18 @@ fn recorded_decision<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .chain(state["landed"].as_array().into_iter().flatten().flat_map(|receipt| {
-            receipt["batch"]["integrated"].as_array().into_iter().flatten()
-        }))
+        .chain(
+            state["landed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|receipt| {
+                    receipt["batch"]["integrated"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                }),
+        )
         .find(|decision| decision["entry"]["runId"] == id)
 }
 
@@ -242,7 +267,10 @@ struct LockedQueue<'queue, 'scope> {
 impl LockedQueue<'_, '_> {
     fn append(&self, entry: Value) -> Result<Value> {
         let mut state = self.queue.read()?;
-        if entry["runId"].as_str().is_some_and(|id| recorded_decision(&state, id).is_some()) {
+        if entry["runId"]
+            .as_str()
+            .is_some_and(|id| recorded_decision(&state, id).is_some())
+        {
             return fail("This run already landed or an owner decision removed it from the queue.");
         }
         let entries = state["entries"]

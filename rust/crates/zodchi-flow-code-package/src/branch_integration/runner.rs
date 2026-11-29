@@ -22,7 +22,8 @@ pub(super) fn report(state: &Value, target_tip: &str) -> Value {
     let status = if let Some(reason) = target_drift(state, target_tip) {
         return json!({ "status": "blocked", "reason": reason, "queue": state });
     } else if let Some(status) = batch["hold"]["status"].as_str() {
-        let mut value = json!({ "status": status, "reason": batch["hold"]["reason"], "queue": state });
+        let mut value =
+            json!({ "status": status, "reason": batch["hold"]["reason"], "queue": state });
         if let Some(last) = green.filter(|_| settled_suffix(batch)) {
             value["tip"] = last["commit"].clone();
         }
@@ -49,7 +50,9 @@ pub(super) fn report(state: &Value, target_tip: &str) -> Value {
 
 pub(super) fn target_drift(state: &Value, tip: &str) -> Option<String> {
     if !state["landIntent"].is_null() {
-        return Some("A branch landing is in progress. Retry the same flow land command.".to_owned());
+        return Some(
+            "A branch landing is in progress. Retry the same flow land command.".to_owned(),
+        );
     }
     base_drift(state, tip)
 }
@@ -100,14 +103,24 @@ impl<'a> Epoch<'a> {
         let done = batch["integrated"]
             .as_array()
             .ok_or_else(|| GatewayError("Invalid branch integration history.".into()))?;
-        let entries = state["entries"].as_array().expect("validated queue entries");
+        let entries = state["entries"]
+            .as_array()
+            .expect("validated queue entries");
         if done.len() > entries.len()
-            || !done.iter().zip(entries).all(|(intent, entry)| intent["entry"] == *entry)
+            || !done
+                .iter()
+                .zip(entries)
+                .all(|(intent, entry)| intent["entry"] == *entry)
         {
             return fail("Branch integration history does not match the admitted FIFO.");
         }
         let expected = done.last().map(|last| field(last, "commit")).transpose()?;
-        Ok(Self { base, reference, expected, head: done.len() })
+        Ok(Self {
+            base,
+            reference,
+            expected,
+            head: done.len(),
+        })
     }
 
     pub(super) fn parent(&self) -> &'a str {
@@ -300,7 +313,12 @@ fn consume(
     Ok(json!({ "status": "green", "tip": commit, "queue": state }))
 }
 
-pub(super) fn validate_pending(git: &Git, pending: &Value, entry: &Value, parent: &str) -> Result<()> {
+pub(super) fn validate_pending(
+    git: &Git,
+    pending: &Value,
+    entry: &Value,
+    parent: &str,
+) -> Result<()> {
     let tree = field(pending, "tree")?;
     let commit = field(pending, "commit")?;
     let step = field(pending, "step")?;
@@ -330,7 +348,9 @@ fn hex(value: &str, len: usize) -> bool {
 }
 
 pub(super) fn epoch_ref(reference: &str) -> bool {
-    reference.strip_prefix(PRIVATE_PREFIX).is_some_and(|suffix| hex(suffix, 32))
+    reference
+        .strip_prefix(PRIVATE_PREFIX)
+        .is_some_and(|suffix| hex(suffix, 32))
 }
 
 pub(super) fn oid(value: &str) -> bool {
@@ -420,13 +440,18 @@ struct QueueChecks {
 
 fn require_plan(intent: &Value, plan: &QueueChecks) -> Result<()> {
     if intent["plan"] != plan.pin() {
-        return fail("The pinned branch integration check plan no longer matches the trusted target policy.");
+        return fail(
+            "The pinned branch integration check plan no longer matches the trusted target policy.",
+        );
     }
     Ok(())
 }
 
 pub(super) fn validate_green(
-    git: &Git, home: &Path, state: &Value, epoch: &Epoch<'_>,
+    git: &Git,
+    home: &Path,
+    state: &Value,
+    epoch: &Epoch<'_>,
 ) -> Result<()> {
     let mut parent = epoch.base;
     let batch = &state["batch"];
@@ -438,7 +463,9 @@ pub(super) fn validate_green(
             return fail("The green prefix contains an invalid check receipt.");
         }
         let (_, run) = Journal::open(home, field(entry, "runId")?)?;
-        let origin = intent["checkRepo"].as_str().map(|path| Git::new(Path::new(path)));
+        let origin = intent["checkRepo"]
+            .as_str()
+            .map(|path| Git::new(Path::new(path)));
         let origin = origin.as_ref().unwrap_or(git);
         if origin.root != git.root && common_dir(origin)? != common_dir(git)? {
             return fail("The integration checks belong to a different repository.");
@@ -452,7 +479,8 @@ pub(super) fn validate_green(
         return fail("The queue has an unresolved integration check or ref update.");
     }
     if !batch["hold"].is_null() {
-        let entry = state["entries"].get(epoch.head)
+        let entry = state["entries"]
+            .get(epoch.head)
             .ok_or_else(|| GatewayError("The held suffix has no matching queue entry.".into()))?;
         let pending = &batch["pending"];
         if pending.is_null() {
@@ -558,8 +586,12 @@ mod tests {
             .output();
         checks::remove(&slot);
         let output = result.unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         true
     }
@@ -659,11 +691,7 @@ mod tests {
 
         fn request(&self, words: &[&str]) -> Result<Value> {
             let input = words.iter().copied().map(String::from).collect::<Vec<_>>();
-            integrate_request(
-                &Git::new(&self.git.root),
-                &self.root,
-                parse(&input)?,
-            )
+            integrate_request(&Git::new(&self.git.root), &self.root, parse(&input)?)
         }
 
         fn drain(&self) -> Value {
@@ -680,7 +708,14 @@ mod tests {
 
         fn replace(&self, id: &str, replacement: &str) -> Result<Value> {
             self.request(&[
-                "--replace", id, "--with", replacement, "--onto", TARGET, "--reason", "Owner reviewed the fix",
+                "--replace",
+                id,
+                "--with",
+                replacement,
+                "--onto",
+                TARGET,
+                "--reason",
+                "Owner reviewed the fix",
             ])
         }
 
@@ -944,21 +979,46 @@ mod tests {
         assert_eq!(history[0]["position"], 2);
         assert_eq!(history[0]["entry"], red["queue"]["entries"][1]);
         assert_eq!(history[0]["pending"], red["queue"]["batch"]["pending"]);
-        assert_eq!(staged["queue"]["batch"]["integrated"], green["queue"]["batch"]["integrated"]);
-        assert_eq!(staged["queue"]["entries"], json!([
-            red["queue"]["entries"][0], red["queue"]["entries"][2], red["queue"]["entries"][3],
-        ]));
+        assert_eq!(
+            staged["queue"]["batch"]["integrated"],
+            green["queue"]["batch"]["integrated"]
+        );
+        assert_eq!(
+            staged["queue"]["entries"],
+            json!([
+                red["queue"]["entries"][0],
+                red["queue"]["entries"][2],
+                red["queue"]["entries"][3],
+            ])
+        );
         let reference = staged["queue"]["batch"]["reference"].as_str().unwrap();
-        assert_eq!(f.git.rev(reference).unwrap(), green["tip"].as_str().unwrap());
+        assert_eq!(
+            f.git.rev(reference).unwrap(),
+            green["tip"].as_str().unwrap()
+        );
         assert!(super::super::enqueue(&f.git, &f.root, "red", TARGET).is_err());
-        assert_eq!(f.drain()["queue"]["batch"]["integrated"][1]["entry"]["runId"], "later-a");
+        assert_eq!(
+            f.drain()["queue"]["batch"]["integrated"][1]["entry"]["runId"],
+            "later-a"
+        );
         let second_red = f.drain();
         assert_eq!(second_red["status"], "red");
-        assert_eq!(second_red["queue"]["batch"]["pending"]["entry"]["runId"], "later-b");
+        assert_eq!(
+            second_red["queue"]["batch"]["pending"]["entry"]["runId"],
+            "later-b"
+        );
         assert_eq!(f.skip("red", "Drop the failing change").unwrap(), decision);
         assert!(f.skip("red", "Different decision").is_err());
         assert_eq!(f.status(), second_red);
-        assert_eq!((f.starts("prefix"), f.starts("red"), f.starts("later-a"), f.starts("later-b")), (1, 1, 1, 1));
+        assert_eq!(
+            (
+                f.starts("prefix"),
+                f.starts("red"),
+                f.starts("later-a"),
+                f.starts("later-b")
+            ),
+            (1, 1, 1, 1)
+        );
         assert_eq!(f.git.rev(TARGET).unwrap(), f.base);
     }
 
@@ -981,7 +1041,11 @@ mod tests {
         assert!(f.replace("conflict", "missing").is_err());
         let other_target = "refs/heads/other";
         f.git.run(&["update-ref", other_target, &f.base]).unwrap();
-        f.approve_for("other-branch", &ORIGINAL.replace("bottom", "FIXED"), other_target);
+        f.approve_for(
+            "other-branch",
+            &ORIGINAL.replace("bottom", "FIXED"),
+            other_target,
+        );
         assert!(f.replace("conflict", "other-branch").is_err());
         let commit = f.approve("fix", &ORIGINAL.replace("bottom", "FIXED"));
         let (journal, _) = Journal::open(&f.root, "fix").unwrap();
@@ -995,24 +1059,45 @@ mod tests {
         let other_round = "refs/zodchi/candidates/fix/2";
         f.git.run(&["update-ref", other_round, &commit]).unwrap();
         assert!(f.replace("conflict", "fix").is_err());
-        f.git.run(&["update-ref", "-d", other_round, &commit]).unwrap();
+        f.git
+            .run(&["update-ref", "-d", other_round, &commit])
+            .unwrap();
         let external = Fixture::commit(&f.git, &ORIGINAL.replace("1", "one"), Some(&f.base)).0;
-        f.git.run(&["update-ref", TARGET, &external, &f.base]).unwrap();
+        f.git
+            .run(&["update-ref", TARGET, &external, &f.base])
+            .unwrap();
         assert!(f.replace("conflict", "fix").is_err());
         assert!(f.skip("conflict", "Target moved").is_err());
         assert_eq!(f.status()["queue"], conflict["queue"]);
-        f.git.run(&["update-ref", TARGET, &f.base, &external]).unwrap();
+        f.git
+            .run(&["update-ref", TARGET, &f.base, &external])
+            .unwrap();
         assert_eq!(f.status(), conflict);
 
         let decision = f.replace("conflict", "fix").unwrap();
         let staged = f.status();
         assert_eq!(staged["status"], "queued");
-        assert_eq!(decision["ownerDecision"]["hold"], conflict["queue"]["batch"]["hold"]);
-        assert_eq!(decision["ownerDecision"]["replacement"], staged["queue"]["entries"][1]);
+        assert_eq!(
+            decision["ownerDecision"]["hold"],
+            conflict["queue"]["batch"]["hold"]
+        );
+        assert_eq!(
+            decision["ownerDecision"]["replacement"],
+            staged["queue"]["entries"][1]
+        );
         assert_eq!(staged["queue"]["entries"][1]["commit"], commit);
-        assert_eq!(staged["queue"]["entries"][2], conflict["queue"]["entries"][2]);
-        assert_eq!(staged["queue"]["entries"][3], conflict["queue"]["entries"][3]);
-        assert_eq!(staged["queue"]["batch"]["integrated"], green["queue"]["batch"]["integrated"]);
+        assert_eq!(
+            staged["queue"]["entries"][2],
+            conflict["queue"]["entries"][2]
+        );
+        assert_eq!(
+            staged["queue"]["entries"][3],
+            conflict["queue"]["entries"][3]
+        );
+        assert_eq!(
+            staged["queue"]["batch"]["integrated"],
+            green["queue"]["batch"]["integrated"]
+        );
         assert_eq!(f.starts("fix"), 0);
 
         let checked = f.drain();
@@ -1021,13 +1106,27 @@ mod tests {
         assert_eq!(integrated["entry"]["runId"], "fix");
         assert_eq!(integrated["parent"], green["tip"]);
         assert_eq!(integrated["receipt"]["ok"], true);
-        assert_eq!(integrated["receipt"]["tree"], f.git.rev(&format!("{}^{{tree}}", checked["tip"].as_str().unwrap())).unwrap());
+        assert_eq!(
+            integrated["receipt"]["tree"],
+            f.git
+                .rev(&format!("{}^{{tree}}", checked["tip"].as_str().unwrap()))
+                .unwrap()
+        );
         assert_eq!(f.replace("conflict", "fix").unwrap(), decision);
         assert!(f.skip("conflict", "Change decision").is_err());
         assert_eq!(f.status()["queue"], checked["queue"]);
-        assert_eq!(f.drain()["queue"]["batch"]["integrated"][2]["entry"]["runId"], "later-a");
-        assert_eq!(f.drain()["queue"]["batch"]["integrated"][3]["entry"]["runId"], "later-b");
-        assert_eq!((f.starts("prefix"), f.starts("conflict"), f.starts("fix")), (1, 0, 1));
+        assert_eq!(
+            f.drain()["queue"]["batch"]["integrated"][2]["entry"]["runId"],
+            "later-a"
+        );
+        assert_eq!(
+            f.drain()["queue"]["batch"]["integrated"][3]["entry"]["runId"],
+            "later-b"
+        );
+        assert_eq!(
+            (f.starts("prefix"), f.starts("conflict"), f.starts("fix")),
+            (1, 0, 1)
+        );
         assert_eq!(f.git.rev(TARGET).unwrap(), f.base);
     }
 
@@ -1050,13 +1149,17 @@ mod tests {
         let (mut journal, _) = Journal::open(&f.root, "head").unwrap();
         let lock = journal.lock().unwrap();
         journal.load().unwrap();
-        journal.append(json!({
-            "kind": "check started", "step": step, "attempt": 1,
-            "tree": state["batch"]["pending"]["tree"], "commandIndex": 1, "pid": 7,
-        })).unwrap();
-        journal.append(json!({
-            "kind": "check ended", "step": step, "attempt": 1, "pid": 7, "reaped": "absent",
-        })).unwrap();
+        journal
+            .append(json!({
+                "kind": "check started", "step": step, "attempt": 1,
+                "tree": state["batch"]["pending"]["tree"], "commandIndex": 1, "pid": 7,
+            }))
+            .unwrap();
+        journal
+            .append(json!({
+                "kind": "check ended", "step": step, "attempt": 1, "pid": 7, "reaped": "absent",
+            }))
+            .unwrap();
         drop(lock);
         f.save(&state);
         assert!(f.skip("head", "Inspect first").is_err());
@@ -1065,11 +1168,17 @@ mod tests {
 
         let unknown = f.drain();
         assert_eq!(unknown["status"], "blocked");
-        assert!(unknown["reason"].as_str().unwrap().contains("outcome is unknown"));
+        assert!(unknown["reason"]
+            .as_str()
+            .unwrap()
+            .contains("outcome is unknown"));
         assert!(f.skip("head", "Inspect first").is_err());
         assert!(f.replace("head", "fix").is_err());
         assert_eq!(f.status(), unknown);
-        assert_eq!((f.starts("head"), f.starts("later"), f.starts("fix")), (2, 0, 0));
+        assert_eq!(
+            (f.starts("head"), f.starts("later"), f.starts("fix")),
+            (2, 0, 0)
+        );
     }
 
     const LAND_FIXTURE: &str = "ZODCHI_BRANCH_LAND_FIXTURE";
@@ -1084,8 +1193,19 @@ mod tests {
     impl Fixture {
         fn clean_target(&self) {
             self.git.run(&["config", "user.name", "Flow"]).unwrap();
-            self.git.run(&["config", "user.email", "flow@localhost"]).unwrap();
-            self.git.run(&["restore", "--staged", "--worktree", "--source=HEAD", "--", "code.txt"]).unwrap();
+            self.git
+                .run(&["config", "user.email", "flow@localhost"])
+                .unwrap();
+            self.git
+                .run(&[
+                    "restore",
+                    "--staged",
+                    "--worktree",
+                    "--source=HEAD",
+                    "--",
+                    "code.txt",
+                ])
+                .unwrap();
         }
 
         fn land(&self, green: &Value) -> Result<Value> {
@@ -1094,19 +1214,33 @@ mod tests {
 
         fn cut_land(&self, point: &str) {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", concat!(module_path!(), "::branch_landing_cut_fixture")
-                    .split_once("::").unwrap().1, "--nocapture"])
+                .args([
+                    "--exact",
+                    concat!(module_path!(), "::branch_landing_cut_fixture")
+                        .split_once("::")
+                        .unwrap()
+                        .1,
+                    "--nocapture",
+                ])
                 .env(LAND_FIXTURE, &self.root)
                 .env("ZODCHI_FLOW_CUT", point)
-                .output().unwrap();
-            assert_eq!(output.status.code(), Some(zodchi_flow_engine::boundary::CUT_EXIT), "{}\n{}",
-                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(zodchi_flow_engine::boundary::CUT_EXIT),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 
     #[test]
     fn branch_landing_cut_fixture() {
-        let Some(root) = std::env::var_os(LAND_FIXTURE).map(PathBuf::from) else { return };
+        let Some(root) = std::env::var_os(LAND_FIXTURE).map(PathBuf::from) else {
+            return;
+        };
         let git = Git::new(&root.join("repo"));
         let green = super::super::status(&git, &root, TARGET).unwrap();
         land_prefix(&git, &root, TARGET, &green).unwrap();
@@ -1115,7 +1249,9 @@ mod tests {
 
     #[test]
     fn branch_landing_keeps_a_queued_tail_and_retries_only_the_same_epoch_and_commit() {
-        if ran_in_child() { return; }
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("true");
         f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
         let green = f.drain();
@@ -1126,8 +1262,17 @@ mod tests {
         let landed = f.land(&queued).unwrap();
         assert_eq!(landed["commit"], green["tip"]);
         assert_eq!(landed["count"], 1);
-        assert_eq!(f.git.rev(TARGET).unwrap(), landed["commit"].as_str().unwrap());
-        assert_eq!(fs::read_to_string(f.git.root.join("code.txt")).unwrap().lines().next(), Some("TOP"));
+        assert_eq!(
+            f.git.rev(TARGET).unwrap(),
+            landed["commit"].as_str().unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(f.git.root.join("code.txt"))
+                .unwrap()
+                .lines()
+                .next(),
+            Some("TOP")
+        );
         assert!(f.git.dirty().unwrap().is_empty());
         let next = f.status();
         assert_eq!(next["queue"]["entries"], json!([tail["entry"]]));
@@ -1151,7 +1296,9 @@ mod tests {
 
     #[test]
     fn branch_landing_recovers_intent_and_movement_with_later_admissions() {
-        if ran_in_child() { return; }
+        if ran_in_child() {
+            return;
+        }
         for point in ["branch landing intent", "branch landing ref"] {
             let f = Fixture::new("true");
             f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
@@ -1161,7 +1308,11 @@ mod tests {
             let before = f.status();
             let intent = &before["queue"]["landIntent"];
             assert_eq!(intent["commit"], green["tip"]);
-            let expected = if point.ends_with("intent") { &f.base } else { green["tip"].as_str().unwrap() };
+            let expected = if point.ends_with("intent") {
+                &f.base
+            } else {
+                green["tip"].as_str().unwrap()
+            };
             assert_eq!(f.git.rev(TARGET).unwrap(), expected);
             let a = f.enqueue("arrived-a", &ORIGINAL.replace("bottom", "BOTTOM"));
             let b = f.enqueue("arrived-b", &ORIGINAL.replace("4", "four"));
@@ -1172,7 +1323,10 @@ mod tests {
             let state = f.status();
             assert_eq!(state["queue"]["landed"][0]["intent"], *intent);
             assert_eq!(state["queue"]["entries"], json!([a["entry"], b["entry"]]));
-            let log = f.git.run(&["reflog", "show", "--format=%gs", TARGET]).unwrap();
+            let log = f
+                .git
+                .run(&["reflog", "show", "--format=%gs", TARGET])
+                .unwrap();
             assert_eq!(log.matches("zodchi: land ").count(), 1);
             assert_eq!(f.starts("prefix"), 1);
             assert!(f.git.dirty().unwrap().is_empty());
@@ -1181,7 +1335,9 @@ mod tests {
 
     #[test]
     fn branch_landing_keeps_settled_failures_and_holds_unknown_checks() {
-        if ran_in_child() { return; }
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("! grep -q '^FAIL' code.txt");
         f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
         f.enqueue("conflict", &ORIGINAL.replace("top", "OTHER"));
@@ -1192,14 +1348,24 @@ mod tests {
         f.clean_target();
         let landed = f.land(&conflict).unwrap();
         let next = f.status();
-        assert_eq!(next["queue"]["batch"]["hold"], conflict["queue"]["batch"]["hold"]);
+        assert_eq!(
+            next["queue"]["batch"]["hold"],
+            conflict["queue"]["batch"]["hold"]
+        );
         assert_eq!(next["queue"]["batch"]["base"], landed["commit"]);
         let decision = f.skip("conflict", "Settled conflict").unwrap();
         let red = f.drain();
         assert_eq!(red["status"], "red");
         assert!(red["tip"].is_null());
         let head = red["queue"]["batch"]["reference"].as_str().unwrap();
-        let input = [head, "--onto", TARGET, "--tip", landed["commit"].as_str().unwrap()].map(String::from);
+        let input = [
+            head,
+            "--onto",
+            TARGET,
+            "--tip",
+            landed["commit"].as_str().unwrap(),
+        ]
+        .map(String::from);
         assert!(land_request(&f.git, &f.root, parse_land(&input).unwrap()).is_err());
         assert_eq!(f.skip("conflict", "Settled conflict").unwrap(), decision);
 
@@ -1211,21 +1377,27 @@ mod tests {
         f.clean_target();
         let mut unknown = red["queue"].clone();
         unknown["batch"]["pending"]["receipt"] = Value::Null;
-        unknown["batch"]["hold"] = json!({ "status": "blocked", "reason": "Check outcome is unknown" });
+        unknown["batch"]["hold"] =
+            json!({ "status": "blocked", "reason": "Check outcome is unknown" });
         f.save(&unknown);
         assert!(f.land(&green).is_err());
         assert_eq!(f.git.rev(TARGET).unwrap(), f.base);
         assert_eq!(f.status()["queue"], unknown);
         f.save(&red["queue"]);
         f.land(&green).unwrap();
-        assert_eq!(f.status()["queue"]["batch"]["pending"], red["queue"]["batch"]["pending"]);
+        assert_eq!(
+            f.status()["queue"]["batch"]["pending"],
+            red["queue"]["batch"]["pending"]
+        );
         f.skip("red", "Settled red receipt").unwrap();
         assert_eq!(f.status()["status"], "empty");
     }
 
     #[test]
     fn branch_landing_rejects_wrong_dirty_or_independently_moved_targets() {
-        if ran_in_child() { return; }
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("true");
         f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
         let green = f.drain();
@@ -1237,7 +1409,8 @@ mod tests {
         assert!(land_prefix(&f.git, &f.root, "refs/heads/other", &green).is_err());
 
         let mut wrong_policy = green["queue"].clone();
-        wrong_policy["batch"]["integrated"][0]["plan"]["settings"]["fullInCi"] = json!("different policy");
+        wrong_policy["batch"]["integrated"][0]["plan"]["settings"]["fullInCi"] =
+            json!("different policy");
         f.save(&wrong_policy);
         assert!(f.land(&green).is_err());
         assert_eq!(f.git.rev(TARGET).unwrap(), f.base);

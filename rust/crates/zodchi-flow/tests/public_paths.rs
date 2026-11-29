@@ -44,8 +44,10 @@ type GitShow = fn(&Git, &str, &str) -> Result<Option<Vec<u8>>>;
 type GitCandidateTree = fn(&Git, &str, &[String], &[String], &Path) -> Result<String>;
 type GitExportPaths = fn(&Git, &str, &Path, &Path, Option<&[String]>) -> Result<()>;
 type ModelTable = fn(&Config, &Path, &Map<String, Value>) -> Decoded<Map<String, Value>>;
-type ResolveModels = fn(&Map<String, Value>, &Decoded<()>, &str, bool, &[String]) -> Decoded<ModelPair>;
-type PlanPatch = fn(&Git, &Args, &str, &Patch, &[String]) -> Result<std::result::Result<Plan, Refusal>>;
+type ResolveModels =
+    fn(&Map<String, Value>, &Decoded<()>, &str, bool, &[String]) -> Decoded<ModelPair>;
+type PlanPatch =
+    fn(&Git, &Args, &str, &Patch, &[String]) -> Result<std::result::Result<Plan, Refusal>>;
 
 macro_rules! signatures {
     ($($path:path : $ty:ty;)*) => { $(const _: $ty = $path;)* };
@@ -175,11 +177,7 @@ fn gateway_callback(
     let _: std::result::Result<Value, CallError> = gateway::ask(journal, cfg, call, validate);
 }
 
-fn claude_callback(
-    program: &claude::Program,
-    dir: &Path,
-    started: impl FnOnce() -> Result<()>,
-) {
+fn claude_callback(program: &claude::Program, dir: &Path, started: impl FnOnce() -> Result<()>) {
     let _: std::result::Result<(Value, String), (claude::Sent, String, String)> = claude::call(
         program,
         dir,

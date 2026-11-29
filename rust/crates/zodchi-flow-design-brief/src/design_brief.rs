@@ -176,9 +176,10 @@ fn select_models(cfg: &Config, root: &Path, overrides: &Value) -> Result<Value> 
         let pick = candidates
             .into_iter()
             .find_map(|mut pick| {
-                let same_as_writer = role == "architect" && pair.get("writer").is_some_and(|writer: &Value| {
-                    writer["provider"] == pick.provider && writer["model"] == pick.model
-                });
+                let same_as_writer = role == "architect"
+                    && pair.get("writer").is_some_and(|writer: &Value| {
+                        writer["provider"] == pick.provider && writer["model"] == pick.model
+                    });
                 let available = if same_as_writer {
                     Err("the same model as the writer".into())
                 } else {
@@ -271,7 +272,9 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     // Earlier versions could start research on a plan that the new check would replace.
     // Keep the original question order for any requests that were already recorded.
     let mut research_started = journal.events().iter().any(|event| {
-        event["step"].as_str().is_some_and(|step| step.starts_with("facts "))
+        event["step"]
+            .as_str()
+            .is_some_and(|step| step.starts_with("facts "))
     });
     // A saved draft request or an earlier draft attempt must still be resumable.
     let mut draft_started = journal
@@ -296,7 +299,13 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
             Next::Wait(step) => {
                 let draft = &steps[step];
                 let path = journal.write_text(&format!("{step}.md"), &brief(&run, draft))?;
-                return wait_for_owner(&mut journal, step, &draft["ownerDecisions"], Some(&path), context);
+                return wait_for_owner(
+                    &mut journal,
+                    step,
+                    &draft["ownerDecisions"],
+                    Some(&path),
+                    context,
+                );
             }
             Next::NoRepositoryFacts(counts) => {
                 let mut result = context;
@@ -326,13 +335,20 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                         context["stoppedAt"] = json!("owner stopped at review clarifications");
                     }
                     _ => {
-                        let path = journal.write_text("candidate.md", &brief(&run, &steps[outcome.draft]))?;
+                        let path = journal
+                            .write_text("candidate.md", &brief(&run, &steps[outcome.draft]))?;
                         context["review"] = steps[outcome.review].clone();
-                        return wait_for_owner(&mut journal, REVIEW_DECISION_STEP, &json!([{
-                            "question": "Only non-blocking findings remain. How should the brief proceed?",
-                            "options": [ACCEPT_CLARIFICATIONS, STOP],
-                            "default": STOP,
-                        }]), Some(&path), context);
+                        return wait_for_owner(
+                            &mut journal,
+                            REVIEW_DECISION_STEP,
+                            &json!([{
+                                "question": "Only non-blocking findings remain. How should the brief proceed?",
+                                "options": [ACCEPT_CLARIFICATIONS, STOP],
+                                "default": STOP,
+                            }]),
+                            Some(&path),
+                            context,
+                        );
                     }
                 }
                 return save_result(&mut journal, &run, &material, &steps, context, outcome);
@@ -357,8 +373,13 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                     ),
                 };
                 if at == format!("source input at {step}") {
-                    if !journal.last_event().is_some_and(|event| event["kind"] == "waiting" && event["step"] == step) {
-                        journal.append(json!({ "kind": "waiting", "step": step, "question": reason }))?;
+                    if !journal
+                        .last_event()
+                        .is_some_and(|event| event["kind"] == "waiting" && event["step"] == step)
+                    {
+                        journal.append(
+                            json!({ "kind": "waiting", "step": step, "question": reason }),
+                        )?;
                     }
                     let mut result = context;
                     result["status"] = json!("waiting");
@@ -396,16 +417,22 @@ fn choose_screened_task(
     given: Option<&Value>,
 ) -> Result<Option<Exit>> {
     let screening = &material["taskScreening"];
-    let Some(locations) = screening["locations"].as_array() else { return Ok(None) };
+    let Some(locations) = screening["locations"].as_array() else {
+        return Ok(None);
+    };
     let needs_original = screening["wordApprovalSha256"].is_string();
     let can_allow = needs_original || screening["withWords"].is_object();
     let wait = |journal: &mut Journal, approved: bool| {
         let locations: Vec<_> = locations.iter().filter_map(Value::as_str).collect();
-        let mut question = format!("Screening withheld the task lines listed below.\n- {}\nHow should the brief proceed?", locations.join("\n- "));
+        let mut question = format!(
+            "Screening withheld the task lines listed below.\n- {}\nHow should the brief proceed?",
+            locations.join("\n- ")
+        );
         let mut options = vec![CONTINUE_SCREENED, REPHRASE_TASK];
         if can_allow {
             options.push(ALLOW_TASK_WORDS);
-            question.push_str(" The word exception restores only lines withheld for private words.");
+            question
+                .push_str(" The word exception restores only lines withheld for private words.");
         }
         let mut result = result.clone();
         if needs_original {
@@ -416,9 +443,16 @@ fn choose_screened_task(
                 result["next"] = json!(next);
             }
         }
-        wait_for_owner(journal, TASK_SCREENING_STEP, &json!([{
-            "question": question, "options": options, "default": REPHRASE_TASK,
-        }]), None, result).map(Some)
+        wait_for_owner(
+            journal,
+            TASK_SCREENING_STEP,
+            &json!([{
+                "question": question, "options": options, "default": REPHRASE_TASK,
+            }]),
+            None,
+            result,
+        )
+        .map(Some)
     };
     match owner_reply(journal, TASK_SCREENING_STEP) {
         Some(CONTINUE_SCREENED) => {}
@@ -479,9 +513,13 @@ fn approved_task_words(
 }
 
 fn owner_reply<'a>(journal: &'a Journal, step: &str) -> Option<&'a str> {
-    journal.events().iter().rev().find(|event| {
-        event["step"] == step && event["kind"] == "rerun"
-    })?["ownerAnswer"].as_str().map(str::trim)
+    journal
+        .events()
+        .iter()
+        .rev()
+        .find(|event| event["step"] == step && event["kind"] == "rerun")?["ownerAnswer"]
+        .as_str()
+        .map(str::trim)
 }
 
 enum ModelStep<'a> {
@@ -544,18 +582,32 @@ impl OwnerDecisions {
             if event["kind"] == "waiting" && event["decisions"].is_array() {
                 waiting = Some(event);
             }
-            let Some(reply) = event["ownerAnswer"].as_str() else { continue };
-            let Some(wait) = waiting.take().filter(|wait| wait["step"] == event["step"]) else { continue };
+            let Some(reply) = event["ownerAnswer"].as_str() else {
+                continue;
+            };
+            let Some(wait) = waiting.take().filter(|wait| wait["step"] == event["step"]) else {
+                continue;
+            };
             let decisions = wait["decisions"].as_array().expect("waiting decisions");
             state.closed |= event["noNewDecisions"] == true;
             state.pending.clear();
             state.pending_step = event["step"].as_str().map(String::from);
             if let Some(confirmed) = event["answeredDecisions"].as_array() {
-                state.answered.extend(confirmed.iter().filter_map(Value::as_str).map(String::from));
-                state.pending = decisions.iter().filter(|decision| !state.is_answered(decision)).cloned().collect();
+                state
+                    .answered
+                    .extend(confirmed.iter().filter_map(Value::as_str).map(String::from));
+                state.pending = decisions
+                    .iter()
+                    .filter(|decision| !state.is_answered(decision))
+                    .cloned()
+                    .collect();
             } else if let [decision] = decisions.as_slice() {
-                let matches = decision["screened"] != true && decision["options"].as_array().is_some_and(|options|
-                    options.iter().any(|option| option.as_str() == Some(reply.trim())));
+                let matches = decision["screened"] != true
+                    && decision["options"].as_array().is_some_and(|options| {
+                        options
+                            .iter()
+                            .any(|option| option.as_str() == Some(reply.trim()))
+                    });
                 if matches {
                     if let Some(question) = decision["question"].as_str() {
                         state.answered.push(question.to_string());
@@ -568,48 +620,87 @@ impl OwnerDecisions {
 
     fn is_answered(&self, decision: &Value) -> bool {
         let key = decision_key(decision["question"].as_str().unwrap_or(""));
-        self.answered.iter().any(|question| decision_key(question) == key)
+        self.answered
+            .iter()
+            .any(|question| decision_key(question) == key)
     }
 
     fn pending_for(&self, step: &str) -> &[Value] {
-        if self.pending_step.as_deref() == Some(step) { &self.pending } else { &[] }
+        if self.pending_step.as_deref() == Some(step) {
+            &self.pending
+        } else {
+            &[]
+        }
     }
 
     fn reconcile(&self, step: &str, draft: &mut Value) {
         let pending = self.pending_for(step);
-        if draft["ownerDecisionsReconciled"] == true ||
-            (self.answered.is_empty() && pending.is_empty() && !self.closed) {
+        if draft["ownerDecisionsReconciled"] == true
+            || (self.answered.is_empty() && pending.is_empty() && !self.closed)
+        {
             return;
         }
-        let Some(decisions) = draft["ownerDecisions"].as_array_mut() else { return };
+        let Some(decisions) = draft["ownerDecisions"].as_array_mut() else {
+            return;
+        };
         decisions.retain(|decision| !self.is_answered(decision));
         for pending in pending {
             let key = decision_key(pending["question"].as_str().unwrap_or(""));
-            if !decisions.iter().any(|decision| decision_key(decision["question"].as_str().unwrap_or("")) == key) {
+            if !decisions
+                .iter()
+                .any(|decision| decision_key(decision["question"].as_str().unwrap_or("")) == key)
+            {
                 decisions.push(pending.clone());
             }
         }
         if self.closed && !decisions.is_empty() {
-            let assumptions = decisions.drain(..).map(|decision| {
-                let question = decision["question"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
-                if let Some(default) = decision["default"].as_str() {
-                    let proposed = default.split_whitespace().collect::<Vec<_>>().join(" ");
-                    format!("- {question} Provisional assumption is {proposed}.")
-                } else {
-                    format!("- {question} The choice remains open.")
-                }
-            }).collect::<Vec<_>>().join("\n");
-            draft["markdown"] = json!(format!("{}\n\n## Assumptions\n\n{assumptions}", draft_markdown(draft)));
+            let assumptions = decisions
+                .drain(..)
+                .map(|decision| {
+                    let question = decision["question"]
+                        .as_str()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if let Some(default) = decision["default"].as_str() {
+                        let proposed = default.split_whitespace().collect::<Vec<_>>().join(" ");
+                        format!("- {question} Provisional assumption is {proposed}.")
+                    } else {
+                        format!("- {question} The choice remains open.")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            draft["markdown"] = json!(format!(
+                "{}\n\n## Assumptions\n\n{assumptions}",
+                draft_markdown(draft)
+            ));
         }
         draft["ownerDecisionsReconciled"] = json!(true);
     }
 }
 
 fn decision_key(question: &str) -> String {
-    let folded = question.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let end = [" (ответ владельца", " — ответ владельца", " - ответ владельца", " (owner's answer", " — owner answer"]
-        .into_iter().filter_map(|suffix| folded.find(suffix)).min().unwrap_or(folded.len());
-    folded[..end].trim_end_matches([' ', '?', '.', ':']).to_string()
+    let folded = question
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let end = [
+        " (ответ владельца",
+        " — ответ владельца",
+        " - ответ владельца",
+        " (owner's answer",
+        " — owner answer",
+    ]
+    .into_iter()
+    .filter_map(|suffix| folded.find(suffix))
+    .min()
+    .unwrap_or(folded.len());
+    folded[..end]
+        .trim_end_matches([' ', '?', '.', ':'])
+        .to_string()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -651,7 +742,9 @@ enum Next<'a> {
 }
 
 fn has_repositories(material: &Value) -> bool {
-    material["sources"].as_array().is_some_and(|sources| !sources.is_empty())
+    material["sources"]
+        .as_array()
+        .is_some_and(|sources| !sources.is_empty())
 }
 
 fn next_step<'a>(
@@ -672,7 +765,9 @@ fn next_step<'a>(
                 return Ok(if revised.is_some() {
                     Next::RefusePlan(gap)
                 } else {
-                    Next::Call(ModelStep::Plan { feedback: Some(gap) })
+                    Next::Call(ModelStep::Plan {
+                        feedback: Some(gap),
+                    })
                 });
             }
         }
@@ -720,8 +815,11 @@ fn next_step<'a>(
             review: review_name,
             approved: verdict["verdict"] == "approved" && clear,
         };
-        if verdict["verdict"] != "blocked" && clear
-            && verdict["findings"].as_array().is_some_and(|findings| !findings.is_empty())
+        if verdict["verdict"] != "blocked"
+            && clear
+            && verdict["findings"]
+                .as_array()
+                .is_some_and(|findings| !findings.is_empty())
         {
             return Ok(Next::ReviewClarifications(outcome));
         }
@@ -740,7 +838,8 @@ fn wait_for_owner(
     mut result: Value,
 ) -> Result<Exit> {
     let decisions = questions.as_array().into_iter().flatten();
-    let mut prompt = decisions.clone()
+    let mut prompt = decisions
+        .clone()
         .filter_map(|item| item["question"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
@@ -750,10 +849,9 @@ fn wait_for_owner(
         prompt.push_str(next);
         result["next"] = json!(next);
     }
-    if !journal
-        .last_event()
-        .is_some_and(|event| event["kind"] == "waiting" && event["step"] == step && event["decisions"] == *questions)
-    {
+    if !journal.last_event().is_some_and(|event| {
+        event["kind"] == "waiting" && event["step"] == step && event["decisions"] == *questions
+    }) {
         journal.append(
             json!({ "kind": "waiting", "step": step, "attempt": journal.attempt(step),
             "question": prompt, "decisions": questions, "draft": draft }),
@@ -860,19 +958,28 @@ fn model_step(
             schema = FACTS;
             preamble.push_str("Answer the attached question from the supplied files. For each fact give the file alias, the displayed line number and a verbatim excerpt from that one visible line. Leave the displayed number out of the quote and preserve characters including backticks. Report withheld lines in unknowns.");
             attachments.push(("question.json".into(), question.to_string().into_bytes()));
-            let (files, omitted) = recorded_sources(journal, cfg, material, step, question).map_err(stop)?;
+            let (files, omitted) =
+                recorded_sources(journal, cfg, material, step, question).map_err(stop)?;
             if files.is_empty() {
-                let details = if omitted.is_empty() { String::new() } else { format!(" {}", omitted.join(" ")) };
+                let details = if omitted.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", omitted.join(" "))
+                };
                 return Err(gateway::CallError::Stop { at: format!("source input at {step}"),
                     reason: format!("{} Supply a short source extract with flow reply --file, then resume.{details}", question["question"].as_str().unwrap_or("No readable source was found.")) });
             }
             if !omitted.is_empty() {
-                attachments.push(("unavailable-sources.txt".into(), omitted.join("\n").into_bytes()));
+                attachments.push((
+                    "unavailable-sources.txt".into(),
+                    omitted.join("\n").into_bytes(),
+                ));
             }
             preamble.push_str(" A context or owner-source alias cites the supplied extract rather than the complete Git file.");
             sources = files;
             for (file, source) in &sources {
-                let numbered = source.text
+                let numbered = source
+                    .text
                     .lines()
                     .enumerate()
                     .map(|(index, line)| format!("{} {line}", index + 1))
@@ -892,10 +999,16 @@ fn model_step(
             let pending = owner.pending_for(step);
             if !owner.answered.is_empty() || !pending.is_empty() {
                 let decisions = json!({ "answered": owner.answered, "pending": pending });
-                attachments.push(("owner-decisions.json".into(), decisions.to_string().into_bytes()));
+                attachments.push((
+                    "owner-decisions.json".into(),
+                    decisions.to_string().into_bytes(),
+                ));
             }
             if matches!(call, ModelStep::Fix) {
-                attachments.push(("draft.md".into(), draft_markdown(&steps["draft"]).into_bytes()));
+                attachments.push((
+                    "draft.md".into(),
+                    draft_markdown(&steps["draft"]).into_bytes(),
+                ));
                 let feedback = cleaned_values(&steps["review"], &clean);
                 attachments.push(("review.json".into(), feedback.to_string().into_bytes()));
             }
@@ -935,28 +1048,55 @@ fn model_step(
             Value::Array(findings).to_string().into_bytes(),
         ));
     }
-    let using_extract = sources.keys().any(|name| material["extracts"].get(name).is_some());
+    let using_extract = sources
+        .keys()
+        .any(|name| material["extracts"].get(name).is_some());
     let base = if using_extract {
-        material["researchContext"].as_str().or_else(|| material["context"].as_str())
+        material["researchContext"]
+            .as_str()
+            .or_else(|| material["context"].as_str())
     } else {
         material["context"].as_str()
-    }.unwrap_or("");
+    }
+    .unwrap_or("");
     let mut supplied: BTreeSet<&str> = base.lines().map(str::trim).collect();
-    supplied.extend(sources.values().flat_map(|source| source.text.lines().map(str::trim)));
-    supplied.extend(attachments.iter().filter_map(|(_, bytes)| std::str::from_utf8(bytes).ok())
-        .flat_map(|text| text.lines().map(str::trim)));
+    supplied.extend(
+        sources
+            .values()
+            .flat_map(|source| source.text.lines().map(str::trim)),
+    );
+    supplied.extend(
+        attachments
+            .iter()
+            .filter_map(|(_, bytes)| std::str::from_utf8(bytes).ok())
+            .flat_map(|text| text.lines().map(str::trim)),
+    );
     match &call {
-        ModelStep::Plan { .. } => supplied.extend(material["questions"].as_array().into_iter().flatten()
-            .filter_map(|question| question["question"].as_str()).flat_map(|text| text.lines().map(str::trim))),
-        ModelStep::Facts { question, .. } => supplied.extend(question["question"].as_str().into_iter()
-            .flat_map(|text| text.lines().map(str::trim))),
+        ModelStep::Plan { .. } => supplied.extend(
+            material["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|question| question["question"].as_str())
+                .flat_map(|text| text.lines().map(str::trim)),
+        ),
+        ModelStep::Facts { question, .. } => supplied.extend(
+            question["question"]
+                .as_str()
+                .into_iter()
+                .flat_map(|text| text.lines().map(str::trim)),
+        ),
         _ => {}
     }
     if schema == DRAFT || schema == review_contract::REVIEW_SCHEMA {
         // Verified lines are serialized as JSON strings in the facts attachment.
-        supplied.extend(steps.iter().filter(|(name, _)| name.starts_with("facts "))
-            .flat_map(|(_, data)| data["facts"].as_array().into_iter().flatten())
-            .filter_map(|fact| fact["quote"].as_str()));
+        supplied.extend(
+            steps
+                .iter()
+                .filter(|(name, _)| name.starts_with("facts "))
+                .flat_map(|(_, data)| data["facts"].as_array().into_iter().flatten())
+                .filter_map(|fact| fact["quote"].as_str()),
+        );
     }
     if schema == DRAFT {
         supplied.extend(REQUIRED_HEADINGS);
@@ -981,13 +1121,17 @@ fn model_step(
                 return Err("The model answer must be an object.".into());
             }
             let mut screening = AnswerScreening {
-                scrubber: &scrubber, places: &places, public: material["public"] == true,
-                supplied: &supplied, rejected: Vec::new(),
+                scrubber: &scrubber,
+                places: &places,
+                public: material["public"] == true,
+                supplied: &supplied,
+                rejected: Vec::new(),
             };
             match schema {
                 PLAN => validate_plan(material, answer, &mut screening),
                 FACTS => {
-                    let repository_facts = design_material::retain_verified_facts(answer, &sources, &screening)?;
+                    let repository_facts =
+                        design_material::retain_verified_facts(answer, &sources, &screening)?;
                     screen_unknowns(answer, &mut screening)?;
                     if !material_sources.is_empty() {
                         answer["repositoryFacts"] = json!(repository_facts);
@@ -996,7 +1140,9 @@ fn model_step(
                 }
                 DRAFT => {
                     if let Some(fields) = answer.as_object_mut() {
-                        fields.retain(|field, _| matches!(field.as_str(), "markdown" | "ownerDecisions" | "unverified"));
+                        fields.retain(|field, _| {
+                            matches!(field.as_str(), "markdown" | "ownerDecisions" | "unverified")
+                        });
                     }
                     normalize_draft(answer, &mut screening)?;
                     owner.reconcile(step, answer);
@@ -1012,18 +1158,40 @@ fn model_step(
     )
 }
 
-fn screen_unknowns(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std::result::Result<(), String> {
+fn screen_unknowns(
+    answer: &mut Value,
+    screening: &mut AnswerScreening<'_>,
+) -> std::result::Result<(), String> {
     let facts_empty = answer["facts"].as_array().is_some_and(Vec::is_empty);
-    let rejected_facts = answer["rejectedFacts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let rejected_facts = answer["rejectedFacts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let has_rejected_facts = !rejected_facts.is_empty();
-    let private_facts = rejected_facts.iter().any(|fact| matches!(fact["reason"].as_str(),
-        Some("private-word" | "credential" | "private-path")));
-    let unknowns = answer["unknowns"].as_array_mut().expect("validated unknowns");
+    let private_facts = rejected_facts.iter().any(|fact| {
+        matches!(
+            fact["reason"].as_str(),
+            Some("private-word" | "credential" | "private-path")
+        )
+    });
+    let unknowns = answer["unknowns"]
+        .as_array_mut()
+        .expect("validated unknowns");
     let withheld = screen_list(unknowns, "unknowns", screening);
-    if facts_empty && (private_facts || withheld > 0)
-        && !unknowns.iter().filter_map(Value::as_str).any(|text| !text.trim().is_empty())
+    if facts_empty
+        && (private_facts || withheld > 0)
+        && !unknowns
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|text| !text.trim().is_empty())
     {
-        return Err(screening_error(screening, answer["rejectedFacts"].as_array().map(Vec::as_slice).unwrap_or(&[])));
+        return Err(screening_error(
+            screening,
+            answer["rejectedFacts"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        ));
     }
     if facts_empty && has_rejected_facts {
         unknowns.push(json!("No cited facts could be verified for this question."));
@@ -1036,7 +1204,9 @@ fn screen_unknowns(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> s
 }
 
 fn screen_field(value: &mut Value, field: &str, screening: &mut AnswerScreening<'_>) -> bool {
-    let Some(text) = value.as_str() else { return false };
+    let Some(text) = value.as_str() else {
+        return false;
+    };
     let visible = screening.keep_lines(field, text);
     if visible == text {
         return false;
@@ -1057,24 +1227,45 @@ fn screen_list(items: &mut Vec<Value>, field: &str, screening: &mut AnswerScreen
     changed
 }
 
-fn screen_draft(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std::result::Result<(), String> {
+fn screen_draft(
+    answer: &mut Value,
+    screening: &mut AnswerScreening<'_>,
+) -> std::result::Result<(), String> {
     let markdown = answer["markdown"].as_str().expect("normalized Markdown");
     let visible = screening.keep_lines("markdown", markdown);
     if visible != markdown {
-        if !visible.lines().map(str::trim).any(|line| !line.is_empty() && !REQUIRED_HEADINGS.contains(&line)) {
+        if !visible
+            .lines()
+            .map(str::trim)
+            .any(|line| !line.is_empty() && !REQUIRED_HEADINGS.contains(&line))
+        {
             return Err(screening_error(screening, &[]));
         }
         let visible = visible.trim();
-        answer["markdown"] = if visible.starts_with("# ") { json!(visible) } else {
+        answer["markdown"] = if visible.starts_with("# ") {
+            json!(visible)
+        } else {
             json!(format!("# Design brief\n\n{visible}"))
         };
     }
     screen_optional_list(answer, "unverified", screening)?;
-    for (index, item) in answer["ownerDecisions"].as_array_mut().expect("validated decisions").iter_mut().enumerate() {
+    for (index, item) in answer["ownerDecisions"]
+        .as_array_mut()
+        .expect("validated decisions")
+        .iter_mut()
+        .enumerate()
+    {
         let index = index + 1;
         let field = format!("ownerDecisions[{index}]");
-        let changed = screen_field(&mut item["question"], &format!("{field}.question"), screening);
-        let question_withheld = changed && item["question"].as_str().is_some_and(|text| text.trim().is_empty());
+        let changed = screen_field(
+            &mut item["question"],
+            &format!("{field}.question"),
+            screening,
+        );
+        let question_withheld = changed
+            && item["question"]
+                .as_str()
+                .is_some_and(|text| text.trim().is_empty());
         screen_field(&mut item["default"], &format!("{field}.default"), screening);
         let options = item["options"].as_array_mut().expect("validated options");
         let prior_options = options.len();
@@ -1082,24 +1273,38 @@ fn screen_draft(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std:
         let withheld = prior_options - options.len();
         if options.len() < 2 || question_withheld || item["screened"] == true {
             item["screened"] = json!(true);
-            item["withheldOptions"] = json!(item["withheldOptions"].as_u64().unwrap_or(0) + withheld as u64);
+            item["withheldOptions"] =
+                json!(item["withheldOptions"].as_u64().unwrap_or(0) + withheld as u64);
             item["default"] = Value::Null;
             if question_withheld {
                 item["question"] = json!(format!("Question {index} withheld by screening."));
             }
         }
-        if !item["options"].as_array().expect("validated options").contains(&item["default"]) {
+        if !item["options"]
+            .as_array()
+            .expect("validated options")
+            .contains(&item["default"])
+        {
             item["default"] = Value::Null;
         }
     }
     Ok(())
 }
 
-fn screen_review(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std::result::Result<(), String> {
+fn screen_review(
+    answer: &mut Value,
+    screening: &mut AnswerScreening<'_>,
+) -> std::result::Result<(), String> {
     review_contract::check_review(answer)?;
-    answer.as_object_mut().expect("validated review").retain(|field, _| {
-        matches!(field.as_str(), "verdict" | "summary" | "findings" | "notVerified")
-    });
+    answer
+        .as_object_mut()
+        .expect("validated review")
+        .retain(|field, _| {
+            matches!(
+                field.as_str(),
+                "verdict" | "summary" | "findings" | "notVerified"
+            )
+        });
     if let Some(summary) = answer.get_mut("summary") {
         if !summary.is_string() {
             return Err("The review needs a text summary.".into());
@@ -1107,15 +1312,31 @@ fn screen_review(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std
         screen_field(summary, "summary", screening);
     }
     screen_optional_list(answer, "notVerified", screening)?;
-    for (index, finding) in answer["findings"].as_array_mut().expect("validated findings").iter_mut().enumerate() {
+    for (index, finding) in answer["findings"]
+        .as_array_mut()
+        .expect("validated findings")
+        .iter_mut()
+        .enumerate()
+    {
         let fields = finding.as_object_mut().expect("validated finding");
-        fields.retain(|field, _| matches!(field.as_str(), "id" | "severity" | "location" | "problem" | "consequence" | "fix"));
+        fields.retain(|field, _| {
+            matches!(
+                field.as_str(),
+                "id" | "severity" | "location" | "problem" | "consequence" | "fix"
+            )
+        });
         for (field, value) in fields {
             if !value.is_string() {
                 return Err(format!("findings[{}].{field} must be text.", index + 1));
             }
-            let was_blocking = field == "severity" && !matches!(value.as_str(), Some("nit" | "pre-existing"));
-            if screen_field(value, &format!("findings[{}].{field}", index + 1), screening) && was_blocking {
+            let was_blocking =
+                field == "severity" && !matches!(value.as_str(), Some("nit" | "pre-existing"));
+            if screen_field(
+                value,
+                &format!("findings[{}].{field}", index + 1),
+                screening,
+            ) && was_blocking
+            {
                 // Screening finding text must never turn a blocking review into approval.
                 *value = json!("important");
             }
@@ -1124,9 +1345,15 @@ fn screen_review(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std
     Ok(())
 }
 
-fn screen_optional_list(answer: &mut Value, field: &str, screening: &mut AnswerScreening<'_>) -> std::result::Result<(), String> {
+fn screen_optional_list(
+    answer: &mut Value,
+    field: &str,
+    screening: &mut AnswerScreening<'_>,
+) -> std::result::Result<(), String> {
     if let Some(items) = answer.get_mut(field) {
-        let items = items.as_array_mut().ok_or_else(|| format!("{field} must be an array."))?;
+        let items = items
+            .as_array_mut()
+            .ok_or_else(|| format!("{field} must be an array."))?;
         if let Some(index) = items.iter().position(|item| !item.is_string()) {
             return Err(format!("{field}[{}] must be text.", index + 1));
         }
@@ -1136,10 +1363,25 @@ fn screen_optional_list(answer: &mut Value, field: &str, screening: &mut AnswerS
 }
 
 fn screening_error(screening: &AnswerScreening<'_>, facts: &[Value]) -> String {
-    let locations = facts.iter().map(|entry| format!("fact {} ({})", entry["fact"], entry["reason"].as_str().unwrap_or("rejected")))
-        .chain(screening.rejected.iter().map(|entry| format!("{}:{} ({})",
-            entry["field"].as_str().unwrap_or("answer"), entry["line"], entry["reason"].as_str().unwrap_or("rejected"))))
-        .collect::<Vec<_>>().join(", ");
+    let locations = facts
+        .iter()
+        .map(|entry| {
+            format!(
+                "fact {} ({})",
+                entry["fact"],
+                entry["reason"].as_str().unwrap_or("rejected")
+            )
+        })
+        .chain(screening.rejected.iter().map(|entry| {
+            format!(
+                "{}:{} ({})",
+                entry["field"].as_str().unwrap_or("answer"),
+                entry["line"],
+                entry["reason"].as_str().unwrap_or("rejected")
+            )
+        }))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!("The answer contains material that would change during screening. No usable answer remains after withholding {locations}.")
 }
 
@@ -1184,35 +1426,63 @@ fn recorded_sources(
         let text: BTreeMap<String, String> = serde_json::from_str(&data)
             .map_err(|error| GatewayError(format!("Invalid saved sources: {error}")))?;
         let repository_sources = saved["repositorySources"].as_array();
-        let files = text.into_iter().map(|(alias, text)| {
-            // Old source records contain only the supplied text. Resolve their aliases against the pinned material.
-            let repository = repository_sources.map_or_else(
-                || design_material::repository_alias(material, &alias),
-                |sources| sources.iter().any(|source| source.as_str() == Some(alias.as_str())),
-            );
-            let origin = if repository { Origin::Repository } else { Origin::Context };
-            (alias, Source { text, origin })
-        }).collect();
-        let omitted = saved["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        let files = text
+            .into_iter()
+            .map(|(alias, text)| {
+                // Old source records contain only the supplied text. Resolve their aliases against the pinned material.
+                let repository = repository_sources.map_or_else(
+                    || design_material::repository_alias(material, &alias),
+                    |sources| {
+                        sources
+                            .iter()
+                            .any(|source| source.as_str() == Some(alias.as_str()))
+                    },
+                );
+                let origin = if repository {
+                    Origin::Repository
+                } else {
+                    Origin::Context
+                };
+                (alias, Source { text, origin })
+            })
+            .collect();
+        let omitted = saved["omitted"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
         return Ok((files, omitted));
     }
     let (mut files, omitted) = design_material::question_sources(cfg, material, question)?;
-    if let Some(answer) = journal.events().iter().rev().find(|event| event["kind"] == "rerun" && event["step"] == step)
+    if let Some(answer) = journal
+        .events()
+        .iter()
+        .rev()
+        .find(|event| event["kind"] == "rerun" && event["step"] == step)
         .and_then(|event| event["ownerAnswer"].as_str())
     {
         let scrubber = design_material::scrubber(cfg, material)?;
         let places = places(cfg, material["sources"].as_array().expect("pinned sources"));
         let answer = design_material::clean(&scrubber, answer, &places, material["public"] == true);
-        if answer.lines().any(|line| !line.trim().is_empty() && engine::input_common::withheld_lines(line) == 0) {
+        if answer
+            .lines()
+            .any(|line| !line.trim().is_empty() && engine::input_common::withheld_lines(line) == 0)
+        {
             files.insert("owner-source.md".into(), Source::context(answer));
         }
     }
-    let text: BTreeMap<_, _> = files.iter().map(|(alias, source)| (alias, &source.text)).collect();
+    let text: BTreeMap<_, _> = files
+        .iter()
+        .map(|(alias, source)| (alias, &source.text))
+        .collect();
     let data = serde_json::to_string(&text).expect("source map is JSON");
     journal.write_text(&name, &data)?;
     let mut event = json!({ "kind": "sources", "step": step, "attempt": attempt, "digest": sha256_hex(&data), "omitted": omitted });
     if has_repositories(material) {
-        event["repositorySources"] = json!(files.iter()
+        event["repositorySources"] = json!(files
+            .iter()
             .filter(|(_, source)| source.origin == Origin::Repository)
             .map(|(alias, _)| alias)
             .collect::<Vec<_>>());
@@ -1221,11 +1491,16 @@ fn recorded_sources(
     Ok((files, omitted))
 }
 
-fn validate_plan(material: &Value, answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std::result::Result<(), String> {
+fn validate_plan(
+    material: &Value,
+    answer: &mut Value,
+    screening: &mut AnswerScreening<'_>,
+) -> std::result::Result<(), String> {
     let given = material["questions"].as_array().expect("pinned questions");
     let has_repos = has_repositories(material);
     let available = |alias: &str| {
-        design_material::repository_alias(material, alias) || material["extracts"].get(alias).is_some()
+        design_material::repository_alias(material, alias)
+            || material["extracts"].get(alias).is_some()
     };
     let Some(planned) = answer["questions"].as_array_mut() else {
         return Err("questions must be an array.".into());
@@ -1239,68 +1514,114 @@ fn validate_plan(material: &Value, answer: &mut Value, screening: &mut AnswerScr
     }
     for (index, item) in planned.iter_mut().enumerate() {
         let field = format!("questions[{}]", index + 1);
-        if item["question"].as_str().is_none_or(|question| question.trim().is_empty()) {
+        if item["question"]
+            .as_str()
+            .is_none_or(|question| question.trim().is_empty())
+        {
             return Err(format!("{field}.question must be nonempty text."));
         }
-        let files = item["files"].as_array().ok_or_else(|| format!("{field}.files must be an array."))?;
+        let files = item["files"]
+            .as_array()
+            .ok_or_else(|| format!("{field}.files must be an array."))?;
         if let Some(index) = files.iter().position(|file| {
-            file.as_str().is_none_or(|alias| !has_repos && !available(alias))
+            file.as_str()
+                .is_none_or(|alias| !has_repos && !available(alias))
         }) {
-            return Err(format!("{field}.files[{}] must be an available file alias.", index + 1));
+            return Err(format!(
+                "{field}.files[{}] must be an available file alias.",
+                index + 1
+            ));
         }
         if item.get("notCode").is_some_and(|value| !value.is_boolean()) {
             return Err(format!("{field}.notCode must be true or false."));
         }
         if let Some(requested) = given.get(index) {
-            if requested["files"].as_array().into_iter().flatten()
+            if requested["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .any(|file| !files.contains(file))
             {
-                return Err(format!("{field}.files must retain the required source aliases."));
+                return Err(format!(
+                    "{field}.files must retain the required source aliases."
+                ));
             }
             if item["question"] != requested["question"] {
-                let changed = screen_field(&mut item["question"], &format!("{field}.question"), screening);
-                let question = item["question"].as_str().expect("screened question").trim_end();
+                let changed = screen_field(
+                    &mut item["question"],
+                    &format!("{field}.question"),
+                    screening,
+                );
+                let question = item["question"]
+                    .as_str()
+                    .expect("screened question")
+                    .trim_end();
                 if !changed || requested["question"].as_str().map(str::trim_end) != Some(question) {
-                    return Err(format!("{field}.question must match the supplied question."));
+                    return Err(format!(
+                        "{field}.question must match the supplied question."
+                    ));
                 }
                 item["question"] = requested["question"].clone();
             }
         } else {
-            screen_field(&mut item["question"], &format!("{field}.question"), screening);
+            screen_field(
+                &mut item["question"],
+                &format!("{field}.question"),
+                screening,
+            );
         }
         if has_repos {
             // Guessed paths outside the pinned inventory cannot supply evidence.
             let mut file_index = 0;
-            item["files"].as_array_mut().expect("has files").retain(|file| {
-                file_index += 1;
-                let alias = file.as_str().expect("validated alias");
-                if available(alias) {
-                    return true;
-                }
-                screening.keep_lines(&format!("{field}.files[{file_index}]"), alias);
-                false
-            });
+            item["files"]
+                .as_array_mut()
+                .expect("has files")
+                .retain(|file| {
+                    file_index += 1;
+                    let alias = file.as_str().expect("validated alias");
+                    if available(alias) {
+                        return true;
+                    }
+                    screening.keep_lines(&format!("{field}.files[{file_index}]"), alias);
+                    false
+                });
         }
-        item.as_object_mut().expect("validated question").retain(|field, _| {
-            matches!(field.as_str(), "question" | "files" | "notCode")
-        });
+        item.as_object_mut()
+            .expect("validated question")
+            .retain(|field, _| matches!(field.as_str(), "question" | "files" | "notCode"));
     }
-    planned.retain(|item| item["question"].as_str().is_some_and(|text| !text.trim().is_empty()));
+    planned.retain(|item| {
+        item["question"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+    });
     if planned.is_empty() {
         return Err(screening_error(screening, &[]));
     }
-    answer.as_object_mut().expect("validated plan").retain(|field, _| field == "questions");
+    answer
+        .as_object_mut()
+        .expect("validated plan")
+        .retain(|field, _| field == "questions");
     Ok(())
 }
 
 fn plan_gap<'a>(material: &Value, questions: &'a Value) -> Option<PlanGap<'a>> {
     let questions = questions.as_array()?;
     let all_not_code = questions.iter().all(|item| item["notCode"] == true);
-    let offending: Vec<_> = questions.iter().filter(|item| {
-        all_not_code || (item["notCode"] != true
-            && !item["files"].as_array().into_iter().flatten().filter_map(Value::as_str)
-                .any(|alias| design_material::repository_alias(material, alias)))
-    }).filter_map(|item| item["question"].as_str()).collect();
+    let offending: Vec<_> = questions
+        .iter()
+        .filter(|item| {
+            all_not_code
+                || (item["notCode"] != true
+                    && !item["files"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .any(|alias| design_material::repository_alias(material, alias)))
+        })
+        .filter_map(|item| item["question"].as_str())
+        .collect();
     (!offending.is_empty()).then_some(PlanGap {
         reason: if all_not_code {
             "Every planned question is marked notCode."
@@ -1311,7 +1632,10 @@ fn plan_gap<'a>(material: &Value, questions: &'a Value) -> Option<PlanGap<'a>> {
     })
 }
 
-fn normalize_draft(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std::result::Result<(), String> {
+fn normalize_draft(
+    answer: &mut Value,
+    screening: &mut AnswerScreening<'_>,
+) -> std::result::Result<(), String> {
     let Some(markdown) = answer["markdown"].as_str() else {
         return Err("markdown must be text.".into());
     };
@@ -1337,8 +1661,13 @@ fn normalize_draft(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> s
     };
     for (index, item) in decisions.iter_mut().enumerate() {
         let field = format!("ownerDecisions[{}]", index + 1);
-        let Some(options) = item["options"].as_array().filter(|options| options.len() >= 2) else {
-            return Err(format!("{field}.options must be an array with at least two entries."));
+        let Some(options) = item["options"]
+            .as_array()
+            .filter(|options| options.len() >= 2)
+        else {
+            return Err(format!(
+                "{field}.options must be an array with at least two entries."
+            ));
         };
         if let Some(index) = options.iter().position(|option| !option.is_string()) {
             return Err(format!("{field}.options[{}] must be text.", index + 1));
@@ -1353,29 +1682,34 @@ fn normalize_draft(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> s
             }
             item["default"] = Value::Null;
         }
-        item.as_object_mut().expect("validated decision").retain(|field, _| {
-            matches!(field.as_str(), "question" | "options" | "default")
-        });
+        item.as_object_mut()
+            .expect("validated decision")
+            .retain(|field, _| matches!(field.as_str(), "question" | "options" | "default"));
     }
     Ok(())
 }
 
 fn normalize_headings(text: &str) -> String {
     let mut fenced = false;
-    text.lines().map(|line| {
-        let heading = line.trim();
-        if heading.starts_with("```") || heading.starts_with("~~~") {
-            fenced = !fenced;
-        }
-        if fenced || !heading.starts_with("## ") {
-            return line;
-        }
-        match heading.to_lowercase().as_str() {
-            "## проверки" => REQUIRED_HEADINGS[1],
-            "## граница ревью" | "## границы ревью" => REQUIRED_HEADINGS[0],
-            _ => line,
-        }
-    }).collect::<Vec<_>>().join("\n")
+    text.lines()
+        .map(|line| {
+            let heading = line.trim();
+            if heading.starts_with("```") || heading.starts_with("~~~") {
+                fenced = !fenced;
+            }
+            if fenced || !heading.starts_with("## ") {
+                return line;
+            }
+            match heading.to_lowercase().as_str() {
+                "## проверки" => REQUIRED_HEADINGS[1],
+                "## граница ревью" | "## границы ревью" => {
+                    REQUIRED_HEADINGS[0]
+                }
+                _ => line,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn draft_markdown(draft: &Value) -> String {
@@ -1421,13 +1755,17 @@ impl FactCounts {
             let facts = data["facts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             counts.accepted += facts.len();
             counts.rejected += data["rejectedFacts"].as_array().map(Vec::len).unwrap_or(0);
-            counts.repository += data["repositoryFacts"].as_u64()
+            counts.repository += data["repositoryFacts"]
+                .as_u64()
                 .and_then(|count| usize::try_from(count).ok())
                 .filter(|&count| count <= facts.len())
                 .unwrap_or_else(|| {
                     // Older verified answers have no count. Use the source selection in their pinned inputs.
-                    facts.iter().filter_map(|fact| fact["file"].as_str())
-                        .filter(|alias| design_material::repository_alias(material, alias)).count()
+                    facts
+                        .iter()
+                        .filter_map(|fact| fact["file"].as_str())
+                        .filter(|alias| design_material::repository_alias(material, alias))
+                        .count()
                 });
         }
         counts

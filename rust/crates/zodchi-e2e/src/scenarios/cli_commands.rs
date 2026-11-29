@@ -1,5 +1,5 @@
-use crate::harness::{World, selected_codex_fixture};
-use serde_json::{Map, Value, json};
+use crate::harness::{selected_codex_fixture, World};
+use serde_json::{json, Map, Value};
 use std::{
     fs, io,
     path::Path,
@@ -175,10 +175,9 @@ fn command(
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     let result = w.command_with_env(exe, &args, cwd, &env);
     let entry = w.commands.last_mut().unwrap();
-    entry["env"] = json!(
-        env.into_iter()
-            .collect::<std::collections::BTreeMap<_, _>>()
-    );
+    entry["env"] = json!(env
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>());
     let (code, stdout, _) = result?;
     if matches!(args[0].as_str(), "account" | "check") {
         entry["fakeExitedBytes"] = json!(read(&w.codex.join("fake-exited"))?);

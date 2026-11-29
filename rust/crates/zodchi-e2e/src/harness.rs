@@ -19,7 +19,10 @@ pub fn set_bin_dir(bin: PathBuf) {
 
 pub fn selected_codex_fixture(flow: bool) -> io::Result<PathBuf> {
     let bin = BIN_DIR.get().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "missing selected --bin-dir for Fake Codex")
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing selected --bin-dir for Fake Codex",
+        )
     })?;
     native_fixture(bin, flow)
 }
@@ -539,7 +542,10 @@ impl World {
                 let plan = cwd.join(&args[3]);
                 let bytes = snapshot(&plan)?;
                 let mut packages = Vec::new();
-                if let Some(value) = bytes.as_ref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()) {
+                if let Some(value) = bytes
+                    .as_ref()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                {
                     if let Some(items) = value["packages"].as_array() {
                         for item in items {
                             if let Some(name) = item["args"].as_str() {
@@ -549,7 +555,8 @@ impl World {
                         }
                     }
                 }
-                entry["waveInputs"] = json!({"plan": {"path": plan, "bytes": bytes}, "packages": packages});
+                entry["waveInputs"] =
+                    json!({"plan": {"path": plan, "bytes": bytes}, "packages": packages});
             }
             if let Some(index) = args.iter().position(|arg| arg == "--list") {
                 if let Some(path) = args.get(index + 1) {

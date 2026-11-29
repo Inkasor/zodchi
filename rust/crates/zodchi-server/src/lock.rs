@@ -27,14 +27,24 @@ impl PidLock {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut handle = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(file)?;
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(file)?;
         match handle.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => return fail(format!("{} cannot be locked: {e}", file.display())),
+            Err(TryLockError::Error(e)) => {
+                return fail(format!("{} cannot be locked: {e}", file.display()))
+            }
         }
         // Informational only; the lock does not depend on it.
-        let _ = handle.set_len(0).and_then(|_| handle.write_all(owner_line().as_bytes())).and_then(|_| handle.flush());
+        let _ = handle
+            .set_len(0)
+            .and_then(|_| handle.write_all(owner_line().as_bytes()))
+            .and_then(|_| handle.flush());
         Ok(Some(PidLock { _file: handle }))
     }
 

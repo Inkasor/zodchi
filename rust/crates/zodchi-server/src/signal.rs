@@ -20,7 +20,10 @@ mod imp {
     use super::{DONE, STOP};
     use std::sync::atomic::Ordering;
     extern "system" {
-        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
     }
 
     /// Runs on a thread of its own. For a closing console the process ends when it returns, so it waits (a few

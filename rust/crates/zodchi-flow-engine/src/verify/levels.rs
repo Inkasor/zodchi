@@ -77,19 +77,34 @@ impl ReleasePolicy {
 impl GithubPolicy {
     fn parse(value: &Value) -> Result<Self> {
         let field = "release.github";
-        object(value, field, &["repository", "repositoryId", "workflowId", "workflowPath", "branch", "checks"])?;
+        object(
+            value,
+            field,
+            &[
+                "repository",
+                "repositoryId",
+                "workflowId",
+                "workflowPath",
+                "branch",
+                "checks",
+            ],
+        )?;
         let string = |key: &str, valid: fn(&str) -> bool| {
-            value[key].as_str().filter(|text| valid(text)).map(str::to_owned)
+            value[key]
+                .as_str()
+                .filter(|text| valid(text))
+                .map(str::to_owned)
                 .ok_or_else(|| invalid(&format!("{field}.{key}"), "invalid or missing identity"))
         };
         let id = |key: &str| {
-            value[key].as_u64().filter(|&id| id > 0)
+            value[key]
+                .as_u64()
+                .filter(|&id| id > 0)
                 .ok_or_else(|| invalid(&format!("{field}.{key}"), "expected a positive GitHub ID"))
         };
         let repository = string("repository", |s| {
-            s.split_once('/').is_some_and(|(owner, repo)| {
-                identifier(owner) && github_component(repo)
-            })
+            s.split_once('/')
+                .is_some_and(|(owner, repo)| identifier(owner) && github_component(repo))
         })?;
         let workflow_path = string("workflowPath", |s| {
             s.strip_prefix(".github/workflows/").is_some_and(|file| {
@@ -98,12 +113,17 @@ impl GithubPolicy {
         })?;
         let branch = string("branch", |s| s.split('/').all(github_component))?;
         let mut names = BTreeSet::new();
-        let checks = value["checks"].as_array()
+        let checks = value["checks"]
+            .as_array()
             .ok_or_else(|| invalid("release.github.checks", "expected an array"))?
-            .iter().enumerate().map(|(index, row)| {
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
                 let field = format!("release.github.checks[{index}]");
                 object(row, &field, &["name", "os", "runnerLabel", "steps"])?;
-                let name = row["name"].as_str().filter(|s| ci_name(s) && names.insert(s.to_string()))
+                let name = row["name"]
+                    .as_str()
+                    .filter(|s| ci_name(s) && names.insert(s.to_string()))
                     .ok_or_else(|| invalid(&field, "expected a unique job name"))?;
                 let os = row["os"].as_str().unwrap_or_default();
                 let prefix = match os {
@@ -112,30 +132,57 @@ impl GithubPolicy {
                     "macos" => "macos-",
                     _ => return Err(invalid(&field, "os must be windows, linux or macos")),
                 };
-                let label = row["runnerLabel"].as_str().filter(|s| github_component(s))
+                let label = row["runnerLabel"]
+                    .as_str()
+                    .filter(|s| github_component(s))
                     .ok_or_else(|| invalid(&field, "expected a runnerLabel"))?;
                 let lower = label.to_ascii_lowercase();
-                if lower != os && !lower.strip_prefix(prefix).is_some_and(|tail| !tail.is_empty()) {
+                if lower != os
+                    && !lower
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| !tail.is_empty())
+                {
                     return Err(invalid(&field, "runnerLabel must identify the declared OS"));
                 }
                 let steps = list(&row["steps"], &format!("{field}.steps"), ci_name)?;
                 if steps.is_empty() {
-                    return Err(invalid(&field, "declare at least one required workflow step"));
+                    return Err(invalid(
+                        &field,
+                        "declare at least one required workflow step",
+                    ));
                 }
-                Ok(CiCheck { name: name.into(), os: os.into(), runner_label: label.into(), steps })
-            }).collect::<Result<Vec<_>>>()?;
-        if ["windows", "linux", "macos"].iter().any(|os| !checks.iter().any(|check| check.os == *os)) {
-            return Err(invalid("release.github.checks", "declare jobs for Windows, Linux and macOS"));
+                Ok(CiCheck {
+                    name: name.into(),
+                    os: os.into(),
+                    runner_label: label.into(),
+                    steps,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if ["windows", "linux", "macos"]
+            .iter()
+            .any(|os| !checks.iter().any(|check| check.os == *os))
+        {
+            return Err(invalid(
+                "release.github.checks",
+                "declare jobs for Windows, Linux and macOS",
+            ));
         }
-        Ok(Self { repository, repository_id: id("repositoryId")?, workflow_id: id("workflowId")?,
-            workflow_path, branch, checks })
+        Ok(Self {
+            repository,
+            repository_id: id("repositoryId")?,
+            workflow_id: id("workflowId")?,
+            workflow_path,
+            branch,
+            checks,
+        })
     }
 }
 
 fn github_component(s: &str) -> bool {
-    !matches!(s, "" | "." | "..") && s.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
-    })
+    !matches!(s, "" | "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn ci_name(s: &str) -> bool {

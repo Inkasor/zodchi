@@ -14,8 +14,8 @@ macro_rules! eprintln {
 mod automatic_branch;
 mod branch_integration;
 mod candidate;
-mod integrate;
 mod code_package;
+mod integrate;
 pub mod wave;
 pub use wave::validate_wave;
 
@@ -27,9 +27,9 @@ pub use code_package::{
 #[doc(hidden)]
 pub use automatic_branch::apply;
 #[doc(hidden)]
-pub use integrate::{integrate, land};
-#[doc(hidden)]
 pub use code_package::{
     credits, dry_run, handle_reply, queue_remark, recorded_findings, shutdown_candidate,
     start_child, unknown_shutdown_files, PinnedClaim, ReplyHooks, ReplyInput,
 };
+#[doc(hidden)]
+pub use integrate::{integrate, land};

@@ -725,7 +725,10 @@ impl ServerProcess {
             .env("CODEX_HOME", &w.codex)
             .env("ZODCHI_ROLES", &w.roles)
             .env("ZODCHI_CHECK_SLOT_DIR", w.dir.join("check-slot"))
-            .env("ZODCHI_CODEX_BIN", crate::harness::selected_codex_fixture(false)?)
+            .env(
+                "ZODCHI_CODEX_BIN",
+                crate::harness::selected_codex_fixture(false)?,
+            )
             .env_remove("OPENAI_API_KEY")
             .env_remove("ZODCHI_DENYLIST")
             .stdin(Stdio::null())
