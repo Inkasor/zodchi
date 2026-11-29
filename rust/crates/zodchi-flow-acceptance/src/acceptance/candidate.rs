@@ -1,25 +1,24 @@
 //! Validation for trusted, committed candidate test programs.
 
-/// Use the ordinary Windows spelling expected by Node browser launchers while
-/// retaining the already verified executable target.
+/// Use ordinary Windows drive and UNC spellings at the Node boundary.
 pub(super) fn node_path(path: &std::path::Path) -> std::path::PathBuf {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
-        let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
-        if wide.starts_with(&unc) {
-            let mut ordinary = vec![b'\\' as u16, b'\\' as u16];
-            ordinary.extend_from_slice(&wide[unc.len()..]);
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            let (skip, mut ordinary) = match prefix.kind() {
+                Prefix::VerbatimDisk(_) if path.has_root() => (4, Vec::new()),
+                Prefix::VerbatimUNC(_, _) => (8, vec![u16::from(b'\\'); 2]),
+                _ => return path.to_path_buf(),
+            };
+            ordinary.extend(path.as_os_str().encode_wide().skip(skip));
             return std::ffi::OsString::from_wide(&ordinary).into();
-        }
-        if wide.starts_with(&prefix) {
-            return std::ffi::OsString::from_wide(&wide[prefix.len()..]).into();
         }
     }
     path.to_path_buf()
 }
+
 use super::plan;
 use serde_json::{json, Value};
 use std::{fs, io, path::Path};
@@ -135,6 +134,30 @@ pub(super) fn setup(raw: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn node_path_uses_ordinary_drive_and_unc_spellings() {
+        let drive_root = r"C:\";
+        let drive_driver = format!(r"{drive_root}smoke run\browser-driver.mjs");
+        let drive_config = format!(r"{drive_root}smoke run\input.json");
+        let verbatim_driver = format!(r"\\?\{drive_driver}");
+        let volume = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\input.json";
+        for (path, expected) in [
+            (verbatim_driver.as_str(), drive_driver.as_str()),
+            (
+                r"\\?\UNC\server\share\smoke run\input.json",
+                r"\\server\share\smoke run\input.json",
+            ),
+            (drive_config.as_str(), drive_config.as_str()),
+            (volume, volume),
+        ] {
+            assert_eq!(
+                node_path(Path::new(path)).as_os_str(),
+                std::ffi::OsStr::new(expected)
+            );
+        }
+    }
 
     #[test]
     fn plans_candidate_browser_variable_names() {

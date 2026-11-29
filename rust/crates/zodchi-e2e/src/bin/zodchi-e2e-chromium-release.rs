@@ -5,7 +5,7 @@ use std::{
     env,
     error::Error,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -13,12 +13,15 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use zodchi_flow_engine::video_media as media;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str = "Usage: zodchi-e2e-chromium-release --cli <file> --repo <dir> --head <full-sha> --chromium <file> --playwright <index.js> --out <new-dir>";
 const SDK_VERSION: &str = "1.65.1";
 const SCENARIO: &str = "chromium";
 const FRAME: &str = "render-after.png";
+const DIAGNOSTIC: &str = "browser-tool-diagnostic.json";
+const DIAGNOSTIC_LIMIT: u64 = 16 * 1024;
 
 struct Inputs {
     cli: PathBuf,
@@ -91,51 +94,7 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 fn stamp(path: &Path) -> Result<Value> {
-    let bytes = fs::metadata(path)?.len();
-    require(
-        bytes > 0,
-        &format!("Empty evidence or input file: {}", path.display()),
-    )?;
-    // Use the platform checksum utility so the test crate needs no new dependency.
-    #[cfg(windows)]
-    let output = command(
-        PathBuf::from(env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
-            .join("System32/certutil.exe"),
-    )
-    .arg("-hashfile")
-    .arg(path)
-    .arg("SHA256")
-    .output()?;
-    #[cfg(unix)]
-    let output = {
-        let mut hash = if cfg!(target_os = "macos") {
-            let mut command = command("shasum");
-            command.args(["-a", "256"]);
-            command
-        } else {
-            command("sha256sum")
-        };
-        hash.stdin(File::open(path)?).output()?
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let digest = if cfg!(windows) {
-        stdout
-            .lines()
-            .find(|line| is_digest(line.trim()))
-            .map(str::trim)
-    } else {
-        stdout
-            .split_whitespace()
-            .next()
-            .filter(|part| is_digest(part))
-    };
-    require(output.status.success(), "SHA-256 utility failed")?;
-    let digest = digest.ok_or("SHA-256 utility returned no digest")?;
-    Ok(json!({ "path": path, "bytes": bytes, "sha256": digest.to_ascii_lowercase() }))
-}
-
-fn is_digest(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+    Ok(media::pin(path)?)
 }
 
 fn file(path: &Path, name: &str) -> Result<PathBuf> {
@@ -245,6 +204,9 @@ requestAnimationFrame(() => {{
 }
 
 fn run_cli(cli: &Path, repo: &Path, state: &Path, case: &Path) -> Result<ExitStatus> {
+    #[cfg(windows)]
+    let mut command = owned_process::launch_command(cli)?;
+    #[cfg(unix)]
     let mut command = command(cli);
     command
         .current_dir(repo)
@@ -281,53 +243,181 @@ fn run_cli(cli: &Path, repo: &Path, state: &Path, case: &Path) -> Result<ExitSta
         .env("GIT_CONFIG_GLOBAL", state.join("gitconfig"))
         .stdin(Stdio::null())
         .stdout(File::create(case.join("product-result.json"))?)
-        .stderr(File::create(case.join("product.stderr.log"))?);
+        .stderr(File::create(state.join("product.stderr.log"))?);
     owned_process::run(command)
 }
 
 #[cfg(windows)]
 mod owned_process {
     use super::*;
-    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    use std::{
+        ffi::c_void,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        ptr::null_mut,
+    };
 
-    type Handle = *mut c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
-        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
+    const GATED_CLI: &str = "--gated-cli";
+    const BASIC_ACCOUNTING: i32 = 1; // JobObjectBasicAccountingInformation
+    const EXTENDED_LIMITS: i32 = 9; // JobObjectExtendedLimitInformation
+    const KILL_ON_CLOSE: u32 = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
     }
 
-    struct Job(Handle);
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimits {
+        basic: BasicLimits,
+        io_counters: [u64; 6],
+        memory_counters: [usize; 4],
+    }
 
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // End any descendants still owned by this invocation.
-            unsafe {
-                TerminateJobObject(self.0, 1);
-                CloseHandle(self.0);
+    #[repr(C)]
+    #[derive(Default)]
+    struct Accounting {
+        times: [i64; 4],
+        page_faults: u32,
+        total_processes: u32,
+        active_processes: u32,
+        terminated_processes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(
+            job: RawHandle,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn QueryInformationJobObject(
+            job: RawHandle,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+            returned: *mut u32,
+        ) -> i32;
+        fn TerminateJobObject(job: RawHandle, code: u32) -> i32;
+    }
+
+    pub(super) fn launch_command(cli: &Path) -> io::Result<Command> {
+        let mut launcher = command(env::current_exe()?);
+        launcher.arg(GATED_CLI).arg(cli);
+        Ok(launcher)
+    }
+
+    pub(super) fn gated_cli() {
+        let mut args = env::args_os().skip(1);
+        if args.next().as_deref() != Some(std::ffi::OsStr::new(GATED_CLI)) {
+            return;
+        }
+        let mut start = [0];
+        // An EOF here means the parent could not assign the job or exited before doing so.
+        if io::stdin().read_exact(&mut start).is_err() || start != [1] {
+            std::process::exit(1);
+        }
+        let Some(cli) = args.next() else {
+            std::process::exit(1);
+        };
+        match command(cli).args(args).stdin(Stdio::null()).status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => {
+                eprintln!("Could not start candidate CLI: {error}");
+                std::process::exit(1);
             }
         }
     }
 
     pub(super) fn run(mut command: Command) -> Result<ExitStatus> {
-        let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        let handle = unsafe { CreateJobObjectW(null_mut(), std::ptr::null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error().into());
         }
-        let job = Job(handle);
-        let mut child = command.spawn()?;
-        if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
+        // The unnamed job handle stays with the probe. Windows closes it even if the probe is killed.
+        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut limits = ExtendedLimits::default();
+        limits.basic.flags = KILL_ON_CLOSE;
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                EXTENDED_LIMITS,
+                (&limits as *const ExtendedLimits).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut child = command.stdin(Stdio::piped()).spawn()?;
+        let mut gate = child.stdin.take().expect("launcher stdin is piped");
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
             let error = io::Error::last_os_error();
+            drop(gate);
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("Could not contain the candidate process: {error}").into());
         }
+        // Only the contained launcher can start the candidate. A closed gate still lets wait
+        // report a launcher startup failure with its original exit status.
+        let _ = gate.write_all(&[1]);
+        drop(gate);
         let status = wait(&mut child);
-        drop(job);
-        child.wait()?;
+        // A surviving Chromium descendant can still be writing stderr or holding the profile.
+        if let Err(error) = settle(job.as_raw_handle()) {
+            let outcome = match status {
+                Ok(exit) => format!("release-acceptance exited with {exit}"),
+                Err(error) => error.to_string(),
+            };
+            return Err(format!("{outcome}. Could not settle the smoke process job: {error}").into());
+        }
         status
+    }
+
+    fn active_processes(job: RawHandle) -> io::Result<u32> {
+        let mut info = Accounting::default();
+        if unsafe {
+            QueryInformationJobObject(
+                job,
+                BASIC_ACCOUNTING,
+                (&mut info as *mut Accounting).cast(),
+                std::mem::size_of_val(&info) as u32,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.active_processes)
+    }
+
+    fn settle(job: RawHandle) -> io::Result<()> {
+        if active_processes(job)? == 0 {
+            return Ok(());
+        }
+        if unsafe { TerminateJobObject(job, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while active_processes(job)? != 0 {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "processes still active"));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
     }
 }
 
@@ -361,6 +451,87 @@ fn wait(child: &mut std::process::Child) -> Result<ExitStatus> {
     }
 }
 
+fn retain_browser_failure(state: &Path, case: &Path) -> Result<bool> {
+    // Each case has its own fresh home. The adapter can fail before the CLI emits a run ID.
+    let flows = media::owned(state, "zodchi/flows")?;
+    let mut entries = match fs::read_dir(&flows) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(run) = entries.next().transpose()? else {
+        return Ok(false);
+    };
+    require(
+        entries.next().is_none() && run.file_type()?.is_dir(),
+        "Expected one product journal in the case home",
+    )?;
+    let id = run.file_name();
+    let id = id.to_str().ok_or("Invalid product journal name")?;
+    let log = media::owned(
+        &flows,
+        &format!("{id}/acceptance/{SCENARIO}/browser/tool.log"),
+    )?;
+    if !log.is_file() {
+        return Ok(false);
+    }
+    let mut log = File::open(log)?;
+    let bytes = log.metadata()?.len();
+    log.seek(SeekFrom::Start(bytes.saturating_sub(DIAGNOSTIC_LIMIT)))?;
+    let mut tail = Vec::new();
+    log.take(DIAGNOSTIC_LIMIT).read_to_end(&mut tail)?;
+    let sample_bytes = tail.len();
+    let tail = String::from_utf8_lossy(&tail);
+
+    // Keep fixed diagnostics from stderr. Raw lines may contain paths, URLs or environment values.
+    let markers: Vec<_> = [
+        "EISDIR",
+        "ENOENT",
+        "EACCES",
+        "EPERM",
+        "EINVAL",
+        "ENOTDIR",
+        "MODULE_NOT_FOUND",
+        "ERR_MODULE_NOT_FOUND",
+        "SyntaxError",
+        "TypeError",
+        "resolveMainPath",
+        "Object.realpathSync",
+        "node:internal/modules/run_main",
+        "node:fs",
+        "lstat",
+        "browserType.launch",
+    ]
+    .into_iter()
+    .filter(|marker| {
+        tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !"_:/.".contains(ch))
+            .any(|token| {
+                token == *marker
+                    || token
+                        .strip_prefix(*marker)
+                        .is_some_and(|suffix| suffix.starts_with(':'))
+            })
+    })
+    .collect();
+    let node_version = tail.lines().find_map(|line| {
+        let version = line.trim().strip_prefix("Node.js v")?;
+        (version.len() <= 24
+            && version.split('.').count() == 3
+            && version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+        .then_some(version)
+    });
+    write_json(
+        &case.join(DIAGNOSTIC),
+        &json!({
+            "source": "browser/tool.log", "bytes": bytes, "sampleBytes": sample_bytes,
+            "truncated": bytes > DIAGNOSTIC_LIMIT, "markers": markers, "nodeVersion": node_version
+        }),
+    )?;
+    Ok(true)
+}
+
 fn run_case(
     input: &Inputs,
     fixture: &Fixture,
@@ -370,7 +541,31 @@ fn run_case(
 ) -> Result<Value> {
     let name = if negative { "wrong-value" } else { "positive" };
     let case = input.out.join(name);
+    let state = state.join(name);
     fs::create_dir(&case)?;
+    fs::create_dir(&state)?;
+    let outcome = check_case(input, fixture, &state, &case, name, identity, negative);
+    match outcome {
+        Ok(pass) => Ok(pass),
+        Err(error) => match retain_browser_failure(&state, &case) {
+            Ok(true) => Err(format!("{error} See {name}/{DIAGNOSTIC}.").into()),
+            Ok(false) => Err(error),
+            Err(diagnostic) => {
+                Err(format!("{error} Could not retain browser diagnostic: {diagnostic}").into())
+            }
+        },
+    }
+}
+
+fn check_case(
+    input: &Inputs,
+    fixture: &Fixture,
+    state: &Path,
+    case: &Path,
+    name: &str,
+    identity: &Value,
+    negative: bool,
+) -> Result<Value> {
     let selector = "#amount[data-ready=true]";
     let args = json!({
         "repo": input.repo, "head": input.head, "label": "Chromium release smoke",
@@ -384,7 +579,7 @@ fn run_case(
         }]
     });
     write_json(&case.join("args.json"), &args)?;
-    let exit = run_cli(&input.cli, &input.repo, state, &case)?;
+    let exit = run_cli(&input.cli, &input.repo, state, case)?;
     let product = read_json(&case.join("product-result.json"))
         .map_err(|error| format!("{name} produced no JSON result (exit {exit}): {error}"))?;
     let id = product["runId"]
@@ -428,7 +623,9 @@ fn run_case(
             && product["models"].is_null()
             && product["selected"] == json!([SCENARIO])
             && product["scenarios"] == json!([browser])
+            && product["status"] == "finished"
             && product["verdict"] == verdict
+            && product["approved"] == !negative
             && browser["id"] == SCENARIO
             && browser["status"] == verdict
             && browser["tool"]["isolation"] == "headless"
@@ -600,6 +797,8 @@ fn execute() -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    owned_process::gated_cli();
     match execute() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

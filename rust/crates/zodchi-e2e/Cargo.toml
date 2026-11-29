@@ -3,6 +3,8 @@ name = "zodchi-e2e"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "zodchi-e2e"
 
 [dependencies]
 serde_json.workspace = true
+zodchi-flow-engine = { path = "../zodchi-flow-engine" }

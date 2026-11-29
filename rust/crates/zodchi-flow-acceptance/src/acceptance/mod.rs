@@ -612,10 +612,25 @@ impl Engine {
             "baseUrl": fixture.map(|(origin, _)| json!(origin)).unwrap_or_else(|| browser["baseUrl"].clone()), "managedFixture": fixture.is_some(), "health": browser["health"], "head": self.run["head"], "scenario": scenario,
             "allowedWrites": if fixture.is_some() { self.plan()["fixture"]["allowedWrites"].clone() } else { json!([]) },
             "output": dir, "module": module, "executable": executable, "storageState": storage, "isolation": browser["isolation"] }))?;
+        // Node resolves the main script before the adapter can normalize its own paths.
+        let paths = [&driver, &config];
+        let args = paths.map(|path| candidate::node_path(path));
+        for (path, arg) in paths.into_iter().zip(&args) {
+            if path != arg && fs::canonicalize(path)? != fs::canonicalize(arg)? {
+                return fail("A Node argument resolves to a different browser input.");
+            }
+        }
+        let args = args
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| GatewayError("A browser input path is not valid Unicode.".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.journal.append(
             json!({ "kind": "intent", "step": step, "attempt": 1, "effect": "browser scenario" }),
         )?;
-        let args = [driver.display().to_string(), config.display().to_string()];
         let timeout = 50
             + items(&scenario["steps"])
                 .map(|s| s["maxSeconds"].as_u64().unwrap_or(5) + 12)
