@@ -33,6 +33,8 @@ mod ops_script_entry;
 mod player_acceptance_entry;
 #[path = "release_acceptance.rs"]
 mod release_acceptance_entry;
+#[path = "release_sequence.rs"]
+mod release_sequence_entry;
 #[path = "repo_audit.rs"]
 mod repo_audit_entry;
 #[path = "research.rs"]
@@ -150,6 +152,7 @@ static ENTRIES: &[&Entry] = &[
     &youtube_publish_entry::ENTRY,
     &candidate_acceptance_entry::ENTRY,
     &release_acceptance_entry::ENTRY,
+    &release_sequence_entry::ENTRY,
     &player_acceptance_entry::ENTRY,
     &ops_script_entry::ENTRY,
 ];

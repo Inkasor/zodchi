@@ -35,6 +35,18 @@ impl StagePoint<'_> {
 
 const STAGES: &[(&str, &[(&str, &str)])] = &[
     (
+        "release-sequence",
+        &[
+            ("pull request", "pull-request"),
+            ("review and CI", "review-and-ci"),
+            ("squash merge", "merge"),
+            ("verify release", "release-verification"),
+            ("annotated tag", "tag"),
+            ("release assets", "publication"),
+            ("install release", "installation"),
+        ],
+    ),
+    (
         "code-package",
         &[
             ("write", "writer"),

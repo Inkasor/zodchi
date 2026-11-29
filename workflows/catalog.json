@@ -902,6 +902,59 @@
       "result": "Report the verdict, commit, scenario outcomes and evidence paths. Include model selection and visual review when used."
     },
     {
+      "name": "release-sequence",
+      "version": "1",
+      "domain": "core",
+      "purpose": "Carry out an owner-approved GitHub release from an exact reviewed PR head through squash, tag and a verified local installation.",
+      "limits": "Model-free. Same-repository PRs and stable versions. The committed release gate must issue an authoritative receipt for the final squash commit. CI policies currently stop at the evidence handoff.",
+      "required": ["repo", "releasePlan"],
+      "docs": "docs/release-sequence.md",
+      "dryRun": "zodchi flow release-sequence --args <file.json> --dry-run",
+      "example": {
+        "repo": "/project",
+        "releasePlan": {
+          "approved": true,
+          "approval": "Release owner decision 123",
+          "repository": "owner/project",
+          "version": "1.2.3",
+          "sourceRef": "refs/heads/release/1.2.3",
+          "mainRef": "refs/heads/main",
+          "reviewedSha": "2222222222222222222222222222222222222222",
+          "mainSha": "1111111111111111111111111111111111111111",
+          "reviewer": "independent-reviewer",
+          "prCiWorkflows": [101, 102],
+          "finalCiWorkflow": 101,
+          "releaseWorkflow": 103,
+          "platform": "linux-x64",
+          "assets": ["zodchi-linux-x64", "zodchi-linux-x64.bundle.json.gz"]
+        }
+      },
+      "useWhen": "The release owner has approved the pinned repository, refs, reviewed commit, workflow IDs, platform and expected assets.",
+      "avoidWhen": "Use verify --release to obtain a release receipt for an existing commit without changing GitHub refs.",
+      "inputs": {
+        "repo": "Absolute path to the local GitHub checkout, with origin/HEAD pinned to the approved main parent.",
+        "releasePlan": "Frozen owner approval. Provide approved: true, approval reference, repository, version, sourceRef, mainRef, reviewedSha, mainSha, reviewer, two numeric prCiWorkflows IDs, numeric releaseWorkflow ID, platform and the full set of published assets. Optional pullRequest pins an existing PR. For CI policy supply finalCiWorkflow."
+      },
+      "rules": [
+        "Keep the same run ID when waiting for evidence or reconciling an interrupted effect.",
+        "Require a positive review and both successful PR workflows on the exact current head.",
+        "Use a release verification receipt for the resulting squash commit before pushing the annotated tag.",
+        "Install into the run's isolated managed release home and verify the reported version."
+      ],
+      "refusals": [
+        { "reason": "A recorded effect has no matching outcome.", "fix": "Inspect the saved intent and the remote or isolated install state, then resume the same run when the matching evidence is available." },
+        { "reason": "The committed release policy requires an authoritative CI receipt.", "fix": "Use the recorded final commit and remote workflow run to obtain a CI-bound receipt when the release verifier supports it." }
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow release-sequence --args <file.json> [--detach]",
+        "dryRun": "zodchi flow release-sequence --args <file.json> --dry-run",
+        "resume": "zodchi flow release-sequence --resume <run-id> [--detach]",
+        "inspect": "zodchi flow status <run-id>"
+      },
+      "result": "Report the exact PR head, reviews and CI runs, squash commit and release verification, tag object, published asset digests, isolated installation and version. Stops identify the stage and any outstanding evidence."
+    },
+    {
       "name": "release-acceptance",
       "version": "1",
       "domain": "web-apps",

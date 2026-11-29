@@ -9,6 +9,7 @@ mod control;
 mod guide;
 mod input;
 mod registry;
+mod release_sequence;
 mod runs;
 
 use zodchi_flow_engine::{boundary, budget, catalog, cleanup, input_common, video_media};
@@ -108,6 +109,7 @@ pub fn environment_keys() -> impl Iterator<Item = &'static str> {
 
 pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--detach]
        zodchi flow code-package --args <file.json> --dry-run
+       zodchi flow release-sequence --args <file.json> --dry-run
        zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]
        zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]
        zodchi flow <workflow> --resume <run-id> [--args <file.json>] [--rerun <step>] [--detach]
@@ -165,7 +167,7 @@ const RUN_FLAGS: &[(&str, &str)] = &[
 ];
 
 const HELP_FLAGS: [&str; 2] = ["--help", "-h"];
-const DRY_RUN_UNSUPPORTED: &str = "--dry-run is supported only by code-package.";
+const DRY_RUN_UNSUPPORTED: &str = "This command does not support --dry-run.";
 
 #[derive(Default)]
 struct UsageCommand<'a> {
