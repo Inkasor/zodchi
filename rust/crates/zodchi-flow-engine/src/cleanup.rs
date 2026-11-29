@@ -2042,7 +2042,20 @@ fn remove_build(home: &Path, path: &Path) -> Result<()> {
 pub struct ClaimLock {
     dir: PathBuf,
     directory_id: String,
-    owner: File,
+    owner: ClaimReceiptLease,
+}
+
+struct ClaimReceiptLease {
+    file: File,
+}
+
+#[cfg(unix)]
+impl Drop for ClaimReceiptLease {
+    fn drop(&mut self) {
+        // A concurrently forked child can still hold a duplicate descriptor.
+        // Release the receipt even when the directory is busy and no ClaimLock was created.
+        let _ = self.file.unlock();
+    }
 }
 
 impl ClaimLock {
@@ -2069,7 +2082,7 @@ impl ClaimLock {
     fn try_acquire(repo: &Path) -> Result<ClaimLockAttempt> {
         // Keep .lock empty so ordinary claim writers can still reclaim it after their ten-minute lease.
         // The adjacent receipt serializes archival and ties the recorded pid to this instance of .lock.
-        let mut owner = open_lock(&repo.join(".cleanup-claim-owner"))?;
+        let owner = open_lock(&repo.join(".cleanup-claim-owner"))?;
         match owner.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -2079,6 +2092,10 @@ impl ClaimLock {
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
+        Self::acquire_directory(repo, ClaimReceiptLease { file: owner })
+    }
+
+    fn acquire_directory(repo: &Path, mut owner: ClaimReceiptLease) -> Result<ClaimLockAttempt> {
         let dir = repo.join(".lock");
         match fs::create_dir(&dir) {
             Ok(()) => {}
@@ -2088,7 +2105,7 @@ impl ClaimLock {
                 };
                 let identity = claim_lock_identity(&meta);
                 let mut receipt = Vec::new();
-                owner.read_to_end(&mut receipt)?;
+                owner.file.read_to_end(&mut receipt)?;
                 let receipt = serde_json::from_slice::<Value>(&receipt).unwrap_or(Value::Null);
                 if receipt["directory"] == identity && journal::owner_pid(&receipt).is_some() {
                     if let Some(pid) = journal::live_pid(&receipt) {
@@ -2124,10 +2141,10 @@ impl ClaimLock {
         let pid = std::process::id();
         let receipt = json!({ "pid": pid, "start": zodchi_core::process::process_start(pid),
             "directory": lock.directory_id });
-        lock.owner.set_len(0)?;
-        lock.owner.rewind()?;
-        lock.owner.write_all(receipt.to_string().as_bytes())?;
-        lock.owner.sync_all()?;
+        lock.owner.file.set_len(0)?;
+        lock.owner.file.rewind()?;
+        lock.owner.file.write_all(receipt.to_string().as_bytes())?;
+        lock.owner.file.sync_all()?;
         Ok(ClaimLockAttempt::Acquired(lock))
     }
 }
@@ -2185,12 +2202,8 @@ impl Drop for ClaimLock {
             .is_ok_and(|meta| claim_lock_identity(&meta) == self.directory_id)
             && fs::remove_dir(&self.dir).is_ok()
         {
-            let _ = self.owner.set_len(0);
+            let _ = self.owner.file.set_len(0);
         }
-        // A concurrent fork may briefly hold a copy of this descriptor after
-        // we close it. Release the lease as soon as its owner finishes.
-        #[cfg(unix)]
-        let _ = self.owner.unlock();
     }
 }
 
@@ -3638,8 +3651,8 @@ mod tests {
         let pid = std::process::id();
         let start = zodchi_core::process::process_start(pid).unwrap();
         let mut guard = ClaimLock::acquire(repo).unwrap();
-        guard.owner.rewind().unwrap();
-        let written: Value = serde_json::from_reader(&guard.owner).unwrap();
+        guard.owner.file.rewind().unwrap();
+        let written: Value = serde_json::from_reader(&guard.owner.file).unwrap();
         assert_eq!(written["pid"], pid);
         assert_eq!(written["start"], start);
         drop(guard);
@@ -3660,6 +3673,20 @@ mod tests {
             .iter()
             .any(|e| e.contains(&format!("held by pid {pid}"))));
         assert!(claim.is_file() && lock.is_dir());
+
+        #[cfg(unix)]
+        {
+            // Model a fork holding a duplicate descriptor during the live-owner refusal.
+            let file = open_lock(&repo.join(".cleanup-claim-owner")).unwrap();
+            file.try_lock().unwrap();
+            let inherited = file.try_clone().unwrap();
+            let attempt = ClaimLock::acquire_directory(repo, ClaimReceiptLease { file }).unwrap();
+            assert!(matches!(attempt, ClaimLockAttempt::Busy(_)));
+            let next = open_lock(&repo.join(".cleanup-claim-owner")).unwrap();
+            next.try_lock().unwrap();
+            next.unlock().unwrap();
+            drop(inherited);
+        }
 
         // The old process is gone even though its pid now identifies this test.
         f.json(
