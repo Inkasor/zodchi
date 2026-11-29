@@ -534,9 +534,9 @@ function publishRustDiagnostics(name, raw, out, result, receiptError) {
   console.error(`Rust ${name}: ${reason}. Diagnostics: ${displayPath(diagnostic)}`);
 }
 
-async function runRustScenario(name, scratch, out, rust, binDir) {
+async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot }) {
   const raw = path.join(scratch, name, "out");
-  const world = path.join(scratch, name, "world");
+  const world = scratchRoot || path.join(scratch, name, "world");
   const trace = path.join(out, `${name}.json`);
   fs.mkdirSync(raw, { recursive: true });
   fs.mkdirSync(world);
@@ -562,6 +562,7 @@ async function runRustScenario(name, scratch, out, rust, binDir) {
   let receiptError = null;
   try {
     publishRustTrace(name, raw, trace, code);
+    if (record) fs.copyFileSync(path.join(raw, name + ".json"), record);
   } catch (error) {
     receiptError = shortDiagnostic(redact(error.message));
   }
@@ -576,7 +577,7 @@ async function runRustScenario(name, scratch, out, rust, binDir) {
   return code === 0 && receiptError !== null ? 1 : code;
 }
 
-async function runRustShard(names, out, { rust, binDir }) {
+async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoot }) {
   if (!names.length) return 0;
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-rust-"));
   let status = 1;
@@ -593,12 +594,12 @@ async function runRustShard(names, out, { rust, binDir }) {
     }
     const results = [];
     for (const name of names) {
-      results.push(await runRustScenario(name, scratch, out, rust, runBinDir));
+      results.push(await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot }));
     }
     status = combinedStatus(results);
     return status;
   } finally {
-    if (status === 0) {
+    if (status === 0 && !keep) {
       try {
         fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
       } catch {
@@ -622,10 +623,14 @@ export async function runE2e(plan, out, {
   node = [process.execPath, runner],
   rust = [path.join(binDir, exe("zodchi-e2e"))],
   coverageManifest,
+  keep = false, record, scratchRoot,
 } = {}) {
   if (plan.mode === "skip") return 0;
   if (!["full", "selected"].includes(plan.mode) || !Array.isArray(plan.scenarios)) {
     throw new Error("Invalid CI e2e plan");
+  }
+  if ((record || scratchRoot) && (plan.mode !== "selected" || plan.scenarios.length !== 1 || !record)) {
+    throw new Error("Recording requires one selected scenario and a destination file");
   }
   const { pinned, ports, nativeOnly } = loadCoverage(coverageManifest);
   const nodeNames = nativeOnly ? new Set() : listNodeScenarios(node);
@@ -645,7 +650,7 @@ export async function runE2e(plan, out, {
   const count = shardCount(env.CI_E2E_SHARDS, os.availableParallelism?.() ?? os.cpus().length);
   const seconds = loadDurations();
   const duration = durationLookup(seconds);
-  const runners = { node, rust, binDir };
+  const runners = { node, rust, binDir, keep, record, scratchRoot };
   const traces = path.resolve(out);
   const index = env.CI_E2E_SHARD;
   if (index !== undefined) {

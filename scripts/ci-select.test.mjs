@@ -377,9 +377,10 @@ function stubRunners(t) {
     settings,
     coverageManifest,
     calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [],
-    run: (plan, env = {}) => {
+    run: (plan, env = {}, options = {}) => {
       fs.writeFileSync(config, JSON.stringify(settings));
       return runE2e(plan, path.join(dir, "traces"), {
+        ...options,
         env: { CI_E2E_SHARDS: "1", CI_E2E_BROWSER_SHARDS: "2", ...env },
         binDir: dir,
         node: [process.execPath, stub, config, log, "node"],
@@ -507,6 +508,17 @@ test("a Rust-only manifest checks both directions and never invokes the Node reg
   assert.ok(stubs.calls().every(call => call.kind === "rust"));
   stubs.settings.rust.push("unmapped");
   await assert.rejects(stubs.run(full), /unmapped is missing from the coverage manifest/);
+});
+
+test("single Rust recording preserves the native receipt bytes at the requested path", async t => {
+  const stubs = stubRunners(t);
+  const record = path.join(stubs.dir, "raw record.json");
+  const scratchRoot = fs.mkdtempSync(path.join(stubs.dir, "world-"));
+  assert.equal(await stubs.run(selected(retired), {}, { record, scratchRoot }), 0);
+  const receipt = JSON.parse(fs.readFileSync(record));
+  assert.equal(receipt.scenario, retired);
+  assert.deepEqual(receipt.commands[0].stdoutBytes, [1]);
+  await assert.rejects(stubs.run(full, {}, { record, scratchRoot }), /requires one selected scenario/);
 });
 
 test("selected coverage requires pinned IDs after a whole module or one registration disappears", async t => {
