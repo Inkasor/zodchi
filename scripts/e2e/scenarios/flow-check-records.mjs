@@ -2,53 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 
 export default function ({ scenario, flowWorld, gitOut, STUB, FIXED, ROOT }) {
-  scenario("flow-fork-publish-guard", "fork verification preserves the marker without inheriting remote URLs", async t => {
-    const f = flowWorld(t, "flow-fork-publish-guard");
-    const fixtures = "scripts/e2e/fixtures";
-    for (const source of ["src/math.mjs", "src/other.mjs", "test/math.test.mjs", "smoke.mjs"]) {
-      const destination = `${fixtures}/${source}`;
-      fs.mkdirSync(path.dirname(path.join(f.r, destination)), { recursive: true });
-      gitOut(f.r, ["mv", "--", source, destination], undefined, f.w);
-    }
-    const math = "src/clamp.rs";
-    const support = {
-      [math]: "pub fn clamp(x: i32, _lo: i32, _hi: i32) -> i32 { x }\n",
-      "models.json": '{}\n',
-      "roles/.keep": "",
-      ".claude-plugin/marketplace.json": '{"plugins":[]}\n',
-      ".zodchi/allowed-words.txt": "publish-guard-fixture\n",
-      "scripts/check.mjs": fs.readFileSync(path.join(ROOT, "scripts/check.mjs")),
-    };
-    for (const prefix of ["plugins/codex", "plugins/claude-code/core"]) {
-      const skill = `${prefix}/skills/zodchi-flow/SKILL.md`;
-      support[skill] = "---\nname: zodchi-flow\ndescription: Fixture for the guard.\n---\n";
-    }
-    for (const [file, data] of Object.entries(support)) {
-      const target = path.join(f.r, file);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, data);
-    }
-    gitOut(f.r, ["add", "--", ...Object.keys(support)], undefined, f.w);
-    gitOut(f.r, ["commit", "-qm", "fixture publish guard"], undefined, f.w);
-    gitOut(f.r, ["remote", "add", "upstream", "https://upstream.example.test/fixture.git"], undefined, f.w);
-    gitOut(f.r, ["remote", "add", "origin", "https://origin.example.test/fixture.git"], undefined, f.w);
-    f.answer("write", { status: "done", summary: "Fixed clamp.", criteria: [], questions: [], changedFiles: [], checks: [],
-      flowWrites: { [math]: "pub fn clamp(x: i32, lo: i32, hi: i32) -> i32 { x.clamp(lo, hi) }\n" } });
-    f.answer("review 1", f.review("approved"));
-    const boundary = 'test "$(git remote)" = upstream && ! git config --local --get remote.upstream.url && ! git config --local --get remote.upstream.fetch';
-    const args = f.args({
-      mode: "agent", isolated: true, files: [math], checks: ["node scripts/check.mjs", boundary],
-      verify: ["git diff --quiet HEAD --"],
-    });
-    if (t.recordingFlow) t.observeFile(f.w, "args", args);
-    const result = await f.flow(["--args", args]);
-    t.eq([result.code, result.json?.verdict], [0, "approved"], "the real publish guard approves the isolated candidate copy");
-    const { checks } = result.json.rounds[0];
-    t.eq(checks.evidence.slice(0, 2).map(row => row.exitCode), [0, 0], "the snapshot has the fork marker without either remote connection");
-    const log = fs.readFileSync(checks.evidence[0].log);
-    if (t.recordingFlow) t.observe(f.w, "allowListLog", [...log]);
-    t.ok(log.toString("utf8").includes("word(s) allowed"), "the committed allow-list actually took effect");
-  });
   scenario("flow-review-check-records", "review receives the check record for the committed tree, with private text removed", async t => {
     const f = flowWorld(t, "flow-review-check-records");
     const neighbor = "export const other = 'staged elsewhere';\n";

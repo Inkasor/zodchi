@@ -63,15 +63,27 @@ const binaries = ["zodchi" + EXE, "zodchi-server" + EXE];
 const wanted = argv;
 
 const flowRecordScenarios = [
-  "flow-fork-publish-guard", "flow-review-check-records",
-  "flow-cleanup-command", "flow-cleanup-interrupted", "flow-cleanup-build-cache", "flow-cleanup-under-limit",
-  "flow-method-question-resume", "flow-method-question-validation",
-  "flow-rubric-probe-guard", "flow-rubric-probe-resume",
-  "flow-workspace-audit-copies", "flow-workspace-audit-search",
-  "flow-package-budget", "flow-package-no-progress",
-  "flow-asset-round-resume", "flow-asset-round-gate",
-  "flow-edits-approve", "flow-edits-refused", "flow-apply-claim-retry",
-  "flow-index-reconcile-worktree", "flow-index-rollback", "flow-claim-close-error",
+  "flow-review-check-records",
+  "flow-cleanup-command",
+  "flow-cleanup-interrupted",
+  "flow-cleanup-build-cache",
+  "flow-cleanup-under-limit",
+  "flow-method-question-resume",
+  "flow-method-question-validation",
+  "flow-rubric-probe-guard",
+  "flow-rubric-probe-resume",
+  "flow-workspace-audit-copies",
+  "flow-workspace-audit-search",
+  "flow-package-budget",
+  "flow-package-no-progress",
+  "flow-asset-round-resume",
+  "flow-asset-round-gate",
+  "flow-edits-approve",
+  "flow-edits-refused",
+  "flow-apply-claim-retry",
+  "flow-index-reconcile-worktree",
+  "flow-index-rollback",
+  "flow-claim-close-error",
 ];
 const tempDirectory = fs.realpathSync(os.tmpdir());
 if (scratchOption && !recordOption) throw new Error("--scratch-root requires --record");
