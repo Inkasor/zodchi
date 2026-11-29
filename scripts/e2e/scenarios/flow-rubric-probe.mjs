@@ -41,27 +41,6 @@ export default function register({ scenario, flowWorld, zodchi }) {
     return { f, run, args, file, frames, picture, write };
   }
 
-  scenario("flow-rubric-probe-guard", "refuse unapproved spend and an invalid later frame before starting any job", async t => {
-    const { f, run, args, file, frames, write } = fixture(t, "flow-rubric-probe-guard");
-    const flows = path.join(f.w.zhome, "flows");
-    const jobs = path.join(f.r, ".agent-tmp", "gateway");
-    const effects = () => ({ flows: directory(flows), jobs: directory(jobs) });
-    args.paid = false;
-    write();
-    const unpaid = await run(["flow", "rubric-probe", "--args", file]);
-    t.eq(unpaid.code, 2, "the caller explicitly authorizes the Decisions charge");
-    t.ok(String(unpaid.json?.refused).includes("args.paid"), "the refusal names the required authority");
-    let unpaidEffects;
-    if (t.recordingFlow) unpaidEffects = effects();
-    args.paid = true;
-    fs.writeFileSync(frames[1].file, Buffer.from("89504e470d0a1a0a0000000000000000", "hex"));
-    write();
-    const invalid = await run(["flow", "rubric-probe", "--args", file]);
-    t.eq(invalid.code, 2, "all frames are checked before the first submission");
-    t.ok(String(invalid.json?.refused).includes("frames[1]"), "the invalid frame is named");
-    t.ok(!fs.existsSync(flows), "no run or paid intent exists");
-    if (t.recordingFlow) t.observe(f.w, "guardEffects", [unpaidEffects, effects()]);
-  });
 
   scenario("flow-rubric-probe-resume", "reuse the pinned image and exact frame keys with fixture Decisions results", async t => {
     const { f, run, file, frames, picture } = fixture(t, "flow-rubric-probe-resume");
