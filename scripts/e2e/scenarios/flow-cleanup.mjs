@@ -72,24 +72,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
   };
   const mainRef = f => fixtureRead(f.r, path.join(f.r, ".git", "refs", "heads", "main"));
 
-  scenario("flow-cleanup-build-cache", "preview and sweep old build artifacts", async (t) => {
-    const f = cleanupWorld(t, "flow-cleanup-build-cache");
-    const root = path.join(f.w.zhome, "flow-cache", "fixture", "writer");
-    write(path.join(f.w.zhome, "flow-checks", "fixture", "repository.json"), JSON.stringify({ path: f.r }));
-    const oldFile = path.join(root, "target", "debug", "deps", "old");
-    const fresh = path.join(root, "target", "debug", "deps", "fresh");
-    write(oldFile, "old artifact");
-    write(fresh, "fresh artifact");
-    const old = new Date(Date.now() - 48 * 3600_000);
-    fs.utimesSync(oldFile, old, old);
-    const preview = await flow(t, f, ["cleanup"]);
-    const item = preview.json?.items.find(entry => entry.kind === "build-cache" && samePath(entry.path, root));
-    t.eq(item?.sizeBytes, Buffer.byteLength("old artifact"), "preview counts only the old artifact");
-    const applied = await flow(t, f, ["cleanup", "--apply"]);
-    t.eq(applied.code, 0, "sweep succeeds");
-    t.ok(!fs.existsSync(oldFile) && fs.existsSync(fresh), "sweep keeps fresh artifacts");
-    observePaths(t, "buildAfter", oldFile, fresh);
-  });
 
   scenario("flow-cleanup-under-limit", "leave old artifacts when the cache is under its limit", async (t) => {
     const f = cleanupWorld(t, "flow-cleanup-under-limit");

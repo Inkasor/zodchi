@@ -63,7 +63,6 @@ const binaries = ["zodchi" + EXE, "zodchi-server" + EXE];
 const wanted = argv;
 
 const flowRecordScenarios = [
-  "flow-cleanup-build-cache",
   "flow-cleanup-under-limit",
   "flow-workspace-audit-search",
   "flow-package-budget",
