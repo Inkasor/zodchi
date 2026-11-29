@@ -383,8 +383,8 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
     }
     match name.as_str() {
         "cleanup" => return cleanup::cli(&args[1..]),
-        "runs" => return runs::list(&args[1..]),
-        "attention" => return runs::attention(&args[1..]),
+        "runs" => return runs::list_output(&args[1..], text),
+        "attention" => return runs::attention_output(&args[1..], text),
         "wait" => return runs::wait(&args[1..], text),
         "cancel" | "close" => {
             let [_, id, flag, reason] = args else { return fail(USAGE) };

@@ -212,9 +212,10 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     const repo = path.join(scratch, "help-domain-repo");
     fs.mkdirSync(path.join(repo, ".zodchi"), { recursive: true });
     fs.writeFileSync(path.join(repo, ".zodchi", "workflows.json"), JSON.stringify({ domains: ["video"] }));
+    fs.writeFileSync(path.join(repo, ".zodchi", "models.json"), JSON.stringify({ roles: {} }));
     const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
     git("init", "-q");
-    git("add", ".zodchi/workflows.json");
+    git("add", ".zodchi/workflows.json", ".zodchi/models.json");
     git("-c", "user.name=Flow Test", "-c", "user.email=flow-test", "commit", "-qm", "configure domains");
     const project = call(["list", "--repo", repo]);
     t.eq(project.status, 0, "repository catalog succeeds");
@@ -250,6 +251,8 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     t.ok(report.project.disabledDomains.includes("web-apps"), "guide identifies an installed disabled domain");
     t.eq(report.project.settingsAtHead.find(setting => setting.path === ".zodchi/verify.json").state,
       "absent", "an uncommitted plan does not appear as project policy");
+    t.eq(report.project.settingsAtHead.filter(setting => setting.path === ".zodchi/models.json").map(setting => setting.state),
+      ["committed"], "guide inventories the committed repository role table");
     t.eq(report.routes.workflows.map(route => route.name), JSON.parse(project.stdout).workflows.map(entry => entry.name),
       "guide routes match the enabled catalog");
     t.eq(report.routes.workflows.find(route => route.name === "verify").command.slice(0, 5),
@@ -273,6 +276,12 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
       const bad = call(["guide", ...flags]);
       t.eq([bad.status, bad.stdout], [1, ""], `guide rejects ${flags.join(" ") || "missing --repo"}`);
     }
+    const broken = path.join(scratch, "guide broken repo");
+    fs.mkdirSync(broken);
+    fs.writeFileSync(path.join(broken, ".git"), "gitdir: missing-git-directory\n");
+    const badRepo = guide(broken, "--json");
+    t.eq([badRepo.status, badRepo.stdout], [1, ""], "guide rejects an unreadable Git worktree");
+    t.ok(badRepo.stderr.includes("readable Git worktree"), "guide identifies the invalid scope");
     t.eq(snapshot(repo), initialRepo, "guide leaves the repository tree and Git metadata unchanged");
     t.ok(!fs.existsSync(env.ZODCHI_HOME), "guide leaves a missing home absent");
 
@@ -292,16 +301,20 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     t.ok(!fs.existsSync(env.ZODCHI_HOME), "guide still leaves a missing home absent");
 
     // Real journal readers can exercise repository selection without any model jobs.
-    for (const [id, directory] of [["guide-selected", repo], ["guide-unrelated", empty]]) {
+    const seed = (id, record, events, result) => {
       const journal = path.join(env.ZODCHI_HOME, "flows", id);
       fs.mkdirSync(journal, { recursive: true });
-      fs.writeFileSync(path.join(journal, "run.json"), JSON.stringify({
-        runId: id, workflow: "code-package", repo: fs.realpathSync(directory), label: "private-journal-label",
+      fs.writeFileSync(path.join(journal, "run.json"), JSON.stringify({ runId: id, ...record }));
+      fs.writeFileSync(path.join(journal, "events.jsonl"), events.map(event => JSON.stringify(event)).join("\n") + "\n");
+      if (result) fs.writeFileSync(path.join(journal, "result.json"), JSON.stringify(result));
+    };
+    for (const [id, directory] of [["guide-selected", repo], ["guide-unrelated", empty]]) {
+      seed(id, {
+        workflow: "code-package", repo: fs.realpathSync(directory), label: "private-journal-label",
         inputs: { args: { repo: fs.realpathSync(directory) } },
-      }));
-      fs.writeFileSync(path.join(journal, "events.jsonl"), JSON.stringify({
+      }, [{
         kind: "waiting", step: "write", question: "private-journal-question",
-      }) + "\n");
+      }]);
     }
     const initialHome = snapshot(env.ZODCHI_HOME);
     const withWork = guide(repo, "--json");
@@ -310,26 +323,92 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     const workText = guide(repo).stdout;
     for (const name of ["runs", "attention"]) {
       const scoped = call([name, "--repo", repo]);
-      if (scoped.status === 1 && work[name].state === "unsupported") {
-        // The intermediate B3 tree can precede the scoped readers from A4.
-        t.eq(work[name].items, undefined, `guide reports that scoped ${name} is unsupported`);
-        t.ok(workText.includes("(unsupported)"), "text reports the same missing capability");
-      } else {
-        t.eq(scoped.status, name === "runs" ? 0 : 2, `scoped ${name} opens the selected journal`);
-        t.eq(JSON.parse(scoped.stdout).map(row => row.runId), ["guide-selected"], `scoped ${name} excludes the unrelated journal`);
-        t.eq(work[name].state, "available", `guide reads scoped ${name}`);
-        t.eq(work[name].items, [{ runId: "guide-selected", workflow: "code-package", state: "waiting" }],
-          `guide reports only the selected repository's ${name}`);
-        t.eq(report.work[name].items, [], `guide distinguishes an empty ${name} result from an unavailable reader`);
-        t.ok(workText.includes("guide-selected  code-package  waiting"), "text shows the matching work item");
-      }
+      const code = name === "runs" ? 0 : 2;
+      t.eq(scoped.status, code, `scoped ${name} opens the selected journal`);
+      t.eq(JSON.parse(scoped.stdout).map(row => [row.runId, row.workflow, name === "runs" ? row.status : row.kind]),
+        [["guide-selected", "code-package", "waiting"]], `scoped ${name} reports only the selected waiting run`);
+      const global = call([name]);
+      t.eq(global.status, code, `unscoped ${name} preserves its exit code`);
+      t.eq(JSON.parse(global.stdout).map(row => row.runId).sort(), ["guide-selected", "guide-unrelated"],
+        `unscoped ${name} still reads both repositories`);
+      const short = call([name, "--repo", repo, "--short"]);
+      t.eq(short.status, code, `scoped ${name} text preserves its exit code`);
+      t.ok(short.stdout.startsWith("private-journal-label  guide-selected  code-package  waiting") && !short.stdout.includes("guide-unrelated"),
+        `scoped ${name} renders the selected run as text`);
+      t.ok(object(work[name]) && object(report.work[name]), `guide includes the ${name} section`);
+      t.eq(work[name], {
+        command: ["zodchi", "flow", name, "--repo", report.target.repo],
+        state: "available",
+        items: [{ runId: "guide-selected", workflow: "code-package", state: "waiting" }],
+      }, `guide reports the scoped ${name}`);
+      t.eq(report.work[name], { command: work[name].command, state: "available", items: [] },
+        `guide distinguishes an empty ${name} result from an unavailable reader`);
+      t.ok(workText.includes("guide-selected  code-package  waiting"), "text shows the matching work item");
     }
+    const attentionJson = call(["attention", "--repo", repo, "--short", "--json"]);
+    t.eq(attentionJson.status, 2, "explicit attention JSON preserves the attention exit code");
+    t.eq(JSON.parse(attentionJson.stdout).map(row => row.runId), ["guide-selected"], "explicit JSON takes precedence over short text");
     for (const output of [withWork.stdout, withWork.stderr, workText]) {
       t.ok(!["guide-unrelated", "private-journal-label", "private-journal-question", env.ZODCHI_HOME].some(marker => output.includes(marker)),
         "guide output omits unrelated activity and private journal details");
     }
     t.eq(snapshot(env.ZODCHI_HOME), initialHome, "guide leaves existing journals and the home unchanged");
     t.eq(snapshot(repo), initialRepo, "guide with existing work still leaves the repository unchanged");
+
+    for (const [id, directory, label] of [["selected-candidate", repo, "selected-node"], ["foreign-candidate", empty, "foreign-node"]]) {
+      seed(id, { workflow: "code-package", repo: fs.realpathSync(directory), inputs: { args: { isolated: true, label } } },
+        [{ kind: "finished", step: "result" }], { approved: true });
+    }
+    seed("mixed-wave", { workflow: "wave", inputs: { repo: fs.realpathSync(empty) } }, [
+      { kind: "wave-launch-run", node: "selected", attempt: 1, runId: "selected-candidate" },
+      { kind: "wave-launch-intent", node: "foreign", attempt: 1, label: "foreign-node" },
+      { kind: "stop", stoppedAt: "wave checks" },
+    ]);
+    for (const [directory, ids] of [[repo, ["guide-selected", "selected-candidate"]],
+      [empty, ["foreign-candidate", "guide-unrelated", "mixed-wave"]]]) {
+      const selectedRuns = call(["runs", "--repo", directory]);
+      t.eq(selectedRuns.status, 0, "runs can scope a home with a mixed wave record");
+      t.eq(JSON.parse(selectedRuns.stdout).map(row => row.runId).sort(), ids,
+        "a wave row follows its frozen target and package rows follow their own repositories");
+      const selectedAttention = call(["attention", "--repo", directory, "--json"]);
+      t.eq(selectedAttention.status, 2, "scoped attention reports the mixed wave's actionable work");
+      const rows = JSON.parse(selectedAttention.stdout);
+      t.eq(rows.map(row => row.runId).sort(), ids, "wave ownership does not add rows from another repository");
+      t.eq(rows.filter(row => row.kind === "candidate").map(row => row.commands), [["zodchi flow wave status mixed-wave"]],
+        "a wave-owned candidate points to its owner even when the wave row is outside the scope");
+    }
+
+    const ref = "refs/zodchi/integration/guide-fixture";
+    seed("integrated-candidate", { workflow: "code-package", repo: fs.realpathSync(repo), inputs: { args: { isolated: true } } },
+      [{ kind: "finished", step: "result" }], { approved: true });
+    const integration = path.join(env.ZODCHI_HOME, "integrations", "guide-fixture");
+    fs.mkdirSync(integration, { recursive: true });
+    fs.writeFileSync(path.join(integration, "state.json"), JSON.stringify({
+      reference: ref, status: "red", integrated: [{ runId: "integrated-candidate", commit: report.target.head }],
+    }));
+    const recorded = call(["attention", "--repo", repo, "--json"]);
+    t.eq(recorded.status, 2, "a red integration remains in attention");
+    t.eq(JSON.parse(recorded.stdout).filter(row => row.kind === "integrated").map(row => row.commands),
+      [[`zodchi flow integrate --status ${ref}`]], "attention opens the integration record when landing would be refused");
+    const mixedWork = guide(repo, "--json");
+    t.eq(mixedWork.status, 0, "guide reports scoped work from a mixed home");
+    t.eq(JSON.parse(mixedWork.stdout).work.attention.items.map(item => [item.runId, item.state]).sort(), [
+      ["guide-selected", "waiting"], ["integrated-candidate", "integrated"], ["selected-candidate", "candidate"],
+    ], "guide preserves integrated state and omits other repositories' rows");
+
+    const unreadableHome = path.join(scratch, "guide-unreadable-home");
+    fs.mkdirSync(unreadableHome);
+    fs.writeFileSync(path.join(unreadableHome, "flows"), "private-journal-store");
+    const unreadable = spawnSync(ZODCHI, ["flow", "guide", "--repo", repo, "--json"], {
+      cwd: ROOT, env: { ...env, ZODCHI_HOME: unreadableHome }, encoding: "utf8", windowsHide: true,
+    });
+    t.eq(unreadable.status, 0, "guide can describe a valid repository when the journal store cannot be read");
+    const unavailable = JSON.parse(unreadable.stdout).work;
+    for (const name of ["runs", "attention"]) {
+      t.ok(object(unavailable[name]), `guide includes the unavailable ${name} section`);
+      t.eq(unavailable[name], { command: work[name].command, state: "unavailable" },
+        `guide marks failed ${name} reads as unavailable`);
+    }
   });
 
   scenario("flow-startup-release-note", "startup hook exposes only short public build notes", async (t) => {

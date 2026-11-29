@@ -1,6 +1,6 @@
 //! A read-only entry point for choosing and supervising Flow work in one repository.
 
-use crate::{catalog, cli as flow, git::Git, journal, registry, Exit, HELP_FLAGS};
+use crate::{catalog, cli as flow, git::Git, journal, registry, runs, Exit, HELP_FLAGS};
 use serde_json::{json, Value};
 use std::{
     env,
@@ -26,7 +26,7 @@ pub(crate) fn cli(args: &[String], text: Option<&mut Option<String>>) -> Result<
         }
     }
     let (directory, as_json) = parse(&args)?;
-    let result = guide(directory)?;
+    let result = Git::with_preview(|| guide(directory))?;
     if let Some(text) = text.filter(|_| !as_json) {
         *text = Some(render(&result));
     }
@@ -60,6 +60,9 @@ fn guide(directory: &Path) -> Result<Value> {
         .run(&["rev-parse", "--show-toplevel"])
         .map_err(|_| GatewayError("--repo must name a readable Git worktree.".into()))?;
     let root = root.trim_end_matches(['\r', '\n']);
+    // A bad scope is a command error. Only reader failures belong in the work section.
+    runs::repo_identity(Path::new(root))
+        .map_err(|_| GatewayError("--repo must name a readable Git worktree.".into()))?;
     let git = Git::new(Path::new(root));
     let head = git
         .test(&["rev-parse", "--verify", "--quiet", "HEAD"])?
@@ -92,7 +95,7 @@ fn guide(directory: &Path) -> Result<Value> {
             "startPolicy": "Preview checks the proposed package gates. A detached start returns a run ID. Read its journal for the outcome.",
             "status": command(&["status", "<run-id>", "--short"]),
             "wait": command(&["wait", "<run-id>", "--on", "stage", "--after", "<cursor>", "--json"]),
-            "cursorPolicy": "Use start for stage history on the first wait. Pass the returned cursor to the next wait, including after a timeout.",
+            "cursorPolicy": "Use start for stage history on the first wait. Pass the returned cursor to the next wait after a change or timeout. Notify the owner on a finish, question, or stop.",
             "handoff": command(&["status", "<run-id>", "--handoff", "--text"]),
         },
         "recover": {
@@ -156,6 +159,7 @@ fn project(git: &Git, head: Option<&str>, installed: &Value, enabled: &Value) ->
     let mut settings = Vec::new();
     for path in [
         catalog::PROJECT,
+        ".zodchi/models.json",
         verify::CONFIG,
         verify::PROJECT_SKILL,
         verify::LEGACY_SKILL,
@@ -186,14 +190,13 @@ fn project(git: &Git, head: Option<&str>, installed: &Value, enabled: &Value) ->
         "disabledDomains": disabled_domains,
         "verificationPolicy": "Verification uses the committed plan and supported run overrides. If a package has a verify skill and no committed plan, supply its verify commands in the package args.",
         "scopePolicy": "For code-package declare exact files. Use allowCheckChanges for explicitly approved protected paths. Launch gates evaluate the proposed inputs.",
-        "rolePolicy": "Model candidates are configured in shipped defaults, user and repository models.json, then args.models where supported. Run gates select models. The handoff shows selected models and recorded answers when available.",
+        "rolePolicy": "Model candidates are configured in shipped defaults, ~/.zodchi/models.json, .zodchi/models.json, then args.models where supported. Run gates select models. The handoff shows selected models and recorded answers when available.",
     }))
 }
 
 fn scoped_work(name: &str, root: &str) -> Value {
     let args = [name.to_owned(), "--repo".into(), root.to_owned()];
     let mut section = json!({ "command": command(&[name, "--repo", root]) });
-    // The scoped readers can be absent in an intermediate build. Never retry with global scope.
     match flow(&args) {
         Ok(exit)
             if (exit.code == 0 || (name == "attention" && exit.code == 2))
@@ -204,7 +207,6 @@ fn scoped_work(name: &str, root: &str) -> Value {
             section["state"] = json!("available");
             section["items"] = json!(items);
         }
-        Err(error) if error.0 == crate::USAGE => section["state"] = json!("unsupported"),
         _ => section["state"] = json!("unavailable"),
     }
     section
@@ -225,7 +227,7 @@ fn work_item(name: &str, row: &Value) -> Option<Value> {
         (
             "attention",
             _,
-            Some(kind @ ("waiting" | "stopped" | "interrupted" | "candidate" | "stale")),
+            Some(kind @ ("waiting" | "stopped" | "interrupted" | "candidate" | "integrated" | "stale")),
         ) => kind,
         _ => "unknown",
     };

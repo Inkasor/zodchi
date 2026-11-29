@@ -20,6 +20,7 @@ use zodchi_core::{
 
 pub fn status(id: &str) -> Result<Exit> {
     let mut exit = journal::status(id, registry::status_hooks())?;
+    crate::runs::discard_stale_receipt(id, &mut exit.result)?;
     add_free_text_form(id, &mut exit.result);
     Ok(exit)
 }
@@ -224,7 +225,8 @@ fn stopped_details(row: &Value, records: &[Value], event: &Value, receipt: &Valu
             let started = check_events.iter().any(|event| check_started(event));
             (None, started.then_some(true))
         }, |(command, started)| (Some(command), started));
-    json!({ "stoppedAt": at, "command": command, "commandStarted": started, "next": receipt["next"] })
+    let next = event.get("next").filter(|value| !value.is_null()).unwrap_or(&receipt["next"]);
+    json!({ "stoppedAt": at, "command": command, "commandStarted": started, "next": next })
 }
 
 pub(crate) fn describe_run(row: &mut Value, run: &Value, records: &[Value], result: Option<&Value>, worker: Option<&Value>) {
@@ -261,7 +263,7 @@ fn single_line(value: &str) -> String {
     value.replace(['\r', '\n'], " ")
 }
 
-fn run_line(row: &Value) -> String {
+pub(crate) fn run_line(row: &Value) -> String {
     let mut columns = Vec::new();
     if let Some(label) = row["label"].as_str().filter(|label| !label.is_empty()) {
         columns.push(single_line(label));
