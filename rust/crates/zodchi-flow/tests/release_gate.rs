@@ -211,9 +211,55 @@ fn missing_release_receipt_and_required_ci_fail_closed() {
     let waiting = fixture.cli(&["verify", "HEAD", "--release"]);
     assert_eq!(waiting["code"], 2, "{waiting}");
     assert_eq!(waiting["result"]["verdict"], "waiting-ci");
+    assert_eq!(waiting["result"]["releasePlan"]["version"], 1);
     assert_eq!(waiting["result"]["commands"], json!([]));
     assert!(waiting["result"].get("releaseReceipt").is_none());
-    assert!(fixture.target("HEAD").require_receipt(&fixture.home, run_id(&waiting)).is_err());
+    let id = run_id(&waiting);
+    let events = fixture.events(id);
+    assert_eq!(fixture.cli(&["verify", "--resume", id]), waiting);
+    assert_eq!(fixture.events(id), events);
+    assert!(fixture.target("HEAD").require_receipt(&fixture.home, id).is_err());
+}
+
+#[test]
+fn configured_ci_requires_pinned_identities_and_all_three_platforms() {
+    let release = json!({ "run": "ci", "github": {
+        "repository": "example/project", "repositoryId": 5, "workflowId": 7,
+        "workflowPath": ".github/workflows/release.yml", "branch": "main",
+        "checks": [
+            { "name": "test Windows", "os": "windows", "runnerLabel": "windows-latest", "steps": ["Full test suite"] },
+            { "name": "test Linux", "os": "linux", "runnerLabel": "ubuntu-latest", "steps": ["Full test suite"] },
+            { "name": "test macOS", "os": "macos", "runnerLabel": "macos-latest", "steps": ["Full test suite"] }
+        ]
+    } });
+    let fixture = Fixture::new(release.clone());
+    let pinned = fixture.target("HEAD");
+    let no_override = fixture.cli(&["verify", "HEAD", "--release", "--args", "not-read.json"]);
+    assert!(no_override["error"].as_str().unwrap().contains("committed release policy"));
+    assert!(pinned.require_receipt(&fixture.home, "caller-json").is_err());
+    for (path, replacement, expected) in [
+        ("/github/repositoryId", json!(0), "repositoryId"),
+        ("/github/workflowId", json!(null), "workflowId"),
+        ("/github/checks/2/os", json!("linux"), "runnerLabel"),
+        ("/github/checks/2/steps", json!([]), "required workflow step"),
+        ("/github/checks/2/name", json!("test Windows"), "unique job name"),
+        ("/github/checks/2", release["github"]["checks"][1].clone(), "unique job name"),
+    ] {
+        let mut invalid = release.clone();
+        *invalid.pointer_mut(path).unwrap() = replacement;
+        fixture.policy(invalid);
+        fixture.git(&["commit", "-qm", "Invalid CI release policy"]);
+        fixture.trust_head();
+        let refused = fixture.cli(&["verify", "HEAD", "--release"]);
+        assert!(refused["error"].as_str().unwrap().contains(expected), "{refused}");
+    }
+    let mut invalid = release;
+    invalid["github"]["checks"].as_array_mut().unwrap().pop();
+    fixture.policy(invalid);
+    fixture.git(&["commit", "-qm", "Missing macOS coverage"]);
+    fixture.trust_head();
+    let refused = fixture.cli(&["verify", "HEAD", "--release"]);
+    assert!(refused["error"].as_str().unwrap().contains("Windows, Linux and macOS"), "{refused}");
 }
 
 #[test]

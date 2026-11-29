@@ -1,6 +1,6 @@
 //! The release gate runs a committed policy against an exact commit. A caller
 //! can select the commit to check and can name a run when consuming its evidence.
-use super::levels::{oid, Policy, ReleasePolicy};
+use super::levels::{oid, GithubPolicy, Policy, ReleasePolicy};
 use super::{finish, new_run, repository, NAME, STEP, VERSION};
 use crate::checks::{self, CheckBatch, CheckOutcome, CheckSlot, CommandEnvironment, ProjectPaths};
 use crate::git::Git;
@@ -12,8 +12,12 @@ use std::path::Path;
 use std::time::Duration;
 use zodchi_core::{config::Config, util::{fail, GatewayError, Result}};
 
+#[path = "release_ci.rs"]
+mod ci;
+
 const TRUSTED_REF: &str = "refs/remotes/origin/HEAD";
 const SOURCE: &str = "project.levels.release";
+const CI_OBSERVED: &str = "release CI observed";
 
 /// A release commit and the policy admitted from the repository's trusted ref.
 /// Keep this target pinned while a release sequence consumes its evidence.
@@ -38,6 +42,7 @@ pub struct Receipt {
     pub outcomes: Vec<CommandOutcome>,
     // Only this module can construct a receipt. JSON is the report projection.
     plan: Value,
+    ci_evidence: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -68,8 +73,12 @@ impl CommandOutcome {
 
 impl Receipt {
     pub fn to_json(&self) -> Value {
-        json!({ "version": 1, "runId": self.run_id, "commit": self.commit, "tree": self.tree,
-            "releasePlan": self.plan, "outcomes": self.outcomes.iter().map(CommandOutcome::to_json).collect::<Vec<_>>() })
+        let mut report = json!({ "version": self.plan["version"], "runId": self.run_id, "commit": self.commit, "tree": self.tree,
+            "releasePlan": self.plan, "outcomes": self.outcomes.iter().map(CommandOutcome::to_json).collect::<Vec<_>>() });
+        if let Some(evidence) = &self.ci_evidence {
+            report["ciEvidence"] = evidence.clone();
+        }
+        report
     }
 }
 
@@ -105,7 +114,7 @@ impl Target {
 
     fn plan(&self) -> Value {
         let mut plan = self.policy.to_json();
-        plan["version"] = json!(1);
+        plan["version"] = json!(if matches!(&self.policy, ReleasePolicy::Ci(Some(_))) { 2 } else { 1 });
         plan["policyCommit"] = json!(self.policy_commit);
         plan["policyBlob"] = json!(self.policy_blob);
         plan
@@ -119,7 +128,7 @@ impl Target {
 
     /// Require an engine-owned, completed receipt for this pinned target.
     /// The run ID locates evidence in Flow's journal store, where it is checked
-    /// against the committed policy and the durable command records.
+    /// against the committed policy and the durable verification records.
     pub fn require_receipt(&self, home: &Path, id: &str) -> Result<Receipt> {
         let (journal, run) = Journal::open(home, id)?;
         if !self.matches(&run, id) || fs::canonicalize(pinned_string(&run, "repo")?)? != fs::canonicalize(&self.git.root)? {
@@ -140,6 +149,7 @@ impl Target {
         if result["releaseReceipt"] != report || result["verdict"] != "passed"
             || result["runId"] != id || result["commit"] != self.commit || result["tree"] != self.tree
             || result["releasePlan"] != self.plan() || result["commands"] != report["outcomes"]
+            || result.get("ciEvidence") != report.get("ciEvidence")
         {
             return Err(missing());
         }
@@ -147,7 +157,28 @@ impl Target {
     }
 
     fn receipt(&self, id: &str, events: &[Value]) -> Option<Receipt> {
-        let ReleasePolicy::Local { commands } = &self.policy else { return None };
+        let (outcomes, ci_evidence) = match &self.policy {
+            ReleasePolicy::Local { commands } => (self.command_outcomes(commands, events)?, None),
+            ReleasePolicy::Ci(Some(policy)) => {
+                let event = events.iter().rfind(|e| e["step"] == STEP && e["kind"] == CI_OBSERVED)?;
+                let evidence = &event["evidence"];
+                if event["commit"] != self.commit || event["tree"] != self.tree
+                    || event["releasePlan"] != self.plan() || event["reason"] != Value::Null
+                    || event["latestRun"] != evidence["run"]
+                {
+                    return None;
+                }
+                ci::validate(policy, &self.commit, &self.tree, evidence).ok()?;
+                (Vec::new(), Some(evidence.clone()))
+            }
+            ReleasePolicy::Ci(None) => return None,
+        };
+        Some(Receipt { run_id: id.into(), commit: self.commit.clone(), tree: self.tree.clone(),
+            policy_commit: self.policy_commit.clone(), policy_blob: self.policy_blob.clone(),
+            outcomes, plan: self.plan(), ci_evidence })
+    }
+
+    fn command_outcomes(&self, commands: &[String], events: &[Value]) -> Option<Vec<CommandOutcome>> {
         let last_rerun = events.iter().rposition(|e| e["kind"] == "rerun" && e["step"] == STEP);
         let current = &events[last_rerun.map_or(0, |i| i + 1)..];
         let intent = current.iter().find(|e| e["kind"] == "intent" && e["step"] == STEP)?;
@@ -173,9 +204,7 @@ impl Target {
         if checks.next().is_some() {
             return None;
         }
-        Some(Receipt { run_id: id.into(), commit: self.commit.clone(), tree: self.tree.clone(),
-            policy_commit: self.policy_commit.clone(), policy_blob: self.policy_blob.clone(),
-            outcomes, plan: self.plan() })
+        Some(outcomes)
     }
 }
 
@@ -240,11 +269,20 @@ pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Val
     let mut result = json!({ "runId": id, "workflow": NAME, "version": VERSION,
         "journal": journal.dir, "commit": target.commit, "tree": target.tree,
         "releasePlan": target.plan(), "commands": [] });
-    let ReleasePolicy::Local { commands } = &target.policy else {
-        if retry.is_some() {
-            return fail("The committed release policy requires CI evidence for this exact commit.");
+    let commands = match &target.policy {
+        ReleasePolicy::Local { commands } => commands,
+        ReleasePolicy::Ci(Some(policy)) => {
+            if retry.is_some() {
+                return fail("Resume a CI release run without --rerun. Flow reads the current provider attempt.");
+            }
+            return resume_github(&target, policy, journal, id, result, &mut ci::Github(&target.git.root));
         }
-        return stop(journal, result, "waiting-ci", "The committed release policy requires CI evidence for this exact commit. This verifier has no CI evidence provider.");
+        ReleasePolicy::Ci(None) => {
+            if retry.is_some() {
+                return fail("This release run has no pinned CI provider. Commit the GitHub policy and start a new release verification.");
+            }
+            return stop(journal, result, "waiting-ci", "This release run has no pinned CI provider. Commit levels.release.github to the trusted branch, update origin/HEAD and start a new release verification.");
+        }
     };
     if let Some(step) = retry {
         if step != STEP || !journal.last_event().is_some_and(|e| e["kind"] == "stop" && e["step"] == step) {
@@ -308,6 +346,40 @@ pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Val
             stop(journal, result, "stopped", &scrubber.text(&why, &places))
         }
     }
+}
+
+fn resume_github(target: &Target, policy: &GithubPolicy, journal: &mut Journal,
+    id: &str, mut result: Value, api: &mut impl ci::Api) -> Result<Exit> {
+    let plan = target.plan();
+    let previous = journal.events().iter().rfind(|event| {
+        event["kind"] == CI_OBSERVED && event["step"] == STEP && event["releasePlan"] == plan
+            && event["commit"] == target.commit && event["tree"] == target.tree
+    });
+    let latest = previous.and_then(|event| event.get("latestRun")).filter(|run| ci::order(run).is_some());
+    let observation = ci::observe(api, policy, &target.commit, &target.tree, latest);
+    let inspected = &observation.evidence["run"];
+    let latest = match latest {
+        Some(run) if ci::regressed(inspected, run) => run,
+        _ => inspected,
+    };
+    if !previous.is_some_and(|event| event["evidence"] == observation.evidence
+        && event["reason"] == json!(observation.reason) && event["latestRun"] == *latest)
+    {
+        journal.append(json!({ "kind": CI_OBSERVED, "step": STEP, "releasePlan": plan,
+            "commit": target.commit, "tree": target.tree, "latestRun": latest,
+            "evidence": observation.evidence, "reason": observation.reason }))?;
+    }
+    result["ciEvidence"] = observation.evidence;
+    if let Some(reason) = observation.reason {
+        return stop(journal, result, "waiting-ci", &format!(
+            "{reason} Resume with zodchi flow verify --resume {id}."
+        ));
+    }
+    let receipt = target.receipt(id, journal.events())
+        .ok_or_else(|| GatewayError("GitHub release evidence records are incomplete or inconsistent.".into()))?;
+    result["verdict"] = json!("passed");
+    result["releaseReceipt"] = receipt.to_json();
+    finish(journal, result, false)
 }
 
 fn stop(journal: &mut Journal, mut result: Value, verdict: &str, reason: &str) -> Result<Exit> {

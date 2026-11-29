@@ -123,7 +123,7 @@ require the usual protected-path approval.
         "commands": ["node scripts/e2e.mjs example-smoke"]
       }
     },
-    "release": { "run": "ci" }
+    "release": { "run": "local", "commands": ["npm run verify:release"] }
   }
 }
 ```
@@ -141,8 +141,8 @@ require the usual protected-path approval.
   entries per list. It contributes coverage when any changed path is unmapped
   or the diff is empty. Flow combines all matching areas and then the fallback,
   deduplicating each list in order of first occurrence.
-- `release` declares either `{ "run": "ci" }` or `{ "run": "local", "commands": [...] }`
-  with a nonempty command array. The explicit release gate uses that declaration.
+- `release` declares `{ "run": "local", "commands": [...] }` with a nonempty
+  command array, or `"run": "ci"` with the `github` policy described below.
 
 The candidate plan comes from the Git diff between the target base and actual
 candidate tree. Both sides of a rename and the paths of deleted files count.
@@ -194,11 +194,63 @@ Inspect its journal and logs, then use `--resume <run-id> --rerun verify` if
 repeating the commands is safe. To retry a completed red run, start release
 verification again.
 
-With `levels.release.run` set to `ci`, release verification returns
-`verdict: waiting-ci` and code 2 until a CI evidence provider is available. A
-release consumer can resolve an engine `verify::release::Target` and call
-`require_receipt` with the Flow home and run ID. That method validates the
-stored receipt against the pinned target and durable command outcomes.
+For GitHub CI, commit the provider settings inside `levels.release` on the
+trusted branch. Use the GitHub REST API's numeric repository and workflow IDs,
+the workflow file path, the protected release branch, the exact Actions job
+names and the exact step names that run the required work. Declare every
+required job or shard and include jobs for all three platforms.
+
+```json
+{
+  "run": "ci",
+  "github": {
+    "repository": "example/project",
+    "repositoryId": 123456789,
+    "workflowId": 98765432,
+    "workflowPath": ".github/workflows/release-checks.yml",
+    "branch": "main",
+    "checks": [
+      { "name": "test (windows-latest)", "os": "windows", "runnerLabel": "windows-latest", "steps": ["Full tests"] },
+      { "name": "test (ubuntu-latest)", "os": "linux", "runnerLabel": "ubuntu-latest", "steps": ["Full tests"] },
+      { "name": "test (macos-latest)", "os": "macos", "runnerLabel": "macos-latest", "steps": ["Full tests"] }
+    ]
+  }
+}
+```
+
+`runnerLabel` is the job's GitHub runner label for the declared OS. Hosted
+labels begin with `windows-`, `ubuntu-` or `macos-` respectively. A
+self-hosted runner can use its Windows, Linux or macOS label. Keep the
+workflow and its release branch under the repository's normal review and
+branch protection. Configure the workflow to check out the push SHA, run full
+verification in each required job and propagate step failures.
+
+After a squash, let the push to the declared branch trigger the workflow on
+the final commit. Run `verify <final-sha> --release` from a checkout that
+contains the commit. Flow reads GitHub using `gh api` on `github.com`. Use a
+GitHub CLI version with `gh api --paginate --slurp` and authentication with
+read access to Actions and repository contents. Flow examines the latest
+matching push run and its current attempt. It requires the exact SHA and
+tree, a successful completed workflow, and successful completed jobs and
+steps within the current push attempt.
+
+Pending, red, cancelled, missing or unreadable evidence produces
+`verdict: waiting-ci` and exit code 2. Inspect `infra` and `ciEvidence` for
+the reason and any available run, job and check IDs and conclusions. After
+addressing a failed check, rerun all jobs of the push run in GitHub so the
+required jobs appear together in the new attempt. Use
+`zodchi flow verify --resume <run-id>` to refresh the same verification.
+Existing `{ "run": "ci" }` declarations keep their waiting behavior. After
+committing provider settings and updating `origin/HEAD`, start a new release
+verification to pin the new policy.
+
+A passing configured CI run emits a version 2 receipt with `ciEvidence`
+and an empty command outcome list. Local receipts retain version 1 and
+their command outcomes. A release consumer can resolve an engine
+`verify::release::Target` and call `require_receipt` with the Flow home and
+run ID. The method validates the stored receipt against the pinned target
+and durable journal evidence. A completed CI receipt records the provider
+attempt observed when Flow issued it.
 Ordinary verification, package checks, queue drain, land and local packaging
 builds issue no release receipt. Local packaging builds remain available on
 their existing entry points.

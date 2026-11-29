@@ -36,16 +36,110 @@ pub struct Policy {
 #[derive(Debug)]
 pub(super) enum ReleasePolicy {
     Local { commands: Vec<String> },
-    Ci,
+    Ci(Option<GithubPolicy>),
+}
+
+#[derive(Debug)]
+pub(super) struct GithubPolicy {
+    pub repository: String,
+    pub repository_id: u64,
+    pub workflow_id: u64,
+    pub workflow_path: String,
+    pub branch: String,
+    pub checks: Vec<CiCheck>,
+}
+
+#[derive(Debug)]
+pub(super) struct CiCheck {
+    pub name: String,
+    pub os: String,
+    pub runner_label: String,
+    pub steps: Vec<String>,
 }
 
 impl ReleasePolicy {
     pub(super) fn to_json(&self) -> Value {
         match self {
             Self::Local { commands } => json!({ "run": "local", "commands": commands }),
-            Self::Ci => json!({ "run": "ci" }),
+            Self::Ci(None) => json!({ "run": "ci" }),
+            Self::Ci(Some(ci)) => json!({ "run": "ci", "github": {
+                "repository": ci.repository, "repositoryId": ci.repository_id,
+                "workflowId": ci.workflow_id, "workflowPath": ci.workflow_path,
+                "branch": ci.branch, "checks": ci.checks.iter().map(|check| json!({
+                    "name": check.name, "os": check.os, "runnerLabel": check.runner_label,
+                    "steps": check.steps,
+                })).collect::<Vec<_>>(),
+            } }),
         }
     }
+}
+
+impl GithubPolicy {
+    fn parse(value: &Value) -> Result<Self> {
+        let field = "release.github";
+        object(value, field, &["repository", "repositoryId", "workflowId", "workflowPath", "branch", "checks"])?;
+        let string = |key: &str, valid: fn(&str) -> bool| {
+            value[key].as_str().filter(|text| valid(text)).map(str::to_owned)
+                .ok_or_else(|| invalid(&format!("{field}.{key}"), "invalid or missing identity"))
+        };
+        let id = |key: &str| {
+            value[key].as_u64().filter(|&id| id > 0)
+                .ok_or_else(|| invalid(&format!("{field}.{key}"), "expected a positive GitHub ID"))
+        };
+        let repository = string("repository", |s| {
+            s.split_once('/').is_some_and(|(owner, repo)| {
+                identifier(owner) && github_component(repo)
+            })
+        })?;
+        let workflow_path = string("workflowPath", |s| {
+            s.strip_prefix(".github/workflows/").is_some_and(|file| {
+                github_component(file) && (file.ends_with(".yml") || file.ends_with(".yaml"))
+            })
+        })?;
+        let branch = string("branch", |s| s.split('/').all(github_component))?;
+        let mut names = BTreeSet::new();
+        let checks = value["checks"].as_array()
+            .ok_or_else(|| invalid("release.github.checks", "expected an array"))?
+            .iter().enumerate().map(|(index, row)| {
+                let field = format!("release.github.checks[{index}]");
+                object(row, &field, &["name", "os", "runnerLabel", "steps"])?;
+                let name = row["name"].as_str().filter(|s| ci_name(s) && names.insert(s.to_string()))
+                    .ok_or_else(|| invalid(&field, "expected a unique job name"))?;
+                let os = row["os"].as_str().unwrap_or_default();
+                let prefix = match os {
+                    "windows" => "windows-",
+                    "linux" => "ubuntu-",
+                    "macos" => "macos-",
+                    _ => return Err(invalid(&field, "os must be windows, linux or macos")),
+                };
+                let label = row["runnerLabel"].as_str().filter(|s| github_component(s))
+                    .ok_or_else(|| invalid(&field, "expected a runnerLabel"))?;
+                let lower = label.to_ascii_lowercase();
+                if lower != os && !lower.strip_prefix(prefix).is_some_and(|tail| !tail.is_empty()) {
+                    return Err(invalid(&field, "runnerLabel must identify the declared OS"));
+                }
+                let steps = list(&row["steps"], &format!("{field}.steps"), ci_name)?;
+                if steps.is_empty() {
+                    return Err(invalid(&field, "declare at least one required workflow step"));
+                }
+                Ok(CiCheck { name: name.into(), os: os.into(), runner_label: label.into(), steps })
+            }).collect::<Result<Vec<_>>>()?;
+        if ["windows", "linux", "macos"].iter().any(|os| !checks.iter().any(|check| check.os == *os)) {
+            return Err(invalid("release.github.checks", "declare jobs for Windows, Linux and macOS"));
+        }
+        Ok(Self { repository, repository_id: id("repositoryId")?, workflow_id: id("workflowId")?,
+            workflow_path, branch, checks })
+    }
+}
+
+fn github_component(s: &str) -> bool {
+    !matches!(s, "" | "." | "..") && s.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+    })
+}
+
+fn ci_name(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control)
 }
 
 fn invalid(field: &str, reason: &str) -> GatewayError {
@@ -372,16 +466,18 @@ impl Policy {
             return Err(invalid(field, "at most eight entries are allowed per list"));
         }
         let release = &value["release"];
-        object(release, "release", &["run", "commands"])?;
+        object(release, "release", &["run", "commands", "github"])?;
         let release = match release["run"].as_str() {
-            Some("local") => ReleasePolicy::Local {
+            Some("local") if release.get("github").is_none() => ReleasePolicy::Local {
                 commands: commands(&release["commands"], "release.commands")?,
             },
-            Some("ci") if release.get("commands").is_none() => ReleasePolicy::Ci,
+            Some("ci") if release.get("commands").is_none() => {
+                ReleasePolicy::Ci(release.get("github").map(GithubPolicy::parse).transpose()?)
+            }
             _ => {
                 return Err(invalid(
                     "release",
-                    "declare run local with commands, or run ci without commands",
+                    "declare run local with commands, or run ci with a GitHub policy",
                 ))
             }
         };
