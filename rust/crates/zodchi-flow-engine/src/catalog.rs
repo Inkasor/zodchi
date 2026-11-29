@@ -4,6 +4,7 @@ use std::path::Path;
 use zodchi_core::util::{fail, GatewayError, Result};
 
 pub const PROJECT: &str = ".zodchi/workflows.json";
+/// Shipped catalog entries are also the JSON printed by workflow-specific help.
 pub const SHIPPED: &str = include_str!("../../../../workflows/catalog.json");
 
 pub type ProjectGate = fn(&Git, &str, &str) -> Result<()>;
