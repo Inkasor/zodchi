@@ -434,6 +434,26 @@ fails(/stdout/, 'cli-status', ['wait', '--key', 'a'], '{"job":{"key":"a","worker
   right.commands[1].stdoutBytes = [...Buffer.from(JSON.stringify({ jobs: [{ key: 'a', root: path.join(right.root, 'unexpected') }] }))];
   assert.throws(() => compare(left, right, nodeExe, rustExe), error => /stdoutBytes: expected .*actual /.test(error.message) && error.message.includes('<root>') && !error.message.includes(right.root));
 }
+// An extra response shape leaves fixture-local paths visible to the byte comparison.
+for (const [argv, declared, extra] of [
+  [['wait', '--key', 'a'], row => ({ job: row }), row => ({ jobs: [row] })],
+  [['submit', '--list', 'held-a-b.json'], row => ({ jobs: [row] }), row => ({ job: row })],
+]) {
+  const [left, right] = job('gateway-wait-many', argv, '{}', '{}');
+  const row = r => {
+    const root = r.commands[1].cwd;
+    return { key: 'a', root, dir: path.join(root, '.agent-tmp', 'gateway', 'a') };
+  };
+  const stdout = (r, additional = {}) => {
+    r.commands[1].stdoutBytes = [...Buffer.from(JSON.stringify({ ...declared(row(r)), ...additional }))];
+  };
+  for (const r of [left, right]) stdout(r);
+  compare(left, right, nodeExe, rustExe);
+  for (const field of ['root', 'dir']) {
+    for (const r of [left, right]) stdout(r, extra({ key: 'a', [field]: row(r)[field] }));
+    assert.throws(() => compare(left, right, nodeExe, rustExe), /step 1 stdoutBytes: expected/, `${argv.join(' ')} extra ${field}`);
+  }
+}
 if (process.argv.includes('--unit-only')) process.exit(0);
 const run = (...args) => spawnSync(process.execPath, [pair, ...args, scenario], { encoding: 'utf8' });
 const positive = run();

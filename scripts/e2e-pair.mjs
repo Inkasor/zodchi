@@ -404,6 +404,7 @@ function compareJobs(a, b, nodeExe, rustExe) {
       if (x[field] === undefined || y[field] === undefined) equal(x[field], y[field], `step ${i} ${field}`);
       else {
         const fields = field === 'stdoutBytes' ? outputFields(x) : [];
+        const jobOutput = fields.includes('job'), jobsOutput = fields.includes('jobs');
         const fixtureBytes = (bytes, r, c) => {
           const repo = path.join(r.root, r.scenario, 'repo');
           const list = c.argv[c.argv.indexOf('--list') + 1];
@@ -422,18 +423,18 @@ function compareJobs(a, b, nodeExe, rustExe) {
                 return jsonPath(token, path.join(r.root, r.scenario, 'roles', `${roles[p[0]]}.json`), `role:${roles[p[0]]}`);
             }) ?? text;
           }
-          if (field === 'stdoutBytes' && outputFields(c).some(f => f === 'job' || f === 'jobs')) {
+          if (jobOutput || jobsOutput) {
             let parsed;
             try { parsed = JSON.parse(Buffer.from(bytes).toString('utf8')); } catch {}
             text = rewriteJson(text, (p, token) => {
               const key = c.argv[c.argv.indexOf('--key') + 1];
               const answerKeys = { 'cli-status': ['done', 'live'], 'cli-submit-pipe': ['pipe'], 'gateway-wait-many': ['a', 'b', 'e'],
                 'cli-parallel-jobs': ['reader-1', 'reader-2', 'reader-3', 'reader-4', 'm-second', 'a-third', 'default-1', 'default-2', 'default-3', 'default-4', 'default-5', 'writer-1', 'writer-2'] };
-              if (['run', 'job', 'wait'].includes(c.argv[0]) && c.argv.includes('--key') && answerKeys[r.scenario]?.includes(key) && parsed?.job?.key === key &&
+              if (jobOutput && ['run', 'job', 'wait'].includes(c.argv[0]) && c.argv.includes('--key') && answerKeys[r.scenario]?.includes(key) && parsed?.job?.key === key &&
                   p.length === 3 && p[0] === 'job' && p[1] === 'result' && p[2] === 'text')
                 return jsonPath(token, `CODEX_HOME=${path.join(r.root, r.scenario, 'codex-home')}`, 'codex-home');
-              const single = p.length === 2 && p[0] === 'job';
-              const multiple = p.length === 3 && p[0] === 'jobs' && Number.isInteger(p[1]);
+              const single = jobOutput && p.length === 2 && p[0] === 'job';
+              const multiple = jobsOutput && p.length === 3 && p[0] === 'jobs' && Number.isInteger(p[1]);
               if (!single && !multiple) return;
               const row = single ? parsed?.job : parsed?.jobs?.[p[1]];
               const fieldName = p.at(-1);
