@@ -234,7 +234,7 @@ fn control_help_uses_the_public_command_forms() {
         ("integrate", &["--onto <ref>", "--from <commit>", "--check <command>", "--status <ref>",
             "--enqueue <run-id> --onto refs/heads/<branch>", "--queue-status refs/heads/<branch>",
             "--drain refs/heads/<branch>", "--skip <run-id>", "--replace <run-id> --with <approved-run-id>"]),
-        ("land", &["--expect <commit>"]),
+        ("land", &["--expect <commit>", "--onto refs/heads/<branch> --tip <commit>"]),
         ("wave", &["validate <plan>", "retry <wave-id> --final", "skip <wave-id>"]),
         ("budget", &["--add-calls <n>", "--add-minutes <n>"]),
         ("remark", &["--file <text>"]),

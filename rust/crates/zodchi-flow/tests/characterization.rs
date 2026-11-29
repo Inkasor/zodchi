@@ -559,6 +559,7 @@ fn cli_catalog_controls_and_invalid_calls() {
             "       zodchi flow integrate --replace <run-id> --with <approved-run-id> --onto refs/heads/<branch> --reason <text>\n",
             "       zodchi flow land <ref> [--expect <commit>]
 ",
+            "       zodchi flow land <queue-ref> --onto refs/heads/<branch> --tip <commit>\n",
             // 1.0.8: the wave plan check and its reconciler.
             "       zodchi flow wave validate <plan>
 ",
