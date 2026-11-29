@@ -287,7 +287,8 @@ impl Engine {
             let staging = self.journal.file("candidate-checkout-staging");
             if staging.exists() { fs::remove_dir_all(&staging)?; }
             candidate::checkout(Path::new(text(&self.run, "repo")), &staging, text(&self.run, "head"), text(self.plan(), "tree"))?;
-            fs::rename(&staging, &dir)?;
+            candidate::publish_checkout(&staging, &dir)?;
+            boundary::cut("acceptance checkout published");
         }
         self.candidate_check()?;
         let commands = self.plan()["setup"].clone();
