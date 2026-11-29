@@ -7,12 +7,25 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { createPairScratch } from './e2e/pair-scratch.mjs';
+import * as checkRecords from './e2e/pairs/flow-check-records.mjs';
+import * as cleanup from './e2e/pairs/flow-cleanup.mjs';
+import * as editsRecovery from './e2e/pairs/flow-edits-recovery.mjs';
+import * as methodQuestion from './e2e/pairs/flow-method-question.mjs';
+import * as rubricProbe from './e2e/pairs/flow-rubric-probe.mjs';
+import * as workspaceAudit from './e2e/pairs/flow-workspace-audit.mjs';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const id = 'gateway-wait-keys-first-missing';
 const isolated = 'flow-isolated-apply';
 const cliCommands = 'cli-commands';
-const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', isolated, cliCommands];
+const flowComparators = new Map();
+for (const group of [checkRecords, cleanup, editsRecovery, methodQuestion, rubricProbe, workspaceAudit]) {
+  for (const scenario of group.scenarios) {
+    if (flowComparators.has(scenario)) throw new Error(`duplicate comparator for ${scenario}`);
+    flowComparators.set(scenario, group.compare);
+  }
+}
+const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', isolated, cliCommands, ...flowComparators.keys()];
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, 'rust', 'target'));
 const manifestFile = 'scripts/e2e/oracle/manifest.json';
@@ -40,6 +53,8 @@ function mismatch(field, expected, actual, roots) {
 }
 
 export function compare(a, b, nodeExe, rustExe) {
+  const flowCompare = flowComparators.get(a.scenario) ?? flowComparators.get(b.scenario);
+  if (flowCompare) return flowCompare(a, b, nodeExe, rustExe);
   if (a.scenario === cliCommands || b.scenario === cliCommands) return compareCliCommands(a, b, nodeExe, rustExe);
   if (a.scenario === isolated && b.scenario === isolated) return compareIsolated(a, b, nodeExe, rustExe);
   if (a.scenario !== id || b.scenario !== id) return compareJobs(a, b, nodeExe, rustExe);
