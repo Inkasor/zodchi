@@ -65,11 +65,24 @@ pub fn application_status(events: &[Value]) -> Option<Value> {
     })
 }
 
+/// The receipt for the first failed command, with a one-based index within its source.
+/// Keep log paths and omit the command itself and any captured output.
+pub fn failed_check(evidence: &[Value]) -> Option<Value> {
+    let (index, item) = evidence.iter().enumerate().find(|(_, item)| {
+        item["source"].is_string() && item.get("exitCode").is_some() && item["exitCode"] != 0
+    })?;
+    let source = &item["source"];
+    let command_index = evidence[..=index].iter().filter(|entry| &entry["source"] == source).count();
+    Some(json!({
+        "source": source, "index": command_index, "exitCode": item["exitCode"], "log": item["log"],
+    }))
+}
+
 /// Administrative events leave the stopped step in place.
 pub fn last_state_event(events: &[Value]) -> Option<&Value> {
     events.iter().rev().find(|event| {
         match event["kind"].as_str() {
-            Some("owner clarification" | "cleanup" | "cancel requested" | "remarks attached") => false,
+            Some("owner clarification" | "cleanup" | "cancel requested" | "remarks attached" | crate::writer_guard::DENIAL) => false,
             Some("scope allowed") => event["awaitingReply"] != true,
             Some("finished") => event["verdict"] != "closed",
             _ => true,
@@ -178,6 +191,11 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     }
     if let Some(block) = safety_block(&events) {
         result["safetyBlock"] = block;
+    }
+    if events.iter().any(|event| event.get("writerBuildGuard").is_some()) {
+        let denials = events.iter().filter(|event| event["kind"] == crate::writer_guard::DENIAL);
+        let latest = denials.clone().max_by_key(|event| (event["invokedAtMs"].as_i64(), event["seq"].as_u64()));
+        result["writerToolDenials"] = json!({ "count": denials.count(), "latest": latest });
     }
     if run["workflow"] == WORKFLOW {
         let pending = journal.pending_remarks(&events)?;
@@ -383,6 +401,11 @@ pub fn new_run_id() -> String {
 }
 
 impl Journal {
+    /// CLI entry point for reporting a native stand-in invocation before ordinary CLI setup.
+    pub fn report_writer_tool_invocation() -> Option<u8> {
+        crate::writer_guard::dispatch()
+    }
+
     /// A new run folder; refuses one that exists.
     pub fn create(home: &Path, id: &str, run: &Value) -> Result<Journal> {
         let dir = flows_dir(home).join(id);
@@ -434,6 +457,7 @@ impl Journal {
         {
             return fail("This run is being closed. Finish closing it before working on it.");
         }
+        crate::writer_guard::collect(self)?;
         Ok(())
     }
 

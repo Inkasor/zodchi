@@ -1,5 +1,38 @@
 //! Public stages projected from the steps workflows write to their journals.
 
+use serde_json::{json, Value};
+use zodchi_core::util::parse_iso_ms;
+
+/// A point in a public stage, with its entry time retained across technical records.
+#[derive(Clone, Copy, Default)]
+pub struct StagePoint<'a> {
+    pub name: Option<&'a str>,
+    pub round: Option<u64>,
+    pub attempt: Option<u64>,
+    pub since: Option<&'a str>,
+    pub queued_behind: Option<&'a str>,
+}
+
+impl StagePoint<'_> {
+    pub fn describe(self, row: &mut Value, as_of_ms: Option<i128>) {
+        if let Some(name) = self.name {
+            row["stage"] = json!(name);
+        }
+        if let Some(round) = self.round {
+            row["round"] = json!(round);
+        }
+        if let Some(attempt) = self.attempt {
+            row["attempt"] = json!(attempt);
+        }
+        if let Some(holder) = self.queued_behind {
+            row["queuedBehind"] = json!(holder);
+        }
+        row["stageSince"] = json!(self.since);
+        row["elapsedSec"] = json!(self.since.and_then(parse_iso_ms).zip(as_of_ms)
+            .map(|(since, end)| (end.saturating_sub(since).max(0) / 1000) as u64));
+    }
+}
+
 const STAGES: &[(&str, &[(&str, &str)])] = &[
     (
         "code-package",
@@ -56,6 +89,20 @@ pub struct Stage<'a> {
 
 pub fn has_stage_table(workflow: &str) -> bool {
     table(workflow).is_some()
+}
+
+/// Distinct public stage labels in the order declared by the table.
+/// A workflow without a table derives its labels from recorded steps.
+pub fn declared_labels(workflow: &str) -> Option<Vec<&'static str>> {
+    table(workflow).map(|steps| {
+        let mut labels = Vec::new();
+        for &(_, label) in steps {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels
+    })
 }
 
 fn table(workflow: &str) -> Option<&'static [(&'static str, &'static str)]> {

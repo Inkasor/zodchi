@@ -46,6 +46,12 @@ test('${name}', async () => {
     const stagingCut = await invoke(["candidate-acceptance", "--args", args], { ZODCHI_FLOW_CUT: "acceptance checkout staging" });
     t.eq(stagingCut.code, 75, "cut while checkout staging is incomplete");
     const [id] = fs.readdirSync(path.join(f.w.zhome, "flows"));
+    const runDir = path.join(f.w.zhome, "flows", id);
+    const published = path.join(runDir, "candidate-checkout");
+    const publicationCut = await invoke(["candidate-acceptance", "--resume", id], { ZODCHI_FLOW_CUT: "acceptance checkout published" });
+    t.eq(publicationCut.code, 75, "cut after publishing the validated checkout");
+    t.ok(!fs.existsSync(path.join(runDir, "candidate-checkout-staging")) && fs.existsSync(path.join(published, "test/first.mjs")) &&
+      !fs.existsSync(path.join(published, "node_modules/setup-calls")), "the complete checkout is published before setup");
     const cut = await invoke(["candidate-acceptance", "--resume", id], { ZODCHI_FLOW_CUT: "acceptance receipt candidate test:first" });
     t.eq(cut.code, 75, "cut after the first test receipt");
     const reviewCut = await invoke(["candidate-acceptance", "--resume", id], { ZODCHI_FLOW_CUT: "acceptance model visual-review" });

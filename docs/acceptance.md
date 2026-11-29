@@ -111,6 +111,43 @@ The comparison requires a single visible element. `apiCheck` in the receipt show
 
 The Playwright adapter is the browser driver. The Rust executor owns the scenario plan, local process, model routing, evidence hashes and journal.
 
+## Chromium smoke before publication
+
+The Windows release build runs `zodchi-e2e-chromium-release` against the same tagged CLI executable it packages. The probe invokes `zodchi flow release-acceptance` with a loopback fixture, a temporary browser profile and the supplied commit. The passing case checks the exact health SHA before and after the scenario, waits for JavaScript to render a visible amount, compares the DOM value with the fixture API and verifies the product's 1280×800 PNG receipt against the captured file. The wrong-value case must exit 2 with a visible element whose text failed the assertion. Both cases run headless, with zero model calls and without a login.
+
+For a local Windows run, start in the repository root with Node and Git on PATH. Use the already built candidate `zodchi.exe` and build the Rust probe from the same checkout if needed.
+
+```powershell
+cargo build --release --locked --manifest-path rust/Cargo.toml -p zodchi-e2e --bin zodchi-e2e-chromium-release
+if ($LASTEXITCODE -ne 0) { throw 'Could not build the smoke probe' }
+
+$fixture = (Resolve-Path 'scripts/e2e/fixtures/release-chromium').Path
+npm.cmd ci --prefix $fixture --ignore-scripts --registry https://registry.npmjs.org
+if ($LASTEXITCODE -ne 0) { throw 'Could not install the locked Playwright SDK' }
+
+$env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $env:TEMP 'zodchi-release-chromium-browsers'
+$module = Join-Path $fixture 'node_modules/playwright/index.js'
+node (Join-Path $fixture 'node_modules/playwright/cli.js') install --no-shell chromium
+if ($LASTEXITCODE -ne 0) { throw 'Could not provision dedicated Chromium' }
+$chromium = node -p 'require(process.argv[1]).chromium.executablePath()' $module
+if ($LASTEXITCODE -ne 0) { throw 'Could not resolve dedicated Chromium' }
+
+$probeArgs = @(
+  '--cli', (Resolve-Path 'rust/target/release/zodchi.exe').Path
+  '--repo', (Get-Location).Path
+  '--head', (git rev-parse 'HEAD^{commit}')
+  '--chromium', $chromium
+  '--playwright', $module
+  '--out', (Join-Path $env:TEMP ('zodchi-release-smoke-' + [Guid]::NewGuid()))
+)
+& 'rust/target/release/zodchi-e2e-chromium-release.exe' @probeArgs
+if ($LASTEXITCODE -ne 0) { throw 'Chromium release smoke failed' }
+```
+
+Use the full SHA for the candidate and a fresh output directory with an existing parent. The pinned Playwright CommonJS entry point and dedicated Chromium can also come from an existing local installation. For a separate missing-browser check, run the same command with a nonexistent `--chromium` path and a fresh `--out`. Expect a nonzero exit and a failed `smoke.json`.
+
+A pre-publication release receipt can consume `smoke.json` from the `release-chromium-smoke` workflow artifact. Require `status: pass`, match `head` and `inputs.candidate.sha256` to the tag and packaged Windows CLI, and retain the linked product results, browser receipts, and screenshot with their digests. The receipt also identifies the dedicated Chromium and Playwright files by path and digest. The release workflow keeps this evidence separate from the published assets. This release-only smoke is outside the 189-case legacy port ledger.
+
 ## Visual review
 
 `review` is an optional, top-level criterion string for either workflow.

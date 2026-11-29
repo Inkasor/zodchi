@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zodchi_core::{config::Config, util::{fail, iso, GatewayError, Result}};
 
+pub mod levels;
+
 pub const CONFIG: &str = ".zodchi/verify.json";
 pub const LEGACY_SKILL: &str = ".claude/skills/verify/SKILL.md";
 pub const PROJECT_SKILL: &str = ".agents/skills/verify/SKILL.md";
@@ -83,6 +85,7 @@ impl ProjectSettings {
 pub struct WriterSettings {
     pub env: BTreeMap<String, String>,
     pub cache: Option<PathBuf>,
+    pub blocked_tools: Vec<String>,
 }
 
 impl WriterSettings {
@@ -95,7 +98,8 @@ impl WriterSettings {
             expand_environment(&mut env, "writerEnv", "{writerCache}", text)?;
             cache = Some(path);
         }
-        Ok(Self { env, cache })
+        let blocked_tools = crate::writer_guard::blocked_tools(value.get("writerBlockedTools"))?;
+        Ok(Self { env, cache, blocked_tools })
     }
 
     pub(crate) fn from_pin(plan: &Value, browser: Option<&str>) -> Result<Self> {
@@ -105,7 +109,8 @@ impl WriterSettings {
                 .filter(|path| path.is_absolute() && path.file_name().is_some_and(|name| name == "writer"))
                 .ok_or_else(|| GatewayError("The pinned verification plan has an invalid writer cache path.".into()))
         }).transpose()?;
-        Ok(Self { env, cache })
+        let blocked_tools = crate::writer_guard::blocked_tools(plan.get("writerBlockedTools"))?;
+        Ok(Self { env, cache, blocked_tools })
     }
 }
 
@@ -199,6 +204,8 @@ impl Plan {
         let writer = WriterSettings::configured(&value, &paths.cache, browser)?;
         if package.is_some_and(|args| args.agent) {
             self.writer = writer;
+        } else if package.is_some() {
+            self.writer.blocked_tools = writer.blocked_tools;
         }
         if package.is_none_or(|args| args.agent) && self.setup.is_empty() && !setup.is_empty() {
             self.setup = setup;
@@ -264,6 +271,9 @@ impl Plan {
         }
         if let Some(cache) = &self.writer.cache {
             plan["writerCache"] = json!(cache);
+        }
+        if !self.writer.blocked_tools.is_empty() {
+            plan["writerBlockedTools"] = json!(self.writer.blocked_tools);
         }
         plan["setup"] = json!(self.setup);
         plan["setupSource"] = json!(self.setup_source);
@@ -476,14 +486,18 @@ fn config_at(git: &Git, base: &str) -> Result<Option<Value>> {
         }
         return Ok(None);
     };
-    let value: Value = serde_json::from_slice(&bytes).map_err(|e| GatewayError(format!("{CONFIG}: {e}")))?;
+    Ok(Some(parse_config(&bytes)?))
+}
+
+fn parse_config(bytes: &[u8]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| GatewayError(format!("{CONFIG}: {e}")))?;
     let Some(fields) = value.as_object() else {
         return fail(format!("{CONFIG} must be an object"));
     };
-    if let Some(key) = fields.keys().find(|key| !["setup", "checks", "verify", "full", "tools", "cache", "env", "writerEnv"].contains(&key.as_str())) {
+    if let Some(key) = fields.keys().find(|key| !["setup", "checks", "verify", "full", "tools", "cache", "env", "writerEnv", "writerBlockedTools", "levels"].contains(&key.as_str())) {
         return fail(format!("{CONFIG}: unexpected field {key:?}"));
     }
-    Ok(Some(value))
+    Ok(value)
 }
 
 fn tools(value: Option<&Value>, current_os: &str) -> Result<Vec<String>> {
@@ -784,6 +798,34 @@ mod tests {
     }
 
     #[test]
+    fn expert_plan_round_trips_blocked_tools_without_writer_environment() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("expert-writer-plan-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".zodchi")).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "--quiet", "--template="]).unwrap();
+        std::fs::write(repo.join(CONFIG), json!({
+            "writerBlockedTools": ["cargo", "rustc", "cargo"],
+            "writerEnv": { "CARGO_TARGET_DIR": "{writerCache}/target" },
+        }).to_string()).unwrap();
+        git.run(&["add", "--force", "--", CONFIG]).unwrap();
+        let tree = git.run(&["write-tree"]).unwrap();
+        let paths = ProjectPaths::new(&root, &git).unwrap();
+        let args = args::parse(&json!({ "label": "expert-writer-plan", "mode": "expert", "brief": "brief.md",
+            "repo": repo, "files": ["Cargo.toml"] })).unwrap();
+
+        let pinned = Plan::load(&git, tree.trim(), &args, &paths).unwrap().to_json();
+        let replayed = Plan::from_run(&json!({ "verificationPlan": pinned }), &args).unwrap();
+        assert_eq!(pinned["writerBlockedTools"], json!(["cargo", "rustc"]));
+        assert!(pinned.get("writerEnv").is_none() && pinned.get("writerCache").is_none());
+        assert_eq!(replayed.to_json(), pinned);
+
+        drop(git);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn writer_environment_expands_and_pins_the_writer_cache() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
         let args = args::parse(&json!({ "label": "writer-env", "mode": "agent", "brief": "brief.md",
@@ -799,6 +841,7 @@ mod tests {
         let old_run = json!({ "verificationPlan": plan.to_json() });
         let older = Plan::from_run(&old_run, &args).unwrap();
         assert!(older.writer.env.is_empty() && older.writer.cache.is_none());
+        assert!(older.writer.blocked_tools.is_empty());
         plan.project = ProjectSettings::configured(&value, &cache).unwrap();
         plan.writer = WriterSettings::configured(&value, &cache, None).unwrap();
         let pinned = plan.to_json();

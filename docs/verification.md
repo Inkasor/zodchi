@@ -35,6 +35,13 @@ goes to the lead. At the continuation limit the claim is marked `awaiting`.
 for `args.rerun`. Raising `args.continuations` also lets the run continue.
 An `unknown` outcome waits for a human decision.
 
+Every code-package writer, including the tool-free expert and any repair or continuation, must hand off without
+building or running tests. Flow runs the package's declared checks after handoff. For wave packages, the lead runs
+end-to-end verification after integration. A project can pin `writerBlockedTools` to intercept named tools through
+the local agent writer's PATH, including PATH inherited by child processes. Hosts and executors without native guard
+support report rule-only enforcement. When supported guard preparation fails, Flow stops before the writer turn.
+Denials appear in the run journal and in `zodchi flow status <id>`. See [Flow verification policy](flow.md#check-command-environment).
+
 On Windows, `0xC0000142` (`3221225794` or `-1073741502`) is
 `STATUS_DLL_INIT_FAILED`. It records a process initialization failure.
 An `EPERM` when creating a test fixture link indicates an unavailable prerequisite.
@@ -83,6 +90,84 @@ Return code 2 records incomplete verification. A recorded test failure still ret
    a sleep or run it again until it passes. A check that fails without a cause
    in the change is reported as flaky with its log, and the package stops;
    deleting a flaky test is the lead's decision (`args.allowCheckChanges`).
+
+## Committed verification levels for code-package
+
+A repository can opt in by committing a `levels` object in `.zodchi/verify.json`.
+The trusted base selects the mode. A package started from a retained candidate
+requires the same policy blob in its seed. Flow pins the mode, base, seed and
+blob and requires the committed policy and saved plan when resuming. It reads
+commands from Git objects, so working-tree edits and policy edits in the
+candidate cannot select their own commands. Changes to the policy file still
+require the usual protected-path approval.
+
+```json
+{
+  "tools": ["node", "cargo"],
+  "writerBlockedTools": ["cargo", "rustc"],
+  "levels": {
+    "version": 1,
+    "package": ["node --check scripts/e2e.mjs"],
+    "integration": {
+      "areas": [
+        {
+          "paths": ["rust/crates/example/", "scripts/e2e/scenarios/example.mjs"],
+          "cargo": ["example"],
+          "e2e": ["example-flow"],
+          "commands": ["cargo test --manifest-path rust/Cargo.toml -p example", "node scripts/e2e.mjs example-flow"]
+        }
+      ],
+      "fallback": {
+        "cargo": [],
+        "e2e": ["example-smoke"],
+        "commands": ["node scripts/e2e.mjs example-smoke"]
+      }
+    },
+    "release": { "run": "ci" }
+  }
+}
+```
+
+- `package` is a nonempty command array for no-build checks. Maintainers declare
+  which commands meet that contract. The engine runs the declared commands and
+  keeps the existing writer no-build rule and configured native tool denial.
+  Existing `tools`, `cache`, `env`, `writerEnv` and `writerBlockedTools` still apply.
+- `integration.areas` is an ordered list. Each area matches exact,
+  case-sensitive Git paths or directory prefixes ending in `/`. Each coverage
+  entry declares `cargo`, `e2e` and a nonempty `commands` array. At least one of
+  `cargo` or `e2e` must contain an ID. Integration commands are explicit in this
+  version. The engine records the selected IDs for the integration runner.
+- `integration.fallback` has the same coverage fields, with at most eight
+  entries per list. It contributes coverage when any changed path is unmapped
+  or the diff is empty. Flow combines all matching areas and then the fallback,
+  deduplicating each list in order of first occurrence.
+- `release` declares either `{ "run": "ci" }` or `{ "run": "local", "commands": [...] }`
+  with a nonempty command array. Flow pins the declaration for future release
+  consumers.
+
+The candidate plan comes from the Git diff between the target base and actual
+candidate tree. Both sides of a rename and the paths of deleted files count.
+Before starting checks, the journal records the trust commit, seed, policy
+blob, diff endpoints, tree, commands, coverage IDs, and uncovered paths.
+Resume and retry use that same selection. A missing or inconsistent plan after
+checks have started stops the run. Check fixes and later rounds each get a plan
+for their own candidate tree.
+
+Managed packages use `levels.package` in place of legacy `setup`, `checks`,
+`verify` and `full`. Command overrides in package args are refused. A solo
+package runs the selected integration commands after its package checks and
+uses the normal commit and review route. A wave runs the package commands and
+reports `integrationVerification.status: deferred` with the exact plan and
+empty integration receipts. Its `verification.evidence` reports what ran in
+the package. Repositories using the legacy manifest and old journal plans
+retain their existing behavior. Standalone `zodchi flow verify` continues to
+use its legacy fields and explicit overrides.
+
+The shared incremental build adapter and consumption of this plan by serial
+wave integration are follow-on work. Queue, land, publication and release
+admission continue to use their existing contracts. Zodchi's own manifest
+remains in the legacy format until the integration runner can consume levels.
+The CLI usage projection is also a follow-on.
 
 ## Writing REVIEW.md
 

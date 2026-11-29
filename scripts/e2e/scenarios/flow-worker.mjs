@@ -200,7 +200,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     const putReceipt = seed(receiptId, { kind: "intent", step: "write", seq: 1, at }, {
       ownerFile: "worker.json", ownerPid: process.pid,
     });
-    const watchReceipt = (...flags) => caller(["wait", receiptId, "--on", "stage", "--timeout-min", "0", ...flags]);
+    const watchReceipt = (...flags) => caller(["wait", receiptId, "--on", "stage", "--timeout-min", "0", "--json", ...flags]);
     const beforeStop = await watchReceipt("--after", "start");
     t.eq([beforeStop.code, beforeStop.json?.events?.map((event) => [event.kind, event.seq]) ?? null],
       [0, [["stage", 1]]], "the live run delivers its writer stage");
@@ -215,6 +215,9 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     const stoppedNow = await watchReceipt();
     t.eq([stoppedNow.code, stoppedNow.json?.events ?? null], [2, [expectedStop]],
       "an initial wait sees a receipt-backed stop without a stop record");
+    t.eq(stoppedNow.out, JSON.stringify({
+      schemaVersion: 1, status: "changed", events: [expectedStop], cursor: stoppedNow.json.cursor,
+    }, null, 2) + "\n", "the JSON watcher preserves the receipt event's byte layout");
     const stoppedAfterStage = await watchReceipt("--after", beforeStop.json.cursor);
     t.eq([stoppedAfterStage.code, stoppedAfterStage.json?.events ?? null], [2, [expectedStop]],
       "a saved stage cursor still sees the receipt-backed stop at the same sequence");
@@ -354,10 +357,31 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     const stageRows = (result) => result.events.map((event) => [event.kind, event.stage ?? null, event.previousStage ?? null]);
     t.eq(stageRows(firstStages.json), [["stage", "writer", null], ["stage", "checks", "writer"]],
       "writer and checks are reported in order while verification is held");
-    const caughtUp = await watchStages(firstStages.json.cursor);
+    const replayText = await watchStages("start");
+    const textCursor = replayText.out.trimEnd().split(/\r?\n/).at(-1);
+    t.eq([replayText.code, textCursor], [0, `cursor: ${firstStages.json.cursor}`],
+      "text replay ends with the same cursor as JSON replay");
+    t.ok(replayText.out.includes("writer → checks r1"), "text replay names the stage transition");
+    const caughtUp = await watchStages(textCursor.slice("cursor: ".length), "--json");
     t.eq([caughtUp.code, caughtUp.json], [3, {
       schemaVersion: 1, status: "timeout", events: [], cursor: firstStages.json.cursor,
-    }], "a wait with no new transitions returns JSON and its cursor unchanged, even without --json");
+    }], "the cursor from text continues the wait and stays unchanged at timeout");
+    const timeoutText = await watchStages(caughtUp.json.cursor);
+    t.eq([timeoutText.code, timeoutText.out], [3, `timeout\ncursor: ${caughtUp.json.cursor}\n`],
+      "text timeout prints the timeout and cursor");
+    const assertShort = async (state, stage, outcome = "") => {
+      const text = await fromAnotherDirectory(["status", id, "--short"]);
+      const snapshot = await fromAnotherDirectory(["status", id, "--short", "--json"]);
+      const run = snapshot.json?.run;
+      const [, , , stateColumn, stageColumn, ...rest] = text.out.split(/\r?\n/, 1)[0].split("  ");
+      t.eq([text.code, snapshot.code, snapshot.json?.schemaVersion ?? null, run?.state ?? null, run?.stage ?? null],
+        [0, 0, 1, state, stage], "short status reports the expected state and stage");
+      t.ok(text.out.startsWith(`clamp  ${id}  code-package  `) &&
+        stateColumn === state + (outcome ? ` · ${outcome}` : "") &&
+        stageColumn?.startsWith(`${run?.stage} r1`) && /^\d{2,}m\d{2}s$/.test(rest.at(-2)) &&
+        rest.at(-1) === `#${run?.seq}`, "short text matches the snapshot's stage and journal sequence");
+    };
+    await assertShort("running", "checks");
     t.eq(liveState(), beforeClose, "stage waits leave the held journal, claim and model calls alone");
     const remaining = Math.max(1, limit - Date.now());
     const waiting = fromAnotherDirectory(["wait", id, "--timeout-min", "0.5"], { timeoutMs: remaining });
@@ -378,6 +402,15 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       [true, "done", 1, ["write", "review 1"]], "detached execution, inspection and resume do not duplicate effects");
     await t.until("the finished worker has published its final receipt", () => fs.existsSync(path.join(journal, "worker-result.json")));
     const beforeFinished = [homeState(journal), f.claim(), f.steps()];
+    const handoff = await fromAnotherDirectory(["status", id, "--handoff"]);
+    await assertShort("finished", "review", "approved");
+    const handoffText = await fromAnotherDirectory(["status", id, "--handoff", "--text"]);
+    t.ok(handoffText.code === 0 && handoffText.out.startsWith(`clamp  ${id}  code-package  finished · approved`),
+      "the plain handoff is available separately");
+    const statusAgain = await fromAnotherDirectory(["status", id]);
+    const handoffAgain = await fromAnotherDirectory(["status", id, "--handoff"]);
+    t.eq([statusAgain.out, handoffAgain.out], [inspected.out, handoff.out],
+      "requesting the new forms preserves every byte of status and handoff JSON");
     const lastStages = await fromAnotherDirectory([
       "wait", "--all", "--on", "stage", "--after", firstStages.json.cursor, "--timeout-min", "0", "--json",
     ]);
@@ -391,10 +424,10 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       && Number.isInteger(event.seq) && event.seq > (watched[index - 1]?.seq ?? 0)
       && event.at === recorded.find((record) => record.seq === event.seq)?.at),
       "stage events have strictly increasing journal sequences and their recorded times");
-    const fullReplay = await watchStages("start");
+    const fullReplay = await watchStages("start", "--json");
     t.eq([fullReplay.code, fullReplay.json], [0, {
       schemaVersion: 1, status: "changed", events: watched, cursor: lastStages.json.cursor,
-    }], "following the cursor delivers the same JSON events as an uninterrupted replay without --json");
+    }], "following the cursor delivers the same JSON events as an uninterrupted JSON replay");
     const complete = await watchStages(lastStages.json.cursor);
     t.ok(complete.code === 1 && complete.err.includes("All selected runs have finished"), "a delivered finish ends later waits");
     const damagedCursor = await watchStages(lastStages.json.cursor + ".");

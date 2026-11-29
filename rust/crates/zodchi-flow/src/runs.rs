@@ -1,6 +1,7 @@
 //! Read-only discovery and waiting for Flow journals.
 
 use crate::{
+    control,
     journal::{self, finished_event, last_state_event, status_outcome, Journal},
     registry, Exit, USAGE,
 };
@@ -15,11 +16,11 @@ use std::{
 };
 use zodchi_core::{
     config::{user_home, Config},
-    util::{fail, GatewayError, Result},
+    util::{fail, now_ms, parse_iso_ms, GatewayError, Result},
 };
 use zodchi_flow_engine::{
     journal::{decode_stage_cursor, encode_stage_cursor, StageCursor, StagePosition},
-    stages::{has_stage_table, public_stage, Stage},
+    stages::{has_stage_table, public_stage, Stage, StagePoint},
 };
 
 const STALE_SECONDS: u64 = 3600;
@@ -353,6 +354,7 @@ struct WaitOptions<'a> {
     all: bool,
     timeout: Option<Duration>,
     on_stage: bool,
+    json: bool,
     after: Option<&'a str>,
 }
 
@@ -364,6 +366,7 @@ impl<'a> WaitOptions<'a> {
             all: false,
             timeout: None,
             on_stage: false,
+            json: false,
             after: None,
         };
         let mut args = args.iter().map(String::as_str);
@@ -381,7 +384,7 @@ impl<'a> WaitOptions<'a> {
                         GatewayError("--after needs a stage cursor or start.".into())
                     })?);
                 }
-                "--json" if stage_mode => {}
+                "--json" if stage_mode => options.json = true,
                 "--timeout-min" if options.timeout.is_none() => {
                     let Some(timeout) = args
                         .next()
@@ -406,11 +409,11 @@ impl<'a> WaitOptions<'a> {
     }
 }
 
-pub(crate) fn wait(args: &[String]) -> Result<Exit> {
+pub(crate) fn wait(args: &[String], text: &mut Option<String>) -> Result<Exit> {
     let options = WaitOptions::parse(args)?;
     let started = Instant::now();
     if options.on_stage {
-        return wait_stages(options, started);
+        return wait_stages(options, started, text);
     }
     let home = Config::new(None)?.home;
     let flows = journal::flows_dir(&home);
@@ -471,9 +474,10 @@ struct StageVisit<'a> {
     step: &'a str,
     round: Option<u64>,
     attempt: u64,
+    since: Option<&'a str>,
 }
 
-impl StageVisit<'_> {
+impl<'a> StageVisit<'a> {
     fn same_step(self, other: Stage<'_>) -> bool {
         self.definition.name == other.name
             && self.definition.round == other.round
@@ -485,12 +489,14 @@ impl StageVisit<'_> {
             && (self.round == other.round || self.round.is_none() || other.round.is_none())
     }
 
-    fn describe(self, row: &mut Value) {
-        row["stage"] = json!(self.definition.name);
-        if let Some(round) = self.round {
-            row["round"] = json!(round);
+    fn point(self) -> StagePoint<'a> {
+        StagePoint {
+            name: Some(self.definition.name),
+            round: self.round,
+            attempt: Some(self.attempt),
+            since: self.since,
+            queued_behind: None,
         }
-        row["attempt"] = json!(self.attempt);
     }
 }
 
@@ -556,6 +562,7 @@ fn stage_visit<'a>(
         step,
         round,
         attempt,
+        since: event["at"].as_str(),
     })
 }
 
@@ -563,6 +570,16 @@ struct StageBatch {
     position: StagePosition,
     needs_attention: bool,
     events: Vec<Value>,
+    text: Vec<String>,
+    current: Value,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StageView {
+    #[default]
+    Events,
+    Text,
+    Snapshot,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -571,6 +588,36 @@ struct StageSnapshot<'a> {
     result: Option<&'a Value>,
     worker: Option<&'a Value>,
     live: bool,
+    view: StageView,
+}
+
+fn public_record(
+    id: &str,
+    run: &Value,
+    state: &str,
+    seq: u64,
+    outcome: Option<&str>,
+    stage: StagePoint<'_>,
+    as_of_ms: Option<i128>,
+) -> Value {
+    let label = run["label"].as_str().or_else(|| run["inputs"]["args"]["label"].as_str());
+    let mut row = json!({
+        "runId": id, "label": label, "workflow": run["workflow"], "state": state, "seq": seq,
+    });
+    stage.describe(&mut row, as_of_ms);
+    if let Some(outcome) = outcome {
+        row["outcome"] = json!(outcome);
+    }
+    row
+}
+
+fn finish_outcome<'a>(event: &'a Value, result: &'a Value) -> &'a str {
+    result["verdict"]
+        .as_str()
+        .or_else(|| event["verdict"].as_str())
+        .or_else(|| result["status"].as_str())
+        .or_else(|| event["status"].as_str())
+        .unwrap_or_else(|| if !result["refused"].is_null() { "refused" } else { "finished" })
 }
 
 fn stage_batch(
@@ -584,15 +631,13 @@ fn stage_batch(
         result,
         worker,
         live,
+        view,
     } = snapshot;
     let Some(workflow) = run["workflow"].as_str().filter(|name| !name.is_empty()) else {
         return fail(format!("The journal for {id} has no workflow in run.json."));
     };
-    let label = run["label"]
-        .as_str()
-        .or_else(|| run["inputs"]["args"]["label"].as_str());
-    let generic = !has_stage_table(workflow);
-    let finish_seq = finished_event(records, result).and_then(|event| event["seq"].as_u64());
+    let finish = finished_event(records, result);
+    let finish_seq = finish.and_then(|event| event["seq"].as_u64());
     let last = last_state_event(records).unwrap_or(&Value::Null);
     let tail = records
         .last()
@@ -619,27 +664,19 @@ fn stage_batch(
         position,
         needs_attention: false,
         events: Vec::new(),
+        text: Vec::new(),
+        current: Value::Null,
     };
     if position.finished {
         return Ok(batch);
     }
-    let event_row = |event: &Value, seq: u64, kind: &str, stage: Option<StageVisit<'_>>| {
-        let mut row = json!({
-            "runId": id, "seq": seq, "at": event["at"], "workflow": workflow,
-            "label": label, "kind": kind,
-        });
-        if generic {
-            row["stageCoverage"] = json!("generic");
-        }
-        if let Some(stage) = stage {
-            stage.describe(&mut row);
-        }
-        row
-    };
     let mut current: Option<StageVisit> = None;
+    let mut attention_stage = None;
+    let mut finish_stage = None;
+    let mut queued_behind = None;
     let mut attempts: HashMap<&str, StepAttempts> = HashMap::new();
     let mut last_seq = 0;
-    for event in records {
+    for (index, event) in records.iter().enumerate() {
         let (Some(seq), Some(kind)) = (
             event["seq"].as_u64().filter(|seq| *seq > last_seq),
             event["kind"].as_str(),
@@ -665,13 +702,22 @@ fn stage_batch(
                 stage = step
                     .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts))
                     .or(current);
+                if let Some((visit, before)) = stage.zip(current).filter(|(visit, before)| visit.same_stage(*before)) {
+                    stage = Some(StageVisit { since: before.since, ..visit });
+                }
+                if std::ptr::eq(event, last) {
+                    attention_stage = stage;
+                }
                 if kind == "waiting" {
                     "question"
                 } else {
                     "stopped"
                 }
             }
-            "finished" if finish_seq == Some(seq) => "finished",
+            "finished" if finish_seq == Some(seq) => {
+                finish_stage = stage;
+                "finished"
+            }
             "intent"
             | "submitted"
             | "done"
@@ -702,6 +748,13 @@ fn stage_batch(
                 let started = &mut attempts.entry(visit.step).or_default().started;
                 let retry = visit.attempt > (*started).max(1);
                 *started = (*started).max(visit.attempt);
+                if kind == "waiting for the check slot" {
+                    queued_behind = event["holder"].as_str();
+                } else if matches!(kind, "check slot acquired" | "check started" | "done")
+                    || previous.is_some_and(|before| !visit.same_stage(before)) || retry
+                {
+                    queued_behind = None;
+                }
                 if let Some(before) = previous.filter(|before| visit.same_stage(*before) && !retry)
                 {
                     current = Some(StageVisit {
@@ -710,25 +763,34 @@ fn stage_batch(
                     });
                     continue;
                 }
-                current = Some(visit);
+                current = Some(StageVisit { since: event["at"].as_str(), ..visit });
                 stage = current;
                 "stage"
             }
             _ => continue,
         };
         // A confirmed finish can still be undelivered after a later stage or stop.
-        if seq <= position.seq && finish_seq != Some(seq) {
+        if view == StageView::Snapshot || (seq <= position.seq && finish_seq != Some(seq)) {
             continue;
         }
-        let mut row = event_row(event, seq, reported, stage);
+        let (state, outcome) = match reported {
+            "question" => ("waiting", None),
+            "stopped" => ("stopped", None),
+            "finished" => ("finished", result.map(|result| finish_outcome(event, result))),
+            _ => ("running", None),
+        };
+        let mut point = stage.map(StageVisit::point).unwrap_or_default();
+        // Keep the legacy JSON queue field restricted to the transition into the queue.
+        if view == StageView::Text || (reported == "stage" && kind == "waiting for the check slot") {
+            point.queued_behind = queued_behind;
+        }
+        let mut row = public_record(id, run, state, seq, outcome, point,
+            event["at"].as_str().and_then(parse_iso_ms));
+        row["at"] = event["at"].clone();
+        row["kind"] = json!(reported);
         match reported {
             "stage" => {
                 row["previousStage"] = json!(previous.map(|visit| visit.definition.name));
-                if kind == "waiting for the check slot" {
-                    if let Some(holder) = event["holder"].as_str() {
-                        row["queuedBehind"] = json!(holder);
-                    }
-                }
             }
             "question" => {
                 batch.needs_attention = true;
@@ -743,16 +805,6 @@ fn stage_batch(
                 batch.position.finished = true;
                 batch.position.receipt_stop_seq = None;
                 batch.needs_attention |= !finished_approved(workflow, result);
-                row["outcome"] = json!(result["verdict"]
-                    .as_str()
-                    .or_else(|| event["verdict"].as_str())
-                    .or_else(|| result["status"].as_str())
-                    .or_else(|| event["status"].as_str())
-                    .unwrap_or_else(|| if !result["refused"].is_null() {
-                        "refused"
-                    } else {
-                        "finished"
-                    }));
                 if let Some(at) = result["stoppedAt"]
                     .as_str()
                     .or_else(|| event["stoppedAt"].as_str())
@@ -762,22 +814,54 @@ fn stage_batch(
             }
             _ => unreachable!(),
         }
-        batch.events.push(row);
+        let receipt = worker.filter(|_| std::ptr::eq(event, last));
+        batch.push(row, run, &records[..=index], result.filter(|_| reported == "finished"), receipt, view);
         batch.position.seq = batch.position.seq.max(seq);
     }
     let seq = last["seq"].as_u64().unwrap_or(0);
-    if let Some(receipt) = worker.filter(|_| {
+    if view == StageView::Snapshot {
+        let state = match status_outcome(last, finish.is_some(), live, worker.is_some()) {
+            "finished" | "closed" => "finished",
+            "waiting" => "waiting",
+            "running" | "processing" => "running",
+            _ => "stopped",
+        };
+        let visit = match state {
+            "finished" => finish_stage,
+            "waiting" | "stopped" => attention_stage.or(current),
+            _ => current,
+        };
+        let mut point = visit.map(StageVisit::point).unwrap_or_default();
+        if state != "finished" {
+            point.queued_behind = queued_behind;
+        }
+        let outcome = finish.zip(result).map(|(event, result)| finish_outcome(event, result));
+        let as_of_ms = match finish {
+            Some(event) => event["at"].as_str().and_then(parse_iso_ms),
+            None => Some(now_ms()),
+        };
+        let mut row = public_record(id, run, state, tail, outcome, point, as_of_ms);
+        control::describe_run(&mut row, run, records, finish.and(result), worker);
+        batch.current = row;
+    } else if let Some(receipt) = worker.filter(|_| {
         last["kind"] != "stop"
             && batch.position.receipt_stop_seq != Some(seq)
             && status_outcome(last, finish_seq.is_some(), live, true) == "stopped"
     }) {
-        let mut row = event_row(last, seq, "stopped", current);
+        let mut point = current.map(StageVisit::point).unwrap_or_default();
+        if view == StageView::Text {
+            point.queued_behind = queued_behind;
+        }
+        let mut row = public_record(id, run, "stopped", seq, None, point,
+            last["at"].as_str().and_then(parse_iso_ms));
+        row["at"] = last["at"].clone();
+        row["kind"] = json!("stopped");
         row["stoppedAt"] = json!(receipt["stoppedAt"]
             .as_str()
             .or_else(|| last["stoppedAt"].as_str())
             .or_else(|| last["checkStep"].as_str())
             .or_else(|| last["step"].as_str()));
-        batch.events.push(row);
+        batch.push(row, run, records, None, Some(receipt), view);
         batch.needs_attention = true;
         batch.position.seq = batch.position.seq.max(seq);
         batch.position.receipt_stop_seq = Some(seq);
@@ -785,7 +869,59 @@ fn stage_batch(
     Ok(batch)
 }
 
-fn wait_stages(options: WaitOptions<'_>, started: Instant) -> Result<Exit> {
+impl StageBatch {
+    fn push(&mut self, mut row: Value, run: &Value, records: &[Value], result: Option<&Value>, worker: Option<&Value>, view: StageView) {
+        if view == StageView::Text {
+            control::describe_run(&mut row, run, records, result, worker);
+            self.text.push(control::render_run(&row));
+        } else {
+            // Preserve the wire field order as well as the fields of the existing watcher.
+            let mut event = json!({
+                "runId": row["runId"], "seq": row["seq"], "at": row["at"],
+                "workflow": row["workflow"], "label": row["label"], "kind": row["kind"],
+            });
+            if !has_stage_table(run["workflow"].as_str().unwrap_or_default()) {
+                event["stageCoverage"] = json!("generic");
+            }
+            for field in ["stage", "round", "attempt", "previousStage", "queuedBehind", "question", "outcome", "stoppedAt"] {
+                if let Some(value) = row.get(field) {
+                    event[field] = value.clone();
+                }
+            }
+            row = event;
+        }
+        self.events.push(row);
+    }
+}
+
+pub(crate) fn short_status(id: &str, handoff: bool) -> Result<Exit> {
+    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    let live = journal.active();
+    let worker = journal.read_value("worker-result.json");
+    let records = journal.snapshot()?;
+    let result = read_result(&journal)?;
+    let snapshot = StageSnapshot {
+        records: &records, result: result.as_ref(), worker: worker.as_ref(), live, view: StageView::Snapshot,
+    };
+    let current = stage_batch(id, &run, snapshot, None)?.current;
+    Ok(Exit {
+        code: 0,
+        result: if handoff {
+            json!({ "schemaVersion": 1, "run": current,
+                "handoff": control::describe_handoff(&run, &records,
+                    finish_source(&records, result.as_ref(), worker.as_ref(), live)) })
+        } else {
+            json!({ "schemaVersion": 1, "run": current })
+        },
+    })
+}
+
+fn finish_source<'a>(records: &[Value], result: Option<&'a Value>, worker: Option<&'a Value>, live: bool) -> Option<&'a Value> {
+    result.filter(|_| finished_event(records, result).is_some())
+        .or_else(|| worker.filter(|_| !live))
+}
+
+fn wait_stages(options: WaitOptions<'_>, started: Instant, text: &mut Option<String>) -> Result<Exit> {
     let replay = options.after == Some("start");
     let mut positions = match options.after {
         Some(cursor) if !replay => decode_stage_cursor(cursor)?,
@@ -813,6 +949,7 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant) -> Result<Exit> {
 
     loop {
         let mut events = Vec::new();
+        let mut lines = Vec::new();
         let mut all_finished = true;
         let mut needs_attention = false;
         for id in &ids {
@@ -831,6 +968,7 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant) -> Result<Exit> {
                 result: result.as_ref(),
                 worker: worker.as_ref(),
                 live,
+                view: if options.json { StageView::Events } else { StageView::Text },
             };
             let after = position.or_else(|| replay.then(StagePosition::default));
             let batch = stage_batch(id, &run, snapshot, after)?;
@@ -838,9 +976,14 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant) -> Result<Exit> {
             all_finished &= batch.position.finished;
             needs_attention |= batch.needs_attention;
             events.extend(batch.events);
+            lines.extend(batch.text);
         }
         if !events.is_empty() {
             let cursor = encode_stage_cursor(&positions);
+            if !options.json {
+                lines.push(format!("cursor: {cursor}"));
+                *text = Some(lines.join("\n"));
+            }
             return Ok(Exit {
                 code: if needs_attention { 2 } else { 0 },
                 result: json!({ "schemaVersion": 1, "status": "changed", "events": events, "cursor": cursor }),
@@ -855,6 +998,9 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant) -> Result<Exit> {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 let cursor = encode_stage_cursor(&positions);
+                if !options.json {
+                    *text = Some(format!("timeout\ncursor: {cursor}"));
+                }
                 return Ok(Exit {
                     code: 3,
                     result: json!({ "schemaVersion": 1, "status": "timeout", "events": [], "cursor": cursor }),

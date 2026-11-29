@@ -156,15 +156,21 @@ fn indexed_terms(text: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
+fn term_occurrences<'a>(
+    line: &str,
+    terms: &'a [(usize, String)],
+) -> impl Iterator<Item = usize> + 'a {
+    let folded = line.to_lowercase();
+    terms.iter().map(move |(_, term)| folded.matches(term).count())
+}
+
 fn match_line(
     line: &str,
     terms: &[(usize, String)],
     counts: &mut [(usize, Vec<usize>)],
     number: usize,
 ) {
-    let folded = line.to_lowercase();
-    for ((_, term), (count, lines)) in terms.iter().zip(counts.iter_mut()) {
-        let occurrences = folded.matches(term).count();
+    for (occurrences, (count, lines)) in term_occurrences(line, terms).zip(counts) {
         if occurrences != 0 {
             *count += occurrences;
             lines.push(number);
@@ -520,6 +526,16 @@ fn prepare(raw: &Value) -> Result<(String, Journal)> {
         .get("search")
         .map(|value| SearchSpec::parse(value, &cfg))
         .transpose()?;
+    if let (Some(archive), Some(search)) = (&archive, &search) {
+        if let Some(position) = term_occurrences(&archive.to_string_lossy(), &search.terms)
+            .position(|count| count != 0)
+        {
+            let index = search.terms[position].0;
+            return fail(format!(
+                "The archive destination contains a private term at index {index}. Choose a destination without it."
+            ));
+        }
+    }
     let inventory = survey(&root, search.as_ref())?;
     let id = zodchi_flow_engine::journal::new_run_id();
     let run = json!({

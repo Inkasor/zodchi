@@ -50,6 +50,46 @@ jobs:
           "$bin" release build --out "$RUNNER_TEMP/assets/bundle" --archive
           cp "$bin" "$RUNNER_TEMP/assets/zodchi-${PLATFORM}${EXTENSION}"
           test -f "$RUNNER_TEMP/assets/zodchi-${PLATFORM}.bundle.json.gz"
+      - name: Require real Chromium release acceptance
+        id: chromium-smoke
+        if: matrix.platform == 'win32-x64'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $fixture = (Resolve-Path 'scripts/e2e/fixtures/release-chromium').Path
+          $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $env:RUNNER_TEMP 'release-chromium-browsers'
+          npm.cmd ci --prefix $fixture --ignore-scripts --registry https://registry.npmjs.org
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the locked Playwright SDK' }
+
+          $module = Join-Path $fixture 'node_modules/playwright/index.js'
+          node (Join-Path $fixture 'node_modules/playwright/cli.js') install --no-shell chromium
+          if ($LASTEXITCODE -ne 0) { throw 'Could not provision dedicated Chromium' }
+          $chromium = node -p 'require(process.argv[1]).chromium.executablePath()' $module
+          if ($LASTEXITCODE -ne 0 -or !$chromium -or !(Test-Path -LiteralPath $chromium -PathType Leaf)) {
+            throw 'The locked Playwright SDK did not provide a Chromium executable'
+          }
+
+          $head = git rev-parse 'HEAD^{commit}'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the tagged commit' }
+          $probeArgs = @(
+            '--cli', (Join-Path $env:RUNNER_TEMP 'assets/zodchi-win32-x64.exe')
+            '--repo', (Get-Location).Path
+            '--head', $head
+            '--chromium', $chromium
+            '--playwright', $module
+            '--out', (Join-Path $env:RUNNER_TEMP 'release-chromium-smoke')
+          )
+          & 'rust/target/release/zodchi-e2e-chromium-release.exe' @probeArgs
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.chromium-smoke.outcome != 'skipped' && matrix.platform == 'win32-x64'
+        with:
+          name: release-chromium-smoke
+          path: |
+            ${{ runner.temp }}/release-chromium-smoke/smoke.json
+            ${{ runner.temp }}/release-chromium-smoke/positive/*
+            ${{ runner.temp }}/release-chromium-smoke/wrong-value/*
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: zodchi-${{ matrix.platform }}
@@ -68,6 +108,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: assets
+          pattern: zodchi-*
           merge-multiple: true
       - name: Publish the verified tag and assets
         env:

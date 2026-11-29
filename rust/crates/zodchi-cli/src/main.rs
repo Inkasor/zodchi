@@ -299,7 +299,7 @@ fn usage() -> Value {
             { "path": "~/.zodchi/private-words.txt", "format": "one word or phrase per line" },
             { "path": ".zodchi/allowed-words.txt", "format": "one word or phrase per line" },
             { "path": ".zodchi/workflows.json", "keys": ["domains"] },
-            { "path": ".zodchi/verify.json", "keys": ["setup", "checks", "verify", "cache", "env", "writerEnv", "tools", "full"] },
+            { "path": ".zodchi/verify.json", "keys": ["setup", "checks", "verify", "cache", "env", "writerEnv", "writerBlockedTools", "tools", "full"] },
         ],
         "exitCodes": {
             "0": "success or approved",
@@ -793,7 +793,7 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
         return Ok(0);
     }
     if command == Some(Command::Flow) {
-        let exit = zodchi_flow::cli(&args[1..]).map_err(|error| {
+        let (exit, text) = zodchi_flow::terminal_cli(&args[1..]).map_err(|error| {
             if agent {
                 if let Some(provider) = SignIn::for_gate(&error.0) {
                     return Failure::sign_in(provider);
@@ -801,7 +801,11 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
             }
             Failure::from(error)
         })?;
-        print(&exit.result);
+        if let Some(text) = text {
+            println!("{text}");
+        } else {
+            print(&exit.result);
+        }
         if agent {
             if let Some(provider) = zodchi_flow::sign_in_required(&args[1..], &exit) {
                 return Err(Failure::sign_in(provider));
@@ -873,6 +877,9 @@ fn requests_status_json(args: &[String]) -> bool {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = zodchi_flow::journal::Journal::report_writer_tool_invocation() {
+        return ExitCode::from(code);
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     let agent = agent_requested() || (!std::io::stdout().is_terminal() && requests_status_json(&args));
     match main_inner(&args, agent) {

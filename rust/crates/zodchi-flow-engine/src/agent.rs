@@ -11,6 +11,7 @@ use zodchi_core::util::{fail, GatewayError, Result};
 
 pub const ROLE: &str = "flow-work";
 pub const SCHEMA: &str = include_str!("../../../../roles/package-result.schema.json");
+pub const NO_BUILD_RULE: &str = "Do not build or run tests. Flow runs the configured verification after handoff.";
 
 pub fn check_writer_role(role: &Value) -> Result<()> {
     if role["mode"] != "work"

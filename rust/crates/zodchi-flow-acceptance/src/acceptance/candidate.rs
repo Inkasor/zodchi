@@ -22,8 +22,8 @@ pub(super) fn node_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 use super::plan;
 use serde_json::{json, Value};
-use std::{fs, path::Path};
-use zodchi_core::util::{fail, Result};
+use std::{fs, io, path::Path};
+use zodchi_core::util::{fail, pause, GatewayError, Result};
 use zodchi_flow_engine::{boundary, checks, git::Git, video_media as media};
 
 pub(super) fn browser_plan(raw: &Value, repo: &Path) -> Result<Value> {
@@ -75,6 +75,40 @@ pub(super) fn checkout(repo: &Path, dir: &Path, head: &str, tree: &str) -> Resul
     check_checkout(dir, head, tree)
 }
 
+pub(super) fn publish_checkout(staging: &Path, dir: &Path) -> Result<()> {
+    rename_checkout(staging, dir, pause).map_err(|error| {
+        GatewayError(format!(
+            "Cannot publish candidate checkout from {} to {}: {error}",
+            staging.display(), dir.display()
+        ))
+    })
+}
+
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+fn rename_checkout(staging: &Path, dir: &Path, mut wait: impl FnMut(u64)) -> io::Result<()> {
+    // The caller holds the run lock. Also check for a destination that appeared
+    // outside the workflow, including a dangling link, before every rename.
+    let mut delays = [50, 100, 150, 200, 250, 250].into_iter();
+    loop {
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match fs::rename(staging, dir) {
+            // A Windows handle may still be closing after staging was validated.
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                let Some(delay) = delays.next() else { return Err(error); };
+                wait(delay);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Generated files must be ignored; tracked modifications and untracked files invalidate evidence.
 pub(super) fn check_checkout(dir: &Path, head: &str, tree: &str) -> Result<()> {
     let git = Git::new(dir);
@@ -116,5 +150,61 @@ mod tests {
             let result = browser_plan(&raw, repo);
             assert!(result.is_err(), "{variable:?}: {result:?}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkout_publication_retries_a_windows_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                checks::remove(&self.0);
+            }
+        }
+
+        let scratch = Scratch(checks::temp_dir("test", "candidate-publication").unwrap());
+        let staging = scratch.0.join("candidate-checkout-staging");
+        let published = scratch.0.join("candidate-checkout");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("fixture.mjs"), "fixture").unwrap();
+        // Open the directory itself without FILE_SHARE_DELETE to block its rename.
+        let mut lock = Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(&staging)
+                .unwrap(),
+        );
+
+        let mut waited_ms = 0;
+        let error = rename_checkout(&staging, &published, |delay| waited_ms += delay).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        assert_eq!(waited_ms, 1_000);
+        assert!(staging.is_dir() && !published.exists());
+
+        let conflict = rename_checkout(&staging, &published, |_| {
+            fs::create_dir(&published).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
+        assert!(staging.join("fixture.mjs").is_file());
+        fs::remove_dir(&published).unwrap();
+
+        rename_checkout(&staging, &published, |_| {
+            // Release only after a proven failed rename, independent of thread scheduling.
+            drop(lock.take().expect("only the first rename should fail"));
+        })
+        .unwrap();
+        assert!(lock.is_none() && !staging.exists());
+        assert_eq!(fs::read_to_string(published.join("fixture.mjs")).unwrap(), "fixture");
+
+        let missing = rename_checkout(&staging, &scratch.0.join("missing"), |_| {
+            panic!("missing staging must fail without a retry");
+        })
+        .unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
 }

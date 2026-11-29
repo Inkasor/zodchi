@@ -162,7 +162,7 @@ pub(crate) fn for_run(run: &Value) -> Option<&'static Entry> {
 fn catalog() -> &'static Value {
     static CATALOG: OnceLock<Value> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let catalog: Value = serde_json::from_str(catalog::SHIPPED).expect("workflow catalog");
+        let catalog = catalog::shipped_help();
         for item in catalog["workflows"].as_array().expect("workflows") {
             if let Some(entry) = item["name"].as_str().and_then(get) {
                 assert_eq!(
@@ -247,7 +247,11 @@ mod tests {
     #[test]
     fn compiled_catalog_matches_shipped_catalog() {
         let shipped: Value = serde_json::from_str(catalog::SHIPPED).expect("workflow catalog");
-        assert_eq!(compiled_catalog().to_string(), shipped.to_string());
+        let mut compiled = compiled_catalog();
+        for item in compiled["workflows"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("stages");
+        }
+        assert_eq!(compiled, shipped);
         for entry in ENTRIES {
             let item = catalog_entry(entry.name).unwrap_or_else(|| {
                 panic!("workflow {:?} is missing from the shipped catalog", entry.name)

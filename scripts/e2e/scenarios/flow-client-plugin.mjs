@@ -3,9 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { execFileSync, spawnSync } from "node:child_process";
 
 export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, run, FIXED, STUB, zodchi, FAKE_FLOW, samePath }) {
+  const catalogFile = "workflows/catalog.json";
   const release = (args) => JSON.parse(execFileSync(ZODCHI, ["release", ...args], {
     cwd: ROOT, encoding: "utf8", windowsHide: true,
   }));
@@ -127,11 +129,11 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     t.eq(catalog.workflows.length, 18, "all workflows remain available");
     const help = call(["--help"]);
     t.eq(help.status, 0, "general help succeeds");
-    t.eq(JSON.parse(help.stdout).catalog, catalog, "general help uses the shared catalog");
+    t.ok(isDeepStrictEqual(JSON.parse(help.stdout).catalog, catalog), "general help uses the shared catalog");
     for (const entry of catalog.workflows) {
       const result = call([entry.name, "--help"]);
       t.eq(result.status, 0, `${entry.name} help succeeds`);
-      t.eq(JSON.parse(result.stdout), entry, `${entry.name} help is the catalog entry`);
+      t.ok(isDeepStrictEqual(JSON.parse(result.stdout), entry), `${entry.name} help is the catalog entry`);
       t.ok(entry.purpose && entry.limits && entry.required.length && entry.docs, `${entry.name} describes its contract`);
     }
     for (const name of ["candidate-acceptance", "release-acceptance", "player-acceptance"]) {
@@ -141,10 +143,10 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     }
     const candidate = catalog.workflows.find(entry => entry.name === "candidate-acceptance");
     t.eq(candidate.required, ["repo", "head", "label", "browser.executable", "scenarios"], "candidate unconditional fields exclude fixture");
-    t.eq(candidate.conditional, [
+    t.ok(isDeepStrictEqual(candidate.conditional, [
       { when: { fixture: "absent" }, required: ["scenarios[].test"] },
       { when: { fixture: "present" }, required: ["fixture.script", "scenarios[].steps"] },
-    ], "candidate describes committed tests and fixture steps separately");
+    ]), "candidate describes committed tests and fixture steps separately");
     for (const [name, alternatives] of Object.entries({
       "branch-review": [["base", "author"], ["sourceRun", "head"]],
       "method-question": [["realLife"], ["games"]],
@@ -158,7 +160,13 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     const code = JSON.parse(call(["code-package", "--help"]).stdout);
     const text = value => typeof value === "string" && value.trim().length > 0;
     const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
-    for (const entry of [code, branch]) {
+    const detailed = [
+      code, branch,
+      ...["research", "design-brief", "verify", "workspace-audit", "incident-triage", "ops-script",
+        "candidate-acceptance", "release-acceptance", "player-acceptance"]
+        .map(name => catalog.workflows.find(entry => entry.name === name)),
+    ];
+    for (const entry of detailed) {
       for (const field of ["useWhen", "avoidWhen", "result"]) {
         t.ok(text(entry[field]), `${entry.name} has ${field} guidance`);
       }
@@ -172,7 +180,22 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
       t.ok(Array.isArray(entry.answerForms), `${entry.name} declares its answer forms`);
       t.ok(object(entry.commands) && ["start", "resume", "inspect"].every(key => text(entry.commands[key])),
         `${entry.name} gives commands to start, resume and inspect`);
+      t.ok(entry.answerForms.every(form => object(form) && text(form.kind) && text(form.command) && text(form.file)),
+        `${entry.name} gives a command and file format for each reply`);
+      const { coverage, labels, description } = entry.stages;
+      if (["code-package", "branch-review", "research", "design-brief"].includes(entry.name)) {
+        t.eq(coverage, "declared", `${entry.name} exposes the engine's stage mapping`);
+        t.ok(labels.length > 0 && labels.every(text) && new Set(labels).size === labels.length,
+          `${entry.name} has unique declared stage labels`);
+      } else {
+        t.eq(coverage, "generic", `${entry.name} derives stage labels from recorded steps`);
+        t.ok(labels === undefined && text(description), `${entry.name} describes dynamic stages`);
+      }
     }
+    const verify = detailed.find(entry => entry.name === "verify");
+    t.ok(verify.commands.start.startsWith("zodchi flow verify <commit-or-ref>"), "verify starts with a positional commit");
+    t.ok(text(verify.positionals["commit-or-ref"]) && verify.inputs["commit-or-ref"] === undefined,
+      "verify distinguishes its positional commit from JSON overrides");
     t.ok(text(code.inputs.allowCheckChanges), "package help covers protected check changes");
     t.ok(text(branch.inputs.previousReview), "branch review help names the previous review input");
     t.ok(code.answerForms.length > 0 &&
@@ -195,7 +218,9 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     git("-c", "user.name=Flow Test", "-c", "user.email=flow-test", "commit", "-qm", "configure domains");
     const project = call(["list", "--repo", repo]);
     t.eq(project.status, 0, "repository catalog succeeds");
-    t.eq(JSON.parse(project.stdout).workflows, catalog.workflows.filter(entry => ["core", "video"].includes(entry.domain)), "repository catalog contains exactly core and configured video entries");
+    t.ok(isDeepStrictEqual(JSON.parse(project.stdout).workflows,
+      catalog.workflows.filter(entry => ["core", "video"].includes(entry.domain))),
+      "repository catalog contains exactly core and configured video entries");
   });
 
   scenario("flow-startup-release-note", "startup hook exposes only short public build notes", async (t) => {
@@ -235,8 +260,11 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     t.eq([portable.name, codex.name, claude.name], ["zodchi", "zodchi", "zodchi"], "the package has one identity");
     t.eq([portable.version, codex.version, claude.version], [built.version, built.version, built.version], "claims the same version");
     t.eq(codex.skills, "./skills/", "Codex reads the bundled skills");
-    t.eq(read("assets/workflows/catalog.json"), fs.readFileSync(path.join(ROOT, "workflows/catalog.json"), "utf8"), "the build pins the shared catalog");
-    for (const entry of JSON.parse(read("assets/workflows/catalog.json")).workflows) {
+    const catalog = JSON.parse(read(`assets/${catalogFile}`));
+    const list = await run(t, ZODCHI, ["flow", "list"], { cwd: ROOT });
+    t.eq(list.code, 0, "the CLI lists the public catalog");
+    t.ok(isDeepStrictEqual(catalog, list.json), "the marketplace publishes the full public catalog");
+    for (const entry of catalog.workflows) {
       const doc = entry.docs.split("#")[0];
       t.eq(read(doc), fs.readFileSync(path.join(ROOT, doc), "utf8"), `${doc} is installed`);
     }
@@ -249,6 +277,23 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     const market = (file) => JSON.parse(fs.readFileSync(path.join(output, file), "utf8")).plugins[0];
     t.eq(market(".agents/plugins/marketplace.json").source.path, market(".claude-plugin/marketplace.json").source,
       "both local marketplaces point to the same installation payload");
+
+    const driftSource = path.join(scratch, "catalog-drift-source");
+    fs.mkdirSync(path.join(driftSource, "workflows"), { recursive: true });
+    for (const file of ["package.json", "LICENSE", "models.json", "roles"]) {
+      fs.cpSync(path.join(ROOT, file), path.join(driftSource, file), { recursive: true });
+    }
+    const drift = JSON.parse(fs.readFileSync(path.join(ROOT, catalogFile), "utf8"));
+    drift.workflows[0].purpose += " Fixture source drift.";
+    fs.writeFileSync(path.join(driftSource, catalogFile), JSON.stringify(drift));
+    for (const command of ["marketplace", "build"]) {
+      const driftOutput = path.join(scratch, `catalog-drift-${command}`);
+      const refused = await run(t, ZODCHI, ["release", command, "--out", driftOutput], { cwd: driftSource });
+      t.eq([refused.code, fs.existsSync(driftOutput)], [1, false], `release ${command} leaves no output after source drift`);
+      t.ok(refused.err.includes("The CLI and marketplace contain different workflow catalogs."),
+        `release ${command} identifies the catalog mismatch`);
+    }
+
     // The fake clients implement marketplace add and plugin install in isolated directories.
     // Each reads its own registration, so a missing or incorrect source cannot pass by
     // inspecting only the builder's returned root.
@@ -290,6 +335,8 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     for (const client of ["codex", "claude"]) {
       t.eq(fs.readFileSync(path.join(fixture, client, "installed", "hooks", "hooks.json")).toString("hex"),
         fs.readFileSync(path.join(ROOT, "install/session-start-hooks.json")).toString("hex"), `${client} installs the source hook bytes`);
+      const installedCatalog = JSON.parse(fs.readFileSync(path.join(fixture, client, "installed", "assets", catalogFile), "utf8"));
+      t.ok(isDeepStrictEqual(installedCatalog, catalog), `${client} installs the full public catalog from the release bundle`);
     }
     for (const name of built.skills) {
       const file = `skills/${name}/SKILL.md`;
@@ -337,7 +384,14 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     const stableNotes = JSON.parse(call(["release", "notes"]));
     t.eq([stableNotes.channel, stableNotes.version], ["stable", version], "selected stable child identifies itself");
     t.eq(call(["--version"]).trim(), "zodchi " + version, "the launcher starts the verified native binary");
-    t.eq(JSON.parse(call(["flow", "list"])), JSON.parse(fs.readFileSync(path.join(ROOT, "workflows/catalog.json"), "utf8")), "the installed CLI uses the packaged catalog");
+    const installedCatalog = JSON.parse(call(["flow", "list"]));
+    t.ok(isDeepStrictEqual(installedCatalog, read(`assets/${catalogFile}`)), "the installed CLI lists the full packaged catalog");
+    const sourceCatalog = JSON.parse(fs.readFileSync(path.join(ROOT, catalogFile), "utf8"));
+    const withoutStages = {
+      ...installedCatalog,
+      workflows: installedCatalog.workflows.map(({ stages, ...entry }) => entry),
+    };
+    t.ok(isDeepStrictEqual(withoutStages, sourceCatalog), "the installed catalog matches the source after removing workflow stages");
     t.ok(call(["roles"]).includes("code-review"), "installed roles travel with the executable");
 
     // Give the installed fixture distinct bytes to verify that skill export reads the selected release.
@@ -372,7 +426,7 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     fs.utimesSync(exportedFile, 946684800, 946684800);
     const mtime = fs.statSync(exportedFile).mtimeMs;
     const repeated = await invoke(launcher, "skill", "--into", skillsDir);
-    t.eq([repeated.code, repeated.json, fs.statSync(exportedFile).mtimeMs], [0, exported.json, mtime],
+    t.ok(isDeepStrictEqual([repeated.code, repeated.json, fs.statSync(exportedFile).mtimeMs], [0, exported.json, mtime]),
       "an identical skill returns the same receipt without rewriting the file");
 
     fs.writeFileSync(exportedFile, "Custom instructions.\n");
@@ -380,7 +434,7 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     t.eq([refused.code, fs.readFileSync(exportedFile, "utf8")], [1, "Custom instructions.\n"], "an edited skill is left intact");
     t.ok(refused.err.includes(exported.json.skill), "the refusal names the conflicting file");
     const forced = await invoke(launcher, "skill", "--into", skillsDir, "--force");
-    t.eq([forced.code, forced.json], [0, exported.json], "force exports to the same destination");
+    t.ok(isDeepStrictEqual([forced.code, forced.json], [0, exported.json]), "force exports to the same destination");
     t.ok(fs.readFileSync(exportedFile).equals(skillBytes), "force replaces the edited skill with the installed bytes");
 
     const missingDir = path.join(scratch, "missing skills directory");
