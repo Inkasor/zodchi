@@ -183,6 +183,14 @@ impl<W: Write> Flow<W> {
                 "rateLimits": {"primary": {"usedPercent": 1}, "credits": {"hasCredits": false, "balance": "0"}}}),
             Some("config/read") => json!({"config": {}}),
             Some("thread/start" | "thread/resume") => {
+                if method == "thread/start"
+                    && params["model"].as_str() == Some("unsupported-model")
+                    && self.home.join("fake-reject-unsupported-model").is_file()
+                {
+                    return self.send(json!({"id": id, "error": {
+                        "code": -32602, "message": "unsupported model"
+                    }}));
+                }
                 self.thread_request = params.clone();
                 let thread_id = &params["threadId"];
                 let id = if truthy(thread_id) {
