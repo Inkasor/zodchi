@@ -119,17 +119,21 @@ async function unmet(rules, deadline) {
 }
 
 async function ready(expect, record, deadline) {
-  while (true) {
-    const waiting = await unmet(scenario.ready, deadline);
-    const pending = waiting.length ? waiting : await unmet(expect, deadline);
-    if (pending.length === 0) return;
-    if (performance.now() >= deadline) {
-      record.unmet = pending;
-      const phase = waiting.length ? "readiness" : "expectations";
-      throw new Outcome("fail", `The page did not meet ${phase} within the time limit.`);
+  let lastObservation;
+  do {
+    try {
+      const waiting = await unmet(scenario.ready, deadline);
+      const pending = waiting.length ? waiting : await unmet(expect, deadline);
+      if (pending.length === 0) return;
+      lastObservation = { pending, phase: waiting.length ? "readiness" : "expectations" };
+    } catch (error) {
+      if (error.name !== "TimeoutError" || !lastObservation || performance.now() < deadline) throw error;
+      break;
     }
     await new Promise(resolve => setTimeout(resolve, Math.min(80, left(deadline))));
-  }
+  } while (performance.now() < deadline);
+  record.unmet = lastObservation.pending;
+  throw new Outcome("fail", `The page did not meet ${lastObservation.phase} within the time limit.`);
 }
 
 async function withinDeadline(work, deadline, message, onTimeout) {
