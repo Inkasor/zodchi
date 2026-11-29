@@ -229,11 +229,10 @@ and publish guard, plus `node scripts/ci-select.test.mjs` for the coverage rules
 - A change in a mapped workflow crate or an e2e scenario file selects the scenarios that cover it. Changes to the
   engine, facade, core, CLI, server, e2e driver or fixtures run the full suite. Unmapped paths also run the full
   suite. Markdown used as workflow or plugin input follows those coverage rules.
-- Pushes to `main`, `codex/zodchi-v*` and tags, and manual runs, run the full suite on every OS. Check the full
-  run on the release revision before tagging it. Full runs split the registered scenario names by a stable hash
-  into two concurrent shards on each runner, with both results reported by that OS's required check.
+- Pushes to `main` and tags, and manual runs, run the full suite on every OS. Feature branches run CI through a pull request.
+  Check the full run on the release revision before tagging it. The selector distributes scenarios by recorded duration and assigns browser and acceptance scenarios to dedicated shards.
 
-The CI driver runs the built binaries with `scripts/e2e/fake-codex.mjs`, including the installer round trip in a
+The Rust harness runs the built binaries with the native gateway and Flow Codex fixtures, including the installer round trip in a
 scratch home on full runs. The suite writes one trace per scenario, and CI uploads the shard directories together
 as the OS's trace artifact. To run the full suite locally, use `npm run e2e` or the
 [verify skill](../.claude/skills/verify/SKILL.md).
@@ -298,4 +297,4 @@ Run selected end-to-end scenarios by passing their names to `node scripts/e2e.mj
 | Research, owner reply and brief publication | `flow-design-brief-private-jobs`, `flow-design-brief-decision`, `flow-design-brief-unsafe-evidence` |
 | Plugin packaging and stale cache detection | `flow-client-plugin`, `flow-release-bundle`, `install-plugins-stale-other-workflow` |
 
-Run the full suite with `node scripts/e2e.mjs`. Scenario files under `scripts/e2e/scenarios/` describe the precise fixtures and expected results.
+Run the full suite with `npm run e2e`. Look up an ID in `scripts/e2e/oracle/manifest.json` for its Rust implementation and historical Node revision. Test cases that exercise Node itself still launch the Node executable.

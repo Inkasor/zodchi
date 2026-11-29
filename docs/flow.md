@@ -2,6 +2,8 @@
 
 The same Rust engine and local journal serve Codex, Claude Code and any terminal. `zodchi flow list` shows the catalog.
 
+For a failed CI build or a session journal investigation, follow the [operator recipes](flow-recipes.md).
+
 In `code-package`, models propose changes and review them. The engine owns the claim, edits, process checks and commit.
 Model steps can use Codex, a [Zodchi server](flow-server.md), or [Claude as an enabled executor](flow-claude.md).
 
@@ -547,7 +549,7 @@ journaled, as a crash would. It exists for the recovery scenarios of the end-to-
 
 ## Verification of the engine
 
-`node scripts/e2e.mjs` runs the release `zodchi flow` against `scripts/e2e/fake-codex-flow.mjs`, which answers each
+`node scripts/e2e.mjs` runs `zodchi flow` against the native `zodchi-e2e-fake-codex-flow` fixture, which answers each
 model turn by its step from a scripted file, on a throwaway fixture repository (a `clamp` stub, its test, a smoke
 command and a REVIEW.md):
 
@@ -616,7 +618,7 @@ See [flow-claude.md](flow-claude.md).
 
 ## The entry points
 
-`node scripts/e2e.mjs` runs `scripts/e2e/scenarios/flow-entry.mjs`, which follows the skills as written: the brief is made
+The Rust `flow-entry-*` scenarios follow the skills as written. The brief is made
 from the skill's own template, the args file from its own JSON example, and each command line of its `sh` blocks is
 run, as written, by bash with its placeholders filled, from files in a folder whose name has a space in it. A real run with real Codex and Claude sessions belongs to the before-release run, not
 to CI.

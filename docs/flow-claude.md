@@ -157,7 +157,7 @@ with the same pinned pair.
 
 ## Verification
 
-`node scripts/e2e.mjs` runs `scripts/e2e/scenarios/flow-claude.mjs` against `scripts/e2e/fake-claude.mjs`, a
+The Rust `flow-claude-*` scenarios exercise the Claude executor with `scripts/e2e/fake-claude.mjs`, a
 stand-in for the CLI that reads the message, logs each invocation and answers with the step's scripted JSON (on POSIX
 it is a `claude` program on PATH; on Windows it is named by `ZODCHI_CLAUDE_BIN`):
 

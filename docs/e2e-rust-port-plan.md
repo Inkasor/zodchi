@@ -1,6 +1,6 @@
 # Porting the e2e harness to Rust for 1.0.7
 
-Run both harnesses against the same pair of executables and let an independent comparator decide parity. Ordinary CI routes each proven port to Rust and runs the rest of the suite on Node. Node remains the oracle during parity verification.
+In 1.0.9 all 189 scenario IDs run through the Rust harness. The coverage manifest maps each ID to a Rust source file and pins its original Node implementation in Git. A separate parity receipt identifies cases with a completed independent comparison. The migration plan below describes how to collect that evidence.
 
 ## 1. What one paired run proves
 
