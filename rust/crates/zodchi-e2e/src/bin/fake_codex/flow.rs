@@ -213,8 +213,8 @@ impl<W: Write> Flow<W> {
             Some("account/rateLimits/read") => json!({"ordinaryUsageAllowed": true,
                 "rateLimits": {"primary": {"usedPercent": 1}, "credits": {"hasCredits": false, "balance": "0"}}}),
             Some("config/read") => json!({"config": {}}),
-            Some("thread/start" | "thread/resume") => {
-                if method == "thread/start"
+            Some(verb @ ("thread/start" | "thread/resume")) => {
+                if verb == "thread/start"
                     && params["model"].as_str() == Some("unsupported-model")
                     && self.home.join("fake-reject-unsupported-model").is_file()
                 {
