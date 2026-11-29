@@ -322,6 +322,7 @@ function stubRunners(t) {
       process.exit(settings.breakRustList ? 1 : 0);
     }
     const out = args[args.indexOf("--out") + 1];
+    if (kind === "rust" && settings.scratchLog) fs.writeFileSync(settings.scratchLog, path.dirname(path.dirname(out)));
     const binDir = args[args.indexOf("--bin-dir") + 1];
     const binaries = ["zodchi", "zodchi-server"];
     if (kind === "rust") binaries.push("zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow");
@@ -519,6 +520,23 @@ test("single Rust recording preserves the native receipt bytes at the requested 
   assert.equal(receipt.scenario, retired);
   assert.deepEqual(receipt.commands[0].stdoutBytes, [1]);
   await assert.rejects(stubs.run(full, {}, { record, scratchRoot }), /requires one selected scenario/);
+});
+
+test("a failed native shard keeps the failed case and releases its other scratch copies", async t => {
+  const stubs = stubRunners(t);
+  const manifest = JSON.parse(fs.readFileSync(stubs.coverageManifest));
+  manifest.runner = "rust";
+  fs.writeFileSync(stubs.coverageManifest, JSON.stringify(manifest));
+  stubs.settings.codes = { [retired]: 1 };
+  stubs.settings.scratchLog = path.join(stubs.dir, "shard-dir");
+  assert.equal(await stubs.run(full), 1);
+  const scratch = fs.realpathSync(fs.readFileSync(stubs.settings.scratchLog, "utf8"));
+  assert.equal(path.dirname(scratch), fs.realpathSync(os.tmpdir()));
+  assert.match(path.basename(scratch), /^zodchi-ci-rust-[a-zA-Z0-9]+$/);
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
+  assert.ok(fs.existsSync(path.join(scratch, retired, "out", retired + ".json")));
+  assert.ok(!fs.existsSync(path.join(scratch, migrating)));
+  assert.ok(!fs.existsSync(path.join(scratch, "bin")));
 });
 
 test("selected coverage requires pinned IDs after a whole module or one registration disappears", async t => {

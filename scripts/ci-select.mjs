@@ -598,20 +598,27 @@ async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoo
     }
     const results = [];
     for (const name of names) {
-      results.push(await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot }));
+      const result = await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot });
+      results.push(result);
+      if (result === 0 && !keep) removeScratchCopy(path.join(scratch, name));
     }
     status = combinedStatus(results);
     return status;
   } finally {
     if (status === 0 && !keep) {
-      try {
-        fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
-      } catch {
-        console.log(`Rust scratch still in use: ${displayPath(scratch)}`);
-      }
+      removeScratchCopy(scratch);
     } else {
+      if (!keep && process.platform === "win32") removeScratchCopy(path.join(scratch, "bin"));
       console.log(`Kept Rust scratch for inspection: ${displayPath(scratch)}`);
     }
+  }
+}
+
+function removeScratchCopy(ownedPath) {
+  try {
+    fs.rmSync(ownedPath, { recursive: true, force: true, maxRetries: 5 });
+  } catch {
+    console.log(`Rust scratch still in use: ${displayPath(ownedPath)}`);
   }
 }
 
