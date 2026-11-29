@@ -272,6 +272,14 @@ function scratch(t) {
   return dir;
 }
 
+test("the production manifest routes every historical ID to a Rust source", () => {
+  const { pinned, ports, nativeOnly } = loadCoverage();
+  assert.equal(nativeOnly, true);
+  assert.deepEqual([...ports.keys()], [...pinned.keys()]);
+  const manifest = JSON.parse(fs.readFileSync(new URL("./e2e/oracle/manifest.json", import.meta.url)));
+  for (const row of manifest.scenarios) assert.match(row.nodeReplayRevision, /^[a-f0-9]{40}$/);
+});
+
 const retired = "fixture-retired";
 const migrating = "fixture-migrating";
 const addition = "new-node-case";
@@ -486,6 +494,19 @@ test("registry failures and missing IDs stop dispatch", async t => {
   stubs.settings.rust = stubs.settings.rust.filter(name => name !== retired);
   await assert.rejects(stubs.run(selected(addition)), /Configured port fixture-retired is missing from the Rust registry/);
   assert.deepEqual(stubs.calls(), []);
+});
+
+test("a Rust-only manifest checks both directions and never invokes the Node registry", async t => {
+  const stubs = stubRunners(t);
+  const manifest = JSON.parse(fs.readFileSync(stubs.coverageManifest));
+  manifest.runner = "rust";
+  manifest.scenarios.find(row => row.id === migrating).rust = { file: fixtureRust.file };
+  fs.writeFileSync(stubs.coverageManifest, JSON.stringify(manifest));
+  stubs.settings.breakNodeList = true;
+  assert.equal(await stubs.run(full), 0);
+  assert.ok(stubs.calls().every(call => call.kind === "rust"));
+  stubs.settings.rust.push("unmapped");
+  await assert.rejects(stubs.run(full), /unmapped is missing from the coverage manifest/);
 });
 
 test("selected coverage requires pinned IDs after a whole module or one registration disappears", async t => {

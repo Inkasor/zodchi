@@ -91,7 +91,9 @@ const parityReceipt = /^\d{4}-\d{2}-\d{2} .+ Node\/Rust paired run; .+; commit [
 
 // Programmatic callers can provide a fixture file that goes through the same manifest checks.
 export function loadCoverage(coverageManifest = oracleManifest) {
-  const { scenarios } = JSON.parse(fs.readFileSync(coverageManifest, "utf8"));
+  const { scenarios, runner: manifestRunner } = JSON.parse(fs.readFileSync(coverageManifest, "utf8"));
+  const nativeOnly = manifestRunner === "rust";
+  if (manifestRunner !== undefined && !nativeOnly) throw new Error("Unsupported e2e manifest runner");
   const pinned = new Map();
   const ports = new Map();
   for (const { id, source, rust, provisional } of scenarios) {
@@ -99,17 +101,17 @@ export function loadCoverage(coverageManifest = oracleManifest) {
       throw new Error(`Invalid or duplicate scenario in the oracle manifest: ${id}`);
     }
     pinned.set(id, source);
-    if (provisional || rust?.provisional || typeof rust?.file !== "string" || !rust.file.trim() ||
+    if (!nativeOnly && (provisional || rust?.provisional || typeof rust?.file !== "string" || !rust.file.trim() ||
         typeof rust.parity !== "string" || !parityReceipt.test(rust.parity) ||
-        /\b(?:provisional|unproven|pending|fail(?:ed|ure)?|blocked|skip(?:ped)?)\b/i.test(rust.parity)) continue;
+        /\b(?:provisional|unproven|pending|fail(?:ed|ure)?|blocked|skip(?:ped)?)\b/i.test(rust.parity))) continue;
     if (!/^scripts\/e2e(?:\.mjs|\/scenarios\/[a-z0-9-]+\.mjs)$/.test(source) ||
-        !rust.file.startsWith(rustScenarioDir) || !/^[a-z0-9_-]+\.rs$/.test(rust.file.slice(rustScenarioDir.length)) ||
+        typeof rust?.file !== "string" || !rust.file.startsWith(rustScenarioDir) || !/^[a-z0-9_-]+\.rs$/.test(rust.file.slice(rustScenarioDir.length)) ||
         !fs.statSync(path.join(root, rust.file), { throwIfNoEntry: false })?.isFile()) {
-      throw new Error(`Invalid source mapping or missing Rust file for configured port ${id}: ${rust.file}`);
+      throw new Error(`Invalid source mapping or missing Rust file for configured port ${id}: ${rust?.file}`);
     }
     ports.set(id, { source, file: rust.file });
   }
-  return { pinned, ports };
+  return { pinned, ports, nativeOnly };
 }
 
 async function readRegistrations(file) {
@@ -407,6 +409,17 @@ function runnerSummary(stderr) {
   return osError ? `runner I/O error ${osError[0]}` : "";
 }
 
+function expectedPlatformSkip(name, record) {
+  if (process.platform !== "win32") {
+    return ["cli-job-object-without-breakaway", "cli-worker-outlives-job-object"].includes(name) && record.skip === "Windows only";
+  }
+  if (name === "server-stop") return record.reason === "POSIX signals and processes only";
+  return name === "cli-worker-outlives-job-object" && [
+    "the job object around this process cannot be read",
+    "the job object around this process forbids breakaway, so no worker can leave one here",
+  ].includes(record.skip);
+}
+
 function publishRustTrace(name, raw, trace, code) {
   const receipt = path.join(raw, `${name}.json`);
   if (!fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory() ||
@@ -420,8 +433,9 @@ function publishRustTrace(name, raw, trace, code) {
   } catch {
     throw new Error("invalid JSON in scenario receipt");
   }
+  const platformSkip = code === 0 && record?.verdict === "skip" && expectedPlatformSkip(name, record);
   if (record?.scenario !== name || !Array.isArray(record.commands) || !Array.isArray(record.assertions) ||
-      record.verdict !== ["pass", "fail", "blocked"][code]) {
+      (!platformSkip && record.verdict !== ["pass", "fail", "blocked"][code])) {
     throw new Error("scenario receipt disagrees with the Rust runner");
   }
   // Keep raw byte arrays and input snapshots for the local parity oracle.
@@ -613,11 +627,14 @@ export async function runE2e(plan, out, {
   if (!["full", "selected"].includes(plan.mode) || !Array.isArray(plan.scenarios)) {
     throw new Error("Invalid CI e2e plan");
   }
-  const { pinned, ports } = loadCoverage(coverageManifest);
-  const nodeNames = listNodeScenarios(node);
+  const { pinned, ports, nativeOnly } = loadCoverage(coverageManifest);
+  const nodeNames = nativeOnly ? new Set() : listNodeScenarios(node);
   const rustNames = ports.size ? listRustScenarios(rust) : new Set();
   for (const id of ports.keys()) {
     if (!rustNames.has(id)) throw new Error(`Configured port ${id} is missing from the Rust registry`);
+  }
+  if (nativeOnly) for (const id of rustNames) {
+    if (!pinned.has(id)) throw new Error(`Rust scenario ${id} is missing from the coverage manifest`);
   }
   const available = new Set([...nodeNames, ...ports.keys()]);
   const required = plan.mode === "full" ? pinned.keys() : plan.scenarios;
