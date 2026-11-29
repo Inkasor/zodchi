@@ -33,6 +33,17 @@ On Linux, the sampler attempts a live procfs snapshot every 50 ms. Peak sampled 
 
 The release lead records the actual observation alongside the acceptance decision using the receipt path, source pins, profile, host and load, cache preparation, pair count, parity result, raw timing and resource readings, and the owner's disposition.
 
+### Windows pilot in 1.0.9
+
+The pilot ran `gateway-wait-keys-first-missing` on Windows x64 with Node 24.19.0. The historical Node harness came from `dd1cee50`, and the native executables and benchmark came from `125c943` in the `flow-check` profile. Each lane recorded 25 commands, and both iterations passed the paired comparison.
+
+| Iteration | Order | Node harness | Rust harness |
+| --- | --- | ---: | ---: |
+| First | Node, then Rust | 2.75 s | 2.79 s |
+| Repeat | Rust, then Node | 8.57 s | 4.13 s |
+
+Other verification ran on the same host and cache state was uncontrolled. The Windows sampler did not report peak memory or process counts. These two observations describe this scenario under that load.
+
 ## Why
 
 An earlier rewrite was declared equal after 361 scenarios and 0 differences. That run compared responses and start-up rows only. An independent architecture review found four holes in it, and the design below closes them:
