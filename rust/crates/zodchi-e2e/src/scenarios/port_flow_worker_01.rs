@@ -358,11 +358,21 @@ fn read_caller(
     cut: Option<&str>,
 ) -> io::Result<Reply> {
     let cwd = w.dir.clone();
+    let cut = cut.map(|name| ("ZODCHI_FLOW_CUT", name));
+    read_caller_at(w, exe, home, &cwd, args, cut.as_slice())
+}
+
+fn read_caller_at(
+    w: &mut World,
+    exe: &Path,
+    home: &Path,
+    cwd: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> io::Result<Reply> {
     let mut env = vec![("ZODCHI_HOME", path_text(home)?)];
-    if let Some(cut) = cut {
-        env.push(("ZODCHI_FLOW_CUT", cut));
-    }
-    timed(w, exe, &cwd, args, &env, SHORT)
+    env.extend_from_slice(extra_env);
+    timed(w, exe, cwd, args, &env, SHORT)
 }
 
 #[derive(Default)]
@@ -392,10 +402,16 @@ fn put_seed(dir: &Path, name: &str, text: &str, time: Option<u64>) -> io::Result
     Ok(())
 }
 
-fn seed(home: &Path, id: &str, events: String, settings: ReaderSeed<'_>) -> io::Result<PathBuf> {
+fn seed(
+    home: &Path,
+    repo: &Path,
+    id: &str,
+    events: String,
+    settings: ReaderSeed<'_>,
+) -> io::Result<PathBuf> {
     let dir = home.join("flows").join(id);
     let mut run = json!({
-        "runId":id, "workflow":settings.workflow.unwrap_or("code-package"),
+        "runId":id, "workflow":settings.workflow.unwrap_or("code-package"), "repo":repo,
     });
     if let Some(label) = settings.label {
         run["label"] = json!(label);
@@ -442,7 +458,354 @@ fn reader_homes(home: &Path, second: &Path) -> io::Result<[TreeState; 2]> {
     Ok([tree(home)?, tree(second)?])
 }
 
-fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Result<()> {
+#[cfg(unix)]
+fn link_worktree(target: &Path, alias: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, alias).map_err(|error| {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            io::Error::new(
+                error.kind(),
+                format!("Worktree alias prerequisite: {error}"),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+#[cfg(windows)]
+fn link_worktree(target: &Path, alias: &Path) -> io::Result<()> {
+    // Node provides junction creation on Windows without symlink privileges.
+    let output = Command::new("node")
+        .args([
+            "-e",
+            "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+            "--",
+        ])
+        .arg(target)
+        .arg(alias)
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(-1073741502) {
+        return Err(io::Error::other(
+            "STATUS_DLL_INIT_FAILED creating worktree alias with node",
+        ));
+    }
+    if stderr.contains("EPERM") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Worktree alias prerequisite: {stderr}"),
+        ));
+    }
+    Err(io::Error::other(format!(
+        "Cannot create worktree alias: {stderr}"
+    )))
+}
+
+fn scoped_journal_readers(
+    w: &mut World,
+    f: &FlowWorld,
+    exe: &Path,
+    home: &Path,
+    newest: u64,
+) -> io::Result<()> {
+    let cwd = w.dir.clone();
+    let second_repo = cwd.join("independent-checkout");
+    git(
+        &cwd,
+        &[
+            "clone",
+            "--quiet",
+            "--local",
+            path_text(&f.repo)?,
+            path_text(&second_repo)?,
+        ],
+    )?;
+    check(
+        w,
+        "the independent checkout starts at the same commit",
+        git(&second_repo, &["rev-parse", "HEAD"])? == f.base,
+    )?;
+    let worktree = cwd.join("linked-worktree");
+    git(
+        &f.repo,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            path_text(&worktree)?,
+            &f.base,
+        ],
+    )?;
+    check(
+        w,
+        "the linked worktree starts at the same commit",
+        git(&worktree, &["rev-parse", "HEAD"])? == f.base,
+    )?;
+    let alias = cwd.join("worktree-alias");
+    link_worktree(&worktree, &alias)?;
+    let foreign = seed(
+        home,
+        &second_repo,
+        "foreign",
+        json!({"kind":"intent", "step":"write"}).to_string(),
+        ReaderSeed {
+            times: Some((newest, newest)),
+            ..Default::default()
+        },
+    )?;
+    let waiting_at = newest - 8 * 86_400_000;
+    let old_waiting = seed(
+        home,
+        &worktree,
+        "old-waiting",
+        json!({"kind":"waiting", "step":"write", "question":"Still waiting?"}).to_string(),
+        ReaderSeed {
+            times: Some((waiting_at, waiting_at)),
+            ..Default::default()
+        },
+    )?;
+    let alias_path = path_text(&alias)?;
+    let relative_alias = format!(".{}worktree-alias", std::path::MAIN_SEPARATOR);
+    let selected = read_caller(w, exe, home, &["runs", "--repo", &relative_alias], None)?;
+    let selected_rows = rows(&selected.value)?;
+    let has = |id: &str| selected_rows.iter().any(|entry| entry["runId"] == id);
+    check(
+        w,
+        "runs uses the common Git directory across the main checkout, linked worktree and relative alias",
+        selected.code == 0 && has("old-waiting") && has("fresh") && !has("foreign"),
+    )?;
+    let other = read_caller(
+        w,
+        exe,
+        home,
+        &["runs", "--repo", path_text(&second_repo)?],
+        None,
+    )?;
+    eq(
+        w,
+        "an independent checkout of the same commit has its own runs",
+        json!([other.code, columns(&other.value, &["runId"])?]),
+        json!([0, [["foreign"]]]),
+    )?;
+    let attention = read_caller(
+        w,
+        exe,
+        home,
+        &["attention", "--repo", alias_path, "--json"],
+        None,
+    )?;
+    eq(
+        w,
+        "attention filters by repository and preserves oldest-first JSON ordering",
+        json!([attention.code, columns(&attention.value, &["runId"])?]),
+        json!([
+            2,
+            [
+                ["dead"],
+                ["old-waiting"],
+                ["stale"],
+                ["candidate"],
+                ["awaiting"]
+            ]
+        ]),
+    )?;
+    let aged = row(&attention.value, "old-waiting")?;
+    eq(
+        w,
+        "an eight-day-old waiting run stays visible and is marked old",
+        json!([
+            utc_ms(field(aged, "lastWriteAt")?),
+            aged["ageDays"],
+            aged["old"]
+        ]),
+        json!([waiting_at, 8, true]),
+    )?;
+    check(
+        w,
+        "only old waiting runs get the old marker",
+        rows(&attention.value)?
+            .iter()
+            .filter(|entry| entry["runId"] != "old-waiting")
+            .all(|entry| entry["old"] == false),
+    )?;
+    let live = read_caller(
+        w,
+        exe,
+        home,
+        &["runs", "--repo", alias_path, "--live"],
+        None,
+    )?;
+    eq(
+        w,
+        "runs --live includes only live workers",
+        json!([live.code, columns(&live.value, &["runId"])?]),
+        json!([0, [["fresh"], ["stale"]]]),
+    )?;
+    let hint = "4 runs need attention: zodchi flow attention";
+    check(
+        w,
+        "runs --live counts only omitted attention rows from the selected repository",
+        live.err.contains(hint),
+    )?;
+    let waited = read_caller(
+        w,
+        exe,
+        home,
+        &["wait", "--all", "--repo", alias_path, "--timeout-min", "0"],
+        None,
+    )?;
+    check(
+        w,
+        "wait --all scopes its attention hint to the selected repository",
+        waited.code == 3 && waited.err.contains(hint),
+    )?;
+    let ceiling = cwd
+        .parent()
+        .ok_or_else(|| io::Error::other("fixture has no parent"))?;
+    for command in ["runs", "attention"] {
+        let result = read_caller_at(
+            w,
+            exe,
+            home,
+            &cwd,
+            &[command, "--repo", path_text(&cwd)?],
+            &[("GIT_CEILING_DIRECTORIES", path_text(ceiling)?)],
+        )?;
+        check(
+            w,
+            "a non-repository directory is a wrong call",
+            result.code == 1,
+        )?;
+    }
+
+    let live_text = read_caller(
+        w,
+        exe,
+        home,
+        &["runs", "--repo", alias_path, "--live", "--short"],
+        None,
+    )?;
+    let live_status = read_caller(w, exe, home, &["status", "fresh", "--short"], None)?;
+    let lines: Vec<_> = live_text.out.trim_end().lines().collect();
+    check(
+        w,
+        "runs --short uses the short status line for each selected run",
+        live_text.code == 0
+            && lines.len() == 2
+            && lines[0] == live_status.out.trim_end()
+            && live_text
+                .out
+                .contains("stale  code-package  running  review r1"),
+    )?;
+    let attention_text = read_caller(
+        w,
+        exe,
+        home,
+        &["attention", "--repo", alias_path, "--short"],
+        None,
+    )?;
+    let lines: Vec<_> = attention_text.out.trim_end().lines().collect();
+    let heading = lines.iter().position(|line| *line == "older than 7 days:");
+    check(
+        w,
+        "attention --short puts old rows last, with the cause and indented commands",
+        attention_text.code == 2
+            && heading.is_some_and(|index| {
+                index > 0
+                    && lines[0].starts_with("dead  code-package  interrupted  writer")
+                    && lines.get(index + 1).is_some_and(|line| {
+                        line.starts_with("old-waiting  code-package  waiting  writer")
+                            && line.contains("Still waiting?")
+                    })
+                    && lines.get(index + 2)
+                        == Some(&"  zodchi flow reply old-waiting --file <text>")
+            }),
+    )?;
+
+    scoped_integration(w, f, exe, home, alias_path)?;
+    fs::remove_dir_all(foreign)?;
+    fs::remove_dir_all(old_waiting)
+}
+
+fn scoped_integration(
+    w: &mut World,
+    f: &FlowWorld,
+    exe: &Path,
+    home: &Path,
+    alias: &str,
+) -> io::Result<()> {
+    let reference = "refs/zodchi/integration/attention";
+    let root = f.repo.canonicalize()?;
+    let key_input = w.dir.join("integration-key.txt");
+    fs::write(&key_input, format!("{}\n{reference}", path_text(&root)?))?;
+    let digest = zodchi_flow_engine::video_media::stamp(&key_input).map_err(io::Error::other)?;
+    fs::remove_file(key_input)?;
+    let integration = home.join("integrations").join(field(&digest, "sha256")?);
+    fs::create_dir_all(&integration)?;
+    let state_file = integration.join("state.json");
+    let candidate = "candidate";
+    let item = json!({"runId":candidate, "commit":f.base});
+    let mut state = json!({
+        "reference":reference, "base":f.base, "tip":f.base, "status":"green",
+        "integrated":[], "pending":item,
+    });
+    put_json(&state_file, &state)?;
+    let attention = ["attention", "--repo", alias];
+    let pending = read_caller(w, exe, home, &attention, None)?;
+    check(
+        w,
+        "a pending integration has not taken the candidate",
+        row(&pending.value, candidate)?["kind"] == "candidate",
+    )?;
+    git(&f.repo, &["update-ref", reference, &f.base])?;
+    state["integrated"] = json!([item]);
+    state["pending"] = Value::Null;
+    put_json(&state_file, &state)?;
+    let integrated = read_caller(w, exe, home, &attention, None)?;
+    let candidate_rows = Value::Array(
+        rows(&integrated.value)?
+            .iter()
+            .filter(|entry| entry["runId"] == candidate)
+            .cloned()
+            .collect(),
+    );
+    eq(
+        w,
+        "a recorded integration replaces apply with a single landing action",
+        columns(&candidate_rows, &["kind", "cause", "commands"])?,
+        json!([[
+            "integrated",
+            format!("Integrated into {reference}, awaiting landing"),
+            [format!("zodchi flow land {reference}")]
+        ]]),
+    )?;
+    let land = read_caller_at(w, exe, home, &f.repo, &["land", reference], &[])?;
+    eq(
+        w,
+        "land records a successful fast-forward",
+        json!([land.code, land.value["status"]]),
+        json!([0, "landed"]),
+    )?;
+    let landed = read_caller(w, exe, home, &attention, None)?;
+    check(
+        w,
+        "the landed candidate leaves the queue",
+        rows(&landed.value)?
+            .iter()
+            .all(|entry| entry["runId"] != candidate),
+    )
+}
+
+fn journal_readers(
+    w: &mut World,
+    f: &FlowWorld,
+    exe: &Path,
+    obs: &mut Observations,
+) -> io::Result<()> {
     let home = w.dir.join("reader-home");
     fs::create_dir(&home)?;
     let empty = read_caller(w, exe, &home, &["runs"], None)?;
@@ -473,6 +836,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     let approved = json!({"approved":true});
     seed(
         &home,
+        &f.repo,
         "done",
         finished.to_string(),
         ReaderSeed {
@@ -484,6 +848,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     )?;
     seed(
         &home,
+        &f.repo,
         "awaiting",
         json!({
             "kind":"waiting", "step":"review 1", "decisions":["Pick a boundary"],
@@ -512,6 +877,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
 
     seed(
         &home,
+        &f.repo,
         "fresh",
         json!({"kind":"intent", "step":"write"}).to_string(),
         ReaderSeed {
@@ -524,6 +890,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     )?;
     seed(
         &home,
+        &f.repo,
         "damaged",
         "{bad event".into(),
         ReaderSeed {
@@ -534,6 +901,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     )?;
     let stale = seed(
         &home,
+        &f.repo,
         "stale",
         json!({"kind":"intent", "step":"review 1"}).to_string(),
         ReaderSeed {
@@ -545,6 +913,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     put_seed(&stale, "worker.log", "Fresh worker output", None)?;
     seed(
         &home,
+        &f.repo,
         "dead",
         json!({"kind":"intent", "step":"write"}).to_string(),
         ReaderSeed {
@@ -559,9 +928,16 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
         result: Some((approved.clone(), Some(newest - 5_000))),
         ..Default::default()
     };
-    let candidate = seed(&home, "candidate", finished.to_string(), isolated())?;
+    let candidate = seed(
+        &home,
+        &f.repo,
+        "candidate",
+        finished.to_string(),
+        isolated(),
+    )?;
     let applied = seed(
         &home,
+        &f.repo,
         "applied",
         format!(
             "{finished}\n{}",
@@ -610,6 +986,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
             ["zodchi flow apply candidate"],
         ]),
     )?;
+    scoped_journal_readers(w, f, exe, &home, newest)?;
     fs::remove_dir_all(candidate)?;
     fs::remove_dir_all(applied)?;
 
@@ -829,6 +1206,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
 
     seed(
         &home,
+        &f.repo,
         "finished-live-owner",
         finished.to_string(),
         ReaderSeed {
@@ -839,6 +1217,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     )?;
     seed(
         &home,
+        &f.repo,
         "closed-live-owner",
         [
             json!({"kind":"waiting", "step":"write", "question":"Which boundary?"}),
@@ -881,6 +1260,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     ] {
         seed(
             &home,
+            &f.repo,
             workflow,
             finished.to_string(),
             ReaderSeed {
@@ -899,6 +1279,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     }
     seed(
         &home,
+        &f.repo,
         "changes",
         finished.to_string(),
         ReaderSeed {
@@ -920,6 +1301,7 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
     let ops = "ops-to-close";
     let ops_dir = seed(
         &home,
+        &f.repo,
         ops,
         json!({"kind":"waiting", "step":"dry 0"}).to_string(),
         ReaderSeed {
@@ -973,7 +1355,8 @@ fn journal_readers(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Res
         json!([waited.code, waited.value["status"]]),
         json!([2, "closed"]),
     )?;
-    receipt_stop(w, exe, obs, &home, live_pid)
+    receipt_stop(w, exe, obs, &home, &f.repo, live_pid)?;
+    legacy_stop(w, exe, obs, &home, &f.repo, old)
 }
 
 fn contains(value: &Value, needle: &str) -> bool {
@@ -1003,12 +1386,14 @@ fn receipt_stop(
     exe: &Path,
     obs: &mut Observations,
     home: &Path,
+    repo: &Path,
     live_pid: u32,
 ) -> io::Result<()> {
     let id = "receipt-stop";
     let at = "2026-11-28T00:00:00.000Z";
     let dir = seed(
         home,
+        repo,
         id,
         json!({"kind":"intent", "step":"write", "seq":1, "at":at}).to_string(),
         ReaderSeed {
@@ -1034,9 +1419,11 @@ fn receipt_stop(
         json!([0, [["stage", 1]]]),
     )?;
     let stage_cursor = field(&before_stop.value, "cursor")?;
-    put_json(
-        &dir.join("worker-result.json"),
-        &json!({"status":"stopped", "stoppedAt":"worker"}),
+    put_seed(
+        &dir,
+        "worker-result.json",
+        &json!({"status":"stopped", "stoppedAt":"worker"}).to_string(),
+        utc_ms(at).map(|time| time + 1000),
     )?;
     let live = watch(w, Some(stage_cursor))?;
     eq(
@@ -1087,6 +1474,70 @@ fn receipt_stop(
         "watchingReceiptLeavesHomesUnchanged",
         "watching a receipt-backed stop leaves the fixture home unchanged",
         after == before,
+    )
+}
+
+fn legacy_stop(
+    w: &mut World,
+    exe: &Path,
+    obs: &mut Observations,
+    home: &Path,
+    repo: &Path,
+    old: u64,
+) -> io::Result<()> {
+    let id = "legacy-stop";
+    let intent = json!({"kind":"intent", "step":"write"});
+    let dir = seed(
+        home,
+        repo,
+        id,
+        intent.to_string(),
+        ReaderSeed {
+            times: Some((old, old)),
+            ..Default::default()
+        },
+    )?;
+    put_seed(
+        &dir,
+        "worker-result.json",
+        &json!({"status":"stopped", "stoppedAt":"worker", "next":"Legacy worker advice."})
+            .to_string(),
+        Some(old + 1000),
+    )?;
+    let status = ["status", id, "--short", "--json"];
+    let from_receipt = read_caller(w, exe, home, &status, None)?;
+    let run = &from_receipt.value["run"];
+    eq(
+        w,
+        "a legacy receipt newer than its journal still supplies stop details",
+        json!([from_receipt.code, run["state"], run["stop"]["next"]]),
+        json!([0, "stopped", "Legacy worker advice."]),
+    )?;
+    let stop = json!({
+        "kind":"stop", "step":"write", "stoppedAt":"fixture stop",
+        "next":"Use the latest journal advice.",
+    });
+    put_seed(
+        &dir,
+        "events.jsonl",
+        &format!("{intent}\n{stop}\n"),
+        Some(old + 2000),
+    )?;
+    let before = reader_homes(home, &w.home)?;
+    let from_journal = read_caller(w, exe, home, &status, None)?;
+    let stop = &from_journal.value["run"]["stop"];
+    eq(
+        w,
+        "a legacy stop uses its newer journal when the receipt is stale",
+        json!([from_journal.code, stop["stoppedAt"], stop["next"]]),
+        json!([0, "fixture stop", "Use the latest journal advice."]),
+    )?;
+    unchanged(
+        w,
+        obs,
+        "shortStatusLeavesLegacyJournalUnchanged",
+        "short status leaves the legacy journal unchanged",
+        reader_homes(home, &w.home)? == before,
     )
 }
 
@@ -2128,7 +2579,7 @@ pub fn flow_worker_reattach(bin: &Path, out: &Path, scratch: Option<&Path>) -> i
     let id = "flow-worker-reattach";
     record_flow(bin, out, scratch, id, id, |w, exe, obs| {
         let f = FlowWorld::create(w)?;
-        journal_readers(w, exe, obs)?;
+        journal_readers(w, &f, exe, obs)?;
         detached(w, &f, exe, obs)?;
         with_fixture(w, "flow-worker-cancel", |w| cancel_review(w, exe, obs))?;
         with_fixture(w, "flow-worker-live-remark", |w| {
@@ -2151,7 +2602,10 @@ pub fn flow_owner_reply(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::R
     record_flow(bin, out, scratch, id, id, |w, exe, obs| {
         let f = FlowWorld::create(w)?;
         let run = reply_to_question(w, &f, exe, obs)?;
-        close_waiting_run(w, &f, exe, obs, &run)
+        close_waiting_run(w, &f, exe, obs, &run)?;
+        with_fixture(w, "flow-owner-reply-foreground", |w| {
+            resume_waiting_worker_in_foreground(w, exe, obs)
+        })
     })
 }
 
@@ -2539,5 +2993,153 @@ fn close_stored_claim(
         "resume returns the stored long-label result without a model call",
         json!([restored.code, restored.value, steps]),
         json!([0, closed.value, original_steps]),
+    )
+}
+
+fn resume_waiting_worker_in_foreground(
+    w: &mut World,
+    exe: &Path,
+    obs: &mut Observations,
+) -> io::Result<()> {
+    let f = FlowWorld::create(w)?;
+    let question = "Initial detached question?";
+    f.answer("write", &blocked(question))?;
+    let detached = start(w, &f, exe, "args.json", json!({}), true, &[])?;
+    let id = key(&detached.value, "runId")?;
+    let dir = journal(w, id);
+    let receipt = dir.join("worker-result.json");
+    until(
+        w,
+        "the detached writer has recorded its waiting receipt",
+        Instant::now() + UNTIL,
+        || receipt.try_exists(),
+    )?;
+    let deadline = Instant::now() + UNTIL;
+    loop {
+        let live = call(w, exe, &f.repo, &["runs", "--live"], &[])?;
+        let exited = live.code == 0 && rows(&live.value)?.iter().all(|row| row["runId"] != id);
+        if exited || Instant::now() >= deadline {
+            check(w, "the detached writer has exited", exited)?;
+            break;
+        }
+        thread::sleep(POLL);
+    }
+    let waiting_advice = read_json(&receipt)?;
+    observe(w, obs, "detachedWaitingReceipt", waiting_advice.clone());
+    eq(
+        w,
+        "the receipt contains the detached writer's question",
+        json!([waiting_advice["status"], waiting_advice["question"]]),
+        json!(["waiting", question]),
+    )?;
+    let answer = w.dir.join("answer.txt");
+    fs::write(&answer, "Continue with the requested scope.\n")?;
+    let reply = call(
+        w,
+        exe,
+        &f.repo,
+        &["reply", id, "--file", path_text(&answer)?],
+        &[],
+    )?;
+    check(w, "the owner answers the detached writer", reply.code == 0)?;
+
+    f.answer(
+        "write",
+        &json!({"flowError":{"message":"Foreground writer failed."}}),
+    )?;
+    let mut release = ReleaseFile::new(w.dir.join("release-held-writer"));
+    let wrapper = hold_writer(w, &release)?;
+    let env = [("ZODCHI_CODEX_BIN", path_text(&wrapper)?)];
+    let foreground = TimedCall::start(
+        w,
+        exe,
+        &f.repo,
+        &["code-package", "--resume", id],
+        &env,
+        Duration::from_secs(120),
+    )?;
+    let checked_while_held = (|| {
+        until(
+            w,
+            "the resumed writer has started its held turn",
+            Instant::now() + UNTIL,
+            || Ok(f.steps()?.len() == 2),
+        )?;
+        unchanged(
+            w,
+            obs,
+            "waitingReceiptWhileForegroundWriterIsLive",
+            "the earlier waiting receipt is still on disk while the foreground writer is live",
+            read_json(&receipt)? == waiting_advice,
+        )?;
+        let live = call(w, exe, &f.repo, &["status", id], &env)?;
+        eq(
+            w,
+            "plain status reports the live foreground resume as running",
+            json!([live.code, live.value["status"]]),
+            json!([0, "running"]),
+        )?;
+        check(
+            w,
+            "plain status omits the earlier waiting receipt during the resume",
+            live.value.get("lastResult").is_none(),
+        )
+    })();
+    let released = release.release();
+    let failure = foreground.finish(w);
+    checked_while_held?;
+    released?;
+    let failure = failure?;
+    check(
+        w,
+        "the foreground resume stops the writer",
+        failure.code == 2,
+    )?;
+    unchanged(
+        w,
+        obs,
+        "waitingReceiptAfterForegroundStop",
+        "the detached receipt remains on disk after foreground resume",
+        read_json(&receipt)? == waiting_advice,
+    )?;
+
+    let before = tree(&dir)?;
+    let short = call(w, exe, &f.repo, &["status", id, "--short", "--json"], &env)?;
+    let run = &short.value["run"];
+    eq(
+        w,
+        "short status uses the foreground stop and omits the detached worker's obsolete advice",
+        json!([
+            short.code,
+            run["state"],
+            run["stop"]["stoppedAt"],
+            run["stop"]["next"]
+        ]),
+        json!([0, "stopped", failure.value["stoppedAt"], null]),
+    )?;
+    let plain = call(w, exe, &f.repo, &["status", id], &env)?;
+    check(
+        w,
+        "plain status also omits the old worker result",
+        plain.code == 0
+            && plain.value["event"] == "stop"
+            && plain.value.get("lastResult").is_none(),
+    )?;
+    let attention = call(w, exe, &f.repo, &["attention"], &env)?;
+    let current = row(&attention.value, id)?;
+    check(
+        w,
+        "attention reports the foreground stop without the previous question",
+        current["kind"] == "stopped"
+            && current["cause"]
+                .as_str()
+                .is_some_and(|cause| !cause.contains(question)),
+    )?;
+    unchanged(
+        w,
+        obs,
+        "foregroundStopReadersLeaveJournalUnchanged",
+        "readers leave the resumed run's journal unchanged",
+        tree(&dir)? == before,
     )
 }
