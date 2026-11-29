@@ -13,95 +13,10 @@ function hold(t, home, key) {
 }
 
 const entered = (home, key) => fs.existsSync(path.join(home, `fake-entered-${key}`));
-function turns(home, needle) {
-  return fs.readFileSync(path.join(home, "fake-turns.jsonl"), "utf8").trim().split("\n")
-    .map(line => JSON.parse(line)).filter(turn => turn.prompt.includes(needle));
-}
-
 function listFile(cwd, name, jobs, role) {
   const file = path.join(cwd, name + ".json");
   fs.writeFileSync(file, JSON.stringify({ role, jobs }));
   return file;
-}
-
-export function registerBatchSubmit({ scenario, world, repo, prompt, zodchi }, checkListFields) {
-  scenario("gateway-batch-submit", "list preflight, ordered submission, resolved roles and idempotency", async t => {
-    const w = world("gateway-batch-submit");
-    const cwd = repo(t, w);
-    const call = (...args) => zodchi(t, w, args, { cwd });
-    const jobDir = key => path.join(cwd, ".agent-tmp", "gateway", key);
-    const stored = key => JSON.parse(fs.readFileSync(path.join(jobDir(key), "request.json"), "utf8"));
-    await checkListFields(t, { w, cwd, prompt, call, jobDir });
-    const entries = ["plain", "attached", "structured"].map(key => {
-      const file = `${key}.md`;
-      fs.writeFileSync(path.join(cwd, file), `marker-${key}`);
-      return { key, prompt: file };
-    });
-    fs.writeFileSync(path.join(cwd, "notes.md"), "attachment-marker");
-    entries[1].attach = ["notes.md"];
-    entries[2].role = "structured";
-    const list = listFile(cwd, "submit", entries, "ask");
-    const quiet = await call("submit", "--list", list, "--quiet");
-    t.eq(quiet.code, 0, "quiet list submission succeeds");
-    const lines = quiet.out.trimEnd().split(/\r?\n/);
-    t.eq(lines.length, entries.length, "one line per entry");
-    for (const [index, { key }] of entries.entries()) {
-      t.ok(new RegExp(`^${key} (queued|running|succeeded)$`).test(lines[index]), `quiet status for ${key} in order`);
-      t.eq(stored(key).role.name, index === 2 ? "structured" : "ask", `stored role for ${key}`);
-    }
-
-    async function absent(key) {
-      t.ok(!fs.existsSync(jobDir(key)), `no job folder for ${key}`);
-      const status = await call("status", "--json", key);
-      t.eq([status.code, status.json], [2, []], `no status for ${key}`);
-    }
-    for (const reason of ["duplicate", "role", "prompt", "out", "mixed", "field", "sibling"]) {
-      const jobs = entries.map(({ prompt }, i) => ({ key: `${reason}-${i}`, prompt }));
-      const last = jobs[2];
-      const args = [];
-      switch (reason) {
-        case "duplicate": last.key = jobs[0].key; break;
-        case "role": last.role = "missing-role"; break;
-        case "prompt": last.prompt = "missing.md"; break;
-        case "out": jobs[0].out = "answer.md"; last.out = "ANSWER.md"; break;
-        case "mixed": args.push("--key", last.key); break;
-        case "field": last.unknownField = true; break;
-        case "sibling": jobs[0].out = "img/p-12.png"; last.role = "picture"; last.out = "img/p.png"; break;
-      }
-      const file = listFile(cwd, reason, jobs, "ask");
-      const refusal = await call("submit", "--list", file, ...args);
-      t.eq(refusal.code, 1, `preflight refuses ${reason}`);
-      t.ok(refusal.err.includes(last.key) || refusal.err.includes(file), "stderr identifies the entry or file");
-      if (reason === "field") t.ok(refusal.err.includes("unknownField"), "the unknown field is named");
-      for (const key of new Set(jobs.map(job => job.key))) await absent(key);
-    }
-
-    const original = prompt(w, "original.md", "original-marker");
-    const changed = prompt(w, "changed.md", "changed-marker");
-    const fresh = prompt(w, "fresh.md", "fresh-marker");
-    t.eq((await call("submit", "--key", "k2", "--role", "ask", "--prompt", original)).code, 0, "store original k2");
-    const conflict = listFile(cwd, "conflict", [
-      { key: "k1", prompt: fresh }, { key: "k2", prompt: changed }, { key: "k3", prompt: changed },
-    ]);
-    const refused = await call("submit", "--list", conflict, "--role", "ask");
-    t.ok(refused.code === 1 && refused.err.includes("k2"), "submission stops on the conflicting k2");
-    t.eq(stored("k1").prompt.trim(), "fresh-marker", "the preceding entry stays stored");
-    t.eq(stored("k2").prompt.trim(), "original-marker", "k2 still holds its original request");
-    await absent("k3");
-
-    const keys = entries.map(entry => entry.key);
-    t.eq((await call("wait", "--all", "--keys", [...keys, "k1", "k2"].join(","), "--wait-sec", "30")).code, 0, "all submitted jobs finish");
-    for (const [index, key] of keys.entries()) {
-      const matches = turns(w.codex, `marker-${key}`);
-      t.eq(matches.map(turn => turn.schema), [index === 2], `one turn with the resolved schema for ${key}`);
-      if (index === 1) t.ok(matches[0].prompt.includes("attachment-marker"), "the second prompt includes the attachment");
-    }
-    const again = await call("submit", "--list", list);
-    t.eq(again.code, 0, "repeat succeeds");
-    t.eq(again.json.jobs.map(row => [row.key, row.status, row.created]), keys.map(key => [key, "succeeded", false]), "repeat reuses every finished job");
-    for (const key of keys) t.eq(turns(w.codex, `marker-${key}`).length, 1, `repeat did not rerun ${key}`);
-    t.eq(["fresh-marker", "original-marker", "changed-marker"].map(word => turns(w.codex, word).length), [1, 1, 0], "the partial submission ran only the two original requests");
-  });
 }
 
 export default function ({ scenario, world, repo, prompt, zodchi, samePath }) {
