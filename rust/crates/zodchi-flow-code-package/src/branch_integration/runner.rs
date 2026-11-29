@@ -435,6 +435,28 @@ mod tests {
     use zodchi_flow_engine::boundary::WORKFLOW;
 
     const TARGET: &str = "refs/heads/main";
+
+    // Exercise real locking inside a disposable slot even under an outer flow verify.
+    fn ran_in_child() -> bool {
+        let current = std::thread::current();
+        let test = current.name().expect("named Rust test");
+        const CHILD: &str = "ZODCHI_BRANCH_DRAIN_TEST";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            return false;
+        }
+        let slot = checks::temp_dir("branch-integration", "fixture-slot").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .env("ZODCHI_CHECK_SLOT_DIR", &slot)
+            .output();
+        checks::remove(&slot);
+        let output = result.unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        true
+    }
     const ORIGINAL: &str = "top\n1\n2\n3\n4\n5\n6\n7\nbottom\n";
 
     struct Fixture {
@@ -556,6 +578,9 @@ mod tests {
 
     #[test]
     fn drains_independent_hunks_in_order_and_appends_to_the_same_epoch() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("grep -q '^TOP' code.txt && ! grep -q '^FAIL' code.txt");
         assert_eq!(f.drain()["status"], "empty");
         f.enqueue("first", &ORIGINAL.replace("top", "TOP"));
@@ -603,6 +628,9 @@ mod tests {
 
     #[test]
     fn red_holds_the_queue_without_advancing_the_last_green_tip() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("! grep -q '^FAIL' code.txt");
         f.enqueue("green", &ORIGINAL.replace("top", "TOP"));
         f.enqueue("red", &ORIGINAL.replace("bottom", "FAIL"));
@@ -621,6 +649,9 @@ mod tests {
 
     #[test]
     fn a_real_merge_conflict_holds_before_running_any_check() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("true");
         f.enqueue("first", &ORIGINAL.replace("top", "TOP"));
         f.enqueue("conflict", &ORIGINAL.replace("top", "different"));
@@ -639,6 +670,9 @@ mod tests {
 
     #[test]
     fn restart_recovers_check_results_and_an_already_moved_ref() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("grep -q '^TOP' code.txt");
         f.enqueue("first", &ORIGINAL.replace("top", "TOP"));
         let green = f.drain();
@@ -671,6 +705,9 @@ mod tests {
 
     #[test]
     fn restart_holds_an_unmatched_check_start_without_running_it_again() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("true");
         f.enqueue("first", &ORIGINAL.replace("top", "TOP"));
         let green = f.drain();
@@ -724,6 +761,9 @@ mod tests {
 
     #[test]
     fn target_drift_holds_an_unlanded_epoch_and_its_remaining_entries() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("true");
         f.enqueue("first", &ORIGINAL.replace("top", "TOP"));
         f.enqueue("later", &ORIGINAL.replace("bottom", "BOTTOM"));
