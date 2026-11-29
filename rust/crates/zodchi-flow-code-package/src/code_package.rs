@@ -7,7 +7,7 @@
 //! call by polling its key), or runs. An outcome that none of them can settle stops the run with
 //! `stoppedAt: "unknown outcome at <step>"` and keeps the claim.
 
-use crate::candidate;
+use crate::{automatic_branch, candidate};
 use engine::{
     agent,
     args::{self, is_protected, Args},
@@ -1155,7 +1155,7 @@ pub(crate) fn start_run(
     // Resolve this gate-specific field against Git before journaling the normal execution args.
     let mut package_args = raw.clone();
     let allowances = package_args.as_object_mut().and_then(|args| args.remove("allowInputLines"));
-    let args = match args::parse(&package_args) {
+    let mut args = match args::parse(&package_args) {
         Ok(a) => a,
         Err(why) => return Ok(refused(&label, why)),
     };
@@ -1246,28 +1246,6 @@ pub(crate) fn start_run(
             return Ok(refused(&label, format!("args.files names files only; {f} is a folder. List the files of the package one by one.")));
         }
     }
-    let check_paths = checks::ProjectPaths::new(&cfg.home, &git)?;
-    let (levels, mut verify_plan) = match verify::levels::Policy::admit(&git, &base, &seed, &args, &check_paths)
-        .and_then(|admitted| match admitted {
-            Some((policy, plan)) => Ok((Some(policy), plan)),
-            None => verify::Plan::load(&git, &seed, &args, &check_paths).map(|plan| (None, plan)),
-        }) {
-        Ok(plan) => plan,
-        Err(error) => return Ok(refused(&label, error.0)),
-    };
-    if args.wave {
-        verify_plan.verify.clear();
-        verify_plan.full_local.clear();
-        verify_plan.full_in_ci = false;
-    }
-    if !verify_plan.setup.is_empty() || !verify_plan.checks.is_empty() || !verify_plan.verify.is_empty() || !verify_plan.full_local.is_empty() {
-        if let Err(error) = checks::preflight() {
-            return Ok(refused(&label, error.0));
-        }
-    }
-    if let Err(error) = checks::preflight_tools(&verify_plan.project().tools) {
-        return Ok(refused(&label, error.0));
-    }
     let review_md = git.show(&base, "REVIEW.md")?.map(|b| String::from_utf8_lossy(&b).into_owned());
     // With a flow server the Codex steps run there: the local Codex sign-in and roles are not needed for them, and
     // the server's roles and sign-in are asked below, before the claim.
@@ -1333,6 +1311,56 @@ pub(crate) fn start_run(
         None => Value::Null,
     };
     let screening = json!({ "brief": "screened", "files": "screened", "agentWorkspace": args.agent.then_some("not screened") });
+    let is_child = matches!(mode, StartMode::Child(_));
+    let explicit = if dry_run { None } else { automatic_branch::explicit(&cfg.home, &args, &base, is_child)? };
+    let scope = (!dry_run && explicit.is_none())
+        .then(|| automatic_branch::Scope::new(&cfg.home, &git, &branch)).transpose()?;
+    let admission_lock = scope.as_ref().map(automatic_branch::Scope::lock).transpose()?;
+    let (admission, peers) = match &scope {
+        Some(scope) => scope.decide(&git, &id)?,
+        None => (explicit.unwrap_or(Value::Null), vec![]),
+    };
+    let grouped = admission["mode"] == "grouped";
+    if grouped {
+        // The pin carries effective args for readers of the immutable candidate.
+        // The digest below preserves the identity of the original caller input.
+        package_args["wave"] = json!(true);
+        package_args["isolated"] = json!(true);
+        let effective = package_args.as_object_mut().expect("parsed package args");
+        for field in ["setup", "checks", "verify"] {
+            effective.remove(field);
+        }
+        args = args::parse(&package_args).map_err(GatewayError)?;
+    }
+    let check_paths = checks::ProjectPaths::new(&cfg.home, &git)?;
+    let (levels, mut verify_plan) = match verify::levels::Policy::admit(&git, &base, &seed, &args, &check_paths)
+        .and_then(|admitted| match admitted {
+            Some((policy, plan)) => Ok((Some(policy), plan)),
+            None if grouped && !git.exists_at(&base, verify::CONFIG)? => Ok((None, verify::Plan::legacy(&args))),
+            None => {
+                let trust = if grouped { &base } else { &seed };
+                verify::Plan::load(&git, trust, &args, &check_paths).map(|plan| (None, plan))
+            }
+        }) {
+        Ok(plan) => plan,
+        Err(error) => return Ok(refused(&label, error.0)),
+    };
+    if grouped {
+        verify_plan.setup.clear();
+    }
+    if args.wave {
+        verify_plan.verify.clear();
+        verify_plan.full_local.clear();
+        verify_plan.full_in_ci = false;
+    }
+    if !verify_plan.setup.is_empty() || !verify_plan.checks.is_empty() || !verify_plan.verify.is_empty() || !verify_plan.full_local.is_empty() {
+        if let Err(error) = checks::preflight() {
+            return Ok(refused(&label, error.0));
+        }
+    }
+    if let Err(error) = checks::preflight_tools(&verify_plan.project().tools) {
+        return Ok(refused(&label, error.0));
+    }
     // A preview leaves the shared gate before creating the journal, launching a worker, or claiming the files.
     if dry_run {
         let dir = claims::claims_dir(&args.repo_norm);
@@ -1356,10 +1384,11 @@ pub(crate) fn start_run(
             "budget": { "rounds": args.rounds, "fixes": args.fixes, "continuations": args.continuations },
         }) });
     }
-    let is_child = matches!(mode, StartMode::Child(_));
     let mut inputs = json!({ "args": package_args, "brief": args.brief, "briefSha256": sha256_hex(&brief), "reviewMd": review_md.is_some() });
     if let Some(receipts) = allowances {
         inputs["allowInputLines"] = json!(receipts);
+    }
+    if inputs.get("allowInputLines").is_some() || grouped {
         inputs["argsSha256"] = json!(args_digest(raw));
     }
     let mut run = json!({
@@ -1368,6 +1397,7 @@ pub(crate) fn start_run(
         "repo": args.repo, "base": base, "branch": branch, "isolated": args.isolated,
         "seed": seed, "history": history, "priorWriters": prior_writers,
         "screening": screening,
+        "branchAdmission": admission,
         "inputs": inputs,
         "pair": { (args.writer_role()): writer.to_json(), "reviewer": reviewer.to_json(), "skipped": skipped },
         "verificationMode": if levels.is_some() { verify::levels::MODE } else { "legacy" },
@@ -1387,18 +1417,27 @@ pub(crate) fn start_run(
         journal.write_text("REVIEW.base.md", text)?;
     }
     if is_child { journal.write_text("initialized", "1\n")?; }
+    if let Some(scope) = &scope {
+        scope.record_overlap(peers)?;
+    }
+    eprintln!("zodchi flow: package {id} admission is {} ({})",
+        admission["mode"].as_str().unwrap_or_default(), admission["reason"].as_str().unwrap_or_default());
     if let StartMode::Detached(launch) = mode {
-        return launch(&journal, &id);
+        let mut exit = launch(&journal, &id)?;
+        exit.result["branchAdmission"] = admission;
+        return Ok(exit);
     }
     let lock = journal.lock()?;
+    drop(admission_lock);
     journal.load()?;
     if let Some(result) = journal.read_value("result.json") {
         return Ok(exit_of(result));
     }
-    let run = Run::new(id, args, cfg, git, journal, &run, brief, review_md)?;
-    let exit = run.machine();
+    let home = cfg.home.clone();
+    let machine = Run::new(id.clone(), args, cfg, git, journal, &run, brief, review_md)?;
+    let exit = machine.machine();
     drop(lock);
-    exit
+    automatic_branch::finish(&home, &run, &id, exit?)
 }
 
 fn restore_child_context(journal: &Journal, run: &Value, git: &Git, id: &str) -> Result<()> {
@@ -1463,7 +1502,7 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
         }
         let exit = finish_result(&mut journal, &args, id, done);
         drop(lock);
-        return exit;
+        return automatic_branch::finish(&home, &run, id, exit?);
     }
     if let Some(step) = rerun {
         let last = journal.last_event().cloned().unwrap_or(Value::Null);
@@ -1493,7 +1532,7 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     let r = Run::new(id.to_string(), args, cfg, git, journal, &run, brief, review_md)?;
     let exit = r.machine();
     drop(lock);
-    exit
+    automatic_branch::finish(&home, &run, id, exit?)
 }
 
 // ------------------------------------------------------------------------------------------------- the machine
@@ -1517,6 +1556,9 @@ impl Run {
         out.insert("base".into(), json!(base));
         if let Some(screening) = run.get("screening") {
             out.insert("screening".into(), screening.clone());
+        }
+        if let Some(admission) = run.get("branchAdmission") {
+            out.insert("branchAdmission".into(), admission.clone());
         }
         if let Some(source) = &args.source_run {
             out.insert("sourceRun".into(), json!(source));
@@ -1767,7 +1809,7 @@ impl Run {
                 } else if !findings.is_empty() {
                     self.out.insert("next".into(), json!(format!("Approved with {} open finding(s) in openFindings (none is important): read them and decide, or close them in a new package.", findings.len())));
                 }
-                if self.args.isolated {
+                if self.args.isolated && self.out.get("branchAdmission").is_none_or(|pin| pin["mode"] != "grouped") {
                     self.out.insert("application".into(), json!({ "status": "pending", "command": format!("zodchi flow apply {}", self.id) }));
                 }
                 return Ok(());

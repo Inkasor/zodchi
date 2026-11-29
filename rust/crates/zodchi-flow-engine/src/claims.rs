@@ -4,7 +4,7 @@
 //! `.lock` (mkdir is atomic); a lock older than ten minutes is stale.
 
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zodchi_core::config::user_home;
@@ -49,6 +49,16 @@ pub fn fold(repo_norm: &str, text: &str) -> String {
 pub fn claims_dir(repo_norm: &str) -> PathBuf {
     let name: String = fold(repo_norm, repo_norm).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     user_home().join(".zodchi").join("packages").join(name)
+}
+
+/// Serialize branch admission across processes. Keep the file in place so every
+/// caller locks the same inode, and let the OS release it on interruption.
+pub fn lock_admission(dir: &Path) -> Result<File> {
+    fs::create_dir_all(dir)?;
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(dir.join("lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn with_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {

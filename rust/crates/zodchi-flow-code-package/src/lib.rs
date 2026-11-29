@@ -11,6 +11,7 @@ macro_rules! eprintln {
     };
 }
 
+mod automatic_branch;
 mod branch_integration;
 mod candidate;
 mod integrate;
@@ -24,7 +25,7 @@ pub use code_package::{
 };
 
 #[doc(hidden)]
-pub use candidate::apply;
+pub use automatic_branch::apply;
 #[doc(hidden)]
 pub use integrate::{integrate, land};
 #[doc(hidden)]
