@@ -18,6 +18,10 @@ pub const PROJECT_SKILL: &str = ".agents/skills/verify/SKILL.md";
 pub const NAME: &str = "verify";
 pub const VERSION: &str = "1";
 const STEP: &str = "verify";
+const RELEASE: &str = env!("CARGO_PKG_VERSION");
+const CONFIG_FIELDS: &[&str] = &[
+    "setup", "checks", "verify", "full", "tools", "cache", "env", "writerEnv", "writerBlockedTools", "levels",
+];
 
 #[derive(Clone, Copy)]
 pub enum Selection {
@@ -353,7 +357,7 @@ fn repository(repo: Option<&Path>) -> Result<Git> {
 fn new_run(home: &Path, git: &Git, commit: &str, tree: &str, fields: Value) -> Result<(String, Journal)> {
     let id = journal::new_run_id();
     let run = json!({
-        "runId": id, "workflow": NAME, "version": VERSION, "release": env!("CARGO_PKG_VERSION"),
+        "runId": id, "workflow": NAME, "version": VERSION, "release": RELEASE,
         "createdAt": iso(), "repo": git.root, "commit": commit, "tree": tree,
     });
     let journal = Journal::create(home, &id, &zodchi_core::util::merge(&run, &fields))?;
@@ -510,8 +514,11 @@ fn parse_config(bytes: &[u8]) -> Result<Value> {
     let Some(fields) = value.as_object() else {
         return fail(format!("{CONFIG} must be an object"));
     };
-    if let Some(key) = fields.keys().find(|key| !["setup", "checks", "verify", "full", "tools", "cache", "env", "writerEnv", "writerBlockedTools", "levels"].contains(&key.as_str())) {
-        return fail(format!("{CONFIG}: unexpected field {key:?}"));
+    if let Some(key) = fields.keys().find(|key| !CONFIG_FIELDS.contains(&key.as_str())) {
+        return fail(format!(
+            "{CONFIG}: unexpected field {key:?} in the running Zodchi engine v{RELEASE}. Allowed top-level fields: {}. Run `zodchi release current` to check the active build.",
+            CONFIG_FIELDS.join(", "),
+        ));
     }
     Ok(value)
 }

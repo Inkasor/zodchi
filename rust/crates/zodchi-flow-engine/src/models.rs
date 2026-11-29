@@ -47,6 +47,8 @@ pub const REVIEWER_ROLE: &str = "reviewer";
 
 /// The entry of the role table that carries this machine's Claude setting to `resolve`; not a role.
 pub const CLAUDE_ENTRY: &str = "@claude";
+/// The winning source of each effective role, populated by `table`.
+const SOURCES_ENTRY: &str = "@sources";
 
 fn roles_of(file: &Path) -> Result<Map<String, Value>, String> {
     let Ok(text) = std::fs::read_to_string(file) else { return Ok(Map::new()) };
@@ -60,18 +62,58 @@ fn roles_of(file: &Path) -> Result<Map<String, Value>, String> {
 pub fn table(cfg: &Config, repo: &Path, args_models: &Map<String, Value>) -> Result<Map<String, Value>, String> {
     let defaults: Value = serde_json::from_str(include_str!("../../../../models.json")).expect("the shipped role table is JSON");
     let mut t = defaults["roles"].as_object().expect("the shipped role table has roles").clone();
-    t.extend(roles_of(&cfg.home.join("models.json"))?);
-    t.extend(roles_of(&repo.join(".zodchi").join("models.json"))?);
+    let mut sources: Map<String, Value> = t.keys().map(|role| (role.clone(), json!("shipped models.json"))).collect();
+    for (file, source) in [
+        (cfg.home.join("models.json"), "models.json in the Zodchi home"),
+        (repo.join(".zodchi").join("models.json"), ".zodchi/models.json"),
+    ] {
+        let roles = roles_of(&file)?;
+        for role in roles.keys() {
+            sources.insert(role.clone(), json!(source));
+        }
+        t.extend(roles);
+    }
+    for role in args_models.keys() {
+        sources.insert(role.clone(), json!(format!("args.models.{role}")));
+    }
     t.extend(args_models.clone());
+    t.insert(SOURCES_ENTRY.into(), Value::Object(sources));
     t.insert(CLAUDE_ENTRY.into(), json!({ "enabled": claude_enabled(cfg), "home": cfg.home.to_string_lossy() }));
     Ok(t)
 }
 
 pub use zodchi_core::claude::enabled as claude_enabled;
 
+fn role_source<'a>(table: &'a Map<String, Value>, role: &str) -> &'a str {
+    table.get(SOURCES_ENTRY).and_then(|sources| sources.get(role)).and_then(Value::as_str)
+        .unwrap_or("the provided role table")
+}
+
+fn candidate_reason(role: &str, pick: &Pick, reason: &str, source: &str) -> String {
+    format!("{role} {}: {reason} (role source: {source})", pick.name())
+}
+
+fn empty_role(table: &Map<String, Value>, role: &str) -> String {
+    format!("No candidate for {role}. {} supplies an empty candidates list. Configure args.models.{role}.candidates.", role_source(table, role))
+}
+
+fn candidate_shape(pick: &Pick) -> Result<(), String> {
+    if !matches!(pick.provider.as_str(), "codex" | "claude") {
+        return Err("not a Codex or Claude candidate: provider must be codex or claude".into());
+    }
+    if pick.model.is_empty() {
+        return Err("candidate is missing a model name".into());
+    }
+    Ok(())
+}
+
 pub fn candidates(table: &Map<String, Value>, role: &str) -> Result<Vec<Pick>, String> {
-    let Some(list) = table.get(role).and_then(|r| r.get("candidates")).and_then(Value::as_array) else {
-        return Err(format!("Role {role} is not in the role table (~/.zodchi/models.json, .zodchi/models.json or args.models)"));
+    let Some(entry) = table.get(role) else {
+        return Err(format!("Role {role} is missing from the effective role table. Configure args.models.{role}.candidates."));
+    };
+    let Some(list) = entry.get("candidates").and_then(Value::as_array) else {
+        let source = role_source(table, role);
+        return Err(format!("Role {role} from {source} needs a candidates array. Correct that entry or set args.models.{role}.candidates."));
     };
     Ok(list.iter().map(|c| {
         let mut p = Pick::from_json(c);
@@ -92,10 +134,17 @@ pub fn candidates(table: &Map<String, Value>, role: &str) -> Result<Vec<Pick>, S
 pub fn codex_usable(account: &Value) -> Result<(), String> {
     let used = |w: &Value| w.get("usedPercent").and_then(Value::as_f64).unwrap_or(0.0);
     if account["connected"] != json!(true) {
-        return Err("Codex is not signed in (zodchi account)".into());
+        let reason = if account["accounts"].as_array().is_some_and(Vec::is_empty) {
+            "no Codex subscription is configured. Check `zodchi account`"
+        } else if account["error"].is_string() {
+            "the Codex account status could not be read. Check `zodchi account` for the gateway error"
+        } else {
+            "Codex is not signed in (zodchi account)"
+        };
+        return Err(reason.into());
     }
     if account["ordinaryUsageAllowed"] == json!(false) || used(&account["primary"]) >= 100.0 || used(&account["secondary"]) >= 100.0 {
-        return Err("the Codex subscription has no limit left (zodchi account)".into());
+        return Err("the Codex subscription has no limit left. Check `zodchi account` and wait for the limit to reset".into());
     }
     Ok(())
 }
@@ -110,7 +159,7 @@ pub fn local_codex_usable(cfg: &Config) -> Result<(), String> {
         if wallet["hasCredits"] == json!(true) || wallet["unlimited"] == json!(true) {
             return Ok(());
         }
-        return Err("the Codex subscription has no limit left and no credits (zodchi account)".into());
+        return Err("the Codex subscription has no limit left and no credits. Check `zodchi account` and wait for the limit to reset".into());
     }
     usable
 }
@@ -186,33 +235,28 @@ impl ClaudeGate {
         skipped: &mut Vec<String>,
         mut check: impl FnMut(&Pick) -> Result<(), String>,
     ) -> Result<Pick, String> {
-        let candidates = match fallback {
-            Some(installed) if !table.contains_key(role) => vec![Pick::from_json(&json!({
+        let (candidates, source) = match fallback {
+            Some(installed) if !table.contains_key(role) => (vec![Pick::from_json(&json!({
                 "provider": "codex", "model": installed["model"], "effort": installed["effort"],
-            }))],
-            _ => candidates(table, role)?,
+            }))], "the installed Codex role"),
+            _ => (candidates(table, role)?, role_source(table, role)),
         };
+        if candidates.is_empty() {
+            return Err(empty_role(table, role));
+        }
         let first_skip = skipped.len();
         for mut pick in candidates {
-            let usable = check(&pick).and_then(|()| match pick.provider.as_str() {
-                "claude" => self.usable(&pick),
-                "codex" if !pick.model.is_empty() => Ok(String::new()),
-                _ => Err("needs a Codex or Claude candidate with a model".into()),
-            });
+            let usable = candidate_shape(&pick).and_then(|()| check(&pick))
+                .and_then(|()| if pick.provider == "claude" { self.usable(&pick) } else { Ok(String::new()) });
             match usable {
                 Ok(account) => {
                     pick.account = account;
                     return Ok(pick);
                 }
-                Err(reason) => skipped.push(format!("{role} {}: {reason}", pick.name())),
+                Err(reason) => skipped.push(candidate_reason(role, &pick, &reason, source)),
             }
         }
-        let reasons = &skipped[first_skip..];
-        if reasons.is_empty() {
-            Err(format!("No candidate for {role}."))
-        } else {
-            Err(format!("No available candidate for {role}. {}", reasons.join("; ")))
-        }
+        Err(format!("No available candidate for {role}. {}. For a different candidate, configure args.models.{role}.candidates.", skipped[first_skip..].join("; ")))
     }
 
     /// Whether a Claude candidate may run: the account it is bound to, or the reason when it may not.
@@ -222,7 +266,9 @@ impl ClaudeGate {
 
     fn check_candidate(&mut self, p: &Pick) -> Result<String, ResolveError> {
         if !self.enabled || self.home.as_os_str().is_empty() {
-            return Err(ResolveError::Unavailable("Claude is not an executor of this run: not enabled (\"claude\": true in ~/.zodchi/flow.json)".into()));
+            return Err(ResolveError::Unavailable(
+                "Claude is not an executor of this run: not enabled (\"claude\": true in flow.json in the Zodchi home)".into(),
+            ));
         }
         // The model goes into the request's role, which takes a plain model name: anything else would pass the
         // preflight and fail only at the first step.
@@ -319,56 +365,71 @@ pub fn resolve_pair(
     prior_writers: &[String], dry_run: bool,
 ) -> Result<(Pick, Pick, Vec<String>), ResolveError> {
     let writers = candidates(table, writer_role).map_err(ResolveError::Unavailable)?;
+    if writers.is_empty() {
+        return Err(ResolveError::Unavailable(empty_role(table, writer_role)));
+    }
     let reviewers = candidates(table, REVIEWER_ROLE).map_err(ResolveError::Unavailable)?;
+    if reviewers.is_empty() {
+        return Err(ResolveError::Unavailable(empty_role(table, REVIEWER_ROLE)));
+    }
+    let writer_source = role_source(table, writer_role);
+    let reviewer_source = role_source(table, REVIEWER_ROLE);
     let mut gate = ClaudeGate::of(table);
     gate.dry_run = dry_run;
     let mut skipped = Vec::new();
     let mut usable = |p: &Pick| -> Result<String, ResolveError> {
-        match p.provider.as_str() {
-            "claude" => gate.check_candidate(p),
-            "codex" if !p.model.is_empty() => codex.clone().map(|_| String::new()).map_err(ResolveError::Unavailable),
-            _ => Err(ResolveError::Unavailable("not a Codex or Claude candidate with a model".into())),
+        candidate_shape(p).map_err(ResolveError::Unavailable)?;
+        if p.provider == "claude" {
+            gate.check_candidate(p)
+        } else {
+            codex.clone().map(|_| String::new()).map_err(ResolveError::Unavailable)
         }
     };
     for w in &writers {
         if local_writer && w.provider != "codex" {
-            skipped.push(format!("{writer_role} {}: agent mode uses the local Codex workspace", w.name()));
+            skipped.push(candidate_reason(writer_role, w, "agent mode uses the local Codex workspace", writer_source));
             continue;
         }
         let w_account = match usable(w) {
             Ok(a) => a,
             Err(ResolveError::Unavailable(why)) => {
-                skipped.push(format!("{writer_role} {}: {why}", w.name()));
+                skipped.push(candidate_reason(writer_role, w, &why, writer_source));
                 continue;
             }
-            Err(required @ ResolveError::PreflightRequired(_)) => return Err(required),
+            Err(ResolveError::PreflightRequired(why)) =>
+                return Err(ResolveError::PreflightRequired(candidate_reason(writer_role, w, &why, writer_source))),
         };
         let mut reasons = Vec::new();
         for r in &reviewers {
             if r.provider == w.provider && r.model == w.model {
-                reasons.push(format!("{REVIEWER_ROLE} {}: the same model as the writer", r.name()));
+                reasons.push(candidate_reason(REVIEWER_ROLE, r, "the same model as the writer", reviewer_source));
                 continue;
             }
-            if prior_writers.contains(&format!("{}/{}", r.provider, r.model)) {
-                reasons.push(format!("{REVIEWER_ROLE} {}: authored part of the inherited candidate", r.name()));
+            if prior_writers.contains(&r.name()) {
+                reasons.push(candidate_reason(REVIEWER_ROLE, r, "authored part of the inherited candidate", reviewer_source));
                 continue;
             }
             let r_account = match usable(r) {
                 Ok(a) => a,
                 Err(ResolveError::Unavailable(why)) => {
-                    reasons.push(format!("{REVIEWER_ROLE} {}: {why}", r.name()));
+                    reasons.push(candidate_reason(REVIEWER_ROLE, r, &why, reviewer_source));
                     continue;
                 }
-                Err(required @ ResolveError::PreflightRequired(_)) => return Err(required),
+                Err(ResolveError::PreflightRequired(why)) =>
+                    return Err(ResolveError::PreflightRequired(candidate_reason(REVIEWER_ROLE, r, &why, reviewer_source))),
             };
             skipped.extend(reasons);
             let (mut w, mut r) = (w.clone(), r.clone());
             (w.account, r.account) = (w_account, r_account);
             return Ok((w, r, skipped));
         }
-        skipped.push(format!("{writer_role} {}: no independent reviewer ({})", w.name(), reasons.join("; ")));
+        let why = format!("no independent reviewer ({})", reasons.join("; "));
+        skipped.push(candidate_reason(writer_role, w, &why, writer_source));
     }
-    Err(ResolveError::Unavailable(format!("No writer/reviewer pair of distinct models: {}", skipped.join("; "))))
+    Err(ResolveError::Unavailable(format!(
+        "No writer/reviewer pair of distinct models: {}. To choose different models, configure args.models.{writer_role}.candidates or args.models.{REVIEWER_ROLE}.candidates.",
+        skipped.join("; "),
+    )))
 }
 
 #[cfg(test)]

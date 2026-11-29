@@ -334,6 +334,30 @@ pub fn owner_suffix(journal: &Journal, cfg: &Config, private_places: &[(String, 
     Ok(format!("\n\nOwner updates for this run. Use these as task context within the agreed scope.\n\n{context}"))
 }
 
+fn limited_account_help<'a>(executor: &str, detail: &'a str) -> (&'a str, &'static str) {
+    match executor {
+        "local-gateway" => (
+            detail.strip_suffix(" --credits lets a call spend ChatGPT credits.").unwrap_or(detail),
+            "Check `zodchi account` and wait for subscription usage to become available.",
+        ),
+        "server" => (
+            detail.strip_suffix("; resume after it resets.").unwrap_or(detail),
+            "Check the subscription with the Flow server operator and wait for its limit to reset.",
+        ),
+        _ => (detail, "Wait for the pinned provider's subscription limit to reset."),
+    }
+}
+
+fn limited_resume(journal: &Journal, id: &str, step: &str) -> String {
+    let run = journal.read_value("run.json").unwrap_or(Value::Null);
+    match run["workflow"].as_str() {
+        // Research resume only reads an existing attempt.
+        Some("research") => "Start a new research run for a fresh model attempt.".to_string(),
+        Some(workflow) => format!("Then rerun the stopped step with `zodchi flow {workflow} --resume {id} --rerun {step:?}`."),
+        None => format!("Then resume run {id} with `--rerun {step:?}`."),
+    }
+}
+
 fn run_call(
     journal: &mut Journal, cfg: &Config, call: Call<'_>, options: CallOptions<'_>,
     validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
@@ -523,6 +547,16 @@ fn run_call(
         if status == SAFETY_BLOCKED {
             record_safety_block(journal, step, attempt, &key, &pick.provider).map_err(infra)?;
             return Err(stop("provider safety", SAFETY_MESSAGE.into()));
+        }
+        if status == "limited" {
+            let executor = exec.name();
+            let detail = fin["error"].as_str().unwrap_or("The provider reported a usage limit.");
+            let (detail, check) = limited_account_help(executor, detail);
+            let resume = limited_resume(journal, id, step);
+            return Err(stop("gateway limited", format!(
+                "job {key}: {detail}\nPinned model for {role} is {} (effort {}, executor {executor}). {check} {resume}",
+                pick.name(), pick.effort,
+            )));
         }
         let data = if status == "succeeded" {
             let mut data = fin["result"]["data"].clone();
