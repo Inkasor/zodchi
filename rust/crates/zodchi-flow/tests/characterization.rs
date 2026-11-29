@@ -534,6 +534,7 @@ fn cli_catalog_controls_and_invalid_calls() {
     let usage = recorded["usage"].as_str().unwrap()
         .replace("       zodchi flow <workflow> --resume", concat!(
             "       zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]\n",
+            "       zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]\n",
             "       zodchi flow <workflow> --resume",
         ))
         .replace("--allow-files <file.json>\n", "--allow-files <file.json> [--file <text>]\n")
@@ -551,6 +552,11 @@ fn cli_catalog_controls_and_invalid_calls() {
 ",
             "       zodchi flow integrate --status <ref>
 ",
+            "       zodchi flow integrate --enqueue <run-id> --onto refs/heads/<branch>\n",
+            "       zodchi flow integrate --queue-status refs/heads/<branch>\n",
+            "       zodchi flow integrate --drain refs/heads/<branch>\n",
+            "       zodchi flow integrate --skip <run-id> --onto refs/heads/<branch> --reason <text>\n",
+            "       zodchi flow integrate --replace <run-id> --with <approved-run-id> --onto refs/heads/<branch> --reason <text>\n",
             "       zodchi flow land <ref> [--expect <commit>]
 ",
             // 1.0.8: the wave plan check and its reconciler.
@@ -599,6 +605,9 @@ fn cli_catalog_controls_and_invalid_calls() {
         }
     }
     let verify = prior_entries.iter().position(|entry| entry["name"] == "verify").unwrap();
+    let audit = prior_entries.iter().position(|entry| entry["name"] == "repo-audit").unwrap();
+    assert_eq!(prior_entries[audit]["required"], json!(["left", "right", "questions"]));
+    assert_eq!(prior_entries[audit]["docs"], "docs/repo-audit.md");
     assert_eq!(prior_entries.remove(verify), json!({
         "name": "verify",
         "version": "1",
@@ -609,6 +618,7 @@ fn cli_catalog_controls_and_invalid_calls() {
         "docs": "docs/flow.md#verify-a-commit",
         "example": { "commit-or-ref": "HEAD" }
     }));
+    prior_entries.retain(|entry| entry["name"] != "repo-audit");
     let package = prior_entries.iter_mut()
         .find(|entry| entry["name"] == "code-package").unwrap();
     let limits = package["limits"].as_str().unwrap()
@@ -629,7 +639,7 @@ fn cli_catalog_controls_and_invalid_calls() {
         .unwrap()
         .keys()
         .map(String::as_str)
-        .chain(["verify"])
+        .chain(["verify", "repo-audit"])
         .collect();
     assert_eq!(names, captured);
     assert_eq!(w.flow(&["-h"]).code(0).result, *help);

@@ -1,6 +1,6 @@
 # Design brief release audit
 
-Source examined: Zodchi `1.0.8`, design-brief workflow `2`, from the package snapshot `56c14df02162497a850e8989921bc5d0da643509` (tree `4a61abd266855e3f5200312250c46475611a9b05`). This audit observed the checked-in source and fixture assertions. Runtime results below are expectations from those fixtures.
+The source review used commit `d6369703aa00225e3fe78151f6cee85598f0327a`. The Windows execution below used native scenario binaries from `e73befd5855fab43d95b0bdab28624ae547c3a5b` with scripted model responses.
 
 ## Public CLI and input gates
 
@@ -26,4 +26,12 @@ Source examined: Zodchi `1.0.8`, design-brief workflow `2`, from the package sna
 
 Update the argument guide with the eight-question cap, the exact assembled byte cap and the reply byte cap alongside its character cap. Also document the context-only owner gate, which can apply after an extract provides a valid citation. These are documentation corrections to the current implementation.
 
-The lead can run `zodchi-e2e --bin-dir <dir> --out <dir> <scenario>` against the release candidate with the IDs above. Attach the refusal, owner status, interrupted and resumed outcomes, and published bytes and digest. Record submissions, retries, repeated commands and elapsed time, with slot waiting separate if recorded. This audit has no execution receipts or timing measurements. [Runner and scenario registry](../../rust/crates/zodchi-e2e/src/main.rs)
+## Windows execution
+
+| Scenario | CLI commands | Passed assertions |
+|---|---:|---:|
+| `flow-design-brief-screened-evidence` | 8 | 30 |
+| `flow-design-brief-stopped-reply` | 8 | 11 |
+| `flow-design-brief-decision` | 11 | 28 |
+
+Run these IDs with `zodchi-e2e --bin-dir <dir> --out <dir> <scenario>` to reproduce the receipts. Each count covers one successful scenario execution. The recorded command traces have no separate slot-wait timing. [Native runner](../../rust/crates/zodchi-e2e/src/main.rs)

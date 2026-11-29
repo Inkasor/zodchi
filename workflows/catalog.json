@@ -538,6 +538,7 @@
         "--repo": "Git checkout directory. Defaults to the current checkout.",
         "--args": "Optional JSON file of plan overrides described in inputs.",
         "--only": "Select checks or verify. By default, verification follows successful checks. The verify group includes local full commands.",
+        "--release": "Use the trusted release policy for the exact commit. Supply the repository and optional --detach. The policy owns the commands and CI requirements.",
         "--detach": "Start in the background and return the run ID."
       },
       "inputs": {
@@ -566,6 +567,7 @@
       "answerForms": [],
       "commands": {
         "start": "zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]",
+        "release": "zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]",
         "resume": "zodchi flow verify --resume <id>",
         "inspect": "zodchi flow status <id>",
         "rerun": "zodchi flow verify --resume <id> --rerun verify"
