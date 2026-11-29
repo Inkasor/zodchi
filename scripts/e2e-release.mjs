@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The before-release end-to-end run: a headless Claude Code session runs the real `code-package` workflow on a
 // throwaway fixture repository, with the plugins of this working tree. It SPENDS MODEL TOKENS (the writer and the
-// runners are Claude models); the review goes through the candidate gateway to scripts/e2e/fake-codex.mjs, which
+// runners are Claude models); the review goes through the candidate gateway to the native fake Codex, which
 // answers with a scripted approval. Never run on every pull request: `npm run e2e:release`, by hand, before a release.
 //
 //   node scripts/e2e-release.mjs --disposable [--max-usd <n>] [--deadline-min <n>] [--model <id>] [--keep]
@@ -55,9 +55,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const FAKE = path.join(ROOT, "scripts", "e2e", "fake-codex.mjs");
 const WIN = process.platform === "win32";
 const EXE = WIN ? ".exe" : "";
+const FAKE = "zodchi-e2e-fake-codex";
 
 const argv = process.argv.slice(2);
 const flag = (name) => { const i = argv.indexOf(name); if (i < 0) return false; argv.splice(i, 1); return true; };
@@ -121,14 +121,25 @@ for (const needed of ["--max-budget-usd", "--plugin-dir", "--model", "--output-f
   if (!(help.stdout || "").includes(needed)) stop(`claude ${version.stdout.trim()} has no ${needed}: the budget or the isolation cannot be enforced`);
 }
 
-// 2. The candidate gateway, built once and put first on PATH as `zodchi`.
+// 2. Build the candidate gateway and the native fake. Put the gateway first on PATH as `zodchi`.
 const started = Date.now();
-const build = sh("cargo", ["build", "--release", "--locked", "--manifest-path", path.join(ROOT, "rust", "Cargo.toml")], { timeoutMin: 30 });
+const build = sh("cargo", ["build", "--release", "--locked", "--manifest-path", path.join(ROOT, "rust", "Cargo.toml"),
+  "-p", "zodchi-cli", "-p", "zodchi-e2e", "--bin", "zodchi", "--bin", FAKE, "--message-format=json-render-diagnostics"], { timeoutMin: 30 });
 if (build.status !== 0) stop("cargo build --release failed");
+const executables = new Map();
+for (const line of build.stdout.split(/\r?\n/).filter(Boolean)) {
+  const row = JSON.parse(line);
+  if (row.reason === "compiler-artifact" && row.executable && row.target.kind.includes("bin")) {
+    executables.set(row.target.name, row.executable);
+  }
+}
+for (const name of ["zodchi", FAKE]) {
+  if (!executables.has(name)) stop(`Cargo did not report the ${name} executable`);
+}
 log(`build ${((Date.now() - started) / 1000).toFixed(1)} s`);
 const bin = path.join(scratch, "bin");
 fs.mkdirSync(bin, { recursive: true });
-fs.copyFileSync(path.join(ROOT, "rust", "target", "release", "zodchi" + EXE), path.join(bin, "zodchi" + EXE));
+fs.copyFileSync(executables.get("zodchi"), path.join(bin, "zodchi" + EXE));
 
 // 3. A clean home, the candidate plugin and roles read-only, a Codex home for the fake with a scripted review.
 const home = path.join(scratch, "home");
@@ -140,9 +151,8 @@ const fakeDir = path.join(scratch, "fake");
 for (const d of [home, codex, tmp, plugins, fakeDir, path.join(home, ".zodchi")]) fs.mkdirSync(d, { recursive: true });
 fs.cpSync(path.join(ROOT, "plugins/claude-code/core"), path.join(plugins, "zodchi-core"), { recursive: true });
 fs.cpSync(path.join(ROOT, "roles"), roles, { recursive: true });
-// The session runs the staged copy of the fake, not the one in this checkout.
-const fake = path.join(fakeDir, "fake-codex.mjs");
-fs.copyFileSync(FAKE, fake);
+const fake = path.join(fakeDir, FAKE + EXE);
+fs.copyFileSync(executables.get(FAKE), fake);
 // Read-only: the files, and on POSIX their folders too, so no file can be added or replaced there by mistake. (On
 // Windows a folder has no such bit; its read-only files cannot be replaced or deleted without changing them first.)
 const readOnlyDirs = [];

@@ -5,7 +5,6 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -29,41 +28,9 @@ fn baseline() -> Value {
     serde_json::from_str(include_str!("fixtures/pre_split/journals.json")).unwrap()
 }
 
-fn cli_binary() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        // Cargo only supplies CARGO_BIN_EXE for binaries in the test's own package.
-        // Ask for the sibling binary using the same build directory and locked dependencies.
-        let result = Command::new(env!("CARGO"))
-            .current_dir(checkout().join("rust"))
-            .args([
-                "build",
-                "--offline",
-                "--locked",
-                "-p",
-                "zodchi-cli",
-                "--bin",
-                "zodchi",
-                "--message-format=json",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        String::from_utf8_lossy(&result.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find_map(|row| {
-                (row["reason"] == "compiler-artifact" && row["target"]["name"] == "zodchi")
-                    .then(|| row["executable"].as_str().map(PathBuf::from))
-                    .flatten()
-            })
-            .expect("Cargo reported the CLI binary")
-    })
-}
+#[path = "support/fixture_binaries.rs"]
+mod fixture_binaries;
+use fixture_binaries::binaries;
 
 struct World {
     dir: PathBuf,
@@ -110,10 +77,6 @@ impl World {
             .env("ZODCHI_HOME", &self.home)
             .env("CODEX_HOME", &self.codex)
             .env("ZODCHI_ROLES", checkout().join("roles"))
-            .env(
-                "ZODCHI_CODEX_BIN",
-                checkout().join("scripts/e2e/fake-codex-flow.mjs"),
-            )
             .env("ZODCHI_FIXTURE_VIDEO_TRACE", self.dir.join("video.log"))
             .env("ZODCHI_FIXTURE_VIDEO_FRAME", self.dir.join("frame.png"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -187,13 +150,15 @@ impl World {
     }
 
     fn flow_output(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let binaries = binaries();
         let key = new_run_id();
         let stdout = self.dir.join(format!("{key}.out"));
         let stderr = self.dir.join(format!("{key}.err"));
         let mut child = self
-            .command(cli_binary())
+            .command(&binaries.cli)
             .arg("flow")
             .args(args)
+            .env("ZODCHI_CODEX_BIN", &binaries.flow_codex)
             .envs(extra.iter().copied())
             .stdin(Stdio::null())
             .stdout(fs::File::create(&stdout).unwrap())
@@ -1161,6 +1126,18 @@ fn check_start(name: &str) {
         "code":response.code, "status":status.result["status"],"step":status.result["step"],"event":status.result["event"],
     });
     let saved = &baseline()["runs"][name];
+    if name == "research" {
+        // Verify the exact artifact that represents the Flow Codex fixture on each side.
+        let codex = "/inputs/pin/localConfig/codex";
+        assert_eq!(
+            run.pointer(codex).and_then(Value::as_str).map(Path::new),
+            Some(binaries().flow_codex.as_path())
+        );
+        assert_eq!(
+            saved["run"].pointer(codex).and_then(Value::as_str),
+            Some("<checkout>/scripts/e2e/fake-codex-flow.mjs")
+        );
+    }
     assert_eq!(observed, saved["start"], "{name}: {response:?}");
     let saved_events = saved["events"].as_array().unwrap();
     assert_eq!(events.len(), saved_events.len(), "{name}: event count");

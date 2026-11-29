@@ -38,7 +38,8 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           node scripts/check.mjs
-          cargo build --release --locked --manifest-path rust/Cargo.toml
+          # The e2e package supplies the harness, both Codex fakes, and the Chromium probe.
+          cargo build --release --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server -p zodchi-e2e --bins
           bin="rust/target/release/zodchi${EXTENSION}"
           test "$("$bin" --version)" = "zodchi ${GITHUB_REF_NAME#v}"
       - name: Check the client package and native installation

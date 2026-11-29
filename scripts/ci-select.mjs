@@ -539,7 +539,11 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
   const world = scratchRoot || path.join(scratch, name, "world");
   const trace = path.join(out, `${name}.json`);
   fs.mkdirSync(raw, { recursive: true });
-  fs.mkdirSync(world);
+  if (scratchRoot) {
+    if (fs.readdirSync(world).length) throw new Error("scratch root must be empty");
+  } else {
+    fs.mkdirSync(world);
+  }
   fs.rmSync(trace, { force: true });
 
   // File-backed capture avoids waiting for a detached worker to close an inherited pipe.
