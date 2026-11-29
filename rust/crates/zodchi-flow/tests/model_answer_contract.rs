@@ -13,8 +13,8 @@ use zodchi_flow_engine::{gateway, journal::new_run_id, review_contract::check_re
 mod fixture_binaries;
 
 const SOURCE: &str = "export const limit = 10;";
-const MODEL_INPUT: &str = "fixture-task-marker";
-const RAW_REPLY: &str = "fixture-invalid-answer-marker";
+const MODEL_INPUT: &str = "the copper sundial in the garden";
+const RAW_REPLY: &str = "the apple trees are flowering";
 
 fn checkout() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -221,6 +221,12 @@ fn design_brief_revalidates_saved_answers_until_an_explicit_rerun() {
             }),
         ),
     ] {
+        assert_eq!(
+            stopped["stoppedAt"],
+            format!("invalid answer at {step}"),
+            "{}",
+            stopped
+        );
         let key = gateway::base_key(id, step, 1);
         let original_receipt = fixture.final_receipt(&key);
         let receipt: Value = serde_json::from_slice(&original_receipt).unwrap();
@@ -231,7 +237,6 @@ fn design_brief_revalidates_saved_answers_until_an_explicit_rerun() {
             step
         };
         let reason = stopped["infra"].as_str().unwrap();
-        assert_eq!(stopped["stoppedAt"], format!("invalid answer at {step}"));
         assert!(reason.contains(field) && reason.contains(&key), "{reason}");
         assert!(
             reason.contains(&format!("`zodchi flow design-brief --resume {id}`")),
