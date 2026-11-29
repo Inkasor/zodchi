@@ -628,7 +628,7 @@ mod tests {
             assert_eq!(pair["researcher"]["provider"], "codex");
             assert_eq!(
                 pair["skipped"][0],
-                "researcher claude/opus: the method researcher needs read-only tool and web access. The Claude executor runs without tools."
+                "researcher claude/opus: the method researcher needs read-only tool and web access. The Claude executor runs without tools. (role source: the provided role table)"
             );
             if enabled {
                 assert_eq!(pair["methodEditor"]["provider"], "claude");

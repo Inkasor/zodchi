@@ -1399,7 +1399,7 @@ fn worker_and_resume_reuse_the_interrupted_local_write() {
         .filter(|e| e["step"] == "write")
         .map(|e| e["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(write_events, ["intent", "done"]);
+    assert_eq!(write_events, ["intent", "done", "writer saved"]);
     let review_events: Vec<_> = after.iter().filter(|e| e["step"] == "review 1").collect();
     assert_eq!(
         review_events

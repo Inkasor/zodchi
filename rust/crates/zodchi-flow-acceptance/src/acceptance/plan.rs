@@ -608,7 +608,12 @@ mod tests {
             let mut skipped = Vec::new();
             let pick = acceptor_pick(&table, &mut skipped, || Ok(())).unwrap();
             assert_eq!(pick.provider, "codex");
-            assert_eq!(skipped, [format!("acceptor claude/opus: {refusal}")]);
+            assert_eq!(
+                skipped,
+                [format!(
+                    "acceptor claude/opus: {refusal} (role source: the provided role table)"
+                )]
+            );
 
             table.get_mut("acceptor").unwrap()["candidates"]
                 .as_array_mut()
