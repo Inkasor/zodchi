@@ -406,10 +406,11 @@ fn land_request(git: &Git, home: &Path, request: LandRequest<'_>) -> Result<Valu
     validate_ref(git, request.reference)?;
     let dir = state_dir(home, git, request.reference)?;
     let _lock = Journal::lock_directory(dir.join("lock"))?;
-    let state = zodchi_core::util::read_stored(&dir.join("state.json")).ok_or_else(|| zodchi_core::util::GatewayError("No integration record exists for this ref.".into()))?;
+    let mut state = zodchi_core::util::read_stored(&dir.join("state.json")).ok_or_else(|| zodchi_core::util::GatewayError("No integration record exists for this ref.".into()))?;
     if state["status"] != "green" || !state["pending"].is_null() { return fail("The last integration is not green or an integration is pending."); }
     let tip = git.rev(request.reference)?;
-    let recorded = state["integrated"].as_array().and_then(|a| a.last()).and_then(|v| v["commit"].as_str()).ok_or_else(|| zodchi_core::util::GatewayError("No green integration is recorded.".into()))?;
+    let integrated = state["integrated"].as_array().ok_or_else(|| zodchi_core::util::GatewayError("No green integration is recorded.".into()))?;
+    let recorded = integrated.last().and_then(|v| v["commit"].as_str()).ok_or_else(|| zodchi_core::util::GatewayError("No green integration is recorded.".into()))?;
     if tip != recorded { return fail("Integration ref differs from its checked tip."); }
     if request.tip.is_some_and(|reviewed| reviewed != tip) { return fail("Integration ref differs from the reviewed tip."); }
     let branch = git.branch()?.ok_or_else(|| zodchi_core::util::GatewayError("Landing requires a checked-out branch.".into()))?;
@@ -420,5 +421,9 @@ fn land_request(git: &Git, home: &Path, request: LandRequest<'_>) -> Result<Valu
     if git.run(&["merge-base", "--is-ancestor", &head, &tip]).is_err() { return fail("The branch tip is not an ancestor of the integration tip."); }
     if !git.dirty()?.is_empty() { return fail("Landing requires a clean checkout."); }
     git.run(&["merge", "--ff-only", "--no-edit", &tip])?;
+    // Keep the landed tip when the queue grows. It identifies the landed prefix of `integrated`.
+    let count = integrated.len();
+    state["landed"] = json!({"branch": branch, "commit": tip, "count": count});
+    save(&dir, &state)?;
     Ok(json!({"status":"landed", "branch":branch, "commit":tip, "reference":request.reference}))
 }

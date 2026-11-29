@@ -8,7 +8,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    fs,
+    fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
     thread,
@@ -16,14 +16,17 @@ use std::{
 };
 use zodchi_core::{
     config::{user_home, Config},
-    util::{fail, now_ms, parse_iso_ms, GatewayError, Result},
+    util::{fail, now_ms, parse_iso_ms, read_stored, GatewayError, Result},
 };
 use zodchi_flow_engine::{
+    git::Git,
     journal::{decode_stage_cursor, encode_stage_cursor, StageCursor, StagePosition},
     stages::{has_stage_table, public_stage, Stage, StagePoint},
 };
 
 const STALE_SECONDS: u64 = 3600;
+const SECONDS_PER_DAY: u64 = 86_400;
+const OLD_DAYS: u64 = 7;
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 fn run_ids(flows: &Path) -> Result<Vec<String>> {
@@ -81,8 +84,59 @@ fn finished_approved(workflow: &str, result: &Value) -> bool {
     }
 }
 
-fn read_state(home: &Path, id: &str, live: bool, details: bool, row: &mut Value) -> Result<bool> {
-    let (journal, run) = Journal::open(home, id)?;
+struct WorkerReceipt {
+    value: Value,
+    modified: SystemTime,
+}
+
+impl WorkerReceipt {
+    fn read(journal: &Journal) -> Option<Self> {
+        let file = File::open(journal.file("worker-result.json")).ok()?;
+        let modified = file.metadata().ok()?.modified().ok()?;
+        let value: Value = serde_json::from_reader(file).ok()?;
+        value.is_object().then_some(Self { value, modified })
+    }
+
+    fn current(&self, journal: &Journal, events: &[Value]) -> Option<&Value> {
+        let Some(last) = last_state_event(events) else { return Some(&self.value) };
+        if last["kind"] == "stop" && self.value["status"] == "waiting" {
+            return None;
+        }
+        // A foreground resume appends to the journal without publishing a worker
+        // receipt. Compare to the last state transition, even after a remark or cleanup.
+        if let Some(at) = last["at"].as_str().and_then(parse_iso_ms) {
+            let modified_ms = self.modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as i128;
+            if modified_ms != at {
+                return (modified_ms > at).then_some(&self.value);
+            }
+            if !events.last().is_some_and(|tail| std::ptr::eq(tail, last)) {
+                return Some(&self.value);
+            }
+        }
+        // Times with equal millisecond precision and legacy records without `at`.
+        let events_modified = fs::metadata(journal.file("events.jsonl")).ok()?.modified().ok()?;
+        (self.modified >= events_modified).then_some(&self.value)
+    }
+}
+
+pub(crate) fn discard_stale_receipt(id: &str, status: &mut Value) -> Result<()> {
+    if status.get("lastResult").is_none() {
+        return Ok(());
+    }
+    let (journal, _) = Journal::open(&Config::new(None)?.home, id)?;
+    let receipt = WorkerReceipt::read(&journal);
+    let records = journal.snapshot()?;
+    if receipt.as_ref().and_then(|receipt| receipt.current(&journal, &records)) != status.get("lastResult") {
+        status.as_object_mut().expect("status is an object").remove("lastResult");
+        let last = last_state_event(&records).unwrap_or(&Value::Null);
+        if status["event"] == last["kind"] && status["step"] == last["step"] {
+            status["status"] = json!(status_outcome(last, false, journal.active(), false));
+        }
+    }
+    Ok(())
+}
+
+fn identify(id: &str, run: &Value, row: &mut Value) -> Result<()> {
     let Some(workflow) = run["workflow"].as_str().filter(|name| !name.is_empty()) else {
         return fail(format!("The journal for {id} has no workflow in run.json."));
     };
@@ -92,19 +146,18 @@ fn read_state(home: &Path, id: &str, live: bool, details: bool, row: &mut Value)
         .as_str()
         .or_else(|| run["inputs"]["args"]["label"].as_str());
     row["label"] = json!(label);
+    Ok(())
+}
 
-    // As in status, sample liveness before the worker receipt and events, and the final result after the events.
-    let worker = journal.read_value("worker-result.json");
-    let events = journal.snapshot()?;
+fn read_state(id: &str, snapshot: StageSnapshot<'_>, details: bool, row: &mut Value) -> Result<bool> {
+    let StageSnapshot { records: events, result: stored, worker, live, .. } = snapshot;
     if events.iter().any(|event| !event["kind"].is_string()) {
         return fail(format!("The journal for {id} has an event without a kind."));
     }
-    let last = last_state_event(&events).unwrap_or(&Value::Null);
-    let stored = read_result(&journal)?;
-    let result = stored
-        .as_ref()
-        .filter(|result| finished_event(&events, Some(result)).is_some());
+    let last = last_state_event(events).unwrap_or(&Value::Null);
+    let result = stored.filter(|result| finished_event(events, Some(result)).is_some());
     let status = status_outcome(last, result.is_some(), live, worker.is_some());
+    let workflow = row["workflow"].as_str().unwrap_or_default().to_owned();
     row["status"] = json!(status);
     row["step"] = last["step"].clone();
     if status == "waiting" {
@@ -112,15 +165,13 @@ fn read_state(home: &Path, id: &str, live: bool, details: bool, row: &mut Value)
             .iter()
             .any(|field| !last[*field].is_null())
             || last["reason"] == "budget"
-            || registry::get(workflow)
+            || registry::get(&workflow)
                 .and_then(|entry| entry.waiting_decision)
                 .is_some_and(|is_decision| is_decision(last));
         row["waiting"] = json!(if decision { "decision" } else { "question" });
     }
     if details {
-        let receipt = result.or(worker
-            .as_ref()
-            .filter(|_| !matches!(status, "running" | "ready")));
+        let receipt = result.or(worker.filter(|_| !matches!(status, "running" | "ready")));
         for field in ["question", "next"] {
             let from_event = last.get(field).filter(|value| !value.is_null());
             let from_receipt = receipt
@@ -131,26 +182,69 @@ fn read_state(home: &Path, id: &str, live: bool, details: bool, row: &mut Value)
             }
         }
     }
-    Ok(result.is_some_and(|result| finished_approved(workflow, result)))
+    Ok(result.is_some_and(|result| finished_approved(&workflow, result)))
 }
 
 struct Observation {
     row: Value,
     approved: bool,
+    line: Option<String>,
 }
 
-fn observe(home: &Path, id: &str, live: bool, details: bool) -> Observation {
-    let mut row = json!({
+fn empty_row(id: &str) -> Value {
+    json!({
         "runId": id, "workflow": null, "label": null, "status": null, "step": null, "waiting": null,
-    });
-    let approved = match read_state(home, id, live, details, &mut row) {
+    })
+}
+
+fn observe(home: &Path, id: &str, live: bool, details: bool, short: bool) -> Observation {
+    let mut row = empty_row(id);
+    let mut line = None;
+    let state = (|| {
+        let (journal, run) = Journal::open(home, id)?;
+        identify(id, &run, &mut row)?;
+        let data = JournalSnapshot::read(&journal)?;
+        let snapshot = data.view(&journal, live, StageView::Snapshot);
+        let approved = read_state(id, snapshot, details, &mut row)?;
+        if short {
+            line = Some(summary_line(id, &run, snapshot, &row));
+        }
+        Ok::<_, GatewayError>(approved)
+    })();
+    let approved = match state {
         Ok(approved) => approved,
         Err(error) => {
             row["error"] = json!(error.0);
             false
         }
     };
-    Observation { row, approved }
+    Observation { row, approved, line }
+}
+
+struct JournalSnapshot {
+    receipt: Option<WorkerReceipt>,
+    records: Vec<Value>,
+    result: Option<Value>,
+}
+
+impl JournalSnapshot {
+    fn read(journal: &Journal) -> Result<Self> {
+        // Sample the worker receipt first and the final result after the events.
+        let receipt = WorkerReceipt::read(journal);
+        let records = journal.snapshot()?;
+        let result = read_result(journal)?;
+        Ok(Self { receipt, records, result })
+    }
+
+    fn view(&self, journal: &Journal, live: bool, view: StageView) -> StageSnapshot<'_> {
+        StageSnapshot {
+            records: &self.records,
+            result: self.result.as_ref(),
+            worker: self.receipt.as_ref().and_then(|receipt| receipt.current(journal, &self.records)),
+            live,
+            view,
+        }
+    }
 }
 
 /// The waves that own package runs: by linked run id, and by the launch label of
@@ -181,48 +275,142 @@ pub(crate) fn package_isolated(run: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn attention_rows(home: &Path) -> Result<Vec<Value>> {
+fn repo_identity(path: &Path) -> Result<PathBuf> {
+    if !path.is_dir() {
+        return fail(format!("Expected a Git repository directory: {}", path.display()));
+    }
+    let common = Git::new(path).run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = Path::new(common.trim_end_matches(['\r', '\n']));
+    if !common.is_absolute() {
+        return fail(format!("Cannot resolve the Git directory for {}.", path.display()));
+    }
+    Ok(fs::canonicalize(common)?)
+}
+
+fn filter_repo(home: &Path, ids: &mut Vec<String>, repo: Option<&Path>) {
+    let Some(repo) = repo else { return };
+    let mut identities = HashMap::new();
+    ids.retain(|id| {
+        let Ok((_, run)) = Journal::open(home, id) else { return false };
+        let Some(path) = run["repo"].as_str() else { return false };
+        let identity = identities.entry(path.to_owned())
+            .or_insert_with(|| repo_identity(Path::new(path)).ok());
+        identity.as_deref() == Some(repo)
+    });
+}
+
+struct Integration {
+    reference: String,
+    commit: String,
+    landed: bool,
+    legacy_base: Option<String>,
+}
+
+impl Integration {
+    fn landed(&self, run: &Value) -> bool {
+        if self.landed {
+            return true;
+        }
+        // Older land calls left only the fast-forward in Git. Use the run's pinned
+        // branch and the recorded integration commit. A base/no-op proves nothing.
+        let (Some(base), Some(repo), Some(branch)) = (
+            self.legacy_base.as_deref(), run["repo"].as_str(), run["branch"].as_str(),
+        ) else { return false };
+        self.commit != base && branch.starts_with("refs/heads/") && Git::with_preview(|| {
+            Git::new(Path::new(repo)).test(&["merge-base", "--is-ancestor", &self.commit, branch])
+                .is_ok_and(|ancestor| ancestor)
+        })
+    }
+}
+
+fn integration_records(home: &Path) -> HashMap<String, Vec<Integration>> {
+    let mut by_run: HashMap<String, Vec<Integration>> = HashMap::new();
+    let Ok(dirs) = fs::read_dir(home.join("integrations")) else { return by_run };
+    for dir in dirs.flatten() {
+        if !dir.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+        let Some(state) = read_stored(&dir.path().join("state.json")) else { continue };
+        let (Some(reference), Some(items)) = (state["reference"].as_str(), state["integrated"].as_array())
+            else { continue };
+        let landed = state["landed"]["count"].as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| count.checked_sub(1).and_then(|index| items.get(index))
+                .is_some_and(|item| item["commit"].is_string() && item["commit"] == state["landed"]["commit"]));
+        for (index, item) in items.iter().enumerate() {
+            let (Some(id), Some(commit)) = (item["runId"].as_str(), item["commit"].as_str())
+                else { continue };
+            by_run.entry(id.to_owned()).or_default().push(Integration {
+                reference: reference.to_owned(),
+                commit: commit.to_owned(),
+                landed: landed.is_some_and(|count| index < count),
+                legacy_base: landed.is_none().then(|| state["base"].as_str().map(str::to_owned)).flatten(),
+            });
+        }
+    }
+    by_run
+}
+
+struct AttentionRow {
+    modified: Option<SystemTime>,
+    row: Value,
+    line: Option<String>,
+}
+
+fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<AttentionRow>> {
     let flows = journal::flows_dir(home);
     let now = SystemTime::now();
     let mut rows = Vec::new();
-    let ids = run_ids(&flows)?;
+    let mut ids = run_ids(&flows)?;
+    filter_repo(home, &mut ids, repo);
     let (wave_runs, wave_labels) = wave_owners(home, &ids);
+    let integrations = integration_records(home);
     for id in ids {
         let dir = flows.join(&id);
         let live = Journal::active_at(&dir);
-        let Observation { row, approved } = observe(home, &id, live, true);
-        if !row["error"].is_null() { continue; }
         let Ok((journal, run)) = Journal::open(home, &id) else { continue };
-        let Ok(events) = journal.snapshot() else { continue };
-        let receipt = journal.read_value("worker-result.json").unwrap_or(Value::Null);
-        let last = last_state_event(&events).unwrap_or(&Value::Null);
+        let mut row = empty_row(&id);
+        if identify(&id, &run, &mut row).is_err() { continue; }
+        let Ok(data) = JournalSnapshot::read(&journal) else { continue };
+        let snapshot = data.view(&journal, live, StageView::Snapshot);
+        let Ok(approved) = read_state(&id, snapshot, true, &mut row) else { continue };
+        let last = last_state_event(snapshot.records).unwrap_or(&Value::Null);
+        let receipt = snapshot.worker.unwrap_or(&Value::Null);
         let modified = journal::last_write(&dir);
-        let age = modified.map(|time| now.duration_since(time).unwrap_or_default().as_secs());
+        let elapsed = modified.map(|time| now.duration_since(time).unwrap_or_default());
+        let age = elapsed.map(|elapsed| elapsed.as_secs());
         let status = row["status"].as_str().unwrap_or("");
         let candidate = status == "finished" && approved && row["workflow"] == "code-package"
             && package_isolated(&run)
-            && !events.iter().any(|event| event["kind"] == "application finished");
+            && !snapshot.records.iter().any(|event| event["kind"] == "application finished");
+        // Waves own the integration and landing of their packages.
+        let wave = wave_runs.get(&id).or_else(|| run["inputs"]["args"]["label"].as_str().and_then(|label| wave_labels.get(label)))
+            .filter(|_| row["workflow"] == "code-package");
+        let integration = if candidate && wave.is_none() {
+            let records = integrations.get(&id).map(Vec::as_slice).unwrap_or_default();
+            if records.iter().any(|record| record.landed(&run)) {
+                continue;
+            }
+            records.iter().map(|record| record.reference.as_str()).min()
+        } else {
+            None
+        };
         let kind = match status {
             "waiting" => "waiting",
             "stopped" => "stopped",
             "interrupted" => "interrupted",
+            _ if integration.is_some() => "integrated",
             _ if candidate => "candidate",
             "running" if live && age.is_some_and(|seconds| seconds > STALE_SECONDS) => "stale",
             _ => continue,
         };
-        // A wave integrates and lands its own packages: never offer to apply one.
-        let wave = wave_runs.get(&id).or_else(|| run["inputs"]["args"]["label"].as_str().and_then(|label| wave_labels.get(label)))
-            .filter(|_| row["workflow"] == "code-package");
         let workflow = row["workflow"].as_str().unwrap_or("");
         let resume = format!("zodchi flow {workflow} --resume {id}");
         let close = format!("zodchi flow close {id} --reason <text>");
-        let commands = match kind {
-            "waiting" => vec![format!("zodchi flow reply {id} --file <text>"), resume, close],
-            "stopped" | "interrupted" => vec![resume, close],
-            "candidate" => match wave {
-                Some(wave) => vec![format!("zodchi flow wave status {wave}")],
-                None => vec![format!("zodchi flow apply {id}")],
-            },
+        let commands = match (kind, integration, wave) {
+            ("waiting", _, _) => vec![format!("zodchi flow reply {id} --file <text>"), resume, close],
+            ("stopped" | "interrupted", _, _) => vec![resume, close],
+            ("integrated", Some(reference), _) => vec![format!("zodchi flow land {reference}")],
+            ("candidate", _, Some(wave)) => vec![format!("zodchi flow wave status {wave}")],
+            ("candidate", _, None) => vec![format!("zodchi flow apply {id}")],
             _ => vec![],
         };
         let cause = row["question"].as_str().or_else(|| last["question"].as_str())
@@ -230,47 +418,129 @@ fn attention_rows(home: &Path) -> Result<Vec<Value>> {
             .or_else(|| last["stoppedAt"].as_str())
             .or_else(|| receipt["reason"].as_str()).or_else(|| receipt["stoppedAt"].as_str())
             .unwrap_or(match kind { "interrupted" => "Worker gone; run can be resumed", "candidate" => "Approved candidate awaits application", "stale" => "Live journal has not changed for over an hour", "waiting" => "Waiting for owner", _ => "Run stopped" });
-        let cause = match (kind, wave) {
-            ("candidate", Some(wave)) => format!("Approved candidate belongs to wave {wave}, which integrates it"),
+        let cause = match (kind, integration, wave) {
+            ("integrated", Some(reference), _) => format!("Integrated into {reference}, awaiting landing"),
+            ("candidate", _, Some(wave)) => format!("Approved candidate belongs to wave {wave}, which integrates it"),
             _ => cause.split_whitespace().collect::<Vec<_>>().join(" "),
         };
-        rows.push((modified, id.clone(), json!({
+        let line = short.then(|| summary_line(&id, &run, snapshot, &row));
+        let age_days = age.map(|seconds| seconds / SECONDS_PER_DAY);
+        let old = kind == "waiting"
+            && elapsed.is_some_and(|elapsed| elapsed > Duration::from_secs(OLD_DAYS * SECONDS_PER_DAY));
+        let row = json!({
             "runId": id, "workflow": row["workflow"], "label": row["label"], "kind": kind,
             "cause": cause, "secondsSinceLastWrite": age, "commands": commands,
-        })));
+            "lastWriteAt": modified.and_then(utc_timestamp), "ageDays": age_days, "old": old,
+        });
+        rows.push(AttentionRow { modified, row, line });
     }
-    rows.sort_by(|(a, ai, _), (b, bi, _)| a.cmp(b).then_with(|| ai.cmp(bi)));
-    Ok(rows.into_iter().map(|(_, _, row)| row).collect())
+    rows.sort_by(|a, b| a.modified.cmp(&b.modified)
+        .then_with(|| a.row["runId"].as_str().cmp(&b.row["runId"].as_str())));
+    Ok(rows)
+}
+
+#[derive(Default)]
+struct ListOptions {
+    repo: Option<PathBuf>,
+    short: bool,
+    active: bool,
+    live: bool,
+    json: bool,
+}
+
+impl ListOptions {
+    fn parse(args: &[String], attention: bool) -> Result<Self> {
+        let mut options = Self::default();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(flag) = args.next() {
+            match flag {
+                "--repo" if options.repo.is_none() => options.repo = Some(repo_arg(args.next())?),
+                "--short" if !options.short => options.short = true,
+                "--json" if attention && !options.json => options.json = true,
+                "--active" if !attention && !options.active => options.active = true,
+                "--live" if !attention && !options.live => options.live = true,
+                _ => return fail(USAGE),
+            }
+        }
+        options.short &= !options.json;
+        Ok(options)
+    }
+}
+
+fn repo_arg(arg: Option<&str>) -> Result<PathBuf> {
+    let Some(path) = arg.filter(|arg| !arg.is_empty() && !arg.starts_with("--")) else {
+        return fail("--repo needs a Git repository directory.");
+    };
+    repo_identity(Path::new(path))
 }
 
 pub(crate) fn attention(args: &[String]) -> Result<Exit> {
-    if !args.is_empty() && args != ["--json"] { return fail(USAGE); }
-    let rows = attention_rows(&Config::new(None)?.home)?;
-    Ok(Exit { code: if rows.is_empty() { 0 } else { 2 }, result: Value::Array(rows) })
+    attention_output(args, None)
 }
 
-fn hint(home: &Path, shown: &[String]) {
-    if let Ok(rows) = attention_rows(home) {
-        let count = rows.iter().filter(|row| row["runId"].as_str().is_some_and(|id| !shown.iter().any(|shown| shown == id))).count();
+pub(crate) fn attention_output(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
+    let options = ListOptions::parse(args, true)?;
+    let text = text.filter(|_| options.short);
+    let rows = attention_rows(&Config::new(None)?.home, options.repo.as_deref(), text.is_some())?;
+    if let Some(text) = text {
+        let mut lines = Vec::new();
+        for item in rows.iter().filter(|item| item.row["old"] != true) {
+            render_attention(item, &mut lines);
+        }
+        let mut old = rows.iter().filter(|item| item.row["old"] == true).peekable();
+        if old.peek().is_some() {
+            lines.push("older than 7 days:".to_owned());
+        }
+        for item in old {
+            render_attention(item, &mut lines);
+        }
+        *text = Some(lines.join("\n"));
+    }
+    Ok(Exit {
+        code: if rows.is_empty() { 0 } else { 2 },
+        result: Value::Array(rows.into_iter().map(|item| item.row).collect()),
+    })
+}
+
+fn render_attention(item: &AttentionRow, lines: &mut Vec<String>) {
+    if let Some(line) = &item.line {
+        let cause = item.row["cause"].as_str().unwrap_or_default();
+        lines.push(format!("{line}  {cause}"));
+        lines.extend(item.row["commands"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(|command| format!("  {command}")));
+    }
+}
+
+fn hint(home: &Path, repo: Option<&Path>, shown: &[String]) {
+    if let Ok(rows) = attention_rows(home, repo, false) {
+        let count = rows.iter().filter(|item| item.row["runId"].as_str()
+            .is_some_and(|id| !shown.iter().any(|shown| shown == id))).count();
         if count > 0 { eprintln!("{count} runs need attention: zodchi flow attention"); }
     }
 }
 
 pub(crate) fn list(args: &[String]) -> Result<Exit> {
-    let active_only = match args {
-        [] => false,
-        [flag] if flag == "--active" => true,
-        _ => return fail(USAGE),
-    };
+    list_output(args, None)
+}
+
+pub(crate) fn list_output(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
+    let options = ListOptions::parse(args, false)?;
+    let text = text.filter(|_| options.short);
     let home = Config::new(None)?.home;
     let flows = journal::flows_dir(&home);
     let now = SystemTime::now();
     let mut rows = Vec::new();
-    for id in run_ids(&flows)? {
+    let repo = options.repo.as_deref();
+    let mut ids = run_ids(&flows)?;
+    filter_repo(&home, &mut ids, repo);
+    for id in ids {
         let dir = flows.join(&id);
         let live = Journal::active_at(&dir);
-        let Observation { mut row, .. } = observe(&home, &id, live, false);
-        if active_only
+        if options.live && !live {
+            continue;
+        }
+        let Observation { mut row, line, .. } = observe(&home, &id, live, false, text.is_some());
+        if options.active
             && (matches!(row["status"].as_str(), Some("finished" | "closed"))
                 || (!live && row["waiting"].is_null()))
         {
@@ -290,15 +560,24 @@ pub(crate) fn list(args: &[String]) -> Result<Exit> {
         row["secondsSinceLastWrite"] = json!(age);
         row["live"] = json!(live);
         row["stale"] = json!(live && age.is_some_and(|seconds| seconds > STALE_SECONDS));
-        rows.push((modified, id, row));
+        rows.push((modified, id, row, line));
     }
-    rows.sort_by(|(a_time, a_id, _), (b_time, b_id, _)| {
+    rows.sort_by(|(a_time, a_id, ..), (b_time, b_id, ..)| {
         b_time.cmp(a_time).then_with(|| a_id.cmp(b_id))
     });
-    hint(&home, &rows.iter().map(|(_, id, _)| id.clone()).collect::<Vec<_>>());
+    hint(&home, repo, &rows.iter().map(|(_, id, ..)| id.clone()).collect::<Vec<_>>());
+    if let Some(text) = text {
+        *text = Some(rows.iter().map(|(_, _, row, line)| {
+            line.clone().unwrap_or_else(|| {
+                let mut row = row.clone();
+                row["state"] = json!("error");
+                control::run_line(&row)
+            })
+        }).collect::<Vec<_>>().join("\n"));
+    }
     Ok(Exit {
         code: 0,
-        result: Value::Array(rows.into_iter().map(|(_, _, row)| row).collect()),
+        result: Value::Array(rows.into_iter().map(|(_, _, row, _)| row).collect()),
     })
 }
 
@@ -360,6 +639,7 @@ fn utc_timestamp(time: SystemTime) -> Option<String> {
 struct WaitOptions<'a> {
     ids: Vec<&'a str>,
     all: bool,
+    repo: Option<PathBuf>,
     timeout: Option<Duration>,
     on_stage: bool,
     json: bool,
@@ -372,6 +652,7 @@ impl<'a> WaitOptions<'a> {
         let mut options = Self {
             ids: Vec::new(),
             all: false,
+            repo: None,
             timeout: None,
             on_stage: false,
             json: false,
@@ -381,6 +662,7 @@ impl<'a> WaitOptions<'a> {
         while let Some(arg) = args.next() {
             match arg {
                 "--all" if !options.all => options.all = true,
+                "--repo" if options.repo.is_none() => options.repo = Some(repo_arg(args.next())?),
                 "--on" if stage_mode && !options.on_stage => {
                     if args.next() != Some("stage") {
                         return fail(USAGE);
@@ -410,7 +692,9 @@ impl<'a> WaitOptions<'a> {
             }
         }
         // --all takes no IDs. A named wait takes at least one ID.
-        if options.all != options.ids.is_empty() || stage_mode != options.on_stage {
+        if options.all != options.ids.is_empty() || stage_mode != options.on_stage
+            || (!options.all && options.repo.is_some())
+        {
             return fail(USAGE);
         }
         Ok(options)
@@ -425,13 +709,13 @@ pub(crate) fn wait(args: &[String], text: Option<&mut Option<String>>) -> Result
     }
     let home = Config::new(None)?.home;
     let flows = journal::flows_dir(&home);
+    let repo = options.repo.as_deref();
     let ids = if options.all {
-        let ids: Vec<_> = run_ids(&flows)?
-            .into_iter()
-            .filter(|id| Journal::active_at(&flows.join(id)))
-            .collect();
+        let mut ids = run_ids(&flows)?;
+        filter_repo(&home, &mut ids, repo);
+        ids.retain(|id| Journal::active_at(&flows.join(id)));
         if ids.is_empty() {
-            hint(&home, &[]);
+            hint(&home, repo, &[]);
             return fail("No live runs to wait for.");
         }
         ids
@@ -449,9 +733,9 @@ pub(crate) fn wait(args: &[String], text: Option<&mut Option<String>>) -> Result
         let mut rows = Vec::with_capacity(ids.len());
         for id in &ids {
             let live = Journal::active_at(&flows.join(id));
-            let Observation { row, approved } = observe(&home, id, live, true);
+            let Observation { row, approved, .. } = observe(&home, id, live, true, false);
             if row["status"] != "running" {
-                hint(&home, std::slice::from_ref(id));
+                hint(&home, repo, std::slice::from_ref(id));
                 return Ok(Exit {
                     code: if approved { 0 } else { 2 },
                     result: row,
@@ -462,7 +746,7 @@ pub(crate) fn wait(args: &[String], text: Option<&mut Option<String>>) -> Result
         let sleep = if let Some(timeout) = options.timeout {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                hint(&home, &ids);
+                hint(&home, repo, &ids);
                 return Ok(Exit {
                     code: 3,
                     result: json!({ "status": "timeout", "runs": rows }),
@@ -629,6 +913,17 @@ fn finish_outcome<'a>(event: &'a Value, result: &'a Value) -> &'a str {
         .unwrap_or_else(|| if !result["refused"].is_null() { "refused" } else { "finished" })
 }
 
+fn summary_line(id: &str, run: &Value, snapshot: StageSnapshot<'_>, row: &Value) -> String {
+    match stage_batch(id, run, snapshot, None) {
+        Ok(batch) => control::run_line(&batch.current),
+        Err(_) => {
+            let mut row = row.clone();
+            row["state"] = row["status"].clone();
+            control::run_line(&row)
+        }
+    }
+}
+
 fn stage_batch(
     id: &str,
     run: &Value,
@@ -651,7 +946,7 @@ fn stage_batch(
     let tail = records
         .last()
         .and_then(|event| event["seq"].as_u64())
-        .unwrap_or(0);
+        .unwrap_or(if view == StageView::Snapshot { records.len() as u64 } else { 0 });
     if after.is_some_and(|position| position.seq > tail) {
         return fail(format!(
             "The stage cursor is ahead of the journal for {id}."
@@ -684,10 +979,14 @@ fn stage_batch(
     let mut finish_stage = None;
     let mut queued_behind = None;
     let mut attempts: HashMap<&str, StepAttempts> = HashMap::new();
-    let mut last_seq = 0;
+    let mut last_seq = 0_u64;
     for (index, event) in records.iter().enumerate() {
+        // Short status can read legacy events. Stage cursors still require explicit sequences.
+        let seq = event["seq"].as_u64().or_else(|| {
+            (view == StageView::Snapshot && event["seq"].is_null()).then_some(last_seq.saturating_add(1))
+        });
         let (Some(seq), Some(kind)) = (
-            event["seq"].as_u64().filter(|seq| *seq > last_seq),
+            seq.filter(|seq| *seq > last_seq),
             event["kind"].as_str(),
         ) else {
             return fail(format!(
@@ -723,7 +1022,7 @@ fn stage_batch(
                     "stopped"
                 }
             }
-            "finished" if finish_seq == Some(seq) => {
+            "finished" if finish.is_some_and(|finish| std::ptr::eq(finish, event)) => {
                 finish_stage = stage;
                 "finished"
             }
@@ -855,7 +1154,7 @@ fn stage_batch(
             Some(event) => event["at"].as_str().and_then(parse_iso_ms),
             None => Some(now_ms()),
         };
-        let mut row = public_record(id, run, state, tail, outcome, point, as_of_ms);
+        let mut row = public_record(id, run, state, last_seq, outcome, point, as_of_ms);
         control::describe_run(&mut row, run, records, finish.and(result), worker);
         batch.current = row;
     } else if let Some(receipt) = worker.filter(|_| {
@@ -917,24 +1216,20 @@ impl StageBatch {
 pub(crate) fn short_status(id: &str, handoff: bool) -> Result<Exit> {
     let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
     let live = journal.active();
-    let worker = journal.read_value("worker-result.json");
-    let records = journal.snapshot()?;
-    let result = read_result(&journal)?;
-    let snapshot = StageSnapshot {
-        records: &records, result: result.as_ref(), worker: worker.as_ref(), live, view: StageView::Snapshot,
-    };
+    let data = JournalSnapshot::read(&journal)?;
+    let snapshot = data.view(&journal, live, StageView::Snapshot);
     let current = stage_batch(id, &run, snapshot, None)?.current;
     Ok(Exit {
         code: 0,
         result: if handoff {
             // A reply or resume supersedes an earlier worker receipt.
             let receipt = match current["state"].as_str() {
-                Some("finished") => result.as_ref(),
-                Some("waiting" | "stopped") => worker.as_ref(),
+                Some("finished") => snapshot.result,
+                Some("waiting" | "stopped") => snapshot.worker,
                 _ => None,
             };
             json!({ "schemaVersion": 1, "run": current,
-                "handoff": control::describe_handoff(&run, &records, receipt) })
+                "handoff": control::describe_handoff(&run, snapshot.records, receipt) })
         } else {
             json!({ "schemaVersion": 1, "run": current })
         },
@@ -967,6 +1262,7 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant, text: Option<&mut Opt
     };
     ids.sort();
     ids.dedup();
+    filter_repo(&home, &mut ids, options.repo.as_deref());
     if ids.is_empty() {
         return fail("No live runs to wait for.");
     }
@@ -985,16 +1281,8 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant, text: Option<&mut Opt
             let (journal, run) = Journal::open(&home, id)?;
             // Sample worker state before its receipt and the journal, as status does.
             let live = journal.active();
-            let worker = journal.read_value("worker-result.json");
-            let records = journal.snapshot()?;
-            let result = read_result(&journal)?;
-            let snapshot = StageSnapshot {
-                records: &records,
-                result: result.as_ref(),
-                worker: worker.as_ref(),
-                live,
-                view,
-            };
+            let data = JournalSnapshot::read(&journal)?;
+            let snapshot = data.view(&journal, live, view);
             let after = position.or_else(|| replay.then(StagePosition::default));
             let batch = stage_batch(id, &run, snapshot, after)?;
             positions.insert(id.clone(), batch.position);

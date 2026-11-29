@@ -2,7 +2,7 @@
 
 Use `zodchi flow wait --on stage` to watch one or more detached runs for stage changes, questions, stops, and finishes.
 One call returns all the new transitions visible in the selected journals, ordered by journal sequence within each run.
-Report each event, then pass the returned cursor to the next wait.
+Pass the returned cursor to the next wait. Notify the owner when a run finishes, asks a question, or stops.
 
 ```text
 zodchi flow wait <run-id>... --on stage [--after <cursor>] [--timeout-min N] [--json]
@@ -67,6 +67,26 @@ command evidence and the log path. A finish names the outcome and shows whether 
 `--handoff --text` also lists selected models and the models that answered, recorded commit hashes, application
 and verification state, and the location of each open finding. Plain `status` and `status --handoff` return JSON.
 
+## List runs and owner actions
+
+```text
+zodchi flow runs [--repo <directory>] [--active] [--live] [--short]
+zodchi flow attention [--repo <directory>] [--json | --short]
+zodchi flow wait --all [--repo <directory>] [--timeout-min N]
+```
+
+`--repo` selects journals recorded for one Git repository, including its linked worktrees and paths through
+symbolic links. An independent clone has its own journals. The attention count printed by `runs` and `wait --all`
+uses the same repository filter.
+
+`runs --active` shows live runs and runs waiting for the owner. `runs --live` shows runs with a live worker.
+Both listing commands return JSON by default. `--short` uses the same line format as `status --short`.
+`attention --short` adds a cause and the available commands. An approved candidate recorded on an integration
+ref offers `flow land <ref>` until it is landed.
+
+Each attention row includes `lastWriteAt` and `ageDays` in whole days. Waiting rows older than seven days have
+`"old": true` and appear at the end of the short output under `older than 7 days:`. They stay in the queue.
+
 ## Claude Code
 
 Call Claude Code's Bash tool with `run_in_background: true` so you can handle other work until the result arrives.
@@ -78,8 +98,7 @@ zodchi flow wait --all --on stage --after "$cursor" --json
 
 ## Codex
 
-Use a bounded foreground wait. On exit `3`, repeat the command with the cursor from the timeout. On exit `0` or
-`2`, report the events and continue with the new cursor.
+Use a bounded foreground wait and repeat with the returned cursor after a timeout.
 
 ```sh
 zodchi flow wait "$run_a" "$run_b" --on stage --after "$cursor" --timeout-min 1 --json
