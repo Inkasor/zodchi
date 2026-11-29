@@ -14,6 +14,17 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const flowSkill = path.join(ROOT, "skills/zodchi-flow/SKILL.md");
+const distributedFlowSkills = [
+  "plugins/codex/skills/zodchi-flow/SKILL.md",
+  "plugins/claude-code/core/skills/zodchi-flow/SKILL.md",
+].map(rel => path.join(ROOT, rel));
+const refreshFlowSkills = "node scripts/check.mjs --refresh-flow-skills";
+if (process.argv.length === 3 && process.argv[2] === "--refresh-flow-skills") {
+  for (const file of distributedFlowSkills) fs.copyFileSync(flowSkill, file);
+  process.exit(0);
+}
+
 const problems = [];
 const bad = (file, msg) => problems.push(`${path.relative(ROOT, file).replace(/\\/g, "/")}: ${msg}`);
 // -z: NUL-separated and unquoted, so names with spaces or non-ASCII letters come through as they are.
@@ -73,22 +84,24 @@ for (const p of market.plugins || []) {
   if (own.name !== p.name) bad(manifestFile, `name "${own.name}" differs from the marketplace entry "${p.name}"`);
 }
 
-// 6. Skills have matching frontmatter. The two legacy installers still ship the same foreground instructions.
-const legacyFlowSkills = ["plugins/codex/skills/zodchi-flow/SKILL.md", "plugins/claude-code/core/skills/zodchi-flow/SKILL.md"]
-  .map(rel => path.join(ROOT, rel));
-const skillBodies = new Map();
+// 6. Skills have matching frontmatter and both Flow distributions ship the canonical file.
 for (const f of tracked.filter(f => /[\\/]skills[\\/][^\\/]+[\\/]SKILL\.md$/.test(f))) {
   const m = fs.readFileSync(f, "utf8").match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
   if (!m) { bad(f, "no frontmatter"); continue; }
   const name = (m[1].match(/^name:\s*(.+)$/m) || [])[1]?.trim();
   if (!name || !/^description:\s*\S/m.test(m[1])) bad(f, "frontmatter needs name and description");
   if (name && name !== path.basename(path.dirname(f))) bad(f, `name "${name}" differs from the folder name`);
-  if (legacyFlowSkills.includes(f)) skillBodies.set(f, m[2].replace(/\r\n/g, "\n"));
 }
-for (const file of legacyFlowSkills) {
-  if (!skillBodies.has(file)) bad(file, "the legacy zodchi-flow skill is missing");
+if (!fs.existsSync(flowSkill)) {
+  bad(flowSkill, "the canonical zodchi-flow skill is missing");
+} else {
+  const source = fs.readFileSync(flowSkill);
+  for (const file of distributedFlowSkills) {
+    if (!fs.existsSync(file) || !fs.readFileSync(file).equals(source)) {
+      bad(file, `refresh the distributed zodchi-flow skill with \`${refreshFlowSkills}\``);
+    }
+  }
 }
-if (new Set(skillBodies.values()).size > 1) bad(legacyFlowSkills[1], "the legacy Codex and Claude Code skills share one body");
 
 // 4. publish guard
 const PATTERNS = [

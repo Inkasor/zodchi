@@ -62,6 +62,42 @@
       "result": "Report the proposal list, fact report and unconfirmed constraints when available. An applied reply records the decisions ledger. A stop can identify an unresolved job key."
     },
     {
+      "name": "repo-audit",
+      "version": "1",
+      "domain": "core",
+      "purpose": "Compare two local implementations using cited lines from owner-approved files at pinned commits.",
+      "limits": "Up to five questions and sixteen UTF-8 files per side. Each file is up to 64 KiB. The prompt limit is 512 KiB. Uses a local Codex research expert without tools.",
+      "required": ["left", "right", "questions"],
+      "docs": "docs/repo-audit.md",
+      "example": {
+        "left": {"repo": "/project-a", "commit": "0123456789abcdef0123456789abcdef01234567", "files": ["src/parser.rs"]},
+        "right": {"repo": "/project-b", "commit": "89abcdef0123456789abcdef0123456789abcdef", "files": ["lib/parser.rs"]},
+        "questions": ["How does each implementation handle empty input?"]
+      },
+      "useWhen": "Compare selected source files from two known local commits.",
+      "avoidWhen": "Use workspace-audit to inventory a directory.",
+      "inputs": {
+        "left": "Object with an absolute checkout root in repo, a full Git commit ID in commit and exact repository-relative paths in files.",
+        "right": "Same shape as left, for the second pinned checkout.",
+        "questions": "One to five question strings.",
+        "allowNoScrub": "Boolean. True authorizes a missing or empty private-words file.",
+        "models": "Optional model table with a local Codex researchExpert candidate."
+      },
+      "rules": [
+        "Source files and line numbers come from the pinned commits.",
+        "An evidence gap can be followed up by starting a new run with a revised allowlist explicitly approved by the owner.",
+        "Resume by run ID to reuse analyst receipts. An unknown outcome stops the run."
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow repo-audit --args <file.json> --detach",
+        "dryRun": "zodchi flow repo-audit --args <file.json> --dry-run",
+        "resume": "zodchi flow repo-audit --resume <id>",
+        "inspect": "zodchi flow status <id>"
+      },
+      "result": "A managed JSON report with both pinned manifests, cited comparisons and evidence gaps per question."
+    },
+    {
       "name": "code-package",
       "version": "1",
       "domain": "core",

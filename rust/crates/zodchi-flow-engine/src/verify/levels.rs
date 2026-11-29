@@ -30,7 +30,22 @@ pub struct Policy {
     blob: String,
     areas: Vec<Area>,
     fallback: Coverage,
-    release: Value,
+    release: ReleasePolicy,
+}
+
+#[derive(Debug)]
+pub(super) enum ReleasePolicy {
+    Local { commands: Vec<String> },
+    Ci,
+}
+
+impl ReleasePolicy {
+    pub(super) fn to_json(&self) -> Value {
+        match self {
+            Self::Local { commands } => json!({ "run": "local", "commands": commands }),
+            Self::Ci => json!({ "run": "ci" }),
+        }
+    }
 }
 
 fn invalid(field: &str, reason: &str) -> GatewayError {
@@ -120,7 +135,7 @@ impl Area {
     }
 }
 
-fn oid(text: &str) -> bool {
+pub(super) fn oid(text: &str) -> bool {
     matches!(text.len(), 40 | 64)
         && text
             .bytes()
@@ -210,6 +225,14 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
 }
 
 impl Policy {
+    pub(super) fn for_release(git: &Git, trust: &str) -> Result<(String, ReleasePolicy, Value)> {
+        let blob = policy_blob(git, trust)?
+            .ok_or_else(|| GatewayError(format!("The trusted commit {trust} has no {CONFIG}.")))?;
+        let config = read_config(git, &blob)?;
+        let (policy, _) = Self::parse(trust, trust, blob, &config["levels"])?;
+        Ok((policy.blob, policy.release, config))
+    }
+
     /// The trusted base admits the mode. A retained seed can carry code forward,
     /// but must carry the same policy blob. Errors never admit the legacy mode.
     pub fn admit(
@@ -350,18 +373,18 @@ impl Policy {
         }
         let release = &value["release"];
         object(release, "release", &["run", "commands"])?;
-        match release["run"].as_str() {
-            Some("local") => {
-                commands(&release["commands"], "release.commands")?;
-            }
-            Some("ci") if release.get("commands").is_none() => {}
+        let release = match release["run"].as_str() {
+            Some("local") => ReleasePolicy::Local {
+                commands: commands(&release["commands"], "release.commands")?,
+            },
+            Some("ci") if release.get("commands").is_none() => ReleasePolicy::Ci,
             _ => {
                 return Err(invalid(
                     "release",
                     "declare run local with commands, or run ci without commands",
                 ))
             }
-        }
+        };
         Ok((
             Self {
                 trust: trust.into(),
@@ -369,7 +392,7 @@ impl Policy {
                 blob,
                 areas,
                 fallback,
-                release: release.clone(),
+                release,
             },
             checks,
         ))
@@ -381,7 +404,7 @@ impl Policy {
 
     pub fn pin(&self) -> Value {
         let mut pin = self.binding();
-        pin["release"] = self.release.clone();
+        pin["release"] = self.release.to_json();
         pin
     }
 

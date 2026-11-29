@@ -11,6 +11,9 @@ pub(super) const ENTRY: Entry = Entry {
         details: Some(|run, _, status| {
             status["commit"] = run["commit"].clone();
             status["tree"] = run["tree"].clone();
+            if let Some(plan) = run.get("releasePlan") {
+                status["releasePlan"] = plan.clone();
+            }
         }),
         ..NO_STATUS
     },
@@ -29,6 +32,7 @@ struct Options<'a> {
     file: Option<&'a str>,
     selection: Selection,
     detach: bool,
+    release: bool,
 }
 
 impl<'a> Options<'a> {
@@ -44,6 +48,7 @@ impl<'a> Options<'a> {
             file: None,
             selection: Selection::All,
             detach: false,
+            release: false,
         };
         while let Some(flag) = args.next() {
             let value = || GatewayError(format!("Missing value for {flag}\n{USAGE}"));
@@ -70,8 +75,12 @@ impl<'a> Options<'a> {
                     };
                 }
                 "--detach" if !options.detach => options.detach = true,
+                "--release" if !options.release => options.release = true,
                 _ => return Err(crate::unexpected(flag)),
             }
+        }
+        if options.release && (options.file.is_some() || !matches!(options.selection, Selection::All)) {
+            return fail("--release uses the committed release policy. Use zodchi flow verify <revision> --release [--repo <dir>] [--detach].");
         }
         Ok(options)
     }
@@ -88,6 +97,13 @@ fn special(args: &[String]) -> Option<Result<Exit>> {
 }
 
 fn start(options: Options<'_>) -> Result<Exit> {
+    if options.release {
+        let (id, journal) = verify::release::prepare(options.reference, options.repo)?;
+        if options.detach && !journal.file("result.json").is_file() {
+            return control::launch_start(&journal, &id);
+        }
+        return verify::resume(&id, None, None).map(cleanup::after_run);
+    }
     let wrong_call = |error: GatewayError| GatewayError(format!("{}\n{USAGE}", error.0));
     let overrides = options
         .file

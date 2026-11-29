@@ -7,7 +7,7 @@ use zodchi_core::util::{fail, Result};
 use zodchi_flow_engine::{
     checks::{self, CheckBatch, CheckOutcome, CheckSlot, CommandEnvironment, ProjectPaths},
     git::Git,
-    journal::Journal,
+    journal::{is_run_id, Journal},
     package_source::Source,
     verify,
 };
@@ -19,6 +19,7 @@ pub(crate) enum Request<'a> {
     Enqueue { id: &'a str, target: &'a str },
     QueueStatus { target: &'a str },
     Drain { target: &'a str },
+    ResolveHead { id: &'a str, target: &'a str, replacement: Option<&'a str>, reason: &'a str },
 }
 
 pub(crate) struct LandRequest<'a> {
@@ -54,6 +55,23 @@ pub(crate) fn parse(args: &[String]) -> Result<Request<'_>> {
             [_, target] if !target.is_empty() => Ok(Request::Drain { target }),
             _ => fail("Expected integrate --drain refs/heads/<branch>."),
         },
+        Some("--skip") => return match args {
+            [_, id, onto, target, flag, reason]
+                if onto == "--onto" && flag == "--reason" && is_run_id(id) && !target.is_empty() =>
+            {
+                Ok(Request::ResolveHead { id, target, replacement: None, reason })
+            }
+            _ => fail("Expected integrate --skip <run-id> --onto refs/heads/<branch> --reason <text>."),
+        },
+        Some("--replace") => return match args {
+            [_, id, with, replacement, onto, target, flag, reason]
+                if with == "--with" && onto == "--onto" && flag == "--reason"
+                    && is_run_id(id) && is_run_id(replacement) && !target.is_empty() =>
+            {
+                Ok(Request::ResolveHead { id, target, replacement: Some(replacement), reason })
+            }
+            _ => fail("Expected integrate --replace <run-id> --with <approved-run-id> --onto refs/heads/<branch> --reason <text>."),
+        },
         _ => {}
     }
     if let [flag, reference] = args {
@@ -62,7 +80,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Request<'_>> {
         }
     }
     let Some(id) = args.first().filter(|id| !id.starts_with('-')) else {
-        return fail("Expected integrate <run-id> --onto <ref>, integrate --status <ref>, integrate --enqueue <run-id> --onto refs/heads/<branch>, integrate --queue-status refs/heads/<branch>, or integrate --drain refs/heads/<branch>.");
+        return fail("Expected an integration command. See zodchi flow integrate --help.");
     };
     let mut reference = None;
     let mut from = None;
@@ -273,6 +291,9 @@ pub(crate) fn integrate_request(git: &Git, home: &Path, request: Request<'_>) ->
         Request::Enqueue { id, target } => return branch_integration::enqueue(git, home, id, target),
         Request::QueueStatus { target } => return branch_integration::status(git, home, target),
         Request::Drain { target } => return branch_integration::drain(git, home, target),
+        Request::ResolveHead { id, target, replacement, reason } => {
+            return branch_integration::resolve_head(git, home, target, id, *replacement, reason);
+        }
     };
     let (git, home) = (Git::new(&git.root), home.to_path_buf());
     validate_ref(&git, reference)?;

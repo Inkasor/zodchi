@@ -10,6 +10,7 @@ use std::time::Duration;
 use zodchi_core::{config::Config, util::{fail, iso, GatewayError, Result}};
 
 pub mod levels;
+pub mod release;
 
 pub const CONFIG: &str = ".zodchi/verify.json";
 pub const LEGACY_SKILL: &str = ".claude/skills/verify/SKILL.md";
@@ -330,9 +331,7 @@ impl Plan {
 
 /// Resolve the ref and pin its plan before either the caller or a detached worker runs it.
 pub fn prepare(reference: &str, repo: Option<&Path>, overrides: &Value, selection: Selection) -> Result<(String, Journal)> {
-    let directory = repo.map(Path::to_path_buf).map_or_else(std::env::current_dir, Ok)?;
-    let top = Git::new(&directory).run(&["rev-parse", "--show-toplevel"])?;
-    let git = Git::new(Path::new(top.trim_end_matches(['\r', '\n'])));
+    let git = repository(repo)?;
     let commit = git.rev(&format!("{reference}^{{commit}}"))
         .map_err(|_| GatewayError(format!("Cannot resolve {reference:?} to a commit.")))?;
     let tree = git.rev(&format!("{commit}^{{tree}}"))?;
@@ -340,13 +339,24 @@ pub fn prepare(reference: &str, repo: Option<&Path>, overrides: &Value, selectio
     let home = std::path::absolute(&cfg.home)?;
     let paths = ProjectPaths::new(&home, &git)?;
     let plan = Plan::for_commit(&git, &commit, &paths, overrides, selection)?;
+    new_run(&home, &git, &commit, &tree, json!({
+        "verificationPlan": plan.to_json(), "inputs": { "args": overrides },
+    }))
+}
+
+fn repository(repo: Option<&Path>) -> Result<Git> {
+    let directory = repo.map(Path::to_path_buf).map_or_else(std::env::current_dir, Ok)?;
+    let top = Git::new(&directory).run(&["rev-parse", "--show-toplevel"])?;
+    Ok(Git::new(Path::new(top.trim_end_matches(['\r', '\n']))))
+}
+
+fn new_run(home: &Path, git: &Git, commit: &str, tree: &str, fields: Value) -> Result<(String, Journal)> {
     let id = journal::new_run_id();
     let run = json!({
         "runId": id, "workflow": NAME, "version": VERSION, "release": env!("CARGO_PKG_VERSION"),
         "createdAt": iso(), "repo": git.root, "commit": commit, "tree": tree,
-        "verificationPlan": plan.to_json(), "inputs": { "args": overrides },
     });
-    let journal = Journal::create(&home, &id, &run)?;
+    let journal = Journal::create(home, &id, &zodchi_core::util::merge(run, &fields))?;
     Ok((id, journal))
 }
 
@@ -361,6 +371,9 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
     }
     let _lock = journal.lock()?;
     journal.load()?;
+    if run.get("releasePlan").is_some() {
+        return release::resume(&cfg, &home, &mut journal, &run, id, given, retry);
+    }
     if let Some(result) = journal.read_value("result.json") {
         if retry.is_some() {
             return fail(format!("Run {id} has finished."));
@@ -459,6 +472,9 @@ fn finish(journal: &mut Journal, result: Value, saved: bool) -> Result<Exit> {
 pub fn run_evidence(journal: &Journal, run: &Value, id: &str, repo: &Path, tree: &str) -> Result<Option<Value>> {
     if run["workflow"] != NAME || run["runId"] != id {
         return fail(format!("Run {id} is not a verify run."));
+    }
+    if run.get("releasePlan").is_some() {
+        return Ok(None);
     }
     let pinned_repo = run["repo"].as_str().filter(|path| Path::new(path).is_absolute())
         .and_then(|path| std::fs::canonicalize(path).ok());

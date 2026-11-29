@@ -35,12 +35,10 @@ fails reports it as unavailable. Use a displayed run ID with `status` for journa
 ## Three ways to start it
 
 The same `zodchi flow code-package --args <file>` run starts three ways, and all three reach the same engine, journal
-and result. An agent does the starting from a skill; the skill tells it how to write the brief (goal, files, done,
-checks, verify and the `## Review boundary` section), how to write the args file, to run the command in the foreground
-with the longest timeout its shell tool allows, to read `verdict`, `stoppedAt`, `next`, `openFindings` and
-`verifiedBy` from the result, to resume a cut run with `--resume <run-id>` (the id is the newest journal folder of the
-repository and label, a saved `result.json` included: a cut can come between it and the closing of the claim), and never to edit the journal, resubmit a step by hand, background the
-run or switch branches during it.
+and result. The shared skill directs agents to `zodchi flow guide --repo <directory>` and the selected workflow's
+help. Agents preview the package, start it with `--detach`, keep the returned run ID, and wait for the outcome.
+Use `zodchi flow status <run-id> --handoff --text` to report the outcome and detailed status to inspect receipts.
+Resume an interrupted run with its recorded ID.
 
 | Way | Skill | Model steps |
 |---|---|---|
@@ -51,6 +49,10 @@ run or switch branches during it.
 The shared plugin supplies the same workflow catalog and skills to both clients.
 
 ## Running it
+
+Run `zodchi flow code-package --help` for the brief template (`briefTemplate`), JSON args example (`example`),
+and commands. Include the review boundary from the template and put the brief and args in the project's ignored
+`.agent-tmp/` directory.
 
 From anywhere, with the repository named in the args:
 
@@ -618,17 +620,19 @@ See [flow-claude.md](flow-claude.md).
 
 ## The entry points
 
-The Rust `flow-entry-*` scenarios follow the skills as written. The brief is made
-from the skill's own template, the args file from its own JSON example, and each command line of its `sh` blocks is
-run, as written, by bash with its placeholders filled, from files in a folder whose name has a space in it. A real run with real Codex and Claude sessions belongs to the before-release run, not
-to CI.
+The native entry scenarios exercise the release CLI with scripted model fixtures. The server, Claude, and failed
+verification scenarios build package inputs from public workflow help. They launch from another directory with
+an args path containing spaces. The pre-release run exercises the entry points with real Codex and Claude sessions.
+For changes to entry guidance or skill distribution, rerun the scenarios below. Pass each scenario ID
+to `zodchi-e2e --bin-dir <bin-dir> --out <trace-dir> <scenario>` with the candidate binaries.
 
 | Scenario | What a user would see |
 |---|---|
-| `flow-entry-skills` | the two skills share one body; exactly the run, resume and rerun commands; a brief template with the review boundary; an args example the engine takes; nothing that backgrounds a run, edits the journal, resubmits or switches branches; no real host |
-| `flow-entry-install` | the installer puts the Codex skill in `$CODEX_HOME/skills` (else `~/.codex/skills`) and the Claude Code skill in the plugin it installs; it leaves a file it did not write or you changed, `--force` replaces it, `--no-codex-skill` skips it (on `--uninstall` too, whatever `$CODEX_HOME` is by then), `--uninstall` removes both |
-| `flow-entry-local` | the Codex skill's steps on the local gateway: brief, args, run from another folder, result read, finished run resumed, a refusal read. Also checks `--usage`, JSON errors and warnings, consent without a terminal, and when a flow start takes the release update lock. |
-| `flow-entry-cut` | the Claude Code skill's steps with the run cut after the write submission, and with the `result` cut after the result is saved: the run id found as the skill says, resumed, one model turn per step, no second run, the claim closed without a model call |
-| `flow-entry-failing-verify` | the Codex skill's steps with a verify command that fails: `verifiedBy` is `none` while `verification.evidence` holds the command's exit code, as the skill says to tell it from a run in which nothing ran |
-| `flow-entry-server` | the Codex skill's steps with the model steps on a zodchi-server; nothing runs on this machine's Codex, the token is in no result or commit |
-| `flow-entry-claude` | the Codex skill's steps with a Claude writer (the fake `claude`): a failed write stops the run, the skill's rerun of the step named in `stoppedAt` goes on to approval |
+| `flow-entry-local` | both skill copies match the canonical skill. The local gateway starts a package from another directory, reports the result, and handles resume and refusals. This scenario also covers CLI diagnostics and the release update lock. |
+| `flow-entry-cut`, `flow-entry-cut-result` | a cut after write submission or after saving the result resumes the same run, uses one model turn per step, and closes the claim. |
+| `flow-entry-failing-verify` | failed verification yields `verifiedBy: "none"` with command exit codes and logs in `verification.evidence`. The handoff reports failed verification. |
+| `flow-entry-server` | the guide leads to package help and the preview leaves local state intact. The server runs both model steps and the token stays out of results and commits. |
+| `flow-entry-claude` | a failed Claude write stops the run. The guide's rerun command targets the step named in `stoppedAt` and the same run reaches approval. |
+| `flow-workflow-help` | the read-only CLI help exposes the workflow catalog, package commands, and brief template. |
+| `flow-client-plugin` | Codex and Claude Code receive the same canonical skill, catalog, and hooks from a real release archive. |
+| `flow-release-bundle` | the installed CLI serves the bundled package help. Skill printing and export use the selected release's bytes, with idempotent export, conflict refusal, and forced replacement. |
