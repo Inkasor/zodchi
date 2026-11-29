@@ -270,6 +270,8 @@ fn write_marketplace(
         "acceptance.md",
         "method-question.md",
         "research.md",
+        "repo-audit.md",
+        "release-sequence.md",
         "rubric-probe.md",
         "asset-round.md",
         "unity-check.md",

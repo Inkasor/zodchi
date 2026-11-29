@@ -158,6 +158,11 @@ static ENTRIES: &[&Entry] = &[
     &ops_script_entry::ENTRY,
 ];
 
+pub(crate) fn preview_workflows() -> String {
+    ENTRIES.iter().filter(|entry| entry.dry_run.is_some())
+        .map(|entry| entry.name).collect::<Vec<_>>().join(", ")
+}
+
 pub(crate) fn get(name: &str) -> Option<&'static Entry> {
     ENTRIES.iter().copied().find(|entry| entry.name == name)
 }

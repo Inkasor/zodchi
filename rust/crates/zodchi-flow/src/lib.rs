@@ -169,7 +169,9 @@ const RUN_FLAGS: &[(&str, &str)] = &[
 ];
 
 const HELP_FLAGS: [&str; 2] = ["--help", "-h"];
-const DRY_RUN_UNSUPPORTED: &str = "This command does not support --dry-run.";
+fn unsupported_preview() -> String {
+    format!("This command does not support --dry-run. Available workflows: {}.", registry::preview_workflows())
+}
 
 #[derive(Default)]
 struct UsageCommand<'a> {
@@ -414,7 +416,7 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
     let entry = registry::get(name);
     let preview = entry.and_then(|entry| entry.dry_run);
     if preview.is_none() && requests_dry_run(args) {
-        return fail(DRY_RUN_UNSUPPORTED);
+        return fail(unsupported_preview());
     }
     match name.as_str() {
         "cleanup" => return cleanup::cli(&args[1..]),
@@ -482,7 +484,7 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
                 return fail("--rerun goes with --resume <run-id>");
             }
             if dry_run {
-                let preview = preview.ok_or_else(|| GatewayError(DRY_RUN_UNSUPPORTED.into()))?;
+                let preview = preview.ok_or_else(|| GatewayError(unsupported_preview()))?;
                 return preview(&given);
             }
             let launch = detach.then_some(control::launch_start as boundary::Launch);

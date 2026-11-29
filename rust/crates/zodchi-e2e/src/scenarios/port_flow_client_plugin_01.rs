@@ -783,7 +783,14 @@ pub fn flow_workflow_help(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
             assert(w, "catalog succeeds without an account", code == 0)?;
             let catalog: Value = serde_json::from_str(&stdout)?;
             let entries = array(&catalog["workflows"])?;
-            assert(w, "all workflows remain available", entries.len() == 18)?;
+            let expected: BTreeSet<_> = [
+                "asset-round", "branch-review", "candidate-acceptance", "code-package",
+                "design-brief", "incident-triage", "method-question", "ops-script", "player-acceptance",
+                "release-acceptance", "release-sequence", "repo-audit", "research", "rubric-probe",
+                "unity-check", "verify", "video", "voiceover", "workspace-audit", "youtube-publish",
+            ].into_iter().collect();
+            let actual: BTreeSet<_> = entries.iter().filter_map(|entry| entry["name"].as_str()).collect();
+            assert(w, "all workflows remain available", actual == expected && entries.len() == expected.len())?;
 
             let (code, stdout, _) = help.flow(w, exe, &["--help"])?;
             assert(w, "general help succeeds", code == 0)?;

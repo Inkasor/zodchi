@@ -31,7 +31,7 @@ impl Fixture {
         let output = Command::new("git").current_dir(self.0.join("repo"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.0.join("missing-gitconfig"))
-            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"])
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost"])
             .args(args).output().unwrap();
         assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
     }
