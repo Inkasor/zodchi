@@ -12,12 +12,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const CANONICAL: &str = "skills/zodchi-flow/SKILL.md";
+const AUDIT: &str = "plugins/claude-code/core/skills/workspace-audit/SKILL.md";
 const CODEX: &str = "plugins/codex/skills/zodchi-flow/SKILL.md";
 const CLAUDE: &str = "plugins/claude-code/core/skills/zodchi-flow/SKILL.md";
 const MATH: &str = "src/math.mjs";
 const START: &str = "zodchi flow code-package --args \"<args-file>\"";
 const RESUME: &str = "zodchi flow code-package --resume <run-id>";
-const RERUN: &str = "zodchi flow code-package --resume <run-id> --rerun \"<step>\"";
 const FIELDS: &[&str] = &[
     "verdict",
     "approved",
@@ -28,14 +29,6 @@ const FIELDS: &[&str] = &[
     "models",
     "runId",
     "journal",
-];
-const STOP_FIELDS: &[&str] = &[
-    "refused",
-    "stoppedAt",
-    "next",
-    "question",
-    "questions",
-    "infra",
 ];
 const STEPS: &[&str] = &["write", "review 1"];
 
@@ -174,93 +167,7 @@ fn approve(f: &FlowWorld) -> io::Result<()> {
     f.answer("review 1", &FlowWorld::review("approved", vec![]))
 }
 
-struct Skill {
-    rel: &'static str,
-    name: String,
-    description: String,
-    body: String,
-    lines: Vec<String>,
-    brief: String,
-    example: Value,
-}
-
-fn read_skill(root: &Path, rel: &'static str) -> io::Result<Skill> {
-    let text = fs::read_to_string(root.join(rel))?.replace("\r\n", "\n");
-    let malformed = || io::Error::other(format!("missing front matter or fenced example in {rel}"));
-    let (front, body) = text
-        .strip_prefix("---\n")
-        .and_then(|text| text.split_once("\n---\n"))
-        .ok_or_else(malformed)?;
-    let front: BTreeMap<_, _> = front
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .collect();
-    let mut lines = Vec::new();
-    let mut brief = None;
-    let mut example = None;
-    let mut source = body.split_inclusive('\n');
-    let fence = "\x60\x60\x60";
-    while let Some(line) = source.next() {
-        let Some(lang) = line.trim_end_matches('\n').strip_prefix(fence) else {
-            continue;
-        };
-        let block: String = source
-            .by_ref()
-            .take_while(|line| line.trim_end_matches('\n') != fence)
-            .collect();
-        match lang {
-            "sh" => lines.extend(
-                block
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(str::to_owned),
-            ),
-            "markdown" if brief.is_none() => brief = Some(block),
-            "json" if example.is_none() => example = Some(serde_json::from_str::<Value>(&block)?),
-            _ => {}
-        }
-    }
-    Ok(Skill {
-        rel,
-        name: front.get("name").unwrap_or(&"").trim().to_owned(),
-        description: front.get("description").unwrap_or(&"").trim().to_owned(),
-        body: body.to_owned(),
-        lines,
-        brief: brief.ok_or_else(malformed)?,
-        example: example.ok_or_else(malformed)?,
-    })
-}
-
-fn skill_args(
-    w: &mut World,
-    f: &FlowWorld,
-    skill: &Skill,
-    overrides: &Value,
-) -> io::Result<PathBuf> {
-    let sections = [
-        "Goal",
-        "Files",
-        "Done",
-        "Checks",
-        "Verify",
-        "Review boundary",
-    ];
-    check!(
-        w,
-        "the brief template starts with its title",
-        skill.brief.starts_with("# Brief: ")
-    )?;
-    let names = skill
-        .brief
-        .split("\n## ")
-        .skip(1)
-        .map(|section| section.lines().next().unwrap_or("").trim())
-        .collect::<Vec<_>>();
-    check!(
-        w,
-        "the brief template has the sections the doc names, the review boundary last",
-        names == sections
-    )?;
+fn package_args(w: &mut World, f: &FlowWorld, overrides: &Value) -> io::Result<PathBuf> {
     let dir = f.repo.join(".agent-tmp").join("flow").join("two words");
     fs::create_dir_all(&dir)?;
     let brief = dir.join("clamp-brief.md");
@@ -277,11 +184,19 @@ fn skill_args(
             "Out of scope: a second run started at the same instant by the same person.\n",
         ),
     )?;
-    let mut args = skill
-        .example
-        .as_object()
-        .cloned()
-        .ok_or_else(|| io::Error::other("skill args example is not an object"))?;
+    let guide = fs::read_to_string(w.checkout()?.join("docs/flow.md"))?.replace("\r\n", "\n");
+    let example = guide
+        .split_once("\n## Running it\n")
+        .and_then(|(_, section)| section.split_once("\n```json\n"))
+        .and_then(|(_, tail)| tail.split_once("\n```"))
+        .map(|(example, _)| example)
+        .ok_or_else(|| io::Error::other("missing package args example in docs/flow.md"))?;
+    let mut args: serde_json::Map<String, Value> = serde_json::from_str(example)?;
+    check!(
+        w,
+        "the public package example has the six package fields",
+        keys(&json!(args))? == ["brief", "checks", "files", "label", "repo", "verify"]
+    )?;
     let defaults = json!({"label":"clamp","brief":brief,"repo":f.repo,"files":[MATH],
         "checks":["node test/math.test.mjs"],"verify":["node smoke.mjs"]});
     args.extend(defaults.as_object().unwrap().clone());
@@ -342,21 +257,17 @@ fn by_shell(
     w: &mut World,
     exe: &Path,
     bash: &Path,
-    skill: &Skill,
     shape: &str,
     placeholder: &str,
     value: &str,
     env: &[(&str, &str)],
 ) -> io::Result<Reply> {
-    let command = skill
-        .lines
-        .iter()
-        .find(|line| *line == shape)
-        .and_then(|line| line.strip_prefix("zodchi "))
-        .ok_or_else(|| io::Error::other(format!("{} has no command line {shape}", skill.rel)))?;
     let command = format!(
         "\"$ZODCHI_BIN\" {}",
-        command.replace(placeholder, &value.replace('\\', "/"))
+        shape
+            .strip_prefix("zodchi ")
+            .expect("fixture command starts with zodchi")
+            .replace(placeholder, &value.replace('\\', "/"))
     );
     let cwd = w.dir.clone();
     let mut env = env.to_vec();
@@ -364,26 +275,16 @@ fn by_shell(
     invoke(w, bash, &cwd, &["-c", &command], &env)
 }
 
-fn start_by_skill(
+fn start_package(
     w: &mut World,
     f: &FlowWorld,
     exe: &Path,
     bash: &Path,
-    skill: &Skill,
     overrides: &Value,
     env: &[(&str, &str)],
 ) -> io::Result<Reply> {
-    let file = skill_args(w, f, skill, overrides)?;
-    by_shell(
-        w,
-        exe,
-        bash,
-        skill,
-        START,
-        "<args-file>",
-        path_text(&file),
-        env,
-    )
+    let file = package_args(w, f, overrides)?;
+    by_shell(w, exe, bash, START, "<args-file>", path_text(&file), env)
 }
 
 fn run_id_of(w: &World, f: &FlowWorld) -> io::Result<Option<String>> {
@@ -418,11 +319,10 @@ fn valid_run_id(id: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn read_like_skill(
+fn check_package_result(
     w: &mut World,
     f: &FlowWorld,
     o: &mut Observations,
-    skill: &Skill,
     res: &Reply,
 ) -> io::Result<()> {
     let r = &res.json;
@@ -432,11 +332,7 @@ fn read_like_skill(
         res.code == 0 && r["verdict"] == "approved" && r["approved"] == true
     )?;
     for k in FIELDS {
-        check!(
-            w,
-            format!("the skill names {k} and the result has it"),
-            has(r, k) && skill.body.contains(&format!("\x60{k}\x60"))
-        )?;
+        check!(w, format!("the result has {k}"), has(r, k))?;
     }
     check!(
         w,
@@ -457,12 +353,6 @@ fn read_like_skill(
         w,
         "one commit on top of the base, the claimed file only",
         commits.len() == 1 && files == MATH
-    )?;
-    check!(
-        w,
-        "the skill reports commits from rounds[].commit.commit",
-        skill.body.contains("\x60rounds[].commit.commit\x60")
-            && !skill.body.contains("git log <base>")
     )?;
     commits.reverse();
     observe(w, o, "commits", json!(commits));
@@ -505,16 +395,14 @@ fn read_like_skill(
 pub fn flow_entry_cut(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let name = "flow-entry-cut";
     record_flow(bin, out, scratch, name, name, |w, exe, o| {
-        let skill = read_skill(&w.checkout()?, CLAUDE)?;
         let bash = find_bash()?;
         let f = FlowWorld::create(w)?;
         approve(&f)?;
-        let cut = start_by_skill(
+        let cut = start_package(
             w,
             &f,
             exe,
             &bash,
-            &skill,
             &json!({}),
             &[("ZODCHI_FLOW_CUT", "submit write")],
         )?;
@@ -530,7 +418,7 @@ pub fn flow_entry_cut(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Res
         observe(w, o, "discoveredRunId", json!(id));
         check!(
             w,
-            "the run id is found from the journal folder as the skill says",
+            "the cut run id is found in the journal",
             id.as_deref().is_some_and(valid_run_id)
         )?;
         let id = id.unwrap();
@@ -538,7 +426,6 @@ pub fn flow_entry_cut(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Res
             w,
             exe,
             &bash,
-            &skill,
             RESUME,
             "<run-id>",
             &id,
@@ -548,8 +435,8 @@ pub fn flow_entry_cut(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Res
         let commits = f.commits()?;
         observe(w, o, "commitsAtCut", json!(commits));
         check!(w, "the commit exists at the cut", commits.len() == 1)?;
-        let res = by_shell(w, exe, &bash, &skill, RESUME, "<run-id>", &id, &[])?;
-        read_like_skill(w, &f, o, &skill, &res)?;
+        let res = by_shell(w, exe, &bash, RESUME, "<run-id>", &id, &[])?;
+        check_package_result(w, &f, o, &res)?;
         check!(w, "the resume is the same run", res.json["runId"] == id)?;
         let steps = f.steps()?;
         observe(w, o, "stepsAfterResume", json!(steps));
@@ -581,24 +468,14 @@ pub fn flow_entry_cut(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Res
 pub fn flow_entry_cut_result(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let name = "flow-entry-cut-result";
     record_flow(bin, out, scratch, name, name, |w, exe, o| {
-        let skill = read_skill(&w.checkout()?, CLAUDE)?;
         let bash = find_bash()?;
         let f = FlowWorld::create(w)?;
         approve(&f)?;
-        check!(
-            w,
-            "the skill does not leave out a run that has a result.json",
-            skill
-                .body
-                .contains("A saved \x60result.json\x60 does not make it a finished run")
-                && !skill.body.contains("which has no \x60result.json\x60")
-        )?;
-        let cut = start_by_skill(
+        let cut = start_package(
             w,
             &f,
             exe,
             &bash,
-            &skill,
             &json!({}),
             &[("ZODCHI_FLOW_CUT", "result")],
         )?;
@@ -639,8 +516,8 @@ pub fn flow_entry_cut_result(bin: &Path, out: &Path, scratch: Option<&Path>) -> 
         let steps = f.steps()?;
         observe(w, o, "stepsAtSavedResult", json!(steps));
         check!(w, "both model steps ran before the cut", steps == STEPS)?;
-        let res = by_shell(w, exe, &bash, &skill, RESUME, "<run-id>", &id, &[])?;
-        read_like_skill(w, &f, o, &skill, &res)?;
+        let res = by_shell(w, exe, &bash, RESUME, "<run-id>", &id, &[])?;
+        check_package_result(w, &f, o, &res)?;
         check!(
             w,
             "the saved approval returns without a claim refusal or conflict",
@@ -656,193 +533,83 @@ pub fn flow_entry_cut_result(bin: &Path, out: &Path, scratch: Option<&Path>) -> 
     })
 }
 
-fn detached_rule(body: &str) -> Option<Vec<&str>> {
-    let mut lines = body.lines();
-    let lead = lines.find(|line| line.starts_with("After a detached start or resume "))?;
-    if lines.next()? != "" {
-        return None;
-    }
-    let mut rule = vec![lead, ""];
-    rule.extend(lines.take_while(|line| line.starts_with("- ")));
-    (rule.len() > 2).then_some(rule)
+fn check_public_doc(w: &mut World, root: &Path, skill: &str, doc: &str) -> io::Result<()> {
+    const PUBLIC_REPO: &str = "https://github.com/Inkasor/zodchi/blob/main/";
+    check!(
+        w,
+        format!("the installed skill links to {doc}"),
+        skill.contains(&format!("]({PUBLIC_REPO}{doc})")) && root.join(doc).is_file()
+    )
 }
 
-fn check_skill_contract(w: &mut World, root: &Path) -> io::Result<Skill> {
-    let codex = read_skill(root, CODEX)?;
-    let claude = read_skill(root, CLAUDE)?;
+fn check_skill_contract(w: &mut World, root: &Path) -> io::Result<()> {
+    let canonical = fs::read(root.join(CANONICAL))?;
+    for path in [CODEX, CLAUDE] {
+        check!(
+            w,
+            format!("{path} ships the complete canonical skill"),
+            fs::read(root.join(path))? == canonical
+        )?;
+    }
+    let skill = String::from_utf8_lossy(&canonical);
+    let frontmatter = skill
+        .strip_prefix("---\n")
+        .and_then(|text| text.split_once("\n---\n"))
+        .map(|(front, _)| front)
+        .unwrap_or_default();
     check!(
         w,
-        "both skills are named zodchi-flow, as their folders",
-        codex.name == "zodchi-flow" && claude.name == codex.name
+        "the shared skill has its installed name and description",
+        frontmatter.lines().any(|line| line == "name: zodchi-flow")
+            && frontmatter.lines().any(|line| line
+                .strip_prefix("description: ")
+                .is_some_and(|s| !s.is_empty()))
     )?;
-    check!(
-        w,
-        "each has its own description",
-        !codex.description.is_empty()
-            && !claude.description.is_empty()
-            && codex.description != claude.description
-    )?;
-    check!(
-        w,
-        "the two skills share one body",
-        codex.body == claude.body
-    )?;
-    let portable =
-        fs::read_to_string(root.join("skills/zodchi-flow/SKILL.md"))?.replace("\r\n", "\n");
-    let rule = detached_rule(&codex.body);
-    let text = rule.as_deref().unwrap_or_default().join("\n");
-    check!(
-        w,
-        "detached starts and resumes are followed by a wait",
-        text.contains("start waiting right away") && text.contains("\x60--detach\x60")
-    )?;
-    check!(
-        w,
-        "Claude Code waits in the background and reports after notification",
-        text.contains(
-            "In Claude Code, start \x60zodchi flow wait <run-id>\x60 as a background command"
-        ) && text.contains("Claude Code notifies you")
-            && text.contains("Report the result to the person")
-    )?;
-    check!(
-        w,
-        "Codex repeats the bounded foreground wait on timeout",
-        text.contains(
-            "In Codex, run \x60zodchi flow wait <run-id> --timeout-min N\x60 in the foreground"
-        ) && text.contains("repeat while the command exits 3")
-    )?;
-    check!(
-        w,
-        "the skill uses runs --active for discovery and keeps the person informed",
-        text.contains("\x60zodchi flow runs --active\x60")
-            && text.contains("they never have to ask for status")
-    )?;
-    check!(
-        w,
-        "the skill reads detailed status after the wait",
-        text.contains("After the wait ends, use \x60zodchi flow status <run-id>\x60")
-    )?;
-    check!(
-        w,
-        "all three skills give the same detached-run instructions",
-        detached_rule(&claude.body) == rule && detached_rule(&portable) == rule
-    )?;
-    for s in [&codex, &claude] {
+    for doc in ["docs/flow.md", "docs/watching.md"] {
+        check_public_doc(w, root, doc)?;
+    }
+    for command in [
+        r#"zodchi flow guide --repo "<directory>""#,
+        "zodchi flow list",
+        "zodchi flow <workflow> --help",
+        r#"zodchi flow code-package --args "<args-file>" --dry-run"#,
+        r#"zodchi flow <workflow> --args "<args-file>" --detach"#,
+        "zodchi flow runs --active",
+        "zodchi flow attention --short",
+        "zodchi flow wait <run-id>",
+        "zodchi flow wait <run-id> --timeout-min 1",
+        r#"zodchi flow wait <run-id> --on stage --after "<cursor>" --timeout-min 1 --json"#,
+        "zodchi flow status <run-id>",
+        "zodchi flow status <run-id> --handoff --text",
+        r#"zodchi flow reply <run-id> --file "<answer-file>""#,
+        r#"zodchi flow reply <run-id> --allow-files "<paths.json>""#,
+        r#"zodchi flow remark <run-id> --file "<note-file>""#,
+        "zodchi flow <workflow> --resume <run-id>",
+        r#"zodchi flow <workflow> --resume <run-id> --rerun "<step>""#,
+        "zodchi flow apply <run-id>",
+    ] {
         check!(
             w,
-            format!("{}: foreground commands", s.rel),
-            s.lines == [START, RESUME, RERUN]
-        )?;
-        check!(
-            w,
-            "the args file placeholder is quoted",
-            s.lines[0].contains("--args \"<args-file>\"")
-        )?;
-        check!(
-            w,
-            "the examples stay in the foreground",
-            s.lines.iter().all(|line| {
-                let line = line
-                    .replace("<args-file>", "")
-                    .replace("<run-id>", "")
-                    .replace("<step>", "");
-                !line.trim_end().ends_with(['&', '|', ';', '<', '>'])
-                    && !line.contains("nohup")
-                    && !line
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .any(|word| matches!(word, "start" | "disown"))
-            })
-        )?;
-        let lower = s.body.to_ascii_lowercase();
-        check!(
-            w,
-            "the skill says to run in the foreground, with no &, no nohup",
-            lower.contains("foreground")
-                && s.body.contains("no \x60&\x60")
-                && s.body.contains("no \x60nohup\x60")
-        )?;
-        check!(
-            w,
-            "the skill says to set the longest timeout the shell tool allows",
-            lower.contains("timeout")
-        )?;
-        check!(
-            w,
-            "the skill forbids editing the journal",
-            s.body
-                .contains("Do not edit, delete or add files in the journal")
-        )?;
-        check!(
-            w,
-            "the skill forbids resubmitting and names resume",
-            s.body.contains("Never resubmit a model step by hand")
-                && s.body.contains("Resume is the only way back")
-        )?;
-        check!(
-            w,
-            "the skill forbids switching branches",
-            s.body.contains("Never switch branches")
-        )?;
-        check!(
-            w,
-            "the brief carries the review boundary",
-            ["## Review boundary", "Important:", "Out of scope:"]
-                .into_iter()
-                .all(|x| s.brief.contains(x))
-        )?;
-        let commands = s.lines.join("\n");
-        check!(
-            w,
-            "no command pushes or forces",
-            ["--no-verify", "--force", "git push", "push -f"]
-                .into_iter()
-                .all(|x| !commands.contains(x))
-        )?;
-        let hosts: Vec<_> = s
-            .body
-            .match_indices("://")
-            .filter_map(|(index, _)| {
-                let preceding = &s.body[..index];
-                (preceding.ends_with("http") || preceding.ends_with("https"))
-                    .then(|| {
-                        s.body[index + 3..]
-                            .split(|c: char| c.is_whitespace() || "/\"'\x60)".contains(c))
-                            .next()
-                            .unwrap_or_default()
-                    })
-                    .filter(|host| !host.is_empty())
-            })
-            .collect();
-        check!(
-            w,
-            format!("{}: no real host ({})", s.rel, hosts.join(", ")),
-            hosts
-                .iter()
-                .all(|host| matches!(*host, "example.org" | "example.com")
-                    || host.ends_with(".example.org")
-                    || host.ends_with(".example.com"))
-        )?;
-        for k in FIELDS.iter().chain(STOP_FIELDS) {
-            check!(
-                w,
-                format!("the skill names result field {k}"),
-                s.body.contains(&format!("\x60{k}\x60"))
-            )?;
-        }
-        check!(
-            w,
-            "the skill says where to find the cut run",
-            [".zodchi/flows/", "\x60run.json\x60", "\x60result.json\x60"]
-                .into_iter()
-                .all(|x| s.body.contains(x))
+            format!("the shared skill documents {command}"),
+            skill.contains(&format!("`{command}`"))
         )?;
     }
     check!(
         w,
-        "the example has the six package fields",
-        keys(&codex.example)? == ["brief", "checks", "files", "label", "repo", "verify"]
+        "the skill preserves the package review boundary and detached wait behavior",
+        skill.contains("review boundary")
+            && skill.contains("start waiting immediately")
+            && skill.contains("background tool call")
+            && skill.contains("Repeat on timeout (exit 3)")
     )?;
-    Ok(codex)
+    let audit = fs::read_to_string(root.join(AUDIT))?;
+    check_public_doc(w, root, &audit, "docs/workspace-audit.md")?;
+    check!(
+        w,
+        "workspace-audit points to the native workflow",
+        audit.contains("`zodchi flow workspace-audit --help`")
+            && audit.contains(r#"`zodchi flow workspace-audit --args "<args-file>" --detach`"#)
+    )
 }
 
 fn keys(value: &Value) -> io::Result<Vec<&str>> {
@@ -1062,6 +829,33 @@ fn check_cli_contract(
             .all(|row| row["name"]
                 .as_str()
                 .is_some_and(|name| !workflow(name).is_null()))
+    )?;
+    let guide = invoke(
+        w,
+        exe,
+        &f.repo,
+        &["flow", "guide", "--repo", path_text(&f.repo), "--json"],
+        PLAIN,
+    )?;
+    check!(
+        w,
+        "the guide names the selected repository and the native audit help",
+        guide.code == 0
+            && same_path(Path::new(field(&guide.json["target"], "repo")?), &f.repo)
+            && named(
+                &guide.json["routes"]["workflows"],
+                "name",
+                "workspace-audit"
+            )["help"]
+                == json!(["zodchi", "flow", "workspace-audit", "--help"])
+    )?;
+    let audit = flow(w, f, exe, &["workspace-audit", "--help"])?;
+    check!(
+        w,
+        "the native audit help points to the same public guide",
+        audit.code == 0
+            && audit.json["name"] == "workspace-audit"
+            && audit.json["docs"] == "docs/workspace-audit.md"
     )?;
     let releases = children("release");
     check!(
@@ -1423,11 +1217,10 @@ fn local_package(
     f: &FlowWorld,
     exe: &Path,
     bash: &Path,
-    skill: &Skill,
     o: &mut Observations,
 ) -> io::Result<()> {
     approve(f)?;
-    let file = skill_args(w, f, skill, &json!({}))?;
+    let file = package_args(w, f, &json!({}))?;
     let start = ["--args", path_text(&file)];
     let preview = ["--args", path_text(&file), "--dry-run"];
     let source = f.repo.join(MATH);
@@ -1633,9 +1426,21 @@ fn local_package(
     )?;
     fs::write(&source, STUB)?;
 
-    let res = start_by_skill(w, f, exe, bash, skill, &json!({}), &[])?;
-    read_like_skill(w, f, o, skill, &res)?;
+    let res = start_package(w, f, exe, bash, &json!({}), &[])?;
+    check_package_result(w, f, o, &res)?;
     let r = &res.json;
+    let id = field(r, "runId")?;
+    let handoff = flow(w, f, exe, &["status", id, "--handoff", "--text"])?;
+    check!(
+        w,
+        "the public handoff names the approved run and its recorded commit",
+        handoff.code == 0
+            && handoff.out.contains(id)
+            && handoff.out.contains("approved")
+            && handoff
+                .out
+                .contains(field(&r["rounds"][0]["commit"], "commit")?)
+    )?;
     check!(
         w,
         "one round, verified by args.verify, nothing open",
@@ -1746,16 +1551,7 @@ fn local_package(
         review_base
     )?;
     check!(w, "the review carries the diff", diff)?;
-    let again = by_shell(
-        w,
-        exe,
-        bash,
-        skill,
-        RESUME,
-        "<run-id>",
-        field(r, "runId")?,
-        &[],
-    )?;
+    let again = by_shell(w, exe, bash, RESUME, "<run-id>", id, &[])?;
     let steps = f.steps()?;
     observe(w, o, "stepsAfterFinishedResume", json!(steps));
     check!(
@@ -1767,13 +1563,13 @@ fn local_package(
             && steps == STEPS
     )?;
     let override_args = json!({"branch":"elsewhere"});
-    let refused = start_by_skill(w, f, exe, bash, skill, &override_args, &[])?;
+    let refused = start_package(w, f, exe, bash, &override_args, &[])?;
     check!(
         w,
         "exit 2 and refusal name the unsupported option",
         refused.code == 2 && contains(&refused.json["refused"], "args.branch is not supported")
     )?;
-    let agent = start_by_skill(w, f, exe, bash, skill, &override_args, AGENT)?;
+    let agent = start_package(w, f, exe, bash, &override_args, AGENT)?;
     check!(
         w,
         "a workflow refusal remains structured stdout in agent mode",
@@ -2503,11 +2299,11 @@ pub fn flow_entry_local(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::R
     record_flow(bin, out, scratch, name, name, |w, exe, o| {
         let root = w.checkout()?;
         let bash = find_bash()?;
-        let skill = check_skill_contract(w, &root)?;
+        check_skill_contract(w, &root)?;
         let f = FlowWorld::create(w)?;
         check_cli_contract(w, &f, exe, &root, o)?;
         check_cli_diagnostics(w, &f, exe)?;
-        local_package(w, &f, exe, &bash, &skill, o)?;
+        local_package(w, &f, exe, &bash, o)?;
         check_commit_verification(w, &f, exe, o)?;
         check_dry_run_claims(w, exe, o)?;
         check_analysis_writer(w, exe, o)?;
