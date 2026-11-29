@@ -469,6 +469,8 @@ fn cli_catalog_controls_and_invalid_calls() {
             // 1.0.8 W3: owner decisions on one node and landing a finished wave.
             "       zodchi flow wave retry <wave-id> <node> --reason <text>
 ",
+            "       zodchi flow wave retry <wave-id> --final\n",
+            "       zodchi flow wave amend <wave-id> --args <file.json>\n",
             "       zodchi flow wave skip <wave-id> <node> --reason <text>
 ",
             "       zodchi flow wave land <wave-id>

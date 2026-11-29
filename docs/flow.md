@@ -267,6 +267,14 @@ claimed file changed, inspect the conflict before retrying. After an interrupted
 `apply` command to reconcile the files, index and branch with their recorded states. `flow status` reports the
 application receipt. Ordinary packages without `isolated` retain their original round-by-round commit behavior.
 
+`flow apply` exports files using only repository settings for line endings. Git uses local
+`core.autocrlf` and `core.eol`, `.gitattributes` from the tree being applied, `info/attributes`, and the
+local `core.attributesFile` setting, with relative paths anchored at the repository root. The preflight skips
+symlinked worktree `.gitattributes` files and stages the exported bytes in a trial worktree. It uses an
+explicit `core.attributesFile` setting and ignores Git's default user attributes file when the setting is unset.
+On Unix, the preflight misses the trial copy of the attributes file when an absolute `core.attributesFile`
+path goes through a missing directory followed by `..` and the patch creates that directory and writes the file.
+
 A correction with `sourceRun` keeps the original comparison base, starts from the retained commit, and gives
 its new writer and independent reviewer the original brief and prior findings. A correction has its own run ID,
 scope, verification and budget. Use `--resume` for a live, paused or interrupted run.

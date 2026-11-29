@@ -125,6 +125,8 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow wave status <wave-id> [--json]
        zodchi flow wave wait <wave-id> [--timeout-min N]
        zodchi flow wave retry <wave-id> <node> --reason <text>
+       zodchi flow wave retry <wave-id> --final
+       zodchi flow wave amend <wave-id> --args <file.json>
        zodchi flow wave skip <wave-id> <node> --reason <text>
        zodchi flow wave land <wave-id>
        zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]

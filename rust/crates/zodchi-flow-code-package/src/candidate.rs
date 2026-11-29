@@ -639,6 +639,9 @@ fn preflight_application(git: &Git, parent: &str, expected: &str, paths: &[Strin
 // Resolve the existing ancestor before appending missing normal components.
 // This preserves the filesystem's handling of `..` and links, while allowing
 // a planned write to create both its parent directories and its leaf.
+// On Unix an absolute `core.attributesFile` path through a missing directory
+// followed by `..` cannot be matched to its trial copy. This limit is accepted
+// because it requires the same patch to create the directory and write the attributes file.
 fn resolved_destination(path: &Path) -> Option<std::path::PathBuf> {
     match fs::canonicalize(path) {
         Ok(path) => Some(path),
