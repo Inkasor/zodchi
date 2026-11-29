@@ -17,6 +17,13 @@ pub fn set_bin_dir(bin: PathBuf) {
     BIN_DIR.set(bin).expect("binary directory selected once");
 }
 
+pub fn selected_codex_fixture(flow: bool) -> io::Result<PathBuf> {
+    let bin = BIN_DIR.get().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "missing selected --bin-dir for Fake Codex")
+    })?;
+    native_fixture(bin, flow)
+}
+
 fn native_fixture(bin: &Path, flow: bool) -> io::Result<PathBuf> {
     let name = if flow {
         "zodchi-e2e-fake-codex-flow"
