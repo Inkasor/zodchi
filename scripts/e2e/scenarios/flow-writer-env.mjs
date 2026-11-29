@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const NESTED_RUSTC_SOURCE = `const { spawnSync } = require("node:child_process");
 const child = spawnSync("rustc", ["--version", "private-fixture-tool-arg"], { encoding: "utf8" });
@@ -160,20 +161,23 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
     t.eq(new Set(intents.map(event => event.writerBuildGuard.token)).size, 2, "each turn has a separate inbox");
     for (const intent of intents) {
       const request = JSON.parse(fs.readFileSync(path.join(result.json.journal, intent.request), "utf8"));
-      t.eq(request.role.config["shell_environment_policy.set"].PATH, undefined, "the pinned request omits inherited PATH");
+      t.eq(Object.hasOwn(request.role.config["shell_environment_policy.set"], "PATH"), false,
+        "the pinned request omits inherited PATH");
     }
     const denials = events.filter(event => event.kind === "writer tool denied");
-    t.eq(denials.map(event => [event.step, event.tool]).sort(),
-      [["write", "cargo"], ["write", "rustc"], ["write continue 1", "cargo"], ["write continue 1", "rustc"]],
+    const expectedPairs = [["write", "cargo"], ["write", "rustc"], ["write continue 1", "cargo"], ["write continue 1", "rustc"]];
+    const byStepThenTool = ([stepA, toolA], [stepB, toolB]) => stepA.localeCompare(stepB) || toolA.localeCompare(toolB);
+    t.eq(denials.map(event => [event.step, event.tool]).sort(byStepThenTool), expectedPairs.sort(byStepThenTool),
       "resume projects the complete direct and nested receipts exactly once");
     t.eq(new Set(denials.map(event => event.id)).size, 4, "each invocation gets a unique receipt");
     const fields = ["kind", "id", "runId", "step", "round", "attempt", "tool", "invokedAtMs", "seq", "at"].sort();
     t.ok(denials.every(event => event.runId === id && event.round === 0 && event.attempt === 1
-      && JSON.stringify(Object.keys(event).sort()) === JSON.stringify(fields)), "denials contain only the bounded public fields");
+      && isDeepStrictEqual(Object.keys(event).sort(), fields)), "denials contain only the bounded public fields");
     const latest = [...denials].sort((a, b) => b.invokedAtMs - a.invokedAtMs || b.seq - a.seq)[0];
-    t.eq((await status()).writerToolDenials, { count: 4, latest }, "status exposes the projected denials");
+    const expectedDenials = { count: 4, latest };
+    t.ok(isDeepStrictEqual((await status()).writerToolDenials, expectedDenials), "status exposes the projected denials");
     t.eq((await f.flow(["--resume", id])).code, 0, "a finished run can be resumed again");
-    t.eq((await status()).writerToolDenials, { count: 4, latest }, "repeated resume leaves status unchanged");
+    t.ok(isDeepStrictEqual((await status()).writerToolDenials, expectedDenials), "repeated resume leaves status unchanged");
     t.ok(events.some(event => event.kind === "writer prepared"), "a writer workspace was prepared");
     t.ok(!fs.existsSync(writers), "the finished run has no writer workspace");
     const cleanup = events.find(event => event.kind === "cleanup");
