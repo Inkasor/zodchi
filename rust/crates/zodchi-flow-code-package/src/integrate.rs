@@ -1,5 +1,6 @@
-//! Private integration refs for checked candidate trees.
+//! Manual integration on private refs and admission to local branch queues.
 
+use crate::branch_integration;
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 use zodchi_core::util::{fail, Result};
@@ -15,6 +16,8 @@ use zodchi_flow_engine::{
 pub(crate) enum Request<'a> {
     Status { reference: &'a str },
     Integrate { id: &'a str, reference: &'a str, from: Option<&'a str>, checks: Vec<String> },
+    Enqueue { id: &'a str, target: &'a str },
+    QueueStatus { target: &'a str },
 }
 
 pub(crate) struct LandRequest<'a> {
@@ -35,13 +38,26 @@ pub(crate) fn parse_land(args: &[String]) -> Result<LandRequest<'_>> {
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<Request<'_>> {
+    match args.first().map(String::as_str) {
+        Some("--enqueue") => return match args {
+            [_, id, flag, target] if flag == "--onto" && !id.is_empty() && !id.starts_with('-') && !target.is_empty() => {
+                Ok(Request::Enqueue { id, target })
+            }
+            _ => fail("Expected integrate --enqueue <run-id> --onto refs/heads/<branch>."),
+        },
+        Some("--queue-status") => return match args {
+            [_, target] if !target.is_empty() => Ok(Request::QueueStatus { target }),
+            _ => fail("Expected integrate --queue-status refs/heads/<branch>."),
+        },
+        _ => {}
+    }
     if let [flag, reference] = args {
         if flag == "--status" {
             return Ok(Request::Status { reference });
         }
     }
     let Some(id) = args.first().filter(|id| !id.starts_with('-')) else {
-        return fail("Expected integrate <run-id> --onto <ref> or integrate --status <ref>.");
+        return fail("Expected integrate <run-id> --onto <ref>, integrate --status <ref>, integrate --enqueue <run-id> --onto refs/heads/<branch>, or integrate --queue-status refs/heads/<branch>.");
     };
     let mut reference = None;
     let mut from = None;
@@ -167,7 +183,10 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key].as_str().ok_or_else(|| zodchi_core::util::GatewayError(format!("Integration record missing {key}.")))
 }
 
-/// Integrate an approved candidate, or display the durable state of a private ref.
+/// Run manual integration or access a durable branch queue.
+///
+/// `integrate --enqueue <run-id> --onto refs/heads/<branch>` records an approval.
+/// `integrate --queue-status refs/heads/<branch>` lists queued approvals in order.
 pub fn integrate(args: &[String]) -> Result<zodchi_flow_engine::boundary::Exit> {
     let is_status = args.first().is_some_and(|arg| arg == "--status");
     let result = integrate_inner(args);
@@ -225,8 +244,12 @@ fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Val
     use crate::candidate::{approved_candidate, moved_application, Application};
     use zodchi_core::util::read_stored;
     use zodchi_flow_engine::boundary::cut;
+    let reference = match &request {
+        Request::Status { reference } | Request::Integrate { reference, .. } => *reference,
+        Request::Enqueue { id, target } => return branch_integration::enqueue(git, home, id, target),
+        Request::QueueStatus { target } => return branch_integration::status(git, home, target),
+    };
     let (git, home) = (Git::new(&git.root), home.to_path_buf());
-    let reference = match &request { Request::Status { reference } | Request::Integrate { reference, .. } => *reference };
     validate_ref(&git, reference)?;
     let dir = state_dir(&home, &git, reference)?;
     let _lock = Journal::lock_directory(dir.join("lock"))?;
