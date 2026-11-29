@@ -40,7 +40,8 @@ struct Plan {
     base: String,
     reviewer: String,
     pr: Option<u64>,
-    pr_ci: [u64; 2],
+    pr_ci: Vec<u64>,
+    pr_jobs: BTreeMap<u64, BTreeSet<String>>,
     final_ci: Option<u64>,
     release_workflow: u64,
     platform: String,
@@ -132,6 +133,7 @@ impl Plan {
                 "reviewer",
                 "pullRequest",
                 "prCiWorkflows",
+                "prCiJobs",
                 "finalCiWorkflow",
                 "releaseWorkflow",
                 "platform",
@@ -179,18 +181,60 @@ impl Plan {
             name(reviewer),
             "reviewer must be the independent GitHub reviewer's login.",
         )?;
-        let ci: Vec<_> = p["prCiWorkflows"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(positive)
-            .collect();
+        let mut seen = BTreeSet::new();
+        let ci = array(&p["prCiWorkflows"], "prCiWorkflows")?
+            .iter()
+            .map(|id| {
+                positive(id).filter(|id| seen.insert(*id)).ok_or_else(|| {
+                    GatewayError("Supply distinct positive prCiWorkflows IDs.".into())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         require(
-            p["prCiWorkflows"].as_array().is_some_and(|a| a.len() == 2)
-                && ci.len() == 2
-                && ci[0] != ci[1],
-            "Supply two distinct numeric prCiWorkflows IDs.",
+            !ci.is_empty(),
+            "Supply at least one numeric prCiWorkflows ID.",
         )?;
+        let mut pr_jobs = BTreeMap::new();
+        if let Some(jobs) = p.get("prCiJobs") {
+            let jobs = jobs.as_object().ok_or_else(|| {
+                GatewayError(
+                    "prCiJobs must map approved PR workflow IDs to arrays of job names.".into(),
+                )
+            })?;
+            for (key, names) in jobs {
+                let id = ci
+                    .iter()
+                    .copied()
+                    .find(|id| id.to_string() == *key)
+                    .ok_or_else(|| {
+                        GatewayError(format!(
+                            "prCiJobs workflow {key} is absent from prCiWorkflows."
+                        ))
+                    })?;
+                let mut required = BTreeSet::new();
+                for value in array(names, "required PR job names")? {
+                    let job = value
+                        .as_str()
+                        .filter(|job| {
+                            !job.is_empty()
+                                && job.trim() == *job
+                                && !job.chars().any(char::is_control)
+                        })
+                        .ok_or_else(|| {
+                            GatewayError(format!("Invalid required PR job name for workflow {id}."))
+                        })?;
+                    require(
+                        required.insert(job.to_owned()),
+                        format!("Duplicate PR job {job:?} for workflow {id}."),
+                    )?;
+                }
+                require(
+                    !required.is_empty(),
+                    format!("Require at least one PR job name for workflow {id}."),
+                )?;
+                pr_jobs.insert(id, required);
+            }
+        }
         let release_workflow = positive(&p["releaseWorkflow"])
             .ok_or_else(|| GatewayError("Supply a numeric releaseWorkflow ID.".into()))?;
         require(
@@ -232,7 +276,8 @@ impl Plan {
             base: base.into(),
             reviewer: reviewer.into(),
             pr: optional_id(p, "pullRequest")?,
-            pr_ci: [ci[0], ci[1]],
+            pr_ci: ci,
+            pr_jobs,
             final_ci,
             release_workflow,
             platform: platform.into(),
@@ -260,6 +305,26 @@ impl Plan {
         &self.main["refs/heads/".len()..]
     }
 
+    fn ci_policy(&self, policy: &Value) -> Result<(u64, u64)> {
+        let github = &policy["github"];
+        let repository = positive(&github["repositoryId"]).ok_or_else(|| {
+            GatewayError(
+                "Commit a GitHub provider in levels.release.github on the trusted main parent."
+                    .into(),
+            )
+        })?;
+        let workflow = self.final_ci.ok_or_else(|| {
+            GatewayError("The CI release policy requires an approved finalCiWorkflow.".into())
+        })?;
+        require(
+            github["workflowId"] == workflow
+                && github["branch"] == self.main_branch()
+                && field(github, "repository")?.eq_ignore_ascii_case(&self.repository),
+            "The trusted GitHub release provider must match the approved repository, main branch and finalCiWorkflow.",
+        )?;
+        Ok((repository, workflow))
+    }
+
     fn binary(&self) -> String {
         let ext = if self.platform == "win32-x64" {
             ".exe"
@@ -276,7 +341,7 @@ impl Plan {
     fn actions(&self) -> Value {
         json!([
             { "step": PR, "source": self.source, "base": self.main, "head": self.head, "number": self.pr },
-            { "step": REVIEW, "reviewer": self.reviewer, "workflows": self.pr_ci },
+            { "step": REVIEW, "reviewer": self.reviewer, "workflows": self.pr_ci, "jobs": self.pr_jobs },
             { "step": MERGE, "method": "squash", "parent": self.base, "treeFrom": self.head },
             { "step": VERIFY, "commit": "resulting squash commit", "finalCiWorkflow": self.final_ci },
             { "step": TAG, "tag": self.tag(), "annotated": true },
@@ -487,7 +552,8 @@ trait Adapter {
     fn validate_merge(&self, commit: &str, tree: &str) -> Result<()>;
     fn verification(&self, commit: &str) -> Result<Verification>;
     fn verify(&self, id: &str) -> Result<()>;
-    fn receipt(&self, commit: &str, id: &str) -> Result<Value>;
+    fn verify_ci(&self, id: &str) -> Result<Exit>;
+    fn receipt(&self, commit: &str, tree: &str, id: &str) -> Result<Value>;
     fn tag(&self) -> Result<Option<Tag>>;
     fn make_tag(&self, commit: &str) -> Result<String>;
     fn push_tag(&self, object: &str) -> Result<()>;
@@ -656,7 +722,7 @@ impl Sequence<'_> {
             self.step = REVIEW;
             let approval = self.tools.approval(&pr)?;
             let mut checks = Vec::new();
-            for workflow in p.pr_ci {
+            for &workflow in &p.pr_ci {
                 checks.push(self.tools.ci(
                     workflow,
                     &p.head,
@@ -665,9 +731,13 @@ impl Sequence<'_> {
                     Some(&pr),
                 )?);
             }
-            self.finish_step(
-                json!({ "number": number, "head": p.head, "review": approval, "ci": checks }),
-            )?;
+            let review =
+                json!({ "number": number, "head": p.head, "review": approval, "ci": checks });
+            // Before a merge effect exists, a newly observed review or CI attempt
+            // can supersede the previous observation. The merge intent stays pinned.
+            if self.record("receipt").as_ref() != Some(&review) {
+                self.event("receipt", review)?;
+            }
 
             self.step = MERGE;
             require(
@@ -692,6 +762,12 @@ impl Sequence<'_> {
             self.same_pull(Some(number))?
                 .ok_or_else(|| GatewayError("The merge has no pull request receipt yet.".into()))?
         };
+        let expected = json!({ "number": number, "head": p.head, "parent": p.base, "tree": tree });
+        require(
+            self.record("intent").as_ref() == Some(&expected)
+                && self.record("effect").as_ref() == Some(&expected),
+            "The squash target no longer matches the saved merge intent and effect.",
+        )?;
         let commit = pr.merge.ok_or_else(|| GatewayError(format!(
             "The squash outcome for #{number} is unresolved. Confirm its merged commit in GitHub and resume. The merge will not be repeated."
         )))?;
@@ -732,39 +808,67 @@ impl Sequence<'_> {
         let id = field(&pinned, "runId")?;
         self.needed = json!({ "commit": commit, "tree": tree, "verificationRunId": id,
             "policy": pinned["policy"] });
-        let mut ci = Value::Null;
-        match pinned["policy"]["run"].as_str() {
+        let policy = &pinned["policy"];
+        let saved = self.tools.receipt(commit, tree, id);
+        let (receipt, ci) = match policy["run"].as_str() {
             Some("local") => {
-                if self.record("receipt").is_none() && self.tools.receipt(commit, id).is_err() {
+                let receipt = if self.record("receipt").is_none() && saved.is_err() {
                     if self.record("effect").is_none() {
                         self.event("effect", pinned.clone())?;
                     }
                     self.tools.verify(id)?;
-                }
+                    self.tools.receipt(commit, tree, id)
+                } else {
+                    saved
+                };
+                (receipt?, Value::Null)
             }
             Some("ci") => {
+                let (repository, workflow) = p.ci_policy(policy)?;
                 self.needed = json!({ "commit": commit, "tree": tree, "ref": p.main, "event": "push",
-                    "workflowId": p.final_ci, "verificationRunId": id, "policy": pinned["policy"] });
-                let workflow = p.final_ci.ok_or_else(|| GatewayError(
-                    "The CI release policy requires an owner-approved finalCiWorkflow identity for the exact main push.".into()))?;
-                ci = self
+                    "workflowId": workflow, "verificationRunId": id, "policy": policy });
+                let receipt = if saved.is_err() {
+                    let observed = self.tools.verify_ci(id)?;
+                    if observed.code != 0 {
+                        self.needed["verificationVerdict"] = observed.result["verdict"].clone();
+                        self.needed["ciEvidence"] = observed.result["ciEvidence"].clone();
+                        return fail(observed.result["infra"].as_str().unwrap_or(
+                            "The linked CI verifier has no passing result. Inspect its journal and resume the sequence.",
+                        ));
+                    }
+                    self.tools.receipt(commit, tree, id)?
+                } else {
+                    saved?
+                };
+                let ci = self
                     .tools
                     .ci(workflow, commit, "push", p.main_branch(), None)?;
                 self.needed["remoteCi"] = ci.clone();
+                let run = &receipt["ciEvidence"]["run"];
+                require(
+                    ci["repositoryId"] == repository
+                        && run["repository"]["id"] == repository
+                        && run["head_repository"]["id"] == repository
+                        && run["workflow_id"] == workflow
+                        && run["head_sha"] == commit
+                        && run["head_branch"] == p.main_branch()
+                        && run["event"] == "push"
+                        && positive(&run["id"]).is_some()
+                        && run["id"] == ci["runId"]
+                        && run["run_attempt"] == ci["attempt"]
+                        && run["run_number"] == ci["runNumber"],
+                    "The authoritative release receipt does not cover the current GitHub workflow run and attempt.",
+                )?;
+                (receipt, ci)
             }
             _ => return fail("The release verifier returned an unknown policy."),
-        }
-        let receipt = self.tools.receipt(commit, id).map_err(|why| GatewayError(if ci.is_null() {
-            format!("Require a passing release receipt from verify run {id} for {commit}. {}", why.0)
-        } else {
-            format!("Verify run {id} must issue an authoritative CI release receipt for {commit} and the recorded remote CI run. The current release-gate API has no CI receipt provider. {}", why.0)
-        }))?;
+        };
         require(
-            receipt["commit"] == commit
+            receipt["runId"] == id
+                && receipt["commit"] == commit
                 && receipt["tree"] == tree
-                && receipt["releasePlan"] == pinned["policy"]
-                && (ci.is_null() || receipt["ciEvidence"] == ci),
-            "The release receipt does not match the pinned target, release policy or remote CI evidence.",
+                && receipt["releasePlan"] == *policy,
+            "The release receipt does not match the pinned verification run, target and release policy.",
         )?;
         self.finish_step(json!({ "verification": receipt, "remoteCi": ci }))?;
         self.needed = Value::Null;
@@ -1119,6 +1223,31 @@ fn pull_from(row: &Value) -> Result<Pull> {
     })
 }
 
+fn actions_rows<'a>(pages: &'a Value, key: &str) -> Result<Vec<&'a Value>> {
+    let pages = array(pages, "Actions pages")?;
+    let total = pages.first().and_then(|page| page["total_count"].as_u64());
+    let mut rows = Vec::new();
+    let mut ids = BTreeSet::new();
+    for page in pages {
+        require(
+            page["total_count"].as_u64() == total,
+            format!("The Actions {key} count changed during pagination."),
+        )?;
+        for row in array(&page[key], key)? {
+            require(
+                positive(&row["id"]).is_some_and(|id| ids.insert(id)),
+                format!("Missing or duplicate Actions ID in {key}."),
+            )?;
+            rows.push(row);
+        }
+    }
+    require(
+        total == Some(rows.len() as u64),
+        format!("Incomplete Actions {key} listing."),
+    )?;
+    Ok(rows)
+}
+
 fn ci_evidence(
     pages: &Value,
     repository: &str,
@@ -1129,39 +1258,42 @@ fn ci_evidence(
     pr: Option<&Pull>,
 ) -> Result<Value> {
     let mut matching = Vec::new();
-    for page in array(pages, "workflow run pages")? {
-        for row in array(&page["workflow_runs"], "workflow runs")? {
-            if row["workflow_id"] != workflow
-                || row["head_sha"] != head
-                || row["event"] != event
-                || row["head_branch"] != branch
-                || ![&row["repository"], &row["head_repository"]]
-                    .into_iter()
-                    .all(|repo| {
-                        repo["full_name"]
-                            .as_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(repository))
-                    })
+    for row in actions_rows(pages, "workflow_runs")? {
+        let repository_id = positive(&row["repository"]["id"]);
+        if row["workflow_id"] != workflow
+            || row["head_sha"] != head
+            || row["event"] != event
+            || row["head_branch"] != branch
+            || repository_id.is_none()
+            || repository_id != positive(&row["head_repository"]["id"])
+            || ![&row["repository"], &row["head_repository"]]
+                .into_iter()
+                .all(|repo| {
+                    repo["full_name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(repository))
+                })
+        {
+            continue;
+        }
+        if let Some(pr) = pr {
+            if !array(&row["pull_requests"], "workflow pull requests")?
+                .iter()
+                .any(|link| {
+                    link["number"] == pr.number
+                        && link["head"]["sha"] == head
+                        && link["head"]["ref"] == pr.source
+                        && link["base"]["ref"] == pr.main
+                        && link["head"]["repo"]["id"] == row["repository"]["id"]
+                        && link["base"]["repo"]["id"] == row["repository"]["id"]
+                })
             {
                 continue;
             }
-            if let Some(pr) = pr {
-                if !array(&row["pull_requests"], "workflow pull requests")?
-                    .iter()
-                    .any(|link| {
-                        link["number"] == pr.number
-                            && link["head"]["sha"] == head
-                            && link["head"]["ref"] == pr.source
-                            && link["base"]["ref"] == pr.main
-                    })
-                {
-                    continue;
-                }
-            }
-            let number = positive(&row["run_number"])
-                .ok_or_else(|| GatewayError("Missing Actions run number.".into()))?;
-            matching.push((number, row));
         }
+        let number = positive(&row["run_number"])
+            .ok_or_else(|| GatewayError("Missing Actions run number.".into()))?;
+        matching.push((number, row));
     }
     matching.sort_by_key(|(number, _)| *number);
     let (number, row) = matching.pop().ok_or_else(|| {
@@ -1187,10 +1319,39 @@ fn ci_evidence(
         ),
     )?;
     Ok(
-        json!({ "repository": repository, "workflowId": workflow, "runId": id, "attempt": attempt,
+        json!({ "repository": repository, "repositoryId": row["repository"]["id"],
+        "workflowId": workflow, "runId": id, "attempt": attempt,
         "runNumber": number, "head": head, "event": event, "branch": branch,
         "pullRequest": pr.map(|p| p.number), "conclusion": "success" }),
     )
+}
+
+fn required_jobs(pages: &Value, run: &Value, names: &BTreeSet<String>) -> Result<Value> {
+    let rows = actions_rows(pages, "jobs")?;
+    let mut evidence = BTreeMap::new();
+    for name in names {
+        let mut matching = rows
+            .iter()
+            .copied()
+            .filter(|job| job["name"] == name.as_str());
+        let job = matching
+            .next()
+            .ok_or_else(|| GatewayError(format!("Required PR job {name:?} is missing.")))?;
+        require(
+            matching.next().is_none()
+                && job["run_id"] == run["runId"]
+                && job["run_attempt"] == run["attempt"]
+                && job["head_sha"] == run["head"]
+                && job["status"] == "completed"
+                && job["conclusion"] == "success",
+            format!("Required PR job {name:?} must have a unique successful result on the exact head in run {} attempt {}.", run["runId"], run["attempt"]),
+        )?;
+        evidence.insert(
+            name,
+            json!({ "jobId": job["id"], "conclusion": job["conclusion"] }),
+        );
+    }
+    Ok(json!(evidence))
 }
 
 impl Adapter for Native<'_> {
@@ -1227,11 +1388,11 @@ impl Adapter for Native<'_> {
         )?;
         Target::resolve(&p.base, Some(&self.repo))?;
         let config = self.git(&["show", &format!("{}:{}", p.base, verify::CONFIG)])?;
-        let policy = parse_json(&config, "trusted verification policy")?;
-        require(
-            policy["levels"]["release"]["run"] != "ci" || p.final_ci.is_some(),
-            "The trusted CI release policy requires an approved finalCiWorkflow before the sequence can start.",
-        )?;
+        let config = parse_json(&config, "trusted verification policy")?;
+        let policy = &config["levels"]["release"];
+        if policy["run"] == "ci" {
+            p.ci_policy(policy)?;
+        }
         Ok(())
     }
 
@@ -1348,16 +1509,36 @@ impl Adapter for Native<'_> {
         let route = format!(
             "actions/workflows/{workflow}/runs?per_page=100&head_sha={head}&event={event}&branch={query_branch}"
         );
-        let pages = self.api(&route, "GET", None, true)?;
-        ci_evidence(
-            &pages,
-            &self.plan.repository,
-            workflow,
-            head,
-            event,
-            branch,
-            pr,
-        )
+        let read_run = || {
+            let pages = self.api(&route, "GET", None, true)?;
+            ci_evidence(
+                &pages,
+                &self.plan.repository,
+                workflow,
+                head,
+                event,
+                branch,
+                pr,
+            )
+        };
+        let mut run = read_run()?;
+        if let Some(names) = pr.and_then(|_| self.plan.pr_jobs.get(&workflow)) {
+            let route = format!(
+                "actions/runs/{}/attempts/{}/jobs?per_page=100",
+                run["runId"], run["attempt"],
+            );
+            let pages = self.api(&route, "GET", None, true)?;
+            let jobs = required_jobs(&pages, &run, names)?;
+            require(read_run()? == run, "The PR workflow run or attempt changed while reading jobs. Resume to inspect the current attempt.")?;
+            run["jobs"] = jobs;
+        }
+        if event != "push" || Some(workflow) != self.plan.final_ci {
+            // Preserve the journal projection for legacy PR and tag receipts.
+            run.as_object_mut()
+                .expect("Actions run evidence")
+                .remove("repositoryId");
+        }
+        Ok(run)
     }
 
     fn squash(&self, pr: &Pull) -> Result<String> {
@@ -1422,10 +1603,18 @@ impl Adapter for Native<'_> {
             )))
     }
 
-    fn receipt(&self, commit: &str, id: &str) -> Result<Value> {
-        Ok(Target::resolve(commit, Some(&self.repo))?
-            .require_receipt(&self.home, id)?
-            .to_json())
+    fn verify_ci(&self, id: &str) -> Result<Exit> {
+        verify::resume(id, None, None)
+    }
+
+    fn receipt(&self, commit: &str, tree: &str, id: &str) -> Result<Value> {
+        let receipt = Target::resolve(commit, Some(&self.repo))?.require_receipt(&self.home, id)?;
+        require(
+            receipt.run_id == id && receipt.commit == commit && receipt.tree == tree
+                && receipt.policy_commit == self.plan.base,
+            "The authoritative release receipt does not match the pinned run, commit, tree and main parent.",
+        )?;
+        Ok(receipt.to_json())
     }
 
     fn tag(&self) -> Result<Option<Tag>> {
@@ -1692,6 +1881,12 @@ mod tests {
         conflicting_pull: Cell<bool>,
         red: Cell<Option<u64>>,
         ci_policy: Cell<bool>,
+        ci_pending: Cell<bool>,
+        ci_attempt: Cell<u64>,
+        ci_receipt_attempt: Cell<Option<u64>>,
+        ci_receipt_repo: Cell<Option<u64>>,
+        ci_receipt_commit: Cell<Option<&'static str>>,
+        ci_verify_runs: RefCell<Vec<String>>,
         wrong_digest: Cell<bool>,
         lose_create: Cell<bool>,
         lose_merge: Cell<bool>,
@@ -1719,7 +1914,27 @@ mod tests {
         }
 
         fn policy(&self) -> Value {
-            json!({ "run": if self.ci_policy.get() { "ci" } else { "local" }, "policyCommit": BASE })
+            if self.ci_policy.get() {
+                json!({ "version": 2, "run": "ci", "policyCommit": BASE, "github": {
+                    "repository": "fixture/repo", "repositoryId": 71, "workflowId": 10,
+                    "workflowPath": ".github/workflows/ci.yml", "branch": "main",
+                    "checks": [
+                        { "name": "build-windows (push)", "os": "windows", "runnerLabel": "windows-latest", "steps": ["Rust tests"] },
+                        { "name": "build-macos (push)", "os": "macos", "runnerLabel": "macos-latest", "steps": ["Rust tests"] },
+                        { "name": "build-ubuntu (push)", "os": "linux", "runnerLabel": "ubuntu-latest", "steps": ["Rust tests"] }
+                    ]
+                }})
+            } else {
+                json!({ "version": 1, "run": "local", "policyCommit": BASE })
+            }
+        }
+
+        fn ci_run(&self, attempt: u64) -> Value {
+            json!({ "id": 100, "run_number": 7, "run_attempt": attempt, "workflow_id": 10,
+                "path": ".github/workflows/ci.yml", "event": "push", "head_branch": "main",
+                "head_sha": FINAL, "status": "completed", "conclusion": "success",
+                "repository": { "id": 71, "full_name": "fixture/repo" },
+                "head_repository": { "id": 71, "full_name": "fixture/repo" } })
         }
     }
 
@@ -1799,7 +2014,9 @@ mod tests {
                 }
             );
             Ok(
-                json!({ "workflowId": workflow, "runId": workflow * 10, "event": event, "head": head, "branch": branch }),
+                json!({ "repositoryId": 71, "workflowId": workflow, "runId": workflow * 10,
+                    "runNumber": 7, "attempt": self.ci_attempt.get().max(1),
+                    "event": event, "head": head, "branch": branch }),
             )
         }
         fn squash(&self, _: &Pull) -> Result<String> {
@@ -1825,9 +2042,52 @@ mod tests {
             self.verified.set(true);
             Ok(())
         }
-        fn receipt(&self, commit: &str, id: &str) -> Result<Value> {
+        fn verify_ci(&self, id: &str) -> Result<Exit> {
+            self.ci_verify_runs.borrow_mut().push(id.to_owned());
+            if self.ci_pending.get() {
+                let mut run = self.ci_run(self.ci_attempt.get().max(1));
+                run["status"] = json!("in_progress");
+                run["conclusion"] = Value::Null;
+                return Ok(Exit {
+                    code: 2,
+                    result: json!({ "verdict": "waiting-ci", "runId": id,
+                        "infra": "The current attempt has yet to complete.", "ciEvidence": { "run": run }
+                    }),
+                });
+            }
+            self.verified.set(true);
+            Ok(Exit {
+                code: 0,
+                result: json!({ "verdict": "passed", "runId": id }),
+            })
+        }
+        fn receipt(&self, commit: &str, tree: &str, id: &str) -> Result<Value> {
+            assert_eq!(tree, TREE);
             require(self.verified.get(), "missing authoritative receipt")?;
-            Ok(json!({ "runId": id, "commit": commit, "tree": TREE, "releasePlan": self.policy() }))
+            let policy = self.policy();
+            let mut receipt = json!({ "runId": id, "version": policy["version"], "commit": commit,
+                "tree": TREE, "releasePlan": policy, "outcomes": [] });
+            if let Some(attempt) = self.ci_receipt_attempt.get() {
+                let mut run = self.ci_run(attempt);
+                if let Some(repo) = self.ci_receipt_repo.get() {
+                    run["repository"]["id"] = json!(repo);
+                }
+                if let Some(head) = self.ci_receipt_commit.get() {
+                    run["head_sha"] = json!(head);
+                    receipt["commit"] = json!(head);
+                }
+                let jobs = policy["github"]["checks"].as_array().unwrap().iter().enumerate()
+                    .map(|(index, check)| json!({
+                        "id": 1000 + index, "checkRunId": 2000 + index, "run_id": 100,
+                        "run_attempt": attempt, "head_sha": receipt["commit"], "name": check["name"],
+                        "status": "completed", "conclusion": "success", "labels": [check["runnerLabel"]],
+                        "steps": [{ "name": "Rust tests", "number": 1, "status": "completed", "conclusion": "success" }]
+                    }))
+                    .collect::<Vec<_>>();
+                receipt["ciEvidence"] = json!({ "run": run, "jobs": jobs,
+                    "commit": { "sha": receipt["commit"], "tree": { "sha": TREE } } });
+            }
+            Ok(receipt)
         }
         fn tag(&self) -> Result<Option<Tag>> {
             Ok(self.tag.borrow().clone())
@@ -1949,13 +2209,65 @@ mod tests {
     fn remote_ci_success_needs_the_authoritative_receipt() {
         let mut fixture = Fixture::new();
         fixture.remote.ci_policy.set(true);
+        fixture.remote.ci_pending.set(true);
         let result = fixture.run().result;
         assert_eq!(result["stoppedAt"], VERIFY);
         assert_eq!(result["neededEvidence"]["commit"], FINAL);
-        assert_eq!(result["neededEvidence"]["remoteCi"]["runId"], 100);
+        assert_eq!(result["neededEvidence"]["ciEvidence"]["run"]["id"], 100);
         assert_eq!(&*fixture.remote.effects.borrow(), &["create", "merge"]);
         // Even an otherwise passing receipt must bind the exact remote evidence.
         fixture.remote.verified.set(true);
+        assert_eq!(fixture.run().result["stoppedAt"], VERIFY);
+        assert_eq!(&*fixture.remote.effects.borrow(), &["create", "merge"]);
+    }
+
+    #[test]
+    fn pending_ci_resumes_with_the_original_intents_and_the_full_engine_receipt() {
+        let mut fixture = Fixture::new();
+        fixture.remote.ci_policy.set(true);
+        fixture.remote.ci_pending.set(true);
+        assert_eq!(fixture.run().result["stoppedAt"], VERIFY);
+        let intents = |journal: &Journal| {
+            [PR, MERGE, VERIFY].map(|step| journal.last("intent", step, 1).unwrap().clone())
+        };
+        let saved = intents(&fixture.journal);
+        fixture.remote.ci_pending.set(false);
+        fixture.remote.ci_attempt.set(2);
+        fixture.remote.ci_receipt_attempt.set(Some(2));
+        let done = fixture.run();
+        assert_eq!(done.code, 0);
+        assert_eq!(intents(&fixture.journal), saved);
+        assert_eq!(
+            &*fixture.remote.ci_verify_runs.borrow(),
+            &["verify-child", "verify-child"]
+        );
+        assert_eq!(
+            &*fixture.remote.effects.borrow(),
+            &["create", "merge", "push", "install"]
+        );
+        let evidence = &done.result["receipts"][VERIFY];
+        assert_eq!(evidence["remoteCi"]["attempt"], 2);
+        assert_eq!(
+            evidence["verification"]["ciEvidence"]["jobs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn an_old_attempt_wrong_provider_or_different_commit_cannot_unlock_tagging() {
+        let mut fixture = Fixture::new();
+        fixture.remote.ci_policy.set(true);
+        fixture.remote.ci_attempt.set(2);
+        fixture.remote.ci_receipt_attempt.set(Some(1));
+        assert_eq!(fixture.run().result["stoppedAt"], VERIFY);
+        fixture.remote.ci_receipt_attempt.set(Some(2));
+        fixture.remote.ci_receipt_repo.set(Some(72));
+        assert_eq!(fixture.run().result["stoppedAt"], VERIFY);
+        fixture.remote.ci_receipt_repo.set(None);
+        fixture.remote.ci_receipt_commit.set(Some(HEAD));
         assert_eq!(fixture.run().result["stoppedAt"], VERIFY);
         assert_eq!(&*fixture.remote.effects.borrow(), &["create", "merge"]);
     }
@@ -1989,15 +2301,16 @@ mod tests {
             json!({
                 "id": id, "workflow_id": 10, "run_number": number, "run_attempt": 2,
                 "head_sha": head, "event": "push", "head_branch": "v1.2.3",
-                "repository": { "full_name": "fixture/repo" }, "head_repository": { "full_name": "fixture/repo" },
+                "repository": { "id": 71, "full_name": "fixture/repo" },
+                "head_repository": { "id": 71, "full_name": "fixture/repo" },
                 "status": "completed", "conclusion": result
             })
         };
         let good = row(42, 2, FINAL, "success");
         let unrelated = row(43, 3, HEAD, "success");
-        let evidence = |rows| {
+        let evidence = |rows: Vec<Value>| {
             ci_evidence(
-                &json!([{ "workflow_runs": rows }]),
+                &json!([{ "total_count": rows.len(), "workflow_runs": rows }]),
                 "fixture/repo",
                 10,
                 FINAL,
@@ -2012,5 +2325,81 @@ mod tests {
         );
         assert!(evidence(vec![good.clone(), row(44, 3, FINAL, "failure")]).is_err());
         assert!(evidence(vec![good, row(45, 2, FINAL, "success")]).is_err());
+    }
+
+    #[test]
+    fn named_pr_jobs_require_complete_pages_and_the_exact_linked_attempt() {
+        let fixture = Fixture::new();
+        fixture
+            .remote
+            .create_body
+            .replace(Some("existing PR".into()));
+        let pr = fixture.remote.pulls().unwrap().pop().unwrap();
+        let run = json!({
+            "id": 100, "workflow_id": 10, "run_number": 7, "run_attempt": 2,
+            "head_sha": HEAD, "event": "pull_request", "head_branch": pr.source,
+            "repository": { "id": 71, "full_name": "fixture/repo" },
+            "head_repository": { "id": 71, "full_name": "fixture/repo" },
+            "pull_requests": [{ "number": pr.number,
+                "head": { "sha": HEAD, "ref": pr.source, "repo": { "id": 71 } },
+                "base": { "ref": pr.main, "repo": { "id": 71 } }
+            }],
+            "status": "completed", "conclusion": "success"
+        });
+        let select = |current: &Value| {
+            let mut older = run.clone();
+            older["id"] = json!(99);
+            older["run_number"] = json!(6);
+            let pages = json!([
+                { "total_count": 2, "workflow_runs": [older] },
+                { "total_count": 2, "workflow_runs": [current] }
+            ]);
+            ci_evidence(
+                &pages,
+                "fixture/repo",
+                10,
+                HEAD,
+                "pull_request",
+                &pr.source,
+                Some(&pr),
+            )
+        };
+        let selected = select(&run).unwrap();
+        assert_eq!(selected["runId"], 100);
+        let mut merge_ref_run = run.clone();
+        merge_ref_run["head_sha"] = json!(FINAL);
+        assert_eq!(select(&merge_ref_run).unwrap()["runId"], 99);
+        let mut unrelated_pr = run.clone();
+        unrelated_pr["pull_requests"][0]["number"] = json!(11);
+        assert_eq!(select(&unrelated_pr).unwrap()["runId"], 99);
+
+        let job = |id, name| {
+            json!({ "id": id, "name": name, "run_id": 100, "run_attempt": 2,
+            "head_sha": HEAD, "status": "completed", "conclusion": "success" })
+        };
+        let names = BTreeSet::from([
+            "test (windows-latest)".to_owned(),
+            "test (macos-latest)".to_owned(),
+            "test (ubuntu-latest)".to_owned(),
+        ]);
+        let mut pages = json!([
+            { "total_count": 3, "jobs": [job(1, "test (windows-latest)")] },
+            { "total_count": 3, "jobs": [job(2, "test (macos-latest)"), job(3, "test (ubuntu-latest)")] }
+        ]);
+        assert!(required_jobs(&pages, &selected, &names).is_ok());
+        assert!(required_jobs(&json!([pages[0]]), &selected, &names).is_err());
+        for (field, value) in [
+            ("run_attempt", json!(1)),
+            ("run_id", json!(99)),
+            ("head_sha", json!(FINAL)),
+            ("conclusion", json!("skipped")),
+            ("name", json!("test (macos-latest)")),
+        ] {
+            let mut wrong = pages.clone();
+            wrong[1]["jobs"][1][field] = value;
+            assert!(required_jobs(&wrong, &selected, &names).is_err(), "{field}");
+        }
+        pages[1]["jobs"][1]["id"] = json!(2);
+        assert!(required_jobs(&pages, &selected, &names).is_err());
     }
 }

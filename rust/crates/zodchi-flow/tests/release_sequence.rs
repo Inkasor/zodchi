@@ -60,7 +60,15 @@ fn normal_cli_lists_and_previews_the_release_sequence() {
     let exit = ArgsFile::new(&args).preview().unwrap();
     assert_eq!(exit.code, 0);
     assert_eq!(exit.result["status"], "planned");
-    assert_eq!(exit.result["steps"][1]["workflows"], json!([101, 102]));
+    assert_eq!(exit.result["steps"][1]["workflows"], json!([101]));
+    assert_eq!(
+        exit.result["steps"][1]["jobs"]["101"],
+        json!([
+            "test (macos-latest)",
+            "test (ubuntu-latest)",
+            "test (windows-latest)"
+        ])
+    );
     assert_eq!(
         exit.result["steps"][2]["treeFrom"],
         args["releasePlan"]["reviewedSha"]
@@ -75,6 +83,11 @@ fn preview_refuses_unapproved_or_unpinned_targets() {
     for (pointer, value) in [
         ("/releasePlan/approved", json!(false)),
         ("/releasePlan/prCiWorkflows", json!([101, 101])),
+        ("/releasePlan/prCiWorkflows", json!([])),
+        ("/releasePlan/prCiWorkflows", json!([101, 0])),
+        ("/releasePlan/prCiJobs", json!({"999": ["check"]})),
+        ("/releasePlan/prCiJobs", json!({"101": ["check", "check"]})),
+        ("/releasePlan/prCiJobs", json!({"101": []})),
         ("/releasePlan/reviewedSha", json!("HEAD")),
         ("/releasePlan/version", json!("v1.2.3")),
         ("/releasePlan/sourceRef", json!("refs/heads/../release")),
@@ -87,4 +100,17 @@ fn preview_refuses_unapproved_or_unpinned_targets() {
         *args.pointer_mut(pointer).unwrap() = value;
         assert!(ArgsFile::new(&args).preview().is_err(), "{pointer}");
     }
+}
+
+#[test]
+fn preview_keeps_workflow_order_and_supports_whole_workflow_gates() {
+    let mut args = example();
+    args["releasePlan"]["prCiWorkflows"] = json!([102, 101, 104]);
+    args["releasePlan"]
+        .as_object_mut()
+        .unwrap()
+        .remove("prCiJobs");
+    let result = ArgsFile::new(&args).preview().unwrap().result;
+    assert_eq!(result["steps"][1]["workflows"], json!([102, 101, 104]));
+    assert_eq!(result["steps"][1]["jobs"], json!({}));
 }

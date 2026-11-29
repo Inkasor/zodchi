@@ -907,7 +907,7 @@
       "version": "1",
       "domain": "core",
       "purpose": "Carry out an owner-approved GitHub release from an exact reviewed PR head through squash, tag and a verified local installation.",
-      "limits": "Model-free. Same-repository PRs and stable versions. The committed release gate must issue an authoritative receipt for the final squash commit. CI policies currently stop at the evidence handoff.",
+      "limits": "Model-free. Same-repository PRs and stable versions. The committed release gate must issue an authoritative receipt for the exact squash commit. Configured GitHub CI receipts must cover the current push attempt.",
       "required": ["repo", "releasePlan"],
       "docs": "docs/release-sequence.md",
       "dryRun": "zodchi flow release-sequence --args <file.json> --dry-run",
@@ -923,28 +923,37 @@
           "reviewedSha": "2222222222222222222222222222222222222222",
           "mainSha": "1111111111111111111111111111111111111111",
           "reviewer": "independent-reviewer",
-          "prCiWorkflows": [101, 102],
+          "prCiWorkflows": [101],
+          "prCiJobs": {
+            "101": ["test (windows-latest)", "test (macos-latest)", "test (ubuntu-latest)"]
+          },
           "finalCiWorkflow": 101,
           "releaseWorkflow": 103,
           "platform": "linux-x64",
-          "assets": ["zodchi-linux-x64", "zodchi-linux-x64.bundle.json.gz"]
+          "assets": [
+            "LICENSE",
+            "zodchi-win32-x64.exe", "zodchi-win32-x64.bundle.json.gz",
+            "zodchi-linux-x64", "zodchi-linux-x64.bundle.json.gz",
+            "zodchi-darwin-x64", "zodchi-darwin-x64.bundle.json.gz",
+            "zodchi-darwin-arm64", "zodchi-darwin-arm64.bundle.json.gz"
+          ]
         }
       },
       "useWhen": "The release owner has approved the pinned repository, refs, reviewed commit, workflow IDs, platform and expected assets.",
       "avoidWhen": "Use verify --release to obtain a release receipt for an existing commit without changing GitHub refs.",
       "inputs": {
         "repo": "Absolute path to the local GitHub checkout, with origin/HEAD pinned to the approved main parent.",
-        "releasePlan": "Frozen owner approval. Provide approved: true, approval reference, repository, version, sourceRef, mainRef, reviewedSha, mainSha, reviewer, two numeric prCiWorkflows IDs, numeric releaseWorkflow ID, platform and the full set of published assets. Optional pullRequest pins an existing PR. For CI policy supply finalCiWorkflow."
+        "releasePlan": "Frozen owner approval. Provide approved: true, approval reference, repository, version, sourceRef, mainRef, reviewedSha, mainSha, reviewer, a nonempty list of distinct numeric prCiWorkflows IDs, numeric releaseWorkflow ID, platform and the full set of published assets. Optional prCiJobs maps a listed workflow ID to exact required job names. Optional pullRequest pins an existing PR. For GitHub CI policy, finalCiWorkflow must match the committed provider's workflow ID."
       },
       "rules": [
         "Keep the same run ID when waiting for evidence or reconciling an interrupted effect.",
-        "Require a positive review and both successful PR workflows on the exact current head.",
-        "Use a release verification receipt for the resulting squash commit before pushing the annotated tag.",
+        "Require the independent reviewer's GitHub approval, successful PR workflows and any named jobs in the latest attempts bound to the exact PR and head.",
+        "Require the engine-owned release verification receipt for the resulting squash commit and, for GitHub CI, match its current provider run and attempt before pushing the annotated tag.",
         "Install into the run's isolated managed release home and verify the reported version."
       ],
       "refusals": [
         { "reason": "A recorded effect has no matching outcome.", "fix": "Inspect the saved intent and the remote or isolated install state, then resume the same run when the matching evidence is available." },
-        { "reason": "The committed release policy requires an authoritative CI receipt.", "fix": "Use the recorded final commit and remote workflow run to obtain a CI-bound receipt when the release verifier supports it." }
+        { "reason": "The linked CI verification is waiting for evidence on the exact squash commit.", "fix": "Inspect the linked verifier run and resume the release sequence after the required GitHub CI results are available." }
       ],
       "answerForms": [],
       "commands": {
