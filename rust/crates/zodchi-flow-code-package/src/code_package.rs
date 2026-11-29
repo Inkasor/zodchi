@@ -274,7 +274,7 @@ fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
     if is_apply_refusal(waiting) {
         return Some(json!({
             "kind": "resolve-and-resume", "command": resume_command(id),
-            "instruction": "Resolve the patch refusal before resuming, or close the run.",
+            "instruction": waiting["next"].as_str().unwrap_or("Resolve the patch refusal before resuming, or close the run."),
         }));
     }
     let text_command = format!("zodchi flow reply {id} --file <answer.txt>");
@@ -433,6 +433,9 @@ pub fn handle_reply(
     (input.check_reply_open)(journal, id)?;
     if let Some(waiting) = wait.filter(|event| is_apply_refusal(event)) {
         let reason = waiting["reason"].as_str().expect("apply refusal has a reason");
+        if let Some(next) = waiting["next"].as_str() {
+            return fail(format!("Reply needs an owner question. {next}"));
+        }
         return fail(format!("Reply needs an owner question. Resolve the {reason}, then run {} or close the run.", resume_command(id)));
     }
     let scope = reply.allow_files.map(|scope| -> Result<_> {
@@ -1645,6 +1648,9 @@ impl Run {
             self.out.insert("budget".into(), budget.report(self.journal.events()));
         }
         let events = self.journal.events();
+        if let Some(saved) = journal::saved_write(events) {
+            self.out.insert("savedWrite".into(), saved.clone());
+        }
         if let Some(credits) = gateway::credits_report(events, None) {
             self.out.insert("credits".into(), credits);
             if let Some(Value::Array(rounds)) = self.out.get_mut("rounds") {
@@ -1909,12 +1915,20 @@ impl Run {
     }
 
     fn scope_decision<T>(&mut self, step: &str, writer_step: &str, round: u32, paths: &[String]) -> Step<T> {
+        if let Some(path) = paths.iter().find(|path| !patch::plain(path)) {
+            return self.wait_apply_refusal(step, round, "patch refused",
+                &format!("{path:?} is not a plain path relative to the repository."), None);
+        }
         let protected = self.out.contains_key("protectedChanged");
         let question = if protected {
-            format!("Allow the protected changes to {}, reply drop to discard those changes, or close the run?", paths.join(", "))
+            format!("Accept the protected changes to exactly these paths: {}? Reply drop to discard those edits.", paths.join(", "))
         } else {
-            format!("Allow the writer to also change {}?", paths.join(", "))
+            format!("Accept the saved changes to exactly these additional paths: {}?", paths.join(", "))
         };
+        let next = format!(
+            "To accept, use zodchi flow reply {} --allow-files <file.json> with exactly the proposed paths, then resume. To change the patch, close this run and start a new package.",
+            self.id
+        );
         if protected {
             self.out.insert("protectedChanged".into(), json!(paths));
             self.out.insert("stoppedAt".into(), json!(format!("protected checks changed at {step}")));
@@ -1924,6 +1938,7 @@ impl Run {
         }
         self.out.insert("status".into(), json!("waiting"));
         self.out.insert("question".into(), json!(question));
+        self.out.insert("next".into(), json!(next));
         self.keep_claim = true;
         let attempt = self.attempt(step);
         let already_waiting = self.journal.last_event().is_some_and(|event|
@@ -1931,7 +1946,7 @@ impl Run {
         if !already_waiting {
             let event = self.journal.append(json!({
                 "kind": "waiting", "step": step, "writerStep": writer_step, "round": round, "attempt": attempt,
-                "question": question, "scope": paths, "reason": if protected { "protected change" } else { "scope" },
+                "question": question, "next": next, "scope": paths, "reason": if protected { "protected change" } else { "scope" },
             }));
             self.infra(step, event)?;
         }
@@ -1939,20 +1954,62 @@ impl Run {
     }
 
     /// A refusal is not an apply receipt: retain the writer result and retry planning on resume.
-    fn wait_apply_refusal<T>(&mut self, step: &str, round: u32, reason: &str, detail: &str) -> Step<T> {
-        let question = format!("{detail} Nothing of this patch was applied. Resolve the cause and resume, or close the run.");
+    fn wait_apply_refusal<T>(&mut self, step: &str, round: u32, reason: &str, detail: &str, claim: Option<(Vec<String>, Vec<String>)>) -> Step<T> {
+        let question = format!("{detail} Nothing of this patch was applied.");
+        let resume = resume_command(&self.id);
+        let next = if claim.is_some() {
+            format!("Wait for the other package to release the claim, then run {resume}.")
+        } else if reason == "stale patch" {
+            format!("Restore the expected checkout state and run {resume} to retry the saved patch. To change the patch, close this run and start a new package.")
+        } else {
+            "To change the patch, close this run and start a new package.".to_string()
+        };
         self.out.insert("status".into(), json!("waiting"));
         self.out.insert("stoppedAt".into(), json!(format!("{reason} at {step}: {detail}")));
         self.out.insert("question".into(), json!(question));
-        self.out.insert("next".into(), json!(format!("Resolve the refusal, then resume run {}, or close it.", self.id)));
+        self.out.insert("next".into(), json!(next));
         self.keep_claim = true;
         let attempt = self.attempt(step);
-        if !self.journal.last_event().is_some_and(|event| event["kind"] == "waiting" && event["step"] == step && event["question"] == question) {
-            let event = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round,
-                "attempt": attempt, "reason": reason, "question": question }));
-            self.infra(step, event)?;
+        let mut waiting = json!({ "kind": "waiting", "step": step, "round": round,
+            "attempt": attempt, "reason": reason, "question": question, "next": next });
+        if let Some((conflicts, owners)) = claim {
+            waiting["conflicts"] = json!(conflicts);
+            self.out.insert("conflicts".into(), waiting["conflicts"].clone());
+            if !owners.is_empty() {
+                waiting["owningRuns"] = json!(owners);
+                self.out.insert("owningRuns".into(), waiting["owningRuns"].clone());
+            }
+        }
+        if !self.journal.last_event().is_some_and(|event| {
+            waiting.as_object().expect("waiting event").iter().all(|(key, value)| event.get(key) == Some(value))
+        }) {
+            let recorded = self.journal.append(waiting);
+            self.infra(step, recorded)?;
         }
         Err(Halt)
+    }
+
+    fn wait_for_claim<T>(&mut self, step: &str, round: u32, conflicts: Vec<String>, owners: Vec<String>) -> Step<T> {
+        let detail = format!("Open packages claim these files: {}.", conflicts.join("; "));
+        self.wait_apply_refusal(step, round, "claim conflict", &detail, Some((conflicts, owners)))
+    }
+
+    fn record_saved_write(&mut self, turn: &str, round: u32, mut handle: Value, workspace_digest: Option<String>) -> Step<()> {
+        let attempt = self.attempt(turn);
+        if self.journal.last("writer saved", turn, attempt).is_some() {
+            return Ok(());
+        }
+        let receipt = self.journal.last("done", turn, attempt).expect("saved write has a writer result");
+        handle["runId"] = json!(self.id);
+        handle["step"] = json!(turn);
+        handle["attempt"] = json!(attempt);
+        handle["round"] = json!(round);
+        handle["resultSeq"] = receipt["seq"].clone();
+        let recorded = self.journal.append(json!({
+            "kind": "writer saved", "step": turn, "round": round, "attempt": attempt,
+            "savedWrite": handle, "workspaceDigest": workspace_digest,
+        }));
+        self.infra(turn, recorded)
     }
 
     fn approved_paths(&self, round: u32) -> Vec<String> {
@@ -2188,6 +2245,22 @@ impl Run {
         let writer = self.writer.clone();
         let data = self.ask(step, round, WRITER_GATEWAY_ROLE, &writer, &schema(self.patch_schema), prompt, None, |v| patch::parse(v).map(|_| ()))?;
         let p = patch::parse(&data).expect("validated");
+        if p.status == "done" && !p.changes.is_empty() {
+            let mut paths = Vec::new();
+            let mut baseline = Map::new();
+            for change in &p.changes {
+                for path in std::iter::once(&change.path).chain(change.from.iter()).filter(|path| patch::plain(path)) {
+                    if !paths.contains(path) {
+                        paths.push(path.clone());
+                    }
+                }
+                let original = change.from.as_ref().unwrap_or(&change.path);
+                if patch::plain(original) {
+                    baseline.insert(original.clone(), json!(change.base_blob));
+                }
+            }
+            self.record_saved_write(step, round, json!({ "paths": paths, "baselineBlobs": baseline }), None)?;
+        }
         for q in &p.questions {
             if !self.questions.contains(q) {
                 self.questions.push(q.clone());
@@ -2418,9 +2491,12 @@ impl Run {
 
     fn agent_turn(&mut self, step: &str, round: u32, vars: Vec<(&str, String)>, extra: Vec<(String, Vec<u8>)>) -> Step<Patch> {
         let apply_step = format!("apply {step}");
-        let applied = self.done(&apply_step).is_some();
+        // A recorded plan is already validated. Reconcile it without collecting
+        // changes against a checkout that the interrupted apply may have updated.
+        let planned = self.done(&apply_step).is_some()
+            || self.journal.last("intent", &apply_step, self.attempt(&apply_step)).is_some();
         let snapshot = self.writer_snapshot(step, round)?;
-        let root = if applied {
+        let root = if planned {
             PathBuf::new()
         } else {
             let root = agent::workspace(&snapshot);
@@ -2437,7 +2513,7 @@ impl Run {
         let mut used = 0u32;
         loop {
             let turn = if n == 0 { step.to_string() } else { format!("{step} continue {n}") };
-            if !applied {
+            if !planned {
                 self.resume_stalled_writer(step, &turn, round, &mut writer)?;
             }
             let attempt = self.attempt(&turn);
@@ -2486,7 +2562,7 @@ impl Run {
             let summary = data["summary"].as_str().unwrap_or("").to_string();
             let status = data["status"].as_str().unwrap_or("");
             if status == "more" && questions.is_empty() {
-                if !applied {
+                if !planned {
                     let stalled = self.writer_progress(step, &turn, round, &root, &allowed, n > 0)?;
                     if n > 0 && stalled == 0 {
                         used = used.saturating_add(1);
@@ -2510,21 +2586,42 @@ impl Run {
                 }
             }
             let mut changes = Vec::new();
-            if status == "done" && questions.is_empty() && !applied {
-                let mut paths = self.claimed.clone();
-                let approval = self.approved_paths(round);
-                if !approval.is_empty() {
-                    // Verify only extra paths the writer actually touched in its private workspace.
-                    for path in self.infra(&turn, Git::new(&root).dirty())? {
-                        if self.scope_allows(&approval, &path) && patch::claimed_as(&paths, &path).is_none() {
-                            paths.push(path);
-                        }
+            if status == "done" && questions.is_empty() && !planned {
+                let before = self.infra(&turn, snapshot["before"].as_object()
+                    .ok_or_else(|| GatewayError("The saved writer baseline is missing.".into())))?;
+                let baseline_paths: Vec<_> = before.keys().cloned().collect();
+                let state = candidate::writer_state(&root, &baseline_paths);
+                let (dirty, digest) = self.infra(&turn, state)?;
+                if let Some(saved) = self.journal.last("writer saved", &turn, attempt) {
+                    if saved["workspaceDigest"] != digest {
+                        return self.wait_apply_refusal(&apply_step, round, "patch refused",
+                            "The retained writer workspace differs from the saved proposal.", None);
                     }
+                } else {
+                    let baseline: Map<_, _> = before.iter().map(|(path, entry)|
+                        (path.clone(), entry["original"].clone())).collect();
+                    let workspace_seq = self.journal.last("writer prepared", step, 1)
+                        .map(|event| event["seq"].clone()).unwrap_or(Value::Null);
+                    let paths: Vec<_> = dirty.iter().filter(|path| patch::plain(path)).collect();
+                    self.record_saved_write(&turn, round, json!({
+                        "paths": paths, "baselineBlobs": baseline,
+                        "workspaceSeq": workspace_seq, "baselineTree": snapshot["tree"],
+                    }), Some(digest))?;
                 }
-                let observed = agent::changes(&root, &self.git, &snapshot, &paths);
-                match self.infra(&turn, observed)? {
-                    agent::Changes::Scoped(scoped) => changes = scoped,
-                    agent::Changes::Outside(paths) => return self.scope_decision(&apply_step, &turn, round, &paths),
+                let outside: Vec<_> = dirty.iter().filter(|path| patch::claimed_as(&self.claimed, path).is_none()).cloned().collect();
+                let keys = claim_keys(&outside);
+                let (conflicts, owners) = candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
+                if !conflicts.is_empty() {
+                    return self.wait_for_claim(&apply_step, round, conflicts, owners);
+                }
+                let approval = self.approved_paths(round);
+                let mut paths = self.claimed.clone();
+                paths.extend(outside.into_iter().filter(|path| self.scope_allows(&approval, path)));
+                let observed = Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &paths));
+                match observed {
+                    Ok(agent::Changes::Scoped(scoped)) => changes = scoped,
+                    Ok(agent::Changes::Outside(paths)) => return self.scope_decision(&apply_step, &turn, round, &paths),
+                    Err(error) => return self.wait_apply_refusal(&apply_step, round, "patch refused", &error.0, None),
                 }
             }
             if status == "more" && questions.is_empty() {
@@ -2636,9 +2733,14 @@ impl Run {
         let outside = patch::outside(p, &self.claimed);
         let mut added = Vec::new();
         if let Some(folder) = outside.iter().find(|o| plain_ok(o) && self.git.root.join(o.as_str()).is_dir()) {
-            return self.wait_apply_refusal(step, round, "patch refused", &format!("{folder} is a folder; a patch names files"));
+            return self.wait_apply_refusal(step, round, "patch refused", &format!("{folder} is a folder; a patch names files."), None);
         }
         if !outside.is_empty() && p.changes.iter().all(|c| plain_ok(&c.path) && c.from.as_deref().is_none_or(plain_ok)) {
+            let keys = claim_keys(&outside);
+            let (conflicts, owners) = candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
+            if !conflicts.is_empty() {
+                return self.wait_for_claim(step, round, conflicts, owners);
+            }
             let approval = self.approved_paths(round);
             if !self.args.extend_claim {
                 let requested: Vec<_> = outside.iter().filter(|path| !self.scope_allows(&approval, path)).cloned().collect();
@@ -2646,17 +2748,16 @@ impl Run {
                     return self.scope_decision(step, step.strip_prefix("apply ").unwrap_or(step), round, &requested);
                 }
             }
-            let dirty = self.git.dirty();
+            let dirty = Git::with_preview(|| self.git.dirty());
             if let Some(path) = self.infra(step, dirty)?.into_iter().find(|path| patch::claimed_as(&outside, path).is_some()) {
-                self.halt_infra(step, format!("local changes at {step}"), format!("The new claim would overwrite local work at {path}."));
-                return Err(Halt);
+                return self.wait_apply_refusal(step, round, "stale patch", &format!("The new claim would overwrite local work at {path}."), None);
             }
-            let keys: Vec<String> = outside.iter().map(|o| o.to_lowercase()).collect();
             let ext = claims::extend(&self.claims_dir, &self.args.label, &self.id, &keys);
             let conflicts = self.infra(step, ext)?;
             if !conflicts.is_empty() {
-                self.out.insert("conflicts".into(), json!(conflicts));
-                return self.wait_apply_refusal(step, round, "claim conflict", &format!("Open packages claim these files: {}", conflicts.join("; ")));
+                let (current, owners) = candidate::foreign_claims(&self.claims_dir, &self.args.label, &self.id, &keys);
+                let owners = if current == conflicts { owners } else { vec![] };
+                return self.wait_for_claim(step, round, conflicts, owners);
             }
             self.claimed.extend(outside.iter().cloned());
             added = outside;
@@ -2668,7 +2769,7 @@ impl Run {
         let mut retained = p.clone();
         retained.changes.retain(|change| !self.scope_allows(&dropped, &change.path)
             && change.from.as_deref().is_none_or(|path| !self.scope_allows(&dropped, path)));
-        let planned = patch::plan(&self.git, &self.args, &self.seed, &retained, &self.claimed);
+        let planned = Git::with_preview(|| patch::plan(&self.git, &self.args, &self.seed, &retained, &self.claimed));
         let planned = self.infra(step, planned)?;
         let plan = match planned {
             Ok(plan) => plan,
@@ -2684,7 +2785,7 @@ impl Run {
                     Refusal::Stale(why) => ("stale patch", why),
                     Refusal::EditConflict(why) => ("patch refused", why),
                 };
-                return self.wait_apply_refusal(step, round, reason, &detail);
+                return self.wait_apply_refusal(step, round, reason, &detail, None);
             }
         };
         let file = format!("plans/{}.json", gateway::slug(step));

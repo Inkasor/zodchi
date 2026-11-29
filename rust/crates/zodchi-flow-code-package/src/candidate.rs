@@ -11,6 +11,7 @@ use zodchi_core::{
     util::{fail, read_stored, sha256_hex, write_json_atomic, GatewayError, Result},
 };
 use zodchi_flow_engine::{
+    agent,
     boundary::{cut, Exit},
     checks, claims, cleanup,
     git::Git,
@@ -20,6 +21,58 @@ use zodchi_flow_engine::{
 };
 
 pub const BRANCH: &str = "refs/heads/flow-candidate";
+
+/// Pin the state of the retained writer export, including the bytes of dirty
+/// files and its Git baseline. A resume must inspect the same proposal.
+pub(crate) fn writer_state(root: &Path, claimed: &[String]) -> Result<(Vec<String>, String)> {
+    let git = Git::new(root);
+    Git::with_preview(|| {
+        let paths = git.dirty()?;
+        let snapshot = agent::workspace_snapshot(root, claimed)?;
+        let head = git.rev("HEAD")?;
+        let modes = git.run(&["diff", "HEAD", "--summary", "--no-renames"])?;
+        let digest = sha256_hex(json!({
+            "head": head, "paths": paths, "snapshot": snapshot, "summary": modes,
+        }).to_string());
+        Ok((paths, digest))
+    })
+}
+
+/// Read the same open claims used by admission. Display the run only if the
+/// claim supplies one. The claim extension still checks again under its lock.
+pub(crate) fn foreign_claims(dir: &Path, label: &str, id: &str, keys: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut conflicts = Vec::new();
+    let mut owners = Vec::new();
+    if keys.is_empty() {
+        return (conflicts, owners);
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return (conflicts, owners) };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(claim) = read_stored(&path) else { continue };
+        if claim["status"] != "open" || claim["run"] == id || claim["label"] == label {
+            continue;
+        }
+        let owner = claim["run"].as_str().filter(|run| !run.is_empty());
+        let name = claim["label"].as_str().unwrap_or("Unnamed package");
+        for key in keys.iter().filter(|key| claim["files"].as_array().is_some_and(|files|
+            files.iter().any(|file| file.as_str() == Some(key.as_str())))) {
+            if let Some(run) = owner {
+                owners.push(run.to_owned());
+                conflicts.push(format!("{name} (run {run}): {key}"));
+            } else {
+                conflicts.push(format!("{name}: {key}"));
+            }
+        }
+    }
+    conflicts.sort_unstable();
+    owners.sort_unstable();
+    owners.dedup();
+    (conflicts, owners)
+}
 
 fn snapshot_config(output: &str) -> BTreeMap<&str, &str> {
     let mut values = BTreeMap::new();

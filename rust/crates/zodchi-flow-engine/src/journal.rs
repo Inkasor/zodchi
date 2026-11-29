@@ -65,6 +65,13 @@ pub fn application_status(events: &[Value]) -> Option<Value> {
     })
 }
 
+/// The latest retained writer proposal. The handle identifies the exact result
+/// receipt and, for an agent, the private workspace prepared for that result.
+pub fn saved_write(events: &[Value]) -> Option<&Value> {
+    events.iter().rev().find(|event| event["kind"] == "writer saved")
+        .and_then(|event| event.get("savedWrite"))
+}
+
 /// The receipt for the first failed command, with a one-based index within its source.
 /// Keep log paths and omit the command itself and any captured output.
 pub fn failed_check(evidence: &[Value]) -> Option<Value> {
@@ -186,6 +193,9 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     if let Some(commit) = run.get("buildCommit") {
         result["buildCommit"] = commit.clone();
     }
+    if let Some(saved) = saved_write(&events) {
+        result["savedWrite"] = saved.clone();
+    }
     if let Some(details) = hooks.details {
         details(&run, &events, &mut result);
     }
@@ -208,6 +218,11 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     if outcome == "waiting" {
         result["question"] = last["question"].clone();
         if let Some(reason) = last.get("reason") { result["reason"] = reason.clone(); }
+        for field in ["next", "conflicts", "owningRuns"] {
+            if let Some(value) = last.get(field) {
+                result[field] = value.clone();
+            }
+        }
         if last["scope"].is_array() {
             let field = if last["reason"] == "protected change" { "protectedChanged" } else { "outsideClaim" };
             result[field] = last["scope"].clone();
