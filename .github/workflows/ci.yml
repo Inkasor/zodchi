@@ -135,6 +135,8 @@ jobs:
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex-flow${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-windows:
@@ -162,7 +164,7 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e rust/target/debug/zodchi-e2e-fake-codex rust/target/debug/zodchi-e2e-fake-codex-flow
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
         env:
           CI_E2E_BIN_DIR: rust/target/debug
@@ -234,6 +236,8 @@ jobs:
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex-flow${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-macos:
@@ -261,7 +265,7 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e rust/target/debug/zodchi-e2e-fake-codex rust/target/debug/zodchi-e2e-fake-codex-flow
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
         env:
           CI_E2E_BIN_DIR: rust/target/debug
@@ -333,6 +337,8 @@ jobs:
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex-flow${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-ubuntu:
@@ -360,7 +366,7 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e rust/target/debug/zodchi-e2e-fake-codex rust/target/debug/zodchi-e2e-fake-codex-flow
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
         env:
           CI_E2E_BIN_DIR: rust/target/debug

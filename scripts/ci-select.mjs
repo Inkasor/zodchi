@@ -573,7 +573,7 @@ async function runRustShard(names, out, { rust, binDir }) {
       // Detached workers can hold the executable open after the harness exits.
       runBinDir = path.join(scratch, "bin");
       fs.mkdirSync(runBinDir);
-      for (const name of ["zodchi", "zodchi-server"].map(exe)) {
+      for (const name of ["zodchi", "zodchi-server", "zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow"].map(exe)) {
         fs.copyFileSync(path.join(binDir, name), path.join(runBinDir, name));
       }
     }

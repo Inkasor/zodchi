@@ -315,7 +315,9 @@ function stubRunners(t) {
     }
     const out = args[args.indexOf("--out") + 1];
     const binDir = args[args.indexOf("--bin-dir") + 1];
-    for (const file of ["zodchi", "zodchi-server"]) {
+    const binaries = ["zodchi", "zodchi-server"];
+    if (kind === "rust") binaries.push("zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow");
+    for (const file of binaries) {
       fs.accessSync(path.join(binDir, file + (process.platform === "win32" ? ".exe" : "")));
     }
     const names = kind === "rust" ? args.slice(6) : args.slice(7);
@@ -353,7 +355,7 @@ function stubRunners(t) {
     }
     process.exitCode = codes.includes(1) ? 1 : codes.includes(2) ? 2 : codes[0];
   `);
-  for (const name of ["zodchi", "zodchi-server"]) {
+  for (const name of ["zodchi", "zodchi-server", "zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow"]) {
     fs.writeFileSync(path.join(dir, name + (process.platform === "win32" ? ".exe" : "")), "");
   }
   const coverageManifest = writeCoverage(dir);
