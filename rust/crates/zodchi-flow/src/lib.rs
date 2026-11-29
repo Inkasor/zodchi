@@ -358,6 +358,17 @@ fn wave(args: &[String]) -> Result<Exit> {
 
 /// `zodchi flow <workflow> ...`: the result of the run.
 pub fn cli(args: &[String]) -> Result<Exit> {
+    dispatch(args, &mut None)
+}
+
+/// Dispatch for the terminal, which can print a requested text form in place of JSON.
+pub fn terminal_cli(args: &[String]) -> Result<(Exit, Option<String>)> {
+    let mut text = None;
+    let exit = dispatch(args, &mut text)?;
+    Ok((exit, text))
+}
+
+fn dispatch(args: &[String], text: &mut Option<String>) -> Result<Exit> {
     let Some(name) = args.first() else { return fail(USAGE) };
     let entry = registry::get(name);
     let preview = entry.and_then(|entry| entry.dry_run);
@@ -368,7 +379,7 @@ pub fn cli(args: &[String]) -> Result<Exit> {
         "cleanup" => return cleanup::cli(&args[1..]),
         "runs" => return runs::list(&args[1..]),
         "attention" => return runs::attention(&args[1..]),
-        "wait" => return runs::wait(&args[1..]),
+        "wait" => return runs::wait(&args[1..], text),
         "cancel" | "close" => {
             let [_, id, flag, reason] = args else { return fail(USAGE) };
             if flag != "--reason" {
@@ -391,6 +402,19 @@ pub fn cli(args: &[String]) -> Result<Exit> {
         }
         [command, id] if command == "status" => return control::status(id),
         [command, id, flag] if command == "status" && flag == "--handoff" => return control::handoff(id),
+        [command, id, flag] if command == "status" && flag == "--short" => {
+            let exit = runs::short_status(id, false)?;
+            *text = Some(control::render_run(&exit.result["run"]));
+            return Ok(exit);
+        }
+        [command, id, flag, json] if command == "status" && flag == "--short" && json == "--json" => {
+            return runs::short_status(id, false);
+        }
+        [command, id, flag, mode] if command == "status" && flag == "--handoff" && mode == "--text" => {
+            let exit = runs::short_status(id, true)?;
+            *text = Some(control::render_handoff(&exit.result));
+            return Ok(exit);
+        }
         [command, id] if command == "apply" => return zodchi_flow_code_package::apply(id),
         [command, rest @ ..] if command == "wave" => return wave(rest),
         [command, rest @ ..] if command == "integrate" => return zodchi_flow_code_package::integrate(rest),

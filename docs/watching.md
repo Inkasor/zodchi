@@ -30,8 +30,13 @@ run that is already waiting for an answer, stopped, or finished. A newly selecte
 uses that same current-state baseline. Keep passing the cursor so `--all` can still see a run that finished between
 calls. Once a run's finish is delivered, later waits with that cursor skip it.
 
-The command always prints a JSON object with `schemaVersion: 1`, `status`, `events`, and `cursor`. The optional
-`--json` flag leaves the output the same. A response with `status: "changed"` includes events of kind `stage`,
+The default response prints one line per transition with the run identity, state, stage, elapsed time in the
+stage, and journal sequence. A stage change names the previous and new stages. Questions, stops, and finishes
+have indented details. The last line is `cursor: <cursor>`. On timeout, the output is `timeout` followed by the
+cursor line. Pass just the cursor value to `--after`.
+
+Use `--json` for the versioned object with `schemaVersion: 1`, `status`, `events`, and `cursor`.
+A response with `status: "changed"` includes events of kind `stage`,
 `question`, `stopped`, or `finished`. Each event identifies the run and carries its journal sequence and time.
 A stop reported by the worker receipt uses the latest journal state for `seq` and `at`. It can share a sequence
 with an earlier event. If the journal is empty, the stop uses `seq: 0` and `at: null`. A finish is delivered after
@@ -46,6 +51,21 @@ still selected. Use the returned cursor to keep any newly selected runs in later
 | `1` | Wrong call, invalid cursor, or every selected run has finished and its finish was already delivered. |
 | `2` | At least one question, stop, refusal, or unsuccessful finish was delivered. Read all the events. |
 | `3` | The wait timed out. Pass its cursor to continue. |
+
+## Inspect one run
+
+```text
+zodchi flow status <run-id> --short [--json]
+zodchi flow status <run-id> --handoff --text
+```
+
+`--short` prints the current run in the same format as a stage wait, including its round, retry attempt, and check
+slot holder when recorded. A waiting run includes its question and reply instructions. A stop includes recorded
+command evidence and the log path. A finish names the outcome and shows whether the candidate was applied.
+`--short --json` returns a versioned snapshot with these details and commands as argument arrays.
+
+`--handoff --text` also lists selected models and the models that answered, recorded commit hashes, application
+and verification state, and the location of each open finding. Plain `status` and `status --handoff` return JSON.
 
 ## Claude Code
 

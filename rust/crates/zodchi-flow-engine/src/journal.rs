@@ -65,6 +65,19 @@ pub fn application_status(events: &[Value]) -> Option<Value> {
     })
 }
 
+/// The receipt for the first failed command, with a one-based index within its source.
+/// Keep log paths and omit the command itself and any captured output.
+pub fn failed_check(evidence: &[Value]) -> Option<Value> {
+    let (index, item) = evidence.iter().enumerate().find(|(_, item)| {
+        item["source"].is_string() && item.get("exitCode").is_some() && item["exitCode"] != 0
+    })?;
+    let source = &item["source"];
+    let command_index = evidence[..=index].iter().filter(|entry| &entry["source"] == source).count();
+    Some(json!({
+        "source": source, "index": command_index, "exitCode": item["exitCode"], "log": item["log"],
+    }))
+}
+
 /// Administrative events leave the stopped step in place.
 pub fn last_state_event(events: &[Value]) -> Option<&Value> {
     events.iter().rev().find(|event| {

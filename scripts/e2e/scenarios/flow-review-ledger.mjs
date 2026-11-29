@@ -127,6 +127,17 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     t.eq(form?.command ?? null, `zodchi flow reply ${id} --file <answer.txt>`, "status shows how to reply to this run");
     t.eq(form?.options ?? null, ["accept", "attach context or verification", "review again"], "status lists the accepted options");
     t.eq(form?.template ?? null, template, "status shows the answer template for the open gap");
+    const short = await cli(t, f, ["status", id, "--short"], { ZODCHI_AGENT: "1" });
+    const unindent = text => text.split(/\r?\n/).map(line => line.replace(/^    /, "")).join("\n");
+    t.ok(short.code === 0 && short.out.startsWith(`clamp  ${id}  code-package  waiting`) &&
+      unindent(short.out).includes(status.json.question) && unindent(short.out).includes(template) &&
+      short.out.includes(form.command) && short.out.includes(`zodchi flow code-package --resume ${id} --detach`),
+    "short status prints the full question, answer file template, reply and resume commands in agent mode");
+    const shortJson = await cli(t, f, ["status", id, "--short", "--json"], { ZODCHI_AGENT: "1" });
+    const question = shortJson.json?.run?.questions?.[0];
+    t.eq([shortJson.code, question?.question ?? null, question?.answerForm?.template ?? null, question?.answerForm?.command ?? null],
+      [0, status.json.question, template, ["zodchi", "flow", "reply", id, "--file", "<answer.txt>"]],
+      "short JSON exposes the same question and template with an argument array for the reply");
 
     const eventFile = path.join(status.json.journal, "events.jsonl");
     const before = fs.readFileSync(eventFile);
@@ -152,6 +163,17 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     t.eq([resumed.json?.status, resumed.json?.stoppedAt], ["waiting", "not-converging"], "the owner is asked again after the authorized round");
     t.ok(JSON.stringify(resumed.json).includes("F1"), "the earlier finding remains open");
     t.ok(!f.steps().includes("close 4"), "no further writer turn runs without a decision");
+    fs.writeFileSync(replyFile, "accept");
+    t.eq((await cli(t, f, args)).code, 0, "the owner accepts the isolated candidate with its open finding");
+    const finished = await f.flow(["--resume", id]);
+    const candidate = finished.json?.candidate?.commit;
+    t.ok(finished.code === 0 && typeof candidate === "string" && /^[0-9a-f]{40,64}$/.test(candidate),
+      "accepting the candidate finishes the same run with its full commit hash");
+    const handoff = await cli(t, f, ["status", id, "--handoff", "--text"]);
+    t.ok(handoff.code === 0 && handoff.out.includes("reviewer: codex/fake-reviewer high (answered)") &&
+      handoff.out.includes(`candidate commit: ${candidate}`) &&
+      handoff.out.includes("finding: F1 important src/math.mjs:1"),
+    "the finished handoff names the reviewer who answered, candidate commit and open finding");
   });
 
   scenario("flow-review-ledger-continue-writer-gap", "a writer-closeable gap after continue goes to the writer", async (t) => {

@@ -793,7 +793,7 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
         return Ok(0);
     }
     if command == Some(Command::Flow) {
-        let exit = zodchi_flow::cli(&args[1..]).map_err(|error| {
+        let (exit, text) = zodchi_flow::terminal_cli(&args[1..]).map_err(|error| {
             if agent {
                 if let Some(provider) = SignIn::for_gate(&error.0) {
                     return Failure::sign_in(provider);
@@ -801,7 +801,11 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
             }
             Failure::from(error)
         })?;
-        print(&exit.result);
+        if let Some(text) = text {
+            println!("{text}");
+        } else {
+            print(&exit.result);
+        }
         if agent {
             if let Some(provider) = zodchi_flow::sign_in_required(&args[1..], &exit) {
                 return Err(Failure::sign_in(provider));

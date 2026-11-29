@@ -6,6 +6,8 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
+    fmt::Write as _,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -18,7 +20,11 @@ use zodchi_core::{
 
 pub fn status(id: &str) -> Result<Exit> {
     let mut exit = journal::status(id, registry::status_hooks())?;
-    let result = &mut exit.result;
+    add_free_text_form(id, &mut exit.result);
+    Ok(exit)
+}
+
+fn add_free_text_form(id: &str, result: &mut Value) {
     if result["status"] == "waiting" && result["question"].is_string()
         && result["reason"] != "budget" && result.get("answerForm").is_none()
     {
@@ -27,7 +33,615 @@ pub fn status(id: &str) -> Result<Exit> {
             "command": format!("zodchi flow reply {id} --file <answer.txt>"),
         });
     }
-    Ok(exit)
+}
+
+fn command_args(command: &Value) -> Value {
+    // Status answer forms generate fixed commands with a run ID and a file placeholder.
+    json!(command.as_str().map(|form| form.split_whitespace().collect::<Vec<_>>()))
+}
+
+fn questions(id: &str, workflow: &str, run: &Value, records: &[Value], event: &Value) -> Value {
+    let mut reported = json!({ "runId": id, "status": "waiting" });
+    if let Some(details) = registry::status_hooks().details {
+        details(run, records, &mut reported);
+    }
+    reported["question"] = event["question"].clone();
+    if let Some(reason) = event.get("reason") {
+        reported["reason"] = reason.clone();
+    }
+    add_free_text_form(id, &mut reported);
+    let form = reported["answerForm"].as_object().map(|form| {
+        let mut form = form.clone();
+        for key in ["command", "textCommand"] {
+            if let Some(command) = form.get_mut(key) {
+                *command = command_args(command);
+            }
+        }
+        form
+    });
+    let resume = json!(["zodchi", "flow", workflow, "--resume", id, "--detach"]);
+    let question = &reported["question"];
+    let decisions: Vec<_> = event["decisions"].as_array().into_iter().flatten()
+        .filter_map(|decision| decision.get("question").filter(|question| question.is_string()))
+        .cloned().collect();
+    let separate = decisions.len() > 1 && question.as_str().is_some_and(|question| {
+        decisions.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n") == question
+    });
+    let questions = match question {
+        Value::Array(items) => items.as_slice(),
+        Value::Null => &[],
+        _ if separate => &decisions,
+        question => std::slice::from_ref(question),
+    };
+    json!(questions.iter().map(|question| {
+        let mut detail = json!({ "question": question, "resumeCommand": resume });
+        if let Some(form) = &form {
+            detail["answerForm"] = json!(form);
+        }
+        detail
+    }).collect::<Vec<_>>())
+}
+
+fn latest_round(result: &Value) -> &Value {
+    result["rounds"].as_array().and_then(|rounds| rounds.last()).unwrap_or(&Value::Null)
+}
+
+fn candidate_commit(result: &Value) -> Option<&str> {
+    result["candidate"]["commit"].as_str()
+        .or_else(|| latest_round(result)["commit"]["commit"].as_str())
+        .or_else(|| result["commit"].as_str())
+}
+
+fn application(run: &Value, records: &[Value], result: &Value) -> (Option<bool>, Value) {
+    let receipt = zodchi_flow_engine::journal::application_status(records)
+        .unwrap_or_else(|| result["application"].clone());
+    let applied = if receipt["status"] == "applied" {
+        Some(true)
+    } else if receipt["status"] == "pending_reconciliation" {
+        None
+    } else if run["workflow"] == "code-package" && run["isolated"] == false
+        && latest_round(result)["commit"]["commit"].is_string()
+    {
+        Some(true)
+    } else if run["workflow"] == "code-package" || receipt["status"] == "pending" {
+        Some(false)
+    } else {
+        None
+    };
+    (applied, receipt)
+}
+
+fn stopped_details(row: &Value, records: &[Value], event: &Value, receipt: &Value) -> Value {
+    let at = row["stoppedAt"].as_str()
+        .or_else(|| (event["kind"] == "stop").then(|| event["stoppedAt"].as_str()).flatten())
+        .or_else(|| receipt["stoppedAt"].as_str())
+        .or_else(|| event["step"].as_str());
+    let check_step = match at {
+        Some("verify full") => Some("verify full"),
+        Some(at) if at.starts_with("checks (") => records.iter().rev().find_map(|record| {
+            record["step"].as_str().filter(|step| {
+                step.starts_with("checks ")
+                    && matches!(record["kind"].as_str(), Some("check ended" | "check started" | "done"))
+            })
+        }),
+        _ => None,
+    };
+    let event_step = event["checkStep"].as_str().or_else(|| event["step"].as_str());
+    let step = check_step.or(event_step);
+    let retained = if at == Some("verify full") {
+        &receipt["fullVerification"]["evidence"]
+    } else if at.is_some_and(|at| at.starts_with("checks")) {
+        &receipt["verification"]["evidence"]
+    } else {
+        &receipt["setupFailure"]["evidence"]
+    };
+    let mut command = retained.as_array().and_then(|evidence| zodchi_flow_engine::journal::failed_check(evidence));
+    let attempt = step.map(|step| {
+        let stopped_attempt = event["attempt"].as_u64().filter(|_| event_step == Some(step));
+        stopped_attempt.unwrap_or_else(|| {
+            records.iter().rev().find(|event| event["step"] == step && event["attempt"].is_u64())
+                .and_then(|event| event["attempt"].as_u64()).unwrap_or(1)
+        })
+    });
+    let check_events: Vec<_> = records.iter().filter(|event| {
+        step.is_some_and(|step| event["step"] == step) && event["attempt"].as_u64() == attempt
+    }).collect();
+    if command.is_none() {
+        command = check_events.iter().rev()
+            .find_map(|event| event["result"]["evidence"].as_array()
+                .and_then(|evidence| zodchi_flow_engine::journal::failed_check(evidence)));
+        if command.is_none() {
+            let evidence: Vec<_> = check_events.iter().filter(|event| event["kind"] == "check ended")
+                .filter_map(|event| event.get("result").cloned()).collect();
+            command = zodchi_flow_engine::journal::failed_check(&evidence);
+        }
+    }
+    let started = command.as_ref().is_some_and(|command| command["exitCode"].is_number())
+        || check_events.iter().any(|event| event["kind"] == "check started");
+    json!({ "stoppedAt": at, "command": command, "commandStarted": started, "next": receipt["next"] })
+}
+
+pub(crate) fn describe_run(row: &mut Value, run: &Value, records: &[Value], result: Option<&Value>, worker: Option<&Value>) {
+    let event = journal::last_state_event(records).unwrap_or(&Value::Null);
+    let receipt = result.or(worker).unwrap_or(&Value::Null);
+    match row["state"].as_str() {
+        Some("waiting") => {
+            row["questions"] = questions(
+                row["runId"].as_str().unwrap_or_default(), row["workflow"].as_str().unwrap_or_default(),
+                run, records, event,
+            );
+        }
+        Some("stopped") => row["stop"] = stopped_details(row, records, event, receipt),
+        Some("finished") => {
+            let (applied, application) = application(run, records, receipt);
+            let verdict = receipt["verdict"].as_str().or_else(|| {
+                journal::finished_event(records, result).and_then(|event| event["verdict"].as_str())
+            });
+            row["finish"] = json!({
+                "verdict": verdict, "openFindings": receipt["openFindings"].as_array().map(Vec::len),
+                "candidateCommit": candidate_commit(receipt), "applied": applied,
+                "applicationStatus": application["status"],
+            });
+            if row["stoppedAt"].is_string() || receipt["stoppedAt"].is_string() {
+                row["stop"] = stopped_details(row, records, event, receipt);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn single_line(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
+}
+
+fn run_line(row: &Value) -> String {
+    let mut columns = Vec::new();
+    if let Some(label) = row["label"].as_str().filter(|label| !label.is_empty()) {
+        columns.push(single_line(label));
+    }
+    for key in ["runId", "workflow"] {
+        columns.push(single_line(row[key].as_str().unwrap_or_default()));
+    }
+    let mut state = row["state"].as_str().unwrap_or_default().to_owned();
+    if let Some(outcome) = row["outcome"].as_str() {
+        let _ = write!(state, " · {}", single_line(outcome));
+    }
+    columns.push(state);
+    if let Some(stage) = row["stage"].as_str() {
+        let mut stage = single_line(stage);
+        if let Some(previous) = row["previousStage"].as_str() {
+            stage = format!("{} → {stage}", single_line(previous));
+        }
+        if let Some(round) = row["round"].as_u64() {
+            let _ = write!(stage, " r{round}");
+        }
+        if let Some(attempt) = row["attempt"].as_u64().filter(|attempt| *attempt > 1) {
+            let _ = write!(stage, " attempt {attempt}");
+        }
+        if let Some(holder) = row["queuedBehind"].as_str() {
+            let _ = write!(stage, " · queued behind {}", single_line(holder));
+        }
+        columns.push(stage);
+    }
+    if let Some(applied) = row["finish"]["applied"].as_bool() {
+        columns.push(format!("applied: {}", if applied { "yes" } else { "no" }));
+    }
+    columns.push(row["elapsedSec"].as_u64().map_or_else(
+        || "time unknown".to_owned(), |seconds| format!("{:02}m{:02}s", seconds / 60, seconds % 60),
+    ));
+    columns.push(format!("#{}", row["seq"].as_u64().unwrap_or(0)));
+    columns.join("  ")
+}
+
+fn block(text: &mut String, label: &str, value: &str) {
+    let _ = write!(text, "\n  {label}:");
+    for line in value.split('\n') {
+        let _ = write!(text, "\n    {line}");
+    }
+}
+
+fn render_questions(text: &mut String, row: &Value) {
+    for detail in row["questions"].as_array().into_iter().flatten() {
+        let question = &detail["question"];
+        let formatted;
+        let question = if let Some(question) = question.as_str() {
+            question
+        } else {
+            formatted = question.to_string();
+            &formatted
+        };
+        block(text, "question", question);
+        let form = &detail["answerForm"];
+        for (key, label) in [("template", "answer template"), ("textTemplate", "text answer template")] {
+            if let Some(template) = form[key].as_str() {
+                block(text, label, template);
+            }
+        }
+        for (command, label) in [
+            (&form["command"], "reply"), (&form["textCommand"], "text reply"), (&detail["resumeCommand"], "resume"),
+        ] {
+            if let Some(args) = command.as_array() {
+                let command = args.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+                let _ = write!(text, "\n  {label}: {command}");
+            }
+        }
+    }
+}
+
+fn render_stop(text: &mut String, stop: &Value) {
+    if !stop.is_object() {
+        return;
+    }
+    if let Some(at) = stop["stoppedAt"].as_str() {
+        let _ = write!(text, "\n  stoppedAt: {at}");
+    }
+    let command = &stop["command"];
+    if let (Some(source), Some(index)) = (command["source"].as_str(), command["index"].as_u64()) {
+        let _ = write!(text, "\n  {source} {index}");
+        if let Some(code) = command["exitCode"].as_i64() {
+            let _ = write!(text, " · exit {code}");
+        } else {
+            text.push_str(" · no exit code recorded");
+        }
+        if let Some(log) = command["log"].as_str() {
+            let _ = write!(text, "\n  log: {log}");
+        }
+    } else if stop["commandStarted"] == true {
+        text.push_str("\n  command started · failed command receipt unavailable");
+    }
+    if stop["commandStarted"] != true {
+        text.push_str("\n  no command started for this stop");
+    }
+    if let Some(next) = stop["next"].as_str() {
+        let _ = write!(text, "\n  next: {next}");
+    }
+}
+
+pub(crate) fn render_run(row: &Value) -> String {
+    let mut text = run_line(row);
+    render_questions(&mut text, row);
+    render_stop(&mut text, &row["stop"]);
+    let finish = &row["finish"];
+    if let Some(count) = finish["openFindings"].as_u64() {
+        let _ = write!(text, "\n  open findings: {count}");
+    }
+    if let Some(commit) = finish["candidateCommit"].as_str() {
+        let _ = write!(text, "\n  candidate commit: {commit}");
+    }
+    if finish.is_object() && finish["applied"].is_null() {
+        let _ = write!(text, "\n  application: {}", finish["applicationStatus"].as_str().unwrap_or("unrecorded"));
+    }
+    text
+}
+
+/// Match a completed call to its recorded intent. A submitted or selected model may never answer.
+fn answered_models(records: &[Value]) -> impl Iterator<Item = &Value> {
+    let mut done = HashSet::new();
+    records.iter().rev().filter(move |&event| {
+        let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64()) else {
+            return false;
+        };
+        match event["kind"].as_str() {
+            Some("done") => { done.insert((step, attempt)); false }
+            Some("intent") if event["model"].is_string() => done.remove(&(step, attempt)),
+            _ => false,
+        }
+    })
+}
+
+fn model_identity(model: &Value, provider: Option<&str>) -> Option<String> {
+    let model_name = model["model"].as_str()?;
+    let mut identity = provider.map_or_else(|| model_name.to_owned(), |p| format!("{p}/{model_name}"));
+    if let Some(effort) = model["effort"].as_str().filter(|effort| !effort.is_empty()) {
+        let _ = write!(identity, " {effort}");
+    }
+    Some(identity)
+}
+
+fn role_lines(run: &Value, records: &[Value]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let answered: Vec<_> = answered_models(records).collect();
+    for (role, selected) in run["pair"].as_object().into_iter().flatten() {
+        let Some(pick) = model_identity(selected, selected["provider"].as_str()) else { continue; };
+        let mut seen = HashSet::new();
+        for event in &answered {
+            let recorded_role = event["role"].as_str();
+            let code_package_role = if run["workflow"] == "code-package" {
+                match recorded_role {
+                    Some(crate::code_package::REVIEWER_GATEWAY_ROLE) => role == "reviewer",
+                    Some(crate::code_package::WRITER_GATEWAY_ROLE | zodchi_flow_engine::agent::ROLE) =>
+                        matches!(role.as_str(), "expertWriter" | "writer" | "hardWriter"),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !code_package_role && recorded_role != Some(role.as_str())
+                && !(selected["role"].is_string() && selected["role"] == event["role"])
+                && event["model"] != selected["model"]
+            {
+                continue;
+            }
+            let provider = event["provider"].as_str().or_else(|| match event["executor"].as_str() {
+                Some("claude") => Some("claude"),
+                Some("local-gateway") => Some("codex"),
+                _ if event["model"] == selected["model"] => selected["provider"].as_str(),
+                _ => None,
+            });
+            if let Some(identity) = model_identity(event, provider) {
+                if seen.insert(identity.clone()) {
+                    lines.push(format!("{role}: {identity} (answered)"));
+                }
+            }
+        }
+        if !seen.contains(&pick) {
+            lines.push(format!("{role}: {pick} (selected)"));
+        }
+    }
+    lines
+}
+
+fn verification_step(step: &str) -> Option<&str> {
+    let is_verification = |step: &str| {
+        matches!(step.split_whitespace().next(), Some("checks" | "verify"))
+    };
+    if is_verification(step) {
+        Some(step)
+    } else {
+        step.split_once(" at ").map(|(_, step)| step).filter(|step| is_verification(step))
+    }
+}
+
+fn handoff_verification<'a>(records: &'a [Value], result: &'a Value) -> (&'a str, Option<&'a str>) {
+    let latest = records.iter().rev().find(|event| {
+        let step = event["checkStep"].as_str().or_else(|| event["step"].as_str())
+            .or_else(|| event["stoppedAt"].as_str());
+        step.and_then(verification_step).is_some() && match event["kind"].as_str() {
+            Some("done") => event["result"]["evidence"].is_array(),
+            Some("intent") => event["effect"] == "run checks",
+            Some("stop" | "rerun" | "waiting for the check slot" | "check slot acquired" | "check started" | "check ended") => true,
+            _ => false,
+        }
+    });
+    let checks = match latest {
+        Some(event) if event["kind"] == "done" => &event["result"],
+        Some(_) => &Value::Null,
+        None => &latest_round(result)["checks"],
+    };
+    let journal_stop = latest.filter(|event| event["kind"] == "stop");
+    let receipt_stop = result["stoppedAt"].as_str().and_then(verification_step);
+    let stopped_step = receipt_stop.or_else(|| journal_stop.and_then(|event| {
+        event["step"].as_str().or_else(|| event["stoppedAt"].as_str()).and_then(verification_step)
+    }));
+    let verification = &result["verification"];
+    let full = &result["fullVerification"];
+    let receipt = if stopped_step == Some("verify full") { full } else { verification };
+    let failed = receipt["status"] == "failed" || receipt["evidence"].as_array()
+        .is_some_and(|evidence| zodchi_flow_engine::journal::failed_check(evidence).is_some());
+    if failed {
+        // Some failure receipts retain the commands but leave the tree in the check result.
+        let tree = receipt["tree"].as_str().or_else(|| {
+            checks["tree"].as_str().filter(|_| {
+                receipt["evidence"].is_array() && checks["evidence"] == receipt["evidence"]
+            })
+        });
+        return ("failed", tree);
+    }
+    if stopped_step.is_some() {
+        let attempt_tree = journal_stop.and_then(|stop| {
+            records.iter().rev().filter(|event| {
+                event["step"] == stop["step"] && event["attempt"] == stop["attempt"]
+            }).find_map(|event| event["tree"].as_str().or_else(|| event["result"]["tree"].as_str()))
+        });
+        // A stop before completion can leave the previous round's passing receipt in result.json.
+        let previous = &latest_round(result)["checks"];
+        let receipt_tree = receipt["tree"].as_str().filter(|_| {
+            receipt_stop.is_some() && !(previous["ok"] == true
+                && previous["tree"] == receipt["tree"] && previous["evidence"] == receipt["evidence"])
+        });
+        return ("stopped", attempt_tree.or(receipt_tree));
+    }
+    if latest.is_some_and(|event| event["kind"] != "done") {
+        return ("unrecorded", None);
+    }
+    if let Some(status) = full["status"].as_str() {
+        return (status, full["tree"].as_str());
+    }
+    if let (Some(ok), Some(evidence)) = (checks["ok"].as_bool(), checks["evidence"].as_array()) {
+        if !evidence.is_empty() {
+            return (if ok { "passed" } else { "failed" }, checks["tree"].as_str());
+        }
+    }
+    let status = verification["verifiedBy"].as_str().or_else(|| result["verifiedBy"].as_str());
+    (status.unwrap_or("unrecorded"), None)
+}
+
+pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&Value>) -> Value {
+    let result = result.unwrap_or(&Value::Null);
+    let in_place_commit = (run["workflow"] == "code-package" && run["isolated"] == false)
+        .then(|| records.iter().rev().find_map(|event| {
+            if event["kind"] == "done" && event["step"].as_str().is_some_and(|step| step.starts_with("commit ")) {
+                event["result"]["commit"].as_str()
+            } else {
+                None
+            }
+        })).flatten();
+    let candidate = candidate_commit(result).or(in_place_commit)
+        .or_else(|| run["head"].as_str()).or_else(|| run["commit"].as_str());
+    let (applied, application) = application(run, records, result);
+    let (status, tree) = handoff_verification(records, result);
+    let findings: Vec<_> = if let Some(ledger) = records.iter().rev().find_map(|event| {
+        (event["kind"] == "findings ledger").then(|| event["findings"].as_array()).flatten()
+    }) {
+        ledger.iter().filter(|entry| {
+            entry["history"].as_array().and_then(|history| history.last())
+                .is_some_and(|item| item["state"] != "closed")
+        }).map(|entry| &entry["finding"]).collect()
+    } else {
+        result["openFindings"].as_array().or_else(|| result["blocking"].as_array())
+            .into_iter().flatten().collect()
+    };
+    let mut findings: Vec<String> = findings.into_iter().filter_map(finding_place).collect();
+    for entry in result["openFindings"].as_array().into_iter().flatten().filter_map(finding_place) {
+        if !findings.contains(&entry) {
+            findings.push(entry);
+        }
+    }
+    json!({
+        "roles": role_lines(run, records), "base": run["base"].as_str().or_else(|| result["base"].as_str()),
+        "candidateCommit": candidate, "appliedCommit": application["commit"].as_str()
+            .or(in_place_commit),
+        "applicationStatus": application["status"].as_str().unwrap_or(match applied {
+            _ if in_place_commit.is_some() => "applied",
+            Some(true) => "applied",
+            Some(false) => "not applied",
+            None => "unrecorded",
+        }),
+        "verificationStatus": status, "verificationTree": tree, "findings": findings,
+    })
+}
+
+fn finding_place(finding: &Value) -> Option<String> {
+    if let Some(description) = finding.as_str() {
+        let first = description.lines().next()?;
+        return Some(first.split_once(": ").map_or(first, |(place, _)| place).to_owned());
+    }
+    let id = finding["id"].as_str()?;
+    let severity = finding["severity"].as_str().unwrap_or("");
+    let place = finding["location"].as_str().unwrap_or("");
+    Some(format!("{id} {severity} {place}").trim_end().to_owned())
+}
+
+pub(crate) fn render_handoff(result: &Value) -> String {
+    let row = &result["run"];
+    let handoff = &result["handoff"];
+    let mut text = run_line(row);
+    for role in handoff["roles"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let _ = write!(text, "\n  {role}");
+    }
+    for (key, label) in [
+        ("base", "base commit"), ("candidateCommit", "candidate commit"),
+        ("appliedCommit", "applied commit"), ("applicationStatus", "application"),
+        ("verificationStatus", "verification"), ("verificationTree", "verification tree"),
+    ] {
+        if let Some(value) = handoff[key].as_str() {
+            let _ = write!(text, "\n  {label}: {value}");
+        }
+    }
+    for finding in handoff["findings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let _ = write!(text, "\n  finding: {finding}");
+    }
+    render_questions(&mut text, row);
+    render_stop(&mut text, &row["stop"]);
+    text
+}
+
+#[cfg(test)]
+mod rendering_tests {
+    use super::*;
+
+    #[test]
+    fn run_lines_name_the_state_stage_counters_queue_and_outcome() {
+        let mut row = json!({
+            "runId": "run", "label": "clamp", "workflow": "code-package", "state": "running",
+            "stage": "checks", "round": 2, "attempt": 3, "queuedBehind": "other", "elapsedSec": 72, "seq": 15,
+        });
+        assert_eq!(run_line(&row),
+            "clamp  run  code-package  running  checks r2 attempt 3 · queued behind other  01m12s  #15");
+        row["previousStage"] = json!("writer");
+        assert_eq!(run_line(&row),
+            "clamp  run  code-package  running  writer → checks r2 attempt 3 · queued behind other  01m12s  #15");
+
+        row.as_object_mut().unwrap().remove("previousStage");
+        row.as_object_mut().unwrap().remove("queuedBehind");
+        row["attempt"] = json!(1);
+        for state in ["waiting", "stopped"] {
+            row["state"] = json!(state);
+            assert_eq!(run_line(&row), format!("clamp  run  code-package  {state}  checks r2  01m12s  #15"));
+        }
+        row["state"] = json!("finished");
+        row["outcome"] = json!("blocked");
+        row["finish"] = json!({ "applied": false });
+        assert_eq!(run_line(&row), "clamp  run  code-package  finished · blocked  checks r2  applied: no  01m12s  #15");
+    }
+
+    #[test]
+    fn stopped_checks_show_the_source_index_and_log_path() {
+        let evidence = json!([
+            { "source": "checks", "exitCode": 0 },
+            { "source": "args.verify", "exitCode": 0 },
+            { "source": "args.verify", "exitCode": 7, "log": "verify-2.log", "output": "log contents" },
+        ]);
+        let row = json!({ "state": "stopped" });
+        let event = json!({ "kind": "stop", "step": "checks 1", "stoppedAt": "checks (args.verify exit 7)" });
+        let receipt = json!({ "verification": { "evidence": evidence }, "next": "Fix the failing command." });
+        let stop = stopped_details(&row, &[], &event, &receipt);
+        let mut text = String::new();
+        render_stop(&mut text, &stop);
+        assert_eq!(text, "\n  stoppedAt: checks (args.verify exit 7)\n  args.verify 2 · exit 7\n  log: verify-2.log\n  next: Fix the failing command.");
+        let mut text = String::new();
+        render_stop(&mut text, &stopped_details(&row, &[], &event, &Value::Null));
+        assert!(text.contains("no command started for this stop"));
+    }
+
+    #[test]
+    fn handoff_reports_the_failed_receipt_after_a_passing_round() {
+        let run = json!({ "workflow": "code-package" });
+        let passed = json!({ "ok": true, "tree": "passed-tree", "evidence": [
+            { "source": "args.verify", "exitCode": 0 }
+        ] });
+        let mut records = vec![json!({ "kind": "done", "step": "checks 1", "result": passed })];
+        let evidence = json!([{ "source": "args.verify", "exitCode": 7 }]);
+        let mut receipt = json!({
+            "rounds": [{ "n": 1, "checks": passed }],
+            "stoppedAt": "checks (args.verify exit 7)",
+            "verification": { "tree": "failed-tree", "evidence": evidence },
+        });
+
+        let handoff = describe_handoff(&run, &records, Some(&receipt));
+        assert_eq!(handoff["verificationStatus"], "failed");
+        assert_eq!(handoff["verificationTree"], "failed-tree");
+
+        receipt["verification"].as_object_mut().unwrap().remove("tree");
+        let handoff = describe_handoff(&run, &records, Some(&receipt));
+        assert_eq!(handoff["verificationStatus"], "failed");
+        assert!(handoff["verificationTree"].is_null());
+
+        records.push(json!({ "kind": "done", "step": "checks 2", "result": {
+            "ok": false, "tree": "failed-tree", "evidence": evidence,
+        } }));
+        let handoff = describe_handoff(&run, &records, Some(&receipt));
+        assert_eq!(handoff["verificationStatus"], "failed");
+        assert_eq!(handoff["verificationTree"], "failed-tree");
+    }
+
+    #[test]
+    fn handoff_uses_the_latest_journal_check_attempt() {
+        let run = json!({ "workflow": "code-package" });
+        let passed = json!({ "ok": true, "tree": "passed-tree", "evidence": [
+            { "source": "args.verify", "exitCode": 0 }
+        ] });
+        let mut records = vec![
+            json!({ "kind": "done", "step": "checks 1", "attempt": 1, "result": passed }),
+            json!({ "kind": "intent", "step": "verify full", "attempt": 1, "effect": "run checks", "tree": "stopped-tree" }),
+            json!({ "kind": "stop", "step": "verify full", "attempt": 1, "stoppedAt": "unknown outcome at verify full" }),
+        ];
+        let receipt = json!({
+            "rounds": [{ "n": 1, "checks": passed }],
+            "verification": { "tree": "passed-tree", "evidence": passed["evidence"] },
+        });
+
+        let handoff = describe_handoff(&run, &records, Some(&receipt));
+        assert_eq!(handoff["verificationStatus"], "stopped");
+        assert_eq!(handoff["verificationTree"], "stopped-tree");
+
+        records.push(json!({ "kind": "done", "step": "verify full", "attempt": 2, "result": {
+            "ok": true, "tree": "retried-tree", "evidence": [{ "source": "project.full", "exitCode": 0 }],
+        } }));
+        let handoff = describe_handoff(&run, &records, Some(&receipt));
+        assert_eq!(handoff["verificationStatus"], "passed");
+        assert_eq!(handoff["verificationTree"], "retried-tree");
+    }
 }
 
 #[derive(Clone, Copy)]
