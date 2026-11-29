@@ -11,30 +11,34 @@ use std::{
 
 const TURN_DELAY: Duration = Duration::from_millis(10);
 const RELEASE_POLL: Duration = Duration::from_millis(25);
-
-pub enum Error {
-    OutOfSlice(&'static str),
-    Io(io::Error),
-}
-
-impl From<io::Error> for Error {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
+const LOGIN_DELAY: Duration = Duration::from_millis(300);
+const CANCEL_DELAY: Duration = Duration::from_secs(1);
+const EXIT_DELAY: Duration = Duration::from_millis(1500);
+const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
 
 struct Gateway<W> {
     home: String,
     stdout: W,
-    pending: Vec<Turn>,
+    pending: Vec<Pending>,
+    image_thread: bool,
 }
 
 struct Turn {
     thread_id: Option<Value>,
     schema: bool,
     failed: bool,
-    release: Option<String>,
+}
+
+enum Action {
+    Send(Value),
+    CompleteLogin(String),
+    FinishTurn(Turn),
+}
+
+struct Pending {
     due: Instant,
+    release: Option<String>,
+    action: Action,
 }
 
 enum Input {
@@ -42,7 +46,7 @@ enum Input {
     Eof(Vec<u8>),
 }
 
-pub fn run() -> Result<(), Error> {
+pub fn run() -> io::Result<()> {
     let (send, input) = mpsc::channel();
     thread::spawn(move || {
         if let Err(error) = read_input(io::stdin().lock(), &send) {
@@ -53,17 +57,30 @@ pub fn run() -> Result<(), Error> {
         home: env::var("CODEX_HOME").unwrap_or_default(),
         stdout: io::stdout().lock(),
         pending: Vec::new(),
+        image_thread: false,
     };
+    let mut close_at = None;
     loop {
         let next = gateway
             .pending
             .iter()
             .enumerate()
-            .map(|(index, turn)| (index, turn.due))
+            .map(|(index, pending)| (index, pending.due))
             .min_by_key(|&(_, due)| due);
-        let received = match next {
-            Some((_, due)) => input.recv_timeout(due.saturating_duration_since(Instant::now())),
-            None => input.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        let received = match (close_at, next) {
+            (Some(exit), next) => {
+                // During slow close the Node fixture still runs timers due before exit.
+                let due = next.map_or(exit, |(_, due)| due.min(exit));
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                if due == exit {
+                    return gateway.exit();
+                }
+                Err(RecvTimeoutError::Timeout)
+            }
+            (None, Some((_, due))) => {
+                input.recv_timeout(due.saturating_duration_since(Instant::now()))
+            }
+            (None, None) => input.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match received {
             Ok(Ok(Input::Line(line))) => gateway.request(&line)?,
@@ -71,19 +88,27 @@ pub fn run() -> Result<(), Error> {
                 if !last_line.is_empty() {
                     gateway.request(&last_line)?;
                 }
-                return gateway.close();
+                if !gateway.file("fake-slow-exit").exists() {
+                    return gateway.exit();
+                }
+                gateway.append("fake-closing", &format!("{}\n", process::id()))?;
+                close_at = Some(Instant::now() + EXIT_DELAY);
             }
-            Ok(Err(error)) => return Err(error.into()),
+            Ok(Err(error)) => return Err(error),
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::other("stdin reader disconnected before EOF").into());
+                return Err(io::Error::other("stdin reader disconnected before EOF"));
             }
             Err(RecvTimeoutError::Timeout) => {
-                let mut turn = gateway.pending.remove(next.expect("timer deadline").0);
-                if gateway.released(&turn) {
-                    gateway.finish(&turn)?;
+                let mut pending = gateway.pending.remove(next.expect("timer deadline").0);
+                if pending
+                    .release
+                    .as_ref()
+                    .is_none_or(|name| gateway.file(name).exists())
+                {
+                    gateway.execute(pending.action)?;
                 } else {
-                    turn.due = Instant::now() + RELEASE_POLL;
-                    gateway.pending.push(turn);
+                    pending.due = Instant::now() + RELEASE_POLL;
+                    gateway.pending.push(pending);
                 }
             }
         }
@@ -128,7 +153,7 @@ impl<W: Write> Gateway<W> {
         self.stdout.flush()
     }
 
-    fn request(&mut self, line: &[u8]) -> Result<(), Error> {
+    fn request(&mut self, line: &[u8]) -> io::Result<()> {
         let Ok(mut msg) = serde_json::from_str::<Value>(&String::from_utf8_lossy(line)) else {
             return Ok(());
         };
@@ -160,31 +185,39 @@ impl<W: Write> Gateway<W> {
             }
             Some("account/rateLimits/read") => json!({"ordinaryUsageAllowed": true,
                 "rateLimits": {"primary": {"usedPercent": 1}, "credits": {"hasCredits": false, "balance": "0"}}}),
-            Some("account/login/start") => {
-                self.reject_marker("fake-login-mode")?;
-                return Err(Error::OutOfSlice("account/login/start"));
-            }
+            Some("account/login/start") => return self.start_login(id),
             Some("account/login/cancel") => {
-                self.reject_marker("fake-slow-cancel")?;
-                return Err(Error::OutOfSlice("account/login/cancel"));
+                let login_id = &params["loginId"];
+                let login_id = if truthy(login_id) {
+                    js_string(login_id)
+                } else {
+                    String::new()
+                };
+                self.publish("fake-login-cancelled", &login_id)?;
+                if self.file("fake-slow-cancel").exists() {
+                    return self.schedule(
+                        CANCEL_DELAY,
+                        None,
+                        Action::Send(json!({"id": id, "result": {}})),
+                    );
+                }
+                json!({})
             }
-            Some("account/logout") => return Err(Error::OutOfSlice("account/logout")),
+            Some("account/logout") => {
+                let _ = fs::remove_file(self.file("fake-auth.json"));
+                json!({})
+            }
             Some("config/read") => json!({"config": {}}),
             Some("thread/start") => {
                 let instructions = &params["developerInstructions"];
-                if truthy(instructions)
-                    && instructions
-                        .as_str()
-                        .is_none_or(|s| s.contains("image job"))
-                {
-                    return Err(Error::OutOfSlice("image thread"));
-                }
+                self.image_thread =
+                    truthy(instructions) && js_string(instructions).contains("image job");
                 json!({"thread": {"id": "thread-1"}, "sandbox": "read-only", "approvalPolicy": "never", "instructionSources": []})
             }
             Some("mcpServerStatus/list") => json!({"data": [], "nextCursor": null}),
             Some("turn/start") => {
                 self.send(json!({"id": id, "result": {"turn": {"id": "turn-1"}}}))?;
-                return self.start(params);
+                return self.start_turn(params);
             }
             _ => {
                 let method = method.map_or_else(|| "undefined".into(), js_string);
@@ -197,7 +230,44 @@ impl<W: Write> Gateway<W> {
         Ok(())
     }
 
-    fn start(&mut self, params: &Value) -> Result<(), Error> {
+    fn start_login(&mut self, id: Value) -> io::Result<()> {
+        let login_id = format!("login-{}", process::id());
+        let reply = json!({"id": id, "result": {
+            "type": "chatgptDeviceCode",
+            "loginId": login_id,
+            "verificationUrl": "https://example.invalid/device",
+            "userCode": "ABCD-1234",
+        }});
+        let mode = fs::read(self.file("fake-login-mode")).unwrap_or_default();
+        let mode = String::from_utf8_lossy(&mode);
+        let mode = mode.trim_matches(js_whitespace);
+        self.publish("fake-login-started", &login_id)?;
+        match mode {
+            "held" => self.schedule(
+                RELEASE_POLL,
+                Some("fake-login-release".into()),
+                Action::Send(reply),
+            ),
+            "early" => {
+                self.complete_login(&login_id)?;
+                self.send(reply)
+            }
+            "never" => self.send(reply),
+            _ => {
+                self.send(reply)?;
+                self.schedule(LOGIN_DELAY, None, Action::CompleteLogin(login_id))
+            }
+        }
+    }
+
+    fn complete_login(&mut self, login_id: &str) -> io::Result<()> {
+        fs::write(self.file("fake-auth.json"), "{}")?;
+        self.send(json!({"method": "account/login/completed", "params": {
+            "loginId": login_id, "success": true, "error": null,
+        }}))
+    }
+
+    fn start_turn(&mut self, params: &Value) -> io::Result<()> {
         let input = &params["input"];
         let prompt = if truthy(input) {
             let parts = input
@@ -221,44 +291,50 @@ impl<W: Write> Gateway<W> {
         let pid = process::id();
         let schema = truthy(&params["outputSchema"]);
         self.append("fake-turns.jsonl", &format!("{}\n", json!({
-            "pid": pid, "at": timestamp(), "prompt": prompt, "schema": schema, "image": false,
+            "pid": pid, "at": timestamp(), "prompt": prompt, "schema": schema, "image": self.image_thread,
         })))?;
-        let mut release = None;
-        if let Some(key) = hold_key(&prompt) {
-            let name = format!("fake-entered-{key}");
-            let tmp = self.file(&format!(".{name}.{pid}.tmp"));
-            fs::write(&tmp, pid.to_string())?;
-            fs::rename(tmp, self.file(&name))?;
-            release = Some(format!("fake-release-{key}"));
-        }
-
-        let delay = if release.is_some() {
-            RELEASE_POLL
-        } else {
-            TURN_DELAY
-        };
-        let turn = Turn {
+        let action = Action::FinishTurn(Turn {
             thread_id: params.get("threadId").cloned(),
             schema,
             failed: prompt.contains("FAIL"),
-            release,
-            due: Instant::now() + delay,
-        };
-        if turn.release.is_some() && self.released(&turn) {
-            self.finish(&turn)?;
+        });
+        if let Some(key) = hold_key(&prompt) {
+            self.publish(&format!("fake-entered-{key}"), &pid.to_string())?;
+            self.schedule(RELEASE_POLL, Some(format!("fake-release-{key}")), action)
         } else {
-            self.pending.push(turn);
+            self.schedule(TURN_DELAY, None, action)
         }
+    }
+
+    fn schedule(
+        &mut self,
+        delay: Duration,
+        release: Option<String>,
+        action: Action,
+    ) -> io::Result<()> {
+        if release
+            .as_ref()
+            .is_some_and(|name| self.file(name).exists())
+        {
+            return self.execute(action);
+        }
+        self.pending.push(Pending {
+            due: Instant::now() + delay,
+            release,
+            action,
+        });
         Ok(())
     }
 
-    fn released(&self, turn: &Turn) -> bool {
-        turn.release
-            .as_ref()
-            .is_none_or(|name| self.file(name).exists())
+    fn execute(&mut self, action: Action) -> io::Result<()> {
+        match action {
+            Action::Send(message) => self.send(message),
+            Action::CompleteLogin(login_id) => self.complete_login(&login_id),
+            Action::FinishTurn(turn) => self.finish_turn(&turn),
+        }
     }
 
-    fn finish(&mut self, turn: &Turn) -> io::Result<()> {
+    fn finish_turn(&mut self, turn: &Turn) -> io::Result<()> {
         let mut params = json!({});
         if let Some(id) = &turn.thread_id {
             params["threadId"] = id.clone();
@@ -267,24 +343,41 @@ impl<W: Write> Gateway<W> {
             params["turn"] =
                 json!({"id": "turn-1", "status": "failed", "error": {"message": "boom"}});
         } else {
-            let text = if turn.schema {
-                let answer = self.file("fake-answer.json");
-                if answer.exists() {
-                    String::from_utf8_lossy(&fs::read(answer)?)
-                        .trim_matches(js_whitespace)
-                        .to_owned()
-                } else {
-                    json!({"codexHome": self.home}).to_string()
-                }
-            } else {
-                format!("CODEX_HOME={}", self.home)
-            };
             let mut item = params.clone();
-            item["item"] = json!({"id": "msg-1", "type": "agentMessage", "text": text});
+            // A later thread/start can change the mode while this turn is waiting.
+            item["item"] = if self.image_thread {
+                json!({
+                    "id": "img-1", "type": "imageGeneration", "status": "completed",
+                    "result": PNG_BASE64, "revisedPrompt": "a dot", "generationId": "gen-1",
+                })
+            } else {
+                json!({"id": "msg-1", "type": "agentMessage", "text": self.answer(turn.schema)?})
+            };
             self.send(json!({"method": "item/completed", "params": item}))?;
             params["turn"] = json!({"id": "turn-1", "status": "completed", "durationMs": 5});
         }
         self.send(json!({"method": "turn/completed", "params": params}))
+    }
+
+    fn answer(&self, schema: bool) -> io::Result<String> {
+        Ok(if schema {
+            let answer = self.file("fake-answer.json");
+            if answer.exists() {
+                String::from_utf8_lossy(&fs::read(answer)?)
+                    .trim_matches(js_whitespace)
+                    .to_owned()
+            } else {
+                json!({"codexHome": self.home}).to_string()
+            }
+        } else {
+            format!("CODEX_HOME={}", self.home)
+        })
+    }
+
+    fn publish(&self, name: &str, value: &str) -> io::Result<()> {
+        let tmp = self.file(&format!(".{name}.{}.tmp", process::id()));
+        fs::write(&tmp, value)?;
+        fs::rename(tmp, self.file(name))
     }
 
     fn append(&self, name: &str, data: &str) -> io::Result<()> {
@@ -295,17 +388,8 @@ impl<W: Write> Gateway<W> {
             .write_all(data.as_bytes())
     }
 
-    fn reject_marker(&self, name: &'static str) -> Result<(), Error> {
-        if self.file(name).exists() {
-            return Err(Error::OutOfSlice(name));
-        }
-        Ok(())
-    }
-
-    fn close(&self) -> Result<(), Error> {
-        self.reject_marker("fake-slow-exit")?;
-        self.append("fake-exited", &format!("{}\n", process::id()))?;
-        Ok(())
+    fn exit(&self) -> io::Result<()> {
+        self.append("fake-exited", &format!("{}\n", process::id()))
     }
 }
 

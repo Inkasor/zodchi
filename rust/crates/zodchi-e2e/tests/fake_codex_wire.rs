@@ -303,6 +303,11 @@ impl Wire {
         self.process.send(input.as_bytes());
     }
 
+    fn request(&mut self, id: Value, method: &str, params: Value) {
+        let request = json!({"id": id, "method": method, "params": params});
+        self.send(&format!("{request}\n"));
+    }
+
     fn expect(&mut self, expected: Value) {
         let line = self
             .process
@@ -402,19 +407,29 @@ fn snapshot(
     home: &Home,
     pid: u32,
     lines: Vec<Vec<u8>>,
-    expected_turns: &[(&str, bool)],
-    exit: bool,
+    expected_turns: &[(&str, bool, bool)],
 ) -> Evidence {
+    let login_id = format!("login-{pid}");
+    let login_field = format!(r#""loginId":"{login_id}""#);
+    let lines = lines
+        .into_iter()
+        .map(|line| {
+            String::from_utf8(line)
+                .unwrap()
+                .replace(&login_field, r#""loginId":"<login-id>""#)
+                .into_bytes()
+        })
+        .collect();
     let mut files = BTreeMap::new();
     for entry in fs::read_dir(&home.markers).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
         let mut bytes = fs::read(entry.path()).unwrap();
-        if name == "fake-exited" {
+        if matches!(name.as_str(), "fake-exited" | "fake-closing") {
             assert_eq!(
                 bytes,
                 format!("{pid}\n").as_bytes(),
-                "exactly one exit receipt from this child"
+                "exactly one {name} receipt from this child"
             );
             bytes = b"<pid>\n".to_vec();
         } else if name.starts_with("fake-entered-") {
@@ -424,6 +439,13 @@ fn snapshot(
                 "complete entered marker from this child"
             );
             bytes = b"<pid>".to_vec();
+        } else if name == "fake-login-started" || name == "fake-login-cancelled" {
+            if name == "fake-login-started" {
+                assert_eq!(bytes, login_id.as_bytes(), "started marker from this child");
+            }
+            if bytes == login_id.as_bytes() {
+                bytes = b"<login-id>".to_vec();
+            }
         } else if name == "fake-turns.jsonl" {
             assert!(!expected_turns.is_empty(), "unexpected turn receipt");
             let rows: Vec<_> = bytes.split_inclusive(|b| *b == b'\n').collect();
@@ -433,30 +455,26 @@ fn snapshot(
                 "one receipt per accepted turn"
             );
             let mut normalized = Vec::new();
-            for (row, &(prompt, schema)) in rows.into_iter().zip(expected_turns) {
+            for (row, &(prompt, schema, image)) in rows.into_iter().zip(expected_turns) {
                 assert!(row.ends_with(b"\n"));
                 let value: Value = serde_json::from_slice(row).unwrap();
                 let at = value["at"].as_str().expect("ISO timestamp on turn receipt");
                 assert!(valid_timestamp(at), "invalid timestamp: {at}");
                 let expected =
-                    json!({"pid":pid,"at":at,"prompt":prompt,"schema":schema,"image":false});
+                    json!({"pid":pid,"at":at,"prompt":prompt,"schema":schema,"image":image});
                 assert_eq!(
                     row,
                     format!("{expected}\n").as_bytes(),
                     "complete turn receipt from this child"
                 );
-                let normalized_row = json!({"pid":"<pid>","at":"<at>","prompt":prompt,"schema":schema,"image":false});
+                let normalized_row = json!({"pid":"<pid>","at":"<at>","prompt":prompt,"schema":schema,"image":image});
                 normalized.extend_from_slice(format!("{normalized_row}\n").as_bytes());
             }
             bytes = normalized;
         }
         files.insert(name, bytes);
     }
-    assert_eq!(
-        files.contains_key("fake-exited"),
-        exit,
-        "ordinary close receipt"
-    );
+    assert!(files.contains_key("fake-exited"), "close receipt");
     assert_eq!(
         files.contains_key("fake-turns.jsonl"),
         !expected_turns.is_empty(),
@@ -481,13 +499,21 @@ fn compare(oracle: &Evidence, native: &Evidence) -> Result<(), &'static str> {
 }
 
 fn success(wire: &mut Wire, thread: Option<Value>, text: &str) {
+    successful_item(
+        wire,
+        thread,
+        json!({"id":"msg-1","type":"agentMessage","text":text}),
+    );
+}
+
+fn successful_item(wire: &mut Wire, thread: Option<Value>, item: Value) {
     let mut params = json!({});
     if let Some(id) = thread {
         params["threadId"] = id;
     }
-    let mut item = params.clone();
-    item["item"] = json!({"id":"msg-1","type":"agentMessage","text":text});
-    wire.expect(json!({"method":"item/completed","params":item}));
+    let mut item_params = params.clone();
+    item_params["item"] = item;
+    wire.expect(json!({"method":"item/completed","params":item_params}));
     params["turn"] = json!({"id":"turn-1","status":"completed","durationMs":5});
     wire.expect(json!({"method":"turn/completed","params":params}));
 }
@@ -547,7 +573,7 @@ fn probes(home: &Home, fixture: &Fixture<'_>) -> Evidence {
     wire.process.close();
     let sep = std::path::MAIN_SEPARATOR;
     wire.expect(json!({"id":"bad-account","error":{"code":-32000,"message":format!("cannot read codex home{sep}auth.json: permission denied")}}));
-    let evidence = snapshot(home, pid, wire.finish(0, ""), &[], true);
+    let evidence = snapshot(home, pid, wire.finish(0, ""), &[]);
     assert_eq!(
         evidence
             .files
@@ -587,8 +613,11 @@ fn answers(home: &Home, fixture: &Fixture<'_>) -> Evidence {
         home,
         pid,
         wire.finish(0, ""),
-        &[("first\n\n7", true), ("scripted", true), ("", false)],
-        true,
+        &[
+            ("first\n\n7", true, false),
+            ("scripted", true, false),
+            ("", false, false),
+        ],
     );
     assert_eq!(
         evidence
@@ -601,17 +630,13 @@ fn answers(home: &Home, fixture: &Fixture<'_>) -> Evidence {
     evidence
 }
 
-fn wait_entered(home: &Home, key: &str, pid: u32) {
+fn wait_marker(home: &Home, name: &str, expected: &str) {
     let deadline = Instant::now() + TIMEOUT;
-    let path = home.markers.join(format!("fake-entered-{key}"));
+    let path = home.markers.join(name);
     loop {
         match fs::read(&path) {
             Ok(bytes) => {
-                assert_eq!(
-                    bytes,
-                    pid.to_string().as_bytes(),
-                    "atomic publication for {key}"
-                );
+                assert_eq!(bytes, expected.as_bytes(), "atomic publication for {name}");
                 return;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -634,7 +659,7 @@ fn held(home: &Home, fixture: &Fixture<'_>) -> Evidence {
     ] {
         wire.send(&format!("{}\n", json!({"id":id,"method":"turn/start","params":{"threadId":id,"input":[{"text":prompt}]}})));
         acknowledge(&mut wire, json!(id));
-        wait_entered(home, key, pid);
+        wait_marker(home, &format!("fake-entered-{key}"), &pid.to_string());
     }
     wire.send("{\"id\":\"while-held\",\"method\":\"initialize\"}\n");
     wire.expect(json!({"id":"while-held","result":{}}));
@@ -654,12 +679,11 @@ fn held(home: &Home, fixture: &Fixture<'_>) -> Evidence {
         pid,
         wire.finish(0, ""),
         &[
-            (held, false),
-            (failed, false),
-            ("HOLD:eof", false),
-            ("HOLD:already", false),
+            (held, false, false),
+            (failed, false, false),
+            ("HOLD:eof", false, false),
+            ("HOLD:already", false, false),
         ],
-        true,
     );
     assert_eq!(
         evidence
@@ -693,13 +717,12 @@ fn eof(home: &Home, fixture: &Fixture<'_>, request: bool) -> Evidence {
     if request {
         acknowledge(&mut wire, json!("eof"));
     }
-    let turns = [("drop timer", false)];
+    let turns = [("drop timer", false, false)];
     let evidence = snapshot(
         home,
         pid,
         wire.finish(0, ""),
         if request { &turns } else { &[] },
-        true,
     );
     assert_eq!(evidence.files.len(), if request { 2 } else { 1 });
     evidence
@@ -726,92 +749,287 @@ fn verbs(root: &Path, fixture: &Fixture<'_>) {
     assert_eq!(fs::read_dir(home.markers).unwrap().count(), 0);
 }
 
-fn deferred(root: &Path, fixture: &Fixture<'_>) {
-    for (i, (method, params, seed, diagnostic)) in [
-        (
-            Some("account/login/start"),
-            json!({}),
-            None,
-            "account/login/start",
-        ),
-        (
-            Some("account/login/start"),
-            json!({}),
-            Some("fake-login-mode"),
+fn login_reply(wire: &mut Wire, id: &str, login_id: &str) {
+    wire.expect(json!({"id":id,"result":{
+        "type":"chatgptDeviceCode","loginId":login_id,
+        "verificationUrl":"https://example.invalid/device","userCode":"ABCD-1234"
+    }}));
+}
+
+fn login_completed(home: &Home, wire: &mut Wire, login_id: &str) {
+    wire.expect(json!({"method":"account/login/completed","params":{
+        "loginId":login_id,"success":true,"error":null
+    }}));
+    assert_eq!(
+        fs::read(home.markers.join("fake-auth.json")).unwrap(),
+        b"{}"
+    );
+}
+
+fn file_names(evidence: &Evidence, expected: &[&str]) {
+    assert_eq!(
+        evidence
+            .files
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+fn early_login(home: &Home, fixture: &Fixture<'_>) -> Evidence {
+    home.write("fake-login-mode", "\u{feff}\t early \n");
+    let mut wire = Wire::new(home, fixture);
+    let pid = wire.process.child.id();
+    let login_id = format!("login-{pid}");
+    wire.request(json!("start"), "account/login/start", Value::Null);
+    login_completed(home, &mut wire, &login_id);
+    login_reply(&mut wire, "start", &login_id);
+    wait_marker(home, "fake-login-started", &login_id);
+
+    wire.request(json!("signed"), "account/read", Value::Null);
+    wire.expect(json!({"id":"signed","result":{"account":{
+        "type":"chatgpt","email":concat!("tester", "@", "example.org"),"planType":"plus"
+    }}}));
+    wire.send(concat!(
+        "{\"id\":\"logout\",\"method\":\"account/logout\"}\n",
+        "{\"id\":\"again\",\"method\":\"account/logout\"}\n",
+        "{\"id\":\"read\",\"method\":\"account/read\"}\n"
+    ));
+    wire.expect(json!({"id":"logout","result":{}}));
+    wire.expect(json!({"id":"again","result":{}}));
+    wire.expect(json!({"id":"read","result":{"account":null}}));
+
+    let evidence = snapshot(home, pid, wire.finish(0, ""), &[]);
+    file_names(
+        &evidence,
+        &["fake-exited", "fake-login-mode", "fake-login-started"],
+    );
+    evidence
+}
+
+fn late_login(home: &Home, fixture: &Fixture<'_>) -> Evidence {
+    let mut wire = Wire::new(home, fixture);
+    let pid = wire.process.child.id();
+    let login_id = format!("login-{pid}");
+    wire.send(concat!(
+        "{\"id\":\"start\",\"method\":\"account/login/start\"}\n",
+        "{\"id\":\"read\",\"method\":\"account/read\"}\n",
+        "{\"id\":\"cancel\",\"method\":\"account/login/cancel\",\"params\":{\"loginId\":[null,7,\"x\"]}}\n"
+    ));
+    login_reply(&mut wire, "start", &login_id);
+    wire.expect(json!({"id":"read","result":{"account":null}}));
+    wire.expect(json!({"id":"cancel","result":{}}));
+    wait_marker(home, "fake-login-cancelled", ",7,x");
+    login_completed(home, &mut wire, &login_id);
+
+    let evidence = snapshot(home, pid, wire.finish(0, ""), &[]);
+    file_names(
+        &evidence,
+        &[
+            "fake-auth.json",
+            "fake-exited",
+            "fake-login-cancelled",
+            "fake-login-started",
+        ],
+    );
+    evidence
+}
+
+fn held_login(home: &Home, fixture: &Fixture<'_>) -> Evidence {
+    home.write("fake-login-mode", "held");
+    home.write("fake-slow-cancel", "");
+    let mut wire = Wire::new(home, fixture);
+    let pid = wire.process.child.id();
+    let login_id = format!("login-{pid}");
+    wire.request(json!("start"), "account/login/start", Value::Null);
+    wait_marker(home, "fake-login-started", &login_id);
+    wire.quiet();
+    wire.request(
+        json!("cancel"),
+        "account/login/cancel",
+        json!({"loginId":login_id}),
+    );
+    wait_marker(home, "fake-login-cancelled", &login_id);
+    wire.request(json!("probe"), "initialize", Value::Null);
+    wire.expect(json!({"id":"probe","result":{}}));
+    wire.quiet();
+    home.write("fake-login-release", "");
+    login_reply(&mut wire, "start", &login_id);
+    wire.expect(json!({"id":"cancel","result":{}}));
+
+    // An existing release marker makes the next held start reply synchronously.
+    wire.send(concat!(
+        "{\"id\":\"released\",\"method\":\"account/login/start\"}\n",
+        "{\"id\":\"probe\",\"method\":\"initialize\"}\n"
+    ));
+    login_reply(&mut wire, "released", &login_id);
+    wire.expect(json!({"id":"probe","result":{}}));
+    let evidence = snapshot(home, pid, wire.finish(0, ""), &[]);
+    file_names(
+        &evidence,
+        &[
+            "fake-exited",
+            "fake-login-cancelled",
             "fake-login-mode",
-        ),
-        (
-            Some("account/login/cancel"),
-            json!({"loginId":"dummy"}),
-            None,
-            "account/login/cancel",
-        ),
-        (
-            Some("account/login/cancel"),
-            json!({"loginId":"dummy"}),
-            Some("fake-slow-cancel"),
+            "fake-login-release",
+            "fake-login-started",
             "fake-slow-cancel",
-        ),
-        (
-            Some("account/logout"),
-            json!({}),
-            Some("fake-auth.json"),
-            "account/logout",
-        ),
-        (
-            Some("thread/start"),
-            json!({"developerInstructions":"an image job"}),
-            None,
-            "image thread",
-        ),
-        (
-            Some("thread/start"),
-            json!({"developerInstructions":[]}),
-            None,
-            "image thread",
-        ),
-        (None, Value::Null, Some("fake-slow-exit"), "fake-slow-exit"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let home = Home::new(root, &format!("guard-{i}"), Some(RAW_HOME));
-        if let Some(seed) = seed {
-            home.write(seed, "held");
-        }
-        let mut wire = Wire::new(&home, fixture);
-        let pid = wire.process.child.id();
-        wire.send("{\"id\":\"probe\",\"method\":\"initialize\"}\n");
-        wire.expect(json!({"id":"probe","result":{}}));
-        if let Some(method) = method {
-            wire.send(&format!(
-                "{}\n",
-                json!({"id":"guard","method":method,"params":params})
-            ));
-            // Rejection is tied to the request, even if the client keeps stdin open.
-            let deadline = Instant::now() + TIMEOUT;
-            while wire.process.child.try_wait().unwrap().is_none() {
-                assert!(
-                    Instant::now() < deadline,
-                    "waiting for out-of-slice {diagnostic}"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        let lines = wire.finish(
-            78,
-            &format!("fake codex native: out of slice: {diagnostic}\n"),
-        );
-        let evidence = snapshot(&home, pid, lines, &[], false);
-        let expected: BTreeMap<_, _> = seed
-            .into_iter()
-            .map(|name| (name.to_owned(), b"held".to_vec()))
-            .collect();
-        assert_eq!(
-            evidence.files, expected,
-            "side effects on out-of-slice {diagnostic}"
-        );
-    }
+        ],
+    );
+    evidence
+}
+
+fn never_login(home: &Home, fixture: &Fixture<'_>) -> Evidence {
+    home.write("fake-login-mode", "never");
+    home.write("fake-slow-exit", "");
+    let mut wire = Wire::new(home, fixture);
+    let pid = wire.process.child.id();
+    let login_id = format!("login-{pid}");
+    wire.request(json!("start"), "account/login/start", Value::Null);
+    login_reply(&mut wire, "start", &login_id);
+    wire.request(
+        json!("cancel"),
+        "account/login/cancel",
+        json!({"loginId":0}),
+    );
+    wire.expect(json!({"id":"cancel","result":{}}));
+    wait_marker(home, "fake-login-cancelled", "");
+    // Slow EOF gives an erroneously scheduled late completion time to arrive.
+    let evidence = snapshot(home, pid, wire.finish(0, ""), &[]);
+    file_names(
+        &evidence,
+        &[
+            "fake-closing",
+            "fake-exited",
+            "fake-login-cancelled",
+            "fake-login-mode",
+            "fake-login-started",
+            "fake-slow-exit",
+        ],
+    );
+    evidence
+}
+
+fn slow_eof(home: &Home, fixture: &Fixture<'_>) -> Evidence {
+    home.write("fake-slow-exit", "");
+    home.write("fake-login-mode", "unrecognized");
+    let mut wire = Wire::new(home, fixture);
+    let pid = wire.process.child.id();
+    let login_id = format!("login-{pid}");
+    wire.request(
+        json!(1),
+        "turn/start",
+        json!({"input":[{"text":"HOLD:closing"}]}),
+    );
+    acknowledge(&mut wire, json!(1));
+    wait_marker(home, "fake-entered-closing", &pid.to_string());
+    wire.send("{\"id\":\"start\",\"method\":\"account/login/start\"}");
+    wire.process.close();
+    login_reply(&mut wire, "start", &login_id);
+    login_completed(home, &mut wire, &login_id);
+    assert_eq!(
+        fs::read(home.markers.join("fake-closing")).unwrap(),
+        format!("{pid}\n").as_bytes()
+    );
+    home.write("fake-release-closing", "");
+    success(&mut wire, None, &format!("CODEX_HOME={RAW_HOME}"));
+    let evidence = snapshot(
+        home,
+        pid,
+        wire.finish(0, ""),
+        &[("HOLD:closing", false, false)],
+    );
+    file_names(
+        &evidence,
+        &[
+            "fake-auth.json",
+            "fake-closing",
+            "fake-entered-closing",
+            "fake-exited",
+            "fake-login-mode",
+            "fake-login-started",
+            "fake-release-closing",
+            "fake-slow-exit",
+            "fake-turns.jsonl",
+        ],
+    );
+    evidence
+}
+
+fn image(home: &Home, fixture: &Fixture<'_>) -> Evidence {
+    let answer = "{\"scripted\":true}";
+    home.write("fake-answer.json", answer);
+    let mut wire = Wire::new(home, fixture);
+    let pid = wire.process.child.id();
+    wire.request(
+        json!("image"),
+        "thread/start",
+        json!({"developerInstructions":["an image job"]}),
+    );
+    wire.expect(json!({"id":"image","result":{"thread":{"id":"thread-1"},"sandbox":"read-only","approvalPolicy":"never","instructionSources":[]}}));
+    wire.request(
+        json!(1),
+        "turn/start",
+        json!({
+            "threadId":"request-image","input":[{"text":"dot"}],"outputSchema":{}
+        }),
+    );
+    acknowledge(&mut wire, json!(1));
+    successful_item(
+        &mut wire,
+        Some(json!("request-image")),
+        json!({
+            "id":"img-1","type":"imageGeneration","status":"completed",
+            "result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ",
+            "revisedPrompt":"a dot","generationId":"gen-1"
+        }),
+    );
+
+    wire.request(json!(2), "turn/start", json!({"input":[{"text":"FAIL"}]}));
+    acknowledge(&mut wire, json!(2));
+    wire.expect(json!({"method":"turn/completed","params":{"turn":{
+        "id":"turn-1","status":"failed","error":{"message":"boom"}
+    }}}));
+
+    wire.request(
+        json!(3),
+        "turn/start",
+        json!({
+            "input":[{"text":"HOLD:reset"}],"outputSchema":{}
+        }),
+    );
+    acknowledge(&mut wire, json!(3));
+    wait_marker(home, "fake-entered-reset", &pid.to_string());
+    wire.request(
+        json!("text"),
+        "thread/start",
+        json!({"developerInstructions":[]}),
+    );
+    wire.expect(json!({"id":"text","result":{"thread":{"id":"thread-1"},"sandbox":"read-only","approvalPolicy":"never","instructionSources":[]}}));
+    home.write("fake-release-reset", "");
+    success(&mut wire, None, answer);
+    let evidence = snapshot(
+        home,
+        pid,
+        wire.finish(0, ""),
+        &[
+            ("dot", true, true),
+            ("FAIL", false, true),
+            ("HOLD:reset", true, true),
+        ],
+    );
+    file_names(
+        &evidence,
+        &[
+            "fake-answer.json",
+            "fake-entered-reset",
+            "fake-exited",
+            "fake-release-reset",
+            "fake-turns.jsonl",
+        ],
+    );
+    evidence
 }
 
 #[test]
@@ -832,7 +1050,7 @@ fn pinned_gateway_wire() {
     verbs(&native_root, &candidate);
 
     type Scenario = fn(&Home, &Fixture<'_>) -> Evidence;
-    let cases: [(&str, Option<&str>, Scenario); 6] = [
+    let cases: [(&str, Option<&str>, Scenario); 12] = [
         ("probes", Some(RAW_HOME), probes),
         ("answers", Some(RAW_HOME), answers),
         ("absent-home", None, answers),
@@ -843,6 +1061,12 @@ fn pinned_gateway_wire() {
         ("pending-eof", Some(RAW_HOME), |home, fixture| {
             eof(home, fixture, true)
         }),
+        ("early-login", Some(RAW_HOME), early_login),
+        ("late-login", Some(RAW_HOME), late_login),
+        ("held-login", Some(RAW_HOME), held_login),
+        ("never-login", Some(RAW_HOME), never_login),
+        ("slow-eof", Some(RAW_HOME), slow_eof),
+        ("image", Some(RAW_HOME), image),
     ];
     for (name, home, run) in cases {
         let expected = run(&Home::new(&oracle_root, name, home), &oracle);
@@ -881,5 +1105,4 @@ fn pinned_gateway_wire() {
             );
         }
     }
-    deferred(&native_root, &candidate);
 }
