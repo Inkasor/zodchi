@@ -483,7 +483,7 @@ function compareCliCommands(a, b, nodeExe, rustExe) {
     'check opens the thread of the role and starts no turn', 'no turn ran', 'git init repo',
     'without a sign-in the job ends auth_required',
   ].map(name => ({ name, passed: true }));
-  const inspect = (r, exe) => {
+  const inspect = (r, exe, nativeFixture) => {
     if (r.scenario !== cliCommands || r.verdict !== 'pass' || !path.isAbsolute(r.root) || !plainRoot(r.root)) fail('scenario, root or verdict');
     if (r.commands.length !== 8 || r.worlds?.length !== 2) fail('step or world count');
     const { dir: roles, files: roleFiles } = r.shippedRoles ?? {};
@@ -498,7 +498,9 @@ function compareCliCommands(a, b, nodeExe, rustExe) {
     if (roleNames.length < 10) fail('shipped role count');
     equal(r.assertions, assertions(roleNames.length), 'assertions');
     const [signed, unsigned] = [cliCommands, `${cliCommands}-unsigned`].map(name => path.join(r.root, name));
-    const fake = path.join(path.dirname(roles), 'scripts', 'e2e', 'fake-codex.mjs');
+    const fake = nativeFixture
+      ? path.join(path.dirname(exe), 'zodchi-e2e-fake-codex' + suffix)
+      : path.join(path.dirname(roles), 'scripts', 'e2e', 'fake-codex.mjs');
     const gitInit = dir => ['-c', 'init.defaultBranch=main', 'init', '-q', path.join(dir, 'repo')];
     const steps = [gitInit(signed), ['help'], ['frobnicate'], ['roles'], ['account'], ['check', '--role', 'ask'], gitInit(unsigned),
       ['run', '--role', 'ask', '--key', 's1', '--prompt', path.join(unsigned, 'prompts', 'p.md'), '--wait-sec', '60']];
@@ -603,7 +605,7 @@ function compareCliCommands(a, b, nodeExe, rustExe) {
       [...bytes(files['codex-stderr.log'], 'codex-stderr.log bytes')]] };
   };
   if (a.root === b.root) fail('independent roots');
-  const left = inspect(a, nodeExe), right = inspect(b, rustExe);
+  const left = inspect(a, nodeExe, false), right = inspect(b, rustExe, true);
   equal(left.roleFiles.map(([name]) => name), right.roleFiles.map(([name]) => name), 'shipped role files');
   for (const [i, [name, content]] of left.roleFiles.entries()) {
     if (!Buffer.from(content).equals(Buffer.from(right.roleFiles[i][1]))) fail(`shipped role bytes ${name}`);
@@ -1004,7 +1006,7 @@ function compareJobs(a, b, nodeExe, rustExe) {
 }
 
 export function buildHarness() {
-  const build = spawnSync('cargo', ['build', '--offline', '--locked', '-p', 'zodchi-e2e', '--message-format=json'], { cwd: path.join(project, 'rust'), encoding: 'utf8' });
+  const build = spawnSync('cargo', ['build', '--offline', '--locked', '--profile', 'flow-check', '-p', 'zodchi-e2e', '--bins', '--message-format=json'], { cwd: path.join(project, 'rust'), encoding: 'utf8' });
   if (build.status !== 0) throw new Error(`Rust harness build failed: ${build.error?.message || build.stderr || build.status}`);
   const artifacts = build.stdout.trim().split('\n').map(line => JSON.parse(line));
   const harness = artifacts.find(x => x.reason === 'compiler-artifact' && x.target?.name === 'zodchi-e2e' && x.executable)?.executable;

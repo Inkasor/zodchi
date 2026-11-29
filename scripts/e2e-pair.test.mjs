@@ -807,14 +807,16 @@ for (const [argv, declared, extra] of [
   const bytes = text => [...Buffer.from(text)];
   const json = value => bytes(JSON.stringify(value, null, 2));
   const gateway = 'repo/.agent-tmp/gateway';
-  const make = (root, exe, checkout, pid, at) => {
+  const make = (root, exe, checkout, pid, at, nativeFixture = false) => {
     const roles = path.join(checkout, 'roles');
     const roleNames = ['architecture-review', 'art-critic', 'checkout-review', 'code-patch', 'code-review',
       'flow-brief', 'flow-patch', 'flow-work', 'package-work', 'text'];
     const roleFiles = roleNames.map(role => [`${role}.json`, json({ mode: 'expert', model: 'fake-model', effort: 'low' })]);
     const signed = path.join(root, scenario), unsigned = path.join(root, `${scenario}-unsigned`);
     const signedHome = path.join(signed, 'codex-home');
-    const fake = path.join(checkout, 'scripts', 'e2e', 'fake-codex.mjs');
+    const fake = nativeFixture
+      ? path.join(path.dirname(exe), 'zodchi-e2e-fake-codex' + (process.platform === 'win32' ? '.exe' : ''))
+      : path.join(checkout, 'scripts', 'e2e', 'fake-codex.mjs');
     const command = (dir, argv, code, stdoutBytes, stderrBytes = []) => {
       const git = argv[0] === '-c';
       return { program: git ? 'git' : exe, argv, cwd: git ? root : path.join(dir, 'repo'), code, stdoutBytes, stderrBytes,
@@ -863,7 +865,7 @@ for (const [argv, declared, extra] of [
       worlds: [observe(signed, true), observe(unsigned, false)] };
   };
   const left = make(path.resolve('node-cli'), nodeExe, path.resolve('pinned-source'), 100, '2026-11-29T12:01:00.000Z');
-  const right = make(path.resolve('rust-cli'), rustExe, path.resolve('candidate-source'), 200, '2026-11-29T12:01:01.000Z');
+  const right = make(path.resolve('rust-cli'), rustExe, path.resolve('candidate-source'), 200, '2026-11-29T12:01:01.000Z', true);
   compare(left, right, nodeExe, rustExe);
   const editOutput = (r, i, edit) => {
     const value = JSON.parse(Buffer.from(r.commands[i].stdoutBytes));
@@ -871,6 +873,7 @@ for (const [argv, declared, extra] of [
     r.commands[i].stdoutBytes = json(value);
   };
   for (const [pattern, edit] of [
+    [/step 4 fixture env/, r => { r.commands[4].env.ZODCHI_CODEX_BIN = left.commands[4].env.ZODCHI_CODEX_BIN; }],
     [/step 4 fixture env/, r => {
       const signed = r.commands[4].env, unsigned = r.commands[7].env;
       [signed.CODEX_HOME, unsigned.CODEX_HOME] = [unsigned.CODEX_HOME, signed.CODEX_HOME];
