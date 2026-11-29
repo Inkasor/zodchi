@@ -12,7 +12,6 @@ use std::{
 };
 use zodchi_flow_engine::video_media::stamp;
 
-const FAKE_FLOW: &str = "scripts/e2e/fake-codex-flow.mjs";
 const WORKFLOW: &str = "incident-triage";
 const CLASSIFIER: &str = "classify";
 
@@ -198,9 +197,12 @@ pub fn flow_incident_triage_refusals(
             )?;
         }
 
-        let source = fs::read_to_string(checkout.join(FAKE_FLOW))?;
-        let marker = r#"case "thread/start":"#;
-        let handler_exists = source.contains(marker);
+        let fake = crate::harness::selected_codex_fixture(true)?;
+        fs::write(w.codex.join("fake-reject-unsupported-model"), b"")?;
+        status_adapter(&adapter, json!([node, program, "status"]))?;
+        let (code, _) = cli(w, exe, &args, Some(&fake))?;
+        let handler_exists = fs::read(w.codex.join("fake-unsupported-model-observed"))?
+            == b"thread/start\n";
         observe(
             w,
             observations,
@@ -211,14 +213,6 @@ pub fn flow_incident_triage_refusals(
             "the fake gateway thread handler is available".into(),
             handler_exists,
         )?;
-        let fake = w.dir.join("reject-model.mjs");
-        let reject = r#"if (p.model === "unsupported-model") return send({ id: msg.id, error: { code: -32602, message: "unsupported model" } });"#;
-        fs::write(
-            &fake,
-            source.replacen(marker, &format!("{marker}\n      {reject}"), 1),
-        )?;
-        status_adapter(&adapter, json!([node, program, "status"]))?;
-        let (code, _) = cli(w, exe, &args, Some(&fake))?;
         w.assertion(
             "an unavailable model is refused by preflight".into(),
             code == 2,
@@ -244,16 +238,7 @@ pub fn flow_incident_triage_answer_refused(
         let f = FlowWorld::create(w)?;
         let checkout = w.checkout()?;
         let fixture = incident_fixture(&checkout);
-        let fake = w.dir.join("incident-fake-codex.mjs");
-        let source = fs::read_to_string(checkout.join(FAKE_FLOW))?;
-        fs::write(
-            &fake,
-            source.replacen(
-                "(?:code-package|branch-review|design-brief)",
-                "(?:code-package|branch-review|design-brief|incident-triage)",
-                1,
-            ),
-        )?;
+        let fake = crate::harness::selected_codex_fixture(true)?;
         let mut answer = read_answer(&fixture)?;
         answer["findings"][0]["evidence"] = json!(["E999"]);
         answer["gaps"] = json!([]);
@@ -479,8 +464,7 @@ pub fn flow_incident_triage_detached(
     record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
         let checkout = w.checkout()?;
-        let fake = w.dir.join("incident-fake-codex.mjs");
-        fs::copy(checkout.join(FAKE_FLOW), &fake)?;
+        let fake = crate::harness::selected_codex_fixture(true)?;
         let fixture = incident_fixture(&checkout);
         f.answer(CLASSIFIER, &read_answer(&fixture)?)?;
 

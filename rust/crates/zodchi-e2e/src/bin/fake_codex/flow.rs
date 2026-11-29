@@ -187,6 +187,7 @@ impl<W: Write> Flow<W> {
                     && params["model"].as_str() == Some("unsupported-model")
                     && self.home.join("fake-reject-unsupported-model").is_file()
                 {
+                    fs::write(self.home.join("fake-unsupported-model-observed"), b"thread/start\n")?;
                     return self.send(json!({"id": id, "error": {
                         "code": -32602, "message": "unsupported model"
                     }}));

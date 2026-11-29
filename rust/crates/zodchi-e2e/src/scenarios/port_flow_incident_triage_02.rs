@@ -50,7 +50,7 @@ pub fn flow_incident_triage_fixture_stale_no_deploy(
                 }
             }
             write_json(&adapter_path, &adapter)?;
-            let fake = copy_flow_fake(w)?;
+            let fake = crate::harness::selected_codex_fixture(true)?;
             let expected = &spec["expect"];
             let no_revision = expected["noRevision"] == true;
             if !no_revision {
@@ -201,7 +201,7 @@ if (mode === "fail") {
             "dependent": {"description": "read after both successes", "argv": [node, program], "after": ["stdout", "stderr"]}
         }});
         write_json(&adapter_path, &adapter)?;
-        let fake = copy_flow_fake(w)?;
+        let fake = crate::harness::selected_codex_fixture(true)?;
         let input = write_args(
             w,
             &adapter_path,
@@ -315,7 +315,7 @@ pub fn flow_incident_triage_recovery(
     let id = "flow-incident-triage-recovery";
     record_flow(bin, out, scratch, id, id, |w, exe, obs| {
         let f = FlowWorld::create(w)?;
-        let fake = copy_flow_fake(w)?;
+        let fake = crate::harness::selected_codex_fixture(true)?;
         let input = waiting_fixture(w, obs, &f, false)?;
         let tmp = w.dir.join("incident");
         let stage = cli(
@@ -841,16 +841,6 @@ fn write_args(
     let input = w.dir.join("args.json");
     write_json(&input, &args)?;
     Ok(input)
-}
-
-fn copy_flow_fake(w: &World) -> io::Result<PathBuf> {
-    let target = w.dir.join("incident-fake-codex.mjs");
-    // The shared fake now recognizes any workflow name in the Step header.
-    fs::copy(
-        w.checkout()?.join("scripts/e2e/fake-codex-flow.mjs"),
-        &target,
-    )?;
-    Ok(target)
 }
 
 fn node_executable() -> io::Result<PathBuf> {
