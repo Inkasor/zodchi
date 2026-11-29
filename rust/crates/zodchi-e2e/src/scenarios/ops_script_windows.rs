@@ -159,6 +159,10 @@ unsafe extern "system" {
     fn TerminateProcess(process: RawHandle, exit_code: u32) -> i32;
 }
 
+pub(super) fn current_process_elevated() -> io::Result<bool> {
+    is_elevated(unsafe { GetCurrentProcess() })
+}
+
 pub(in crate::scenarios) fn relaunch_if_elevated(
     bin: &Path,
     out: &Path,
@@ -166,7 +170,7 @@ pub(in crate::scenarios) fn relaunch_if_elevated(
     scenario: &str,
 ) -> io::Result<()> {
     let current = unsafe { GetCurrentProcess() };
-    if !is_elevated(current).map_err(|error| {
+    if !current_process_elevated().map_err(|error| {
         io::Error::other(format!(
             "{scenario}: cannot determine Windows harness elevation: {error}"
         ))

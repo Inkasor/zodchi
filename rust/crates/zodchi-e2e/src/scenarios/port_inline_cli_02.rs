@@ -856,7 +856,7 @@ if ($Wait) {
                 "a fresh look-up settles the job as unknown".into(),
                 settled.code == 2 && settled.json()["job"]["status"] == "unknown",
             )?;
-            Ok(None)
+            Ok(())
         })();
 
         // If an assertion fails while the shell is still open, close the job and collect
@@ -869,7 +869,7 @@ if ($Wait) {
                 return ended.map(|_| None);
             }
         }
-        result.and_then(|outcome| close.and(ended).and(release).map(|()| outcome))?;
+        result.and(close).and(ended).and(release)?;
         flow_host_lifetime(w, cmds, observations, &ps1)?;
         Ok(None)
     }

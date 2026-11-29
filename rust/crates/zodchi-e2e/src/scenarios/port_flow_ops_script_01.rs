@@ -838,7 +838,8 @@ fn check_refusals(
     f: &Fixture,
 ) -> io::Result<()> {
     fs::write(&f.script, "print('never run')\n")?;
-    if elevated_windows()? {
+    #[cfg(windows)]
+    if ops_script_windows::current_process_elevated()? {
         let result = f.start(w, exe, observations, "elevatedInputs", &[], &[])?;
         let flows = w.zhome.join("flows");
         let runs = if flows.try_exists()? {
