@@ -19,6 +19,7 @@ const CATALOG: &str = "workflows/catalog.json";
 const HOOKS: &str = "install/session-start-hooks.json";
 const PLUGIN: &str = "marketplace/plugins/zodchi";
 const BUILD_INFO: &str = "marketplace/plugins/zodchi/zodchi-build.json";
+const CANONICAL_FLOW_SKILL: &str = "skills/zodchi-flow/SKILL.md";
 const FLOW_SKILL: &str = "marketplace/plugins/zodchi/skills/zodchi-flow/SKILL.md";
 const RUN_LIMIT: Option<Duration> = Some(Duration::from_secs(120));
 
@@ -399,8 +400,14 @@ fn client_install(
         None,
     )?;
     installed.exit(w, 0, "installation registers both isolated clients")?;
+    let skill = fs::read(checkout.join(CANONICAL_FLOW_SKILL))?;
     for client in ["codex", "claude"] {
         let root = fixture.join(client).join("installed");
+        check(
+            w,
+            format!("{client} installs the complete canonical Flow skill"),
+            fs::read(root.join(CANONICAL_FLOW_SKILL))? == skill,
+        )?;
         let installed_hooks = fs::read(root.join("hooks/hooks.json"))?;
         check(
             w,
@@ -512,7 +519,7 @@ pub fn flow_client_plugin(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
             }
             check(
                 w,
-                "the installed skill can reach the shared branch-review contract",
+                "the shared plugin includes the public Flow guide verbatim",
                 fs::read(root.join("docs/flow.md"))? == fs::read(checkout.join("docs/flow.md"))?,
             )?;
             let mut assets = fs::read_dir(root.join("assets/workflows"))?
@@ -877,6 +884,23 @@ pub fn flow_release_bundle(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
             let workflows = catalog["workflows"]
                 .as_array_mut()
                 .ok_or_else(|| io::Error::other("catalog has no workflows array"))?;
+            let package = workflows
+                .iter()
+                .find(|entry| entry["name"] == "code-package")
+                .ok_or_else(|| io::Error::other("bundle has no code-package catalog entry"))?;
+            let help = invoke.run(
+                w,
+                launcher,
+                &["flow", "code-package", "--help"],
+                None,
+                RUN_LIMIT,
+            )?;
+            help.exit(w, 0, "the installed CLI serves the public package help")?;
+            check(
+                w,
+                "the installed package help matches the packaged workflow entry",
+                &help.json()? == package,
+            )?;
             for workflow in workflows {
                 workflow
                     .as_object_mut()
@@ -897,6 +921,11 @@ pub fn flow_release_bundle(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
             )?;
 
             let installed_skill = owned_path(root, &installed_root.join(FLOW_SKILL))?;
+            check(
+                w,
+                "the archive installs the complete canonical Flow skill",
+                fs::read(&installed_skill)? == fs::read(checkout.join(CANONICAL_FLOW_SKILL))?,
+            )?;
             let installed_receipt = owned_path(root, &installed_root.join("release.json"))?;
             let modified_skill = format!(
                 "{}\nInstalled fixture instructions.\n",

@@ -15,51 +15,56 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SKILL: &str = "plugins/codex/skills/zodchi-flow/SKILL.md";
-const START: &str = "zodchi flow code-package --args \"<args-file>\"";
-const RERUN: &str = "zodchi flow code-package --resume <run-id> --rerun \"<step>\"";
 const MATH: &str = "src/math.mjs";
 
-struct Skill {
-    body: String,
-    commands: Vec<String>,
-    template: String,
-    example: Value,
+struct PackageGuide {
+    help: Value,
+    rerun: Vec<String>,
 }
 
-impl Skill {
-    fn read(w: &World) -> io::Result<Self> {
-        let text = fs::read_to_string(w.checkout()?.join(SKILL))?.replace("\r\n", "\n");
-        let (_, body) = text
-            .strip_prefix("---\n")
-            .and_then(|text| text.split_once("\n---\n"))
-            .ok_or_else(|| io::Error::other(format!("{SKILL} has no front matter")))?;
-        let mut blocks = Vec::new();
-        let mut lines = body.lines();
-        while let Some(line) = lines.next() {
-            if let Some(language) = line.strip_prefix("```") {
-                let block: Vec<_> = lines.by_ref().take_while(|line| *line != "```").collect();
-                blocks.push((language, block));
-            }
-        }
-        let block = |language: &str| {
-            blocks
-                .iter()
-                .find(|(lang, _)| *lang == language)
-                .map(|(_, lines)| lines.join("\n"))
-                .ok_or_else(|| io::Error::other(format!("{SKILL} has no {language} block")))
-        };
+impl PackageGuide {
+    fn read(w: &mut World, f: &FlowWorld, exe: &Path) -> io::Result<Self> {
+        let cwd = w.dir.clone();
+        let guide = invoke(
+            w,
+            exe,
+            &cwd,
+            &[
+                "flow",
+                "guide",
+                "--repo",
+                &f.repo.to_string_lossy(),
+                "--json",
+            ],
+            &[],
+        )?;
+        w.assertion(
+            "the guide describes the selected package base".into(),
+            guide.code == 0
+                && guide.value["schemaVersion"] == 1
+                && guide.value["target"]["head"] == f.base,
+        )?;
+        let routes = guide.value["routes"]["workflows"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("missing guide workflow routes"))?;
+        let package = routes
+            .iter()
+            .find(|route| route["name"] == "code-package")
+            .ok_or_else(|| io::Error::other("guide has no code-package route"))?;
+        let help: Vec<String> = serde_json::from_value(package["help"].clone())?;
+        w.assertion(
+            "the guide points to the public package help".into(),
+            help == ["zodchi", "flow", "code-package", "--help"],
+        )?;
+        let help_args: Vec<_> = help[1..].iter().map(String::as_str).collect();
+        let help = invoke(w, exe, &cwd, &help_args, &[])?;
+        w.assertion(
+            "the CLI returns code-package help".into(),
+            help.code == 0 && help.value["name"] == "code-package",
+        )?;
         Ok(Self {
-            body: body.to_owned(),
-            commands: blocks
-                .iter()
-                .filter(|(lang, _)| *lang == "sh")
-                .flat_map(|(_, lines)| lines.iter().copied())
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_owned)
-                .collect(),
-            template: block("markdown")?,
-            example: serde_json::from_str(&block("json")?)?,
+            help: help.value,
+            rerun: serde_json::from_value(guide.value["recover"]["rerun"].clone())?,
         })
     }
 
@@ -67,15 +72,15 @@ impl Skill {
         let dir = f.repo.join(".agent-tmp/flow/two words");
         fs::create_dir_all(&dir)?;
         let brief = dir.join("clamp-brief.md");
-        let mut sections = self.template.split("\n## ");
+        let template: Vec<String> = serde_json::from_value(self.help["briefTemplate"].clone())?;
+        let title = template.first().map(String::as_str).unwrap_or_default();
         w.assertion(
             "the brief template starts with its title".into(),
-            sections
-                .next()
-                .is_some_and(|head| head.starts_with("# Brief: ")),
+            title == "# Brief: <package name>",
         )?;
-        let names: Vec<_> = sections
-            .map(|part| part.lines().next().unwrap_or_default().trim())
+        let names: Vec<_> = template
+            .iter()
+            .filter_map(|line| line.strip_prefix("## "))
             .collect();
         w.assertion(
             "the brief template has the sections the doc names, the review boundary last".into(),
@@ -102,10 +107,23 @@ impl Skill {
             .zip(words)
             .map(|(name, content)| format!("## {name}\n{content}\n"))
             .collect();
-        fs::write(&brief, format!("# Brief: clamp\n\n{}", sections.join("\n")))?;
+        let title = title.replace("<package name>", "clamp");
+        fs::write(&brief, format!("{title}\n\n{}", sections.join("\n")))?;
         let defaults = json!({ "label": "clamp", "brief": brief, "repo": f.repo,
             "files": [MATH], "checks": ["node test/math.test.mjs"], "verify": ["node smoke.mjs"] });
-        let mut args = self.example.clone();
+        let mut args = self.help["example"].clone();
+        w.assertion(
+            "the help example has the required package inputs".into(),
+            ["label", "brief", "repo"]
+                .into_iter()
+                .all(|key| args[key].as_str().is_some_and(|value| !value.is_empty()))
+                && args["files"].as_array().is_some_and(|files| {
+                    !files.is_empty()
+                        && files
+                            .iter()
+                            .all(|file| file.as_str().is_some_and(|path| !path.is_empty()))
+                }),
+        )?;
         extend_args(&mut args, &defaults)?;
         extend_args(&mut args, extra)?;
         let file = dir.join("clamp-args.json");
@@ -121,86 +139,78 @@ impl Skill {
         Ok(file)
     }
 
-    fn by_shell(
-        &self,
-        w: &mut World,
-        bash: &Path,
-        exe: &Path,
-        shape: &str,
-        fill: &[(&str, &str)],
-        overrides: &[(&str, &str)],
-    ) -> io::Result<Invocation> {
-        let line = self
-            .commands
-            .iter()
-            .find(|line| *line == shape)
-            .and_then(|line| line.strip_prefix("zodchi "))
-            .ok_or_else(|| io::Error::other(format!("{SKILL} has no command line {shape:?}")))?;
-        let mut command = format!("\"$ZODCHI_BIN\" {line}");
-        for (placeholder, value) in fill {
-            command = command.replace(placeholder, &value.replace('\\', "/"));
-        }
-        let cwd = w.dir.clone();
-        let binary = exe.to_string_lossy();
-        let overrides: Vec<_> = overrides
-            .iter()
-            .copied()
-            .chain([("ZODCHI_BIN", binary.as_ref())])
-            .collect();
-        invoke(w, bash, &cwd, &["-c", &command], &overrides)
-    }
-
     fn start(
         &self,
         w: &mut World,
-        f: &FlowWorld,
-        bash: &Path,
         exe: &Path,
-        extra: &Value,
+        file: &Path,
         overrides: &[(&str, &str)],
     ) -> io::Result<Invocation> {
-        let file = self.args(w, f, extra)?;
-        self.by_shell(
-            w,
-            bash,
-            exe,
-            START,
-            &[("<args-file>", &file.to_string_lossy())],
-            overrides,
-        )
+        let start = required_str(&self.help["commands"]["start"], "package start command")?;
+        let words: Vec<_> = start.split_whitespace().collect();
+        w.assertion(
+            "package help gives the start command with an args file".into(),
+            words
+                == [
+                    "zodchi",
+                    "flow",
+                    "code-package",
+                    "--args",
+                    "<file.json>",
+                    "--detach",
+                ],
+        )?;
+        // Omit --detach so this invocation returns the engine's result and exit code.
+        let path = file.to_string_lossy();
+        let args = [words[1], words[2], words[3], path.as_ref()];
+        let cwd = w.dir.clone();
+        invoke(w, exe, &cwd, &args, overrides)
+    }
+
+    fn rerun(
+        &self,
+        w: &mut World,
+        exe: &Path,
+        run_id: &str,
+        step: &str,
+        overrides: &[(&str, &str)],
+    ) -> io::Result<Invocation> {
+        w.assertion(
+            "the guide gives a rerun command for the same run and stopped step".into(),
+            self.rerun
+                == [
+                    "zodchi",
+                    "flow",
+                    "<workflow>",
+                    "--resume",
+                    "<run-id>",
+                    "--rerun",
+                    "<step>",
+                ],
+        )?;
+        let args: Vec<_> = self.rerun[1..]
+            .iter()
+            .map(|arg| match arg.as_str() {
+                "<workflow>" => "code-package",
+                "<run-id>" => run_id,
+                "<step>" => step,
+                arg => arg,
+            })
+            .collect();
+        let cwd = w.dir.clone();
+        invoke(w, exe, &cwd, &args, overrides)
     }
 }
 
 fn extend_args(args: &mut Value, extra: &Value) -> io::Result<()> {
     let args = args
         .as_object_mut()
-        .ok_or_else(|| io::Error::other("skill args must be an object"))?;
+        .ok_or_else(|| io::Error::other("package args must be an object"))?;
     let extra = extra
         .as_object()
         .ok_or_else(|| io::Error::other("args overrides must be an object"))?;
     args.extend(extra.clone());
     Ok(())
-}
-
-fn find_bash() -> io::Result<PathBuf> {
-    if !cfg!(windows) {
-        return Ok(PathBuf::from("bash"));
-    }
-    let git = Command::new("git").arg("--exec-path").output()?;
-    let code = git.status.code();
-    if code == Some(-1073741502) {
-        return Err(io::Error::other("git --exec-path: STATUS_DLL_INIT_FAILED"));
-    }
-    if !git.status.success() {
-        return Err(io::Error::other(format!("git --exec-path exited {code:?}")));
-    }
-    let exec_path = String::from_utf8_lossy(&git.stdout);
-    Path::new(exec_path.trim())
-        .ancestors()
-        .filter(|dir| dir.parent().is_some())
-        .flat_map(|dir| [dir.join("bin/bash.exe"), dir.join("usr/bin/bash.exe")])
-        .find(|file| file.is_file())
-        .ok_or_else(|| io::Error::other("no bash of Git for Windows found"))
 }
 
 struct Invocation {
@@ -262,10 +272,10 @@ fn clamp_patch(f: &FlowWorld) -> io::Result<Value> {
     ))
 }
 
-fn read_like_skill(
+fn check_approved_result(
     w: &mut World,
     f: &FlowWorld,
-    skill: &Skill,
+    exe: &Path,
     res: &Invocation,
     observations: &mut Observations,
 ) -> io::Result<()> {
@@ -285,10 +295,7 @@ fn read_like_skill(
         "runId",
         "journal",
     ] {
-        w.assertion(
-            format!("the skill names `{key}` and the result has it"),
-            value.get(key).is_some() && skill.body.contains(&format!("`{key}`")),
-        )?;
+        w.assertion(format!("the result has `{key}`"), value.get(key).is_some())?;
     }
     w.assertion(
         "the result is the engine's code-package result".into(),
@@ -298,7 +305,7 @@ fn read_like_skill(
     let saved = read_json(&journal.join("result.json"))?;
     observe(w, observations, "savedResultRunId", saved["runId"].clone());
     w.assertion(
-        "result.json in the journal folder is this run's result (the skill's fallback read)".into(),
+        "result.json in the journal folder is this run's result".into(),
         saved["runId"] == value["runId"],
     )?;
     let mut commits = f.commits()?;
@@ -308,8 +315,6 @@ fn read_like_skill(
         "one commit on top of the base, the claimed file only".into(),
         commits.len() == 1 && files == MATH,
     )?;
-    w.assertion("the skill reports the commits from `rounds[].commit.commit` of the result, not from a git log range".into(),
-        skill.body.contains("`rounds[].commit.commit`") && !skill.body.contains("git log <base>"))?;
     let rounds = value["rounds"]
         .as_array()
         .ok_or_else(|| io::Error::other("missing rounds"))?;
@@ -323,11 +328,27 @@ fn read_like_skill(
         "the commit ids of the result are the commits of this run, in order".into(),
         reported == commits.iter().map(|s| Some(s.as_str())).collect::<Vec<_>>(),
     )?;
-    let commit = &commits[0];
+    let commit = required_str(&rounds[0]["commit"]["commit"], "recorded commit")?;
+    let run_id = required_str(&value["runId"], "runId")?;
+    let handoff = invoke(
+        w,
+        exe,
+        &f.repo,
+        &["flow", "status", run_id, "--handoff", "--text"],
+        &[],
+    )?;
+    w.assertion(
+        "the public handoff reports the applied commit".into(),
+        handoff.code == 0
+            && handoff
+                .out
+                .lines()
+                .any(|line| line.trim() == format!("applied commit: {commit}")),
+    )?;
     let show = git(&f.repo, &["show", "--stat", "--format=%H", commit])?;
     w.assertion(
         "and `git -C <repo> show` of one of them names it".into(),
-        show.lines().next() == Some(commit.as_str()),
+        show.lines().next() == Some(commit),
     )?;
     let base = git(&f.repo, &["rev-list", "-1", "--skip=1", "HEAD"])?;
     observe(w, observations, "approvedBase", json!(base));
@@ -450,28 +471,18 @@ impl DryRunState {
 pub fn flow_entry_failing_verify(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     const ID: &str = "flow-entry-failing-verify";
     record_flow(bin, out, scratch, ID, ID, |w, exe, observations| {
-        let bash = find_bash()?;
-        let skill = Skill::read(w)?;
-        let body = skill.body.split_whitespace().collect::<Vec<_>>().join(" ");
-        w.assertion(
-            "the skill says none is not 'nothing ran' and points to the evidence".into(),
-            body.contains("did not establish that the change is verified, not that nothing ran")
-                && body.contains("`evidence`")
-                && body.contains("exitCode"),
-        )?;
         let f = FlowWorld::create(w)?;
+        let guide = PackageGuide::read(w, &f, exe)?;
         f.answer("write", &clamp_patch(&f)?)?;
-        let res = skill.start(
+        let file = guide.args(
             w,
             &f,
-            &bash,
-            exe,
             &json!({"verify": [
             "node smoke.mjs --fail",
             "node -e 'console.log(JSON.stringify({ok:true,exitCode:0})); process.exit(4)'",
         ], "fixes": 0}),
-            &[],
         )?;
+        let res = guide.start(w, exe, &file, &[])?;
         w.assertion(
             "the run stops at the failed verification".into(),
             res.code == 2
@@ -482,6 +493,22 @@ pub fn flow_entry_failing_verify(bin: &Path, out: &Path, scratch: Option<&Path>)
         w.assertion(
             "the stamp records that verification failed".into(),
             verification["stamp"] == "Verified: none",
+        )?;
+        let run_id = required_str(&res.value["runId"], "runId")?;
+        let handoff = invoke(
+            w,
+            exe,
+            &f.repo,
+            &["flow", "status", run_id, "--handoff", "--text"],
+            &[],
+        )?;
+        w.assertion(
+            "the public handoff distinguishes failed verification from missing verification".into(),
+            handoff.code == 0
+                && handoff
+                    .out
+                    .lines()
+                    .any(|line| line.trim() == "verification: failed"),
         )?;
         let evidence = verification["evidence"]
             .as_array()
@@ -676,9 +703,8 @@ fn steps_at(codex: &Path) -> io::Result<Vec<Value>> {
 pub fn flow_entry_server(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     const ID: &str = "flow-entry-server";
     record_flow(bin, out, scratch, ID, ID, |w, exe, observations| {
-        let bash = find_bash()?;
-        let skill = Skill::read(w)?;
         let f = FlowWorld::create(w)?;
+        let guide = PackageGuide::read(w, &f, exe)?;
         let server_exe = exe.with_file_name(if cfg!(windows) {
             "zodchi-server.exe"
         } else {
@@ -730,7 +756,7 @@ pub fn flow_entry_server(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
                 serde_json::to_vec(&FlowWorld::review("approved", vec![]))?,
             )?;
 
-            let file = skill.args(w, &f, &json!({}))?;
+            let file = guide.args(w, &f, &json!({}))?;
             let before = DryRunState::read(w, &f)?;
             let dry = flow_args(w, &f, exe, &file, true, &[])?;
             let route = format!("company server {origin}");
@@ -805,8 +831,8 @@ pub fn flow_entry_server(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
             preview?;
             restored?;
 
-            let res = skill.start(w, &f, &bash, exe, &json!({}), &[])?;
-            read_like_skill(w, &f, &skill, &res, observations)?;
+            let res = guide.start(w, exe, &file, &[])?;
+            check_approved_result(w, &f, exe, &res, observations)?;
             let remote_steps = steps_at(&remote_codex)?;
             observe(w, observations, "approvedServerSteps", json!(remote_steps));
             w.assertion(
@@ -941,9 +967,8 @@ fn needs_receipt(result: &Invocation, effort: &str) -> bool {
 pub fn flow_entry_claude(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     const ID: &str = "flow-entry-claude";
     record_flow(bin, out, scratch, ID, ID, |w, exe, observations| {
-        let bash = find_bash()?;
-        let skill = Skill::read(w)?;
         let f = FlowWorld::create(w)?;
+        let guide = PackageGuide::read(w, &f, exe)?;
         let home = w.dir.join("claude-home");
         let answers = home.join("answers");
         fs::create_dir_all(&answers)?;
@@ -1018,7 +1043,7 @@ pub fn flow_entry_claude(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
             "Here is the patch: clamp now uses Math.min and Math.max.",
         )?;
         f.answer("review 1", &FlowWorld::review("approved", vec![]))?;
-        let file = skill.args(w, &f, &json!({}))?;
+        let file = guide.args(w, &f, &json!({}))?;
         let mut preview = read_json(&file)?;
         extend_args(
             &mut preview,
@@ -1062,13 +1087,13 @@ pub fn flow_entry_claude(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
             unchanged && calls.is_empty(),
         )?;
 
-        let stop = skill.start(w, &f, &bash, exe, &json!({}), &envs)?;
+        let stop = guide.start(w, exe, &file, &envs)?;
         w.assertion(
             "an answer outside the schema stops the run at the write step: exit 2".into(),
             stop.code == 2 && stop.value["stoppedAt"] == "gateway failed at write",
         )?;
         w.assertion(
-            "the stop result carries infra, next and the run id the skill says to read".into(),
+            "the stop result carries infra, next and the run id".into(),
             ["infra", "next", "runId"]
                 .iter()
                 .all(|key| match &stop.value[*key] {
@@ -1139,18 +1164,10 @@ pub fn flow_entry_claude(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
             answers.join("write.json"),
             serde_json::to_vec(&clamp_patch(&f)?)?,
         )?;
-        let res = skill.by_shell(
-            w,
-            &bash,
-            exe,
-            RERUN,
-            &[("<run-id>", run_id), ("<step>", step)],
-            &envs,
-        )?;
-        read_like_skill(w, &f, &skill, &res, observations)?;
+        let res = guide.rerun(w, exe, run_id, step, &envs)?;
+        check_approved_result(w, &f, exe, &res, observations)?;
         w.assertion(
-            "the writer is Claude and the reviewer is another model: the pair the skill reports"
-                .into(),
+            "the result names Claude as writer and Codex as reviewer".into(),
             res.value["models"]["expertWriter"]["provider"] == "claude"
                 && res.value["models"]["expertWriter"]["model"] == "opus"
                 && res.value["models"]["reviewer"]["provider"] == "codex",
