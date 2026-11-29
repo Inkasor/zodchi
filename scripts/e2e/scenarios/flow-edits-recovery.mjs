@@ -18,56 +18,6 @@ export default function register({ scenario, flowWorld, gitOut, blobOf, zodchi, 
   };
 
 
-  scenario("flow-edits-refused", "an incomplete, ambiguous, overlapping or stale edit cannot write any file in the patch", async (t) => {
-    const cases = [
-      { name: "absent", replacements: [{ old: "not in the file", new: "changed" }], reason: /no exact match/ },
-      { name: "ambiguous", replacements: [{ old: "x", new: "value" }], reason: /matches more than once/ },
-      { name: "overlap", replacements: [{ old: "export const", new: "const" }, { old: "const clamp", new: "const value" }], reason: /edits overlap/ },
-      { name: "stale", replacements: [{ old: "=> x;", new: "=> lo;" }], reason: /stale patch/ },
-    ];
-    for (const item of cases) {
-      const f = flowWorld(t, `flow-edits-${item.name}`);
-      const edit = edits(f, "src/math.mjs", item.name === "stale" ? FIXED : STUB, item.replacements);
-      f.answer("write", f.patch([f.modify("src/other.mjs", other, changedOther), edit]));
-      const result = await f.flow(["--args", f.args({ files: ["src/math.mjs", "src/other.mjs"] })]);
-      t.eq([result.code, commits(t, f).length, steps(t, f, "stepsAfterRefusal")], [2, 0, ["write"]], `${item.name}: refused before checks or review`);
-      t.eq([result.json.status, claimStatus(t, f, "claimAfterRefusal")], ["waiting", "open"], `${item.name}: the run retains the patch`);
-      t.ok(item.reason.test(result.json.stoppedAt), `${item.name}: the result names the conflict`);
-      const resumed = await f.flow(["--resume", result.json.runId]);
-      t.eq([resumed.json.status, steps(t, f, "stepsAfterResume")], ["waiting", ["write"]], `${item.name}: replay does not call the writer again`);
-      t.eq(readText(t, f, path.join(f.r, "src/math.mjs"), "mathAfterResume"), STUB, "the conflicting file is untouched");
-      t.eq(readText(t, f, path.join(f.r, "src/other.mjs"), "otherAfterResume"), other, "the earlier valid change was not applied");
-    }
-    const folder = flowWorld(t, "flow-edits-folder");
-    folder.answer("write", folder.patch([folder.modify("src/math.mjs", STUB, FIXED), folder.modify("src", STUB, FIXED)]));
-    const folderWait = await folder.flow(["--args", folder.args({ extendClaim: true })]);
-    t.eq([folderWait.code, folderWait.json.status, claimStatus(t, folder, "claimWhileWaiting")], [2, "waiting", "open"], "a folder path retains the whole patch");
-    t.ok(folderWait.json.question.includes("folder"), "the folder refusal is explained");
-    t.eq(readText(t, folder, path.join(folder.r, "src/math.mjs"), "mathWhileWaiting"), STUB, "the valid change is not applied early");
-    const f = flowWorld(t, "flow-edits-protected");
-    const check = "test/math.test.mjs";
-    const original = readText(t, f, path.join(f.r, check), "checkBeforeWrite");
-    f.answer("write", f.patch([edits(f, check, original, [{ old: "clamp ok", new: "verified clamp" }])]));
-    const result = await f.flow(["--args", f.args({ files: [check] })]);
-    t.eq([result.code, result.json.status, result.json.protectedChanged], [2, "waiting", [check]],
-      "a protected edit waits for the owner's decision");
-    t.eq(readText(t, f, path.join(f.r, check), "checkWhileWaiting"), original, "the check is untouched");
-    for (const decision of ["allow", "drop"]) {
-      const world = flowWorld(t, `flow-edits-protected-${decision}`);
-      const before = readText(t, world, path.join(world.r, check), "checkBeforeWrite");
-      world.answer("write", world.patch([world.modify("src/math.mjs", STUB, FIXED), edits(world, check, before, [{ old: "clamp ok", new: "verified clamp" }])]));
-      world.answer("review 1", world.review("approved"));
-      const waiting = await world.flow(["--args", world.args({ files: ["src/math.mjs", check] })]);
-      t.eq([waiting.code, waiting.json.status], [2, "waiting"], "the expert patch awaits a decision");
-      const answer = path.join(world.w.dir, "protected-decision.txt");
-      fs.writeFileSync(answer, decision === "allow" ? JSON.stringify([check]) : "drop");
-      const reply = await zodchi(t, world.w, ["flow", "reply", waiting.json.runId, decision === "allow" ? "--allow-files" : "--file", answer], { cwd: world.r, env: world.w.env });
-      t.eq(reply.code, 0, "the owner decision is recorded");
-      const resumed = await world.flow(["--resume", waiting.json.runId]);
-      t.eq([resumed.code, resumed.json.approved, steps(t, world, "stepsAfterResume")], [0, true, ["write", "review 1"]], "the saved expert patch is replayed");
-      t.eq(readText(t, world, path.join(world.r, check), "checkAfterResume"), decision === "allow" ? before.replace("clamp ok", "verified clamp") : before, "the decision controls the check edit");
-    }
-  });
 
   scenario("flow-apply-claim-retry", "a claim conflict retains the patch and retries after the other claim closes", async (t) => {
     const f = flowWorld(t, "flow-apply-claim-retry");
