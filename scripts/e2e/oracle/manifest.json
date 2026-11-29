@@ -931,6 +931,72 @@
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
    "rust": null,
    "added": "2026-11-28"
+  },
+  {
+   "id": "flow-agent-protected-decision",
+   "source": "scripts/e2e/scenarios/flow-agent.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-apply-claim-retry",
+   "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-cleanup-build-cache",
+   "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-cleanup-under-limit",
+   "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-isolated-line-endings",
+   "source": "scripts/e2e/scenarios/flow-isolated.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-review-ledger-apply-refusal-reply",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-review-ledger-writer-question-receipt",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-wave-final-amend",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-wave-final-retry",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-wave-integration-cut",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": null,
+   "added": "2026-11-29"
+  },
+  {
+   "id": "flow-workspace-audit-search",
+   "source": "scripts/e2e/scenarios/flow-workspace-audit.mjs",
+   "rust": null,
+   "added": "2026-11-29"
   }
  ]
 }
