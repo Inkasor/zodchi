@@ -1,4 +1,4 @@
-//! Manual integration on private refs and admission to local branch queues.
+//! Manual integration on private refs and control of local branch queues.
 
 use crate::branch_integration;
 use serde_json::{json, Value};
@@ -18,6 +18,7 @@ pub(crate) enum Request<'a> {
     Integrate { id: &'a str, reference: &'a str, from: Option<&'a str>, checks: Vec<String> },
     Enqueue { id: &'a str, target: &'a str },
     QueueStatus { target: &'a str },
+    Drain { target: &'a str },
 }
 
 pub(crate) struct LandRequest<'a> {
@@ -49,6 +50,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Request<'_>> {
             [_, target] if !target.is_empty() => Ok(Request::QueueStatus { target }),
             _ => fail("Expected integrate --queue-status refs/heads/<branch>."),
         },
+        Some("--drain") => return match args {
+            [_, target] if !target.is_empty() => Ok(Request::Drain { target }),
+            _ => fail("Expected integrate --drain refs/heads/<branch>."),
+        },
         _ => {}
     }
     if let [flag, reference] = args {
@@ -57,7 +62,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Request<'_>> {
         }
     }
     let Some(id) = args.first().filter(|id| !id.starts_with('-')) else {
-        return fail("Expected integrate <run-id> --onto <ref>, integrate --status <ref>, integrate --enqueue <run-id> --onto refs/heads/<branch>, or integrate --queue-status refs/heads/<branch>.");
+        return fail("Expected integrate <run-id> --onto <ref>, integrate --status <ref>, integrate --enqueue <run-id> --onto refs/heads/<branch>, integrate --queue-status refs/heads/<branch>, or integrate --drain refs/heads/<branch>.");
     };
     let mut reference = None;
     let mut from = None;
@@ -141,22 +146,40 @@ pub(crate) fn check_tree(
     let plan = verify::Plan::load(git, tree, &args, &paths)?;
     if plan.checks.is_empty() { return fail("No integration checks are configured."); }
     let attempt = journal.attempt(step);
-    let mut slot = CheckSlot::acquire(home, journal, step, attempt)?;
-    checks::reap_unended(journal)?;
-    let logs = journal.file(&format!("logs/{step}"));
-    let batch = CheckBatch {
-        step, round: 1, attempt, tree, head: None, logs: &logs,
+    let checks = TreeChecks {
+        paths: &paths, plan: &plan, commands: (plan.check_source, &plan.checks),
         limit: Duration::from_secs_f64(args.check_timeout_min * 60.0),
-        environment: CommandEnvironment { repo: Some(&git.root), extra: Some(&plan.project().env) },
-        checks: (plan.check_source, &plan.checks), verify: ("integration.verify", &[]),
     };
-    match batch.run(&mut slot, journal, &paths, &plan.project().cache,
-        |staging| git.checkout_for_checks(tree, staging))? {
+    match checks.run(home, git, journal, step, tree, attempt)? {
         CheckOutcome::Finished { checkout, evidence } => Ok(json!({
             "ok": checks::passed(&evidence), "tree": tree,
             "checkout": checkout, "evidence": evidence,
         })),
         CheckOutcome::Unknown(why) => fail(format!("Integration check outcome is unknown: {why}")),
+    }
+}
+
+pub(crate) struct TreeChecks<'a> {
+    pub paths: &'a ProjectPaths,
+    pub plan: &'a verify::Plan,
+    pub commands: (&'a str, &'a [String]),
+    pub limit: Duration,
+}
+
+impl TreeChecks<'_> {
+    pub(crate) fn run(
+        &self, home: &Path, git: &Git, journal: &mut Journal, step: &str, tree: &str, attempt: u32,
+    ) -> Result<CheckOutcome> {
+        let mut slot = CheckSlot::acquire(home, journal, step, attempt)?;
+        checks::reap_unended(journal)?;
+        let logs = journal.file(&format!("logs/{step}"));
+        let batch = CheckBatch {
+            step, round: 1, attempt, tree, head: None, logs: &logs, limit: self.limit,
+            environment: CommandEnvironment { repo: Some(&git.root), extra: Some(&self.plan.project().env) },
+            checks: self.commands, verify: ("integration.verify", &[]),
+        };
+        batch.run(&mut slot, journal, self.paths, &self.plan.project().cache,
+            |staging| git.checkout_for_checks(tree, staging))
     }
 }
 
@@ -179,7 +202,7 @@ fn save(dir: &Path, state: &Value) -> Result<()> {
     zodchi_core::util::write_json_atomic(&dir.join("state.json"), state)
 }
 
-fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key].as_str().ok_or_else(|| zodchi_core::util::GatewayError(format!("Integration record missing {key}.")))
 }
 
@@ -187,11 +210,12 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 ///
 /// `integrate --enqueue <run-id> --onto refs/heads/<branch>` records an approval.
 /// `integrate --queue-status refs/heads/<branch>` lists queued approvals in order.
+/// `integrate --drain refs/heads/<branch>` checks the next queued approval.
 pub fn integrate(args: &[String]) -> Result<zodchi_flow_engine::boundary::Exit> {
-    let is_status = args.first().is_some_and(|arg| arg == "--status");
+    let is_status = args.first().is_some_and(|arg| matches!(arg.as_str(), "--status" | "--queue-status"));
     let result = integrate_inner(args);
     Ok(match result {
-        Ok(value) => zodchi_flow_engine::boundary::Exit { code: if !is_status && value.get("candidateOutcome").unwrap_or(&value["status"]) == "red" { 2 } else { 0 }, result: value },
+        Ok(value) => zodchi_flow_engine::boundary::Exit { code: if !is_status && matches!(value.get("candidateOutcome").unwrap_or(&value["status"]).as_str(), Some("red" | "blocked")) { 2 } else { 0 }, result: value },
         Err(error) => zodchi_flow_engine::boundary::Exit { code: 2, result: json!({"status":"blocked", "reason":error.0}) },
     })
 }
@@ -240,7 +264,7 @@ fn discard_pending(git: &Git, dir: &Path, reference: &str, state: &mut Value) ->
     save(dir, state)
 }
 
-fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
+pub(crate) fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
     use crate::candidate::{approved_candidate, moved_application, Application};
     use zodchi_core::util::read_stored;
     use zodchi_flow_engine::boundary::cut;
@@ -248,6 +272,7 @@ fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Val
         Request::Status { reference } | Request::Integrate { reference, .. } => *reference,
         Request::Enqueue { id, target } => return branch_integration::enqueue(git, home, id, target),
         Request::QueueStatus { target } => return branch_integration::status(git, home, target),
+        Request::Drain { target } => return branch_integration::drain(git, home, target),
     };
     let (git, home) = (Git::new(&git.root), home.to_path_buf());
     validate_ref(&git, reference)?;

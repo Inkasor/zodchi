@@ -1,5 +1,8 @@
 //! Admission and durable FIFO storage for local branch integration.
 
+mod runner;
+pub(crate) use runner::drain;
+
 use crate::candidate::{approved_candidate, latest};
 use serde_json::{json, Value};
 use std::{
@@ -27,22 +30,30 @@ fn target_tip(git: &Git, target: &str) -> Result<String> {
     if !target.starts_with("refs/heads/") || git.run(&["check-ref-format", target]).is_err() {
         return fail("The queue target must be a valid full local branch ref under refs/heads/.");
     }
+    direct_commit(git, target)?.ok_or_else(|| {
+        GatewayError(format!(
+            "{target} must be an existing direct local branch pointing to a commit."
+        ))
+    })
+}
+
+fn direct_commit(git: &Git, reference: &str) -> Result<Option<String>> {
+    if git.test(&["symbolic-ref", "--quiet", "--no-recurse", reference])? {
+        return fail(format!("{reference} must be a direct ref."));
+    }
     let refs = git.run(&[
+        "--no-replace-objects",
         "for-each-ref",
         "--format=%(refname)%09%(objecttype)%09%(symref)%09%(objectname)",
         "--",
-        target,
+        reference,
     ])?;
-    // The exact, case-sensitive name must be a commit with an empty symref field.
-    let direct = format!("{target}\tcommit\t\t");
-    refs.lines()
-        .find_map(|line| line.strip_prefix(&direct))
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            GatewayError(format!(
-                "{target} must be an existing direct local branch pointing to a commit."
-            ))
-        })
+    let prefix = format!("{reference}\t");
+    match refs.lines().find_map(|line| line.strip_prefix(&prefix)) {
+        Some(fields) => fields.strip_prefix("commit\t\t").map(str::to_owned).map(Some)
+            .ok_or_else(|| GatewayError(format!("{reference} must point directly to a commit."))),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn enqueue(git: &Git, home: &Path, id: &str, target: &str) -> Result<Value> {
@@ -88,6 +99,9 @@ pub(crate) fn enqueue(git: &Git, home: &Path, id: &str, target: &str) -> Result<
     if !git.test(&["merge-base", "--is-ancestor", &approved.base, &tip])? {
         return fail("The approved base is no longer an ancestor of the target branch.");
     }
+    if let Some(reason) = runner::target_drift(&queue.read()?, &tip) {
+        return fail(reason);
+    }
     locked.append(json!({
         "runId": id,
         "base": approved.base,
@@ -98,10 +112,9 @@ pub(crate) fn enqueue(git: &Git, home: &Path, id: &str, target: &str) -> Result<
 }
 
 pub(crate) fn status(git: &Git, home: &Path, target: &str) -> Result<Value> {
-    target_tip(git, target)?;
+    let tip = target_tip(git, target)?;
     let queue = Queue::new(home, &common_dir(git)?, target)?.read()?;
-    let empty = queue["entries"].as_array().is_some_and(Vec::is_empty);
-    Ok(json!({ "status": if empty { "empty" } else { "queued" }, "queue": queue }))
+    Ok(runner::report(&queue, &tip))
 }
 
 struct Queue<'a> {
@@ -190,13 +203,17 @@ impl LockedQueue<'_, '_> {
         } else {
             entries.push(entry.clone());
             let position = entries.len();
-            write_json_atomic(&self.queue.dir.join("state.json"), &state)?;
+            self.save(&state)?;
             (position, false)
         };
         Ok(json!({
             "status": "queued", "target": self.queue.target, "position": position,
             "alreadyQueued": already_queued, "entry": entry,
         }))
+    }
+
+    fn save(&self, state: &Value) -> Result<()> {
+        write_json_atomic(&self.queue.dir.join("state.json"), state)
     }
 }
 
