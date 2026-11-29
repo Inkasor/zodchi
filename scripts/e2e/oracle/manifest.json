@@ -132,7 +132,7 @@
    "source": "scripts/e2e/scenarios/cli-parallel-jobs.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
    }
   },
   {
@@ -750,7 +750,7 @@
    "source": "scripts/e2e/scenarios/gateway-batch.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_batch.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
    }
   },
   {
@@ -758,7 +758,7 @@
    "source": "scripts/e2e/scenarios/gateway-batch.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_batch.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
    }
   },
   {
@@ -766,7 +766,7 @@
    "source": "scripts/e2e/scenarios/gateway-cli-jobs.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
    }
   },
   {
@@ -774,7 +774,7 @@
    "source": "scripts/e2e/scenarios/gateway-cli-jobs.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
    }
   },
   {
@@ -782,7 +782,7 @@
    "source": "scripts/e2e/scenarios/gateway-wait-keys-order.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_wait_keys.rs",
-    "parity": "2026-11-28 e2e-pair parity, negative controls order/omit/diagnostic/cwd/executable fail (provisional: same global root binding)"
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
    }
   },
   {
@@ -902,7 +902,10 @@
   {
    "id": "flow-wave-validate",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_wave.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
+   },
    "added": "2026-11-28"
   },
   {
