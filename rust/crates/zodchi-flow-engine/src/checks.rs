@@ -569,7 +569,7 @@ impl ProjectPaths {
                 clear_export(&path)?;
             }
         }
-        fs::rename(staging, &checkout).map_err(|e| GatewayError(format!("Cannot publish the check checkout {}: {e}", checkout.display())))?;
+        stage.rename_checkout(&checkout, pause).map_err(|e| GatewayError(format!("Cannot publish the check checkout {}: {e}", checkout.display())))?;
         remove_stage_marker(staging)?;
         for entry in eligible {
             let from = parked.join(entry);
@@ -583,6 +583,7 @@ impl ProjectPaths {
 }
 
 const CHECK_WORKSPACE: &str = ".git/zodchi-check-workspace.json";
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 struct StagedExport(PathBuf);
 
@@ -652,6 +653,33 @@ impl StagedExport {
                 return Err(error.into());
             }
             return Ok(Self(path));
+        }
+    }
+
+    fn rename_checkout(&self, checkout: &Path, mut wait: impl FnMut(u64)) -> io::Result<()> {
+        let parent = self.0.parent().expect("stage parent");
+        let marker = stage_marker(&self.0);
+        let mut delays = [50, 100, 150, 200, 250, 250].into_iter();
+        loop {
+            // The slot is held. Require this stage's marker and check for any new destination entry.
+            if !ordinary_directory(&fs::symlink_metadata(parent)?)
+                || !ordinary_directory(&fs::symlink_metadata(&self.0)?)
+                || !fs::symlink_metadata(&marker)?.is_file()
+            {
+                return Err(io::Error::new(ErrorKind::InvalidData, "the check stage is no longer owned"));
+            }
+            match fs::symlink_metadata(checkout) {
+                Ok(_) => return Err(io::Error::new(ErrorKind::AlreadyExists, "destination already exists")),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            match fs::rename(&self.0, checkout) {
+                Err(error) if cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                    let Some(delay) = delays.next() else { return Err(error); };
+                    wait(delay);
+                }
+                result => return result,
+            }
         }
     }
 }
@@ -1945,6 +1973,58 @@ mod tests {
         });
         assert_eq!(result.unwrap_err().0, "test export error");
         assert!(!fresh.unwrap().exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_checkout_publication_retries_a_windows_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = Fixture::new();
+        let mut journal = fixture.journal("run");
+        let _slot = fixture.acquire(&mut journal, "verify");
+        let repo = fixture.0.join("flow-checks/repo");
+        fs::create_dir_all(&repo).unwrap();
+        let stage = StagedExport::new(&repo).unwrap();
+        let marker = stage_marker(&stage.0);
+        let checkout = repo.join("checkout");
+        fs::write(stage.0.join("input.txt"), "staged").unwrap();
+        // Open the directory without FILE_SHARE_DELETE to block the rename.
+        let mut handle = Some(OpenOptions::new().read(true)
+            .share_mode(0x3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(&stage.0).unwrap());
+
+        let mut delays = Vec::new();
+        let error = stage.rename_checkout(&checkout, |delay| delays.push(delay)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        assert_eq!(delays, [50, 100, 150, 200, 250, 250]);
+        assert!(marker.is_file() && !checkout.exists());
+
+        let error = stage.rename_checkout(&checkout, |_| {
+            fs::create_dir(&checkout).unwrap();
+        }).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert!(checkout.is_dir() && !checkout.join("input.txt").exists());
+        assert_eq!(fs::read_to_string(stage.0.join("input.txt")).unwrap(), "staged");
+        fs::remove_dir(&checkout).unwrap();
+
+        let error = stage.rename_checkout(&checkout, |_| {
+            fs::remove_file(&marker).unwrap();
+        }).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(stage.0.is_dir() && !checkout.exists());
+        File::create_new(&marker).unwrap();
+
+        stage.rename_checkout(&checkout, |delay| {
+            assert_eq!(delay, 50);
+            drop(handle.take().expect("only the first rename should fail"));
+        }).unwrap();
+        assert!(handle.is_none() && !stage.0.exists());
+        assert_eq!(fs::read_to_string(checkout.join("input.txt")).unwrap(), "staged");
+        drop(stage);
+        assert!(!marker.exists());
+        assert!(checkout.is_dir());
     }
 
     #[test]
