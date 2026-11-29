@@ -180,6 +180,13 @@ filters configured private words and recognizable credential patterns before wri
 writer can leave a question and an open claim. Record the owner's answer with `zodchi flow reply <run-id> --file <text>`
 and then resume. A plain resume while waiting reuses the recorded writer result.
 
+Text replies and remarks must contain nonblank UTF-8 text without NUL characters. The file can contain up to
+2,000 Unicode characters and 8,192 bytes, including surrounding whitespace and line endings. If a design-brief
+reply exceeds either limit, shorten or summarize the answer and retry `zodchi flow reply <run-id> --file <text>`
+with the revised file.
+Video and YouTube media replies use a JSON decision file with an 8,192-byte limit for the entire file.
+The `ownerWords` field must contain nonblank text without NUL characters and can contain up to 2,000 characters.
+
 Each new model job in Codex opens an ephemeral thread. In agent mode the writer works in a private export of
 the candidate and uses local tools to read and edit the claimed files. The writer stays on its current step while
 the scope and time limit permit. A `more` result hands the workspace and the writer's summary
