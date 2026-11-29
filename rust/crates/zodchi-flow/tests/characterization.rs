@@ -386,16 +386,19 @@ fn controls(w: &World) {
     let note = note.to_str().unwrap();
     let scope = w.write("scope.json", &json!(["src/extra.mjs"]));
     let scope = scope.to_str().unwrap();
-    let (mut j, _) = {
-        w.write(&format!("zodchi/flows/{id}/run.json"), &json!({
-            "runId":id, "workflow":"code-package", "version":"1", "release":"1.0.3", "repo":w.repo,
-            "inputs":{"args":{"budget":{"calls":1}}}
-        }));
-        w.put(&format!("zodchi/flows/{id}/events.jsonl"), "");
-        zodchi_flow::journal::Journal::open(&w.home, id).unwrap()
+    w.write(&format!("zodchi/flows/{id}/run.json"), &json!({
+        "runId":id, "workflow":"code-package", "version":"1", "release":"1.0.3", "repo":w.repo,
+        "inputs":{"args":{"budget":{"calls":1}}}
+    }));
+    w.put(&format!("zodchi/flows/{id}/events.jsonl"), "");
+    // The CLI also appends events, so load the current history for each fixture write.
+    let append = |event: Value| {
+        let (mut journal, _) = Journal::open(&w.home, id).unwrap();
+        let _lock = journal.lock().unwrap();
+        journal.load().unwrap();
+        journal.append(event).unwrap();
     };
-    j.append(json!({"kind":"waiting","step":"write","reason":"budget"}))
-        .unwrap();
+    append(json!({"kind":"waiting","step":"write","reason":"budget"}));
     let status = w.flow(&["status", id]);
     assert_eq!(status.code(0).result["status"], "waiting");
     let handoff = w.flow(&["status", id, "--handoff"]);
@@ -407,23 +410,22 @@ fn controls(w: &World) {
         remark.result["remarkId"].as_str().unwrap()
     );
     assert_eq!(
-        read_json(&j.file(&saved_remark))["text"],
+        read_json(&w.run(id).join(&saved_remark))["text"],
         "Keep the existing wording."
     );
     let extend = w.flow(&["budget", id, "--add-calls", "2"]);
     assert_eq!(extend.code(0).result["budget"]["callLimit"], 3);
     assert_eq!(w.flow(&["apply", id]).code(2).result["status"], "blocked");
-    j.append(json!({"kind":"waiting","step":"apply write","scope":["src/extra.mjs"]}))
-        .unwrap();
+    append(json!({"kind":"waiting","step":"apply write","scope":["src/extra.mjs"]}));
     let allowed = w.flow(&["reply", id, "--allow-files", scope]);
     assert_eq!(
         allowed.code(0).result["allowFiles"],
         json!(["src/extra.mjs"])
     );
-    j.append(json!({"kind":"waiting","step":"write","question":"Accept these words?"}))
-        .unwrap();
+    append(json!({"kind":"waiting","step":"write","question":"Accept these words?"}));
     let reply = w.flow(&["reply", id, "--file", note]);
     assert_eq!(reply.code(0).result["status"], "ready");
+    let (j, _) = Journal::open(&w.home, id).unwrap();
     assert_eq!(
         jsonl(&j.file("events.jsonl")).last().unwrap()["ownerAnswer"],
         "Keep the existing wording."
