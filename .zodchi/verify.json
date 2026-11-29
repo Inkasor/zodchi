@@ -222,7 +222,160 @@
       }
     },
     "release": {
-      "run": "ci"
+      "run": "ci",
+      "github": {
+        "repository": "Inkasor/zodchi",
+        "repositoryId": 1345064345,
+        "workflowId": 341317639,
+        "workflowPath": ".github/workflows/ci.yml",
+        "branch": "main",
+        "checks": [
+          {
+            "name": "build-windows (push)",
+            "os": "windows",
+            "runnerLabel": "windows-latest",
+            "steps": [
+              "Rust tests"
+            ]
+          },
+          {
+            "name": "e2e-windows (0, push)",
+            "os": "windows",
+            "runnerLabel": "windows-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-windows (1, push)",
+            "os": "windows",
+            "runnerLabel": "windows-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-windows (2, push)",
+            "os": "windows",
+            "runnerLabel": "windows-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-windows (3, push)",
+            "os": "windows",
+            "runnerLabel": "windows-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-windows (4, push)",
+            "os": "windows",
+            "runnerLabel": "windows-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "build-ubuntu (push)",
+            "os": "linux",
+            "runnerLabel": "ubuntu-latest",
+            "steps": [
+              "Rust tests"
+            ]
+          },
+          {
+            "name": "e2e-ubuntu (0, push)",
+            "os": "linux",
+            "runnerLabel": "ubuntu-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-ubuntu (1, push)",
+            "os": "linux",
+            "runnerLabel": "ubuntu-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-ubuntu (2, push)",
+            "os": "linux",
+            "runnerLabel": "ubuntu-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-ubuntu (3, push)",
+            "os": "linux",
+            "runnerLabel": "ubuntu-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-ubuntu (4, push)",
+            "os": "linux",
+            "runnerLabel": "ubuntu-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "build-macos (push)",
+            "os": "macos",
+            "runnerLabel": "macos-latest",
+            "steps": [
+              "Rust tests"
+            ]
+          },
+          {
+            "name": "e2e-macos (0, push)",
+            "os": "macos",
+            "runnerLabel": "macos-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-macos (1, push)",
+            "os": "macos",
+            "runnerLabel": "macos-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-macos (2, push)",
+            "os": "macos",
+            "runnerLabel": "macos-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-macos (3, push)",
+            "os": "macos",
+            "runnerLabel": "macos-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          },
+          {
+            "name": "e2e-macos (4, push)",
+            "os": "macos",
+            "runnerLabel": "macos-latest",
+            "steps": [
+              "End-to-end suite of the gateway (fake Codex, no model spend)"
+            ]
+          }
+        ]
+      }
     }
   }
 }

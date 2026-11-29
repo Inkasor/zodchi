@@ -619,7 +619,10 @@ fn cli_catalog_controls_and_invalid_calls() {
         "docs": "docs/flow.md#verify-a-commit",
         "example": { "commit-or-ref": "HEAD" }
     }));
-    prior_entries.retain(|entry| entry["name"] != "repo-audit");
+    let release = prior_entries.iter().find(|entry| entry["name"] == "release-sequence").unwrap();
+    assert_eq!(release["required"], json!(["repo", "releasePlan"]));
+    assert_eq!(release["docs"], "docs/release-sequence.md");
+    prior_entries.retain(|entry| entry["name"] != "repo-audit" && entry["name"] != "release-sequence");
     let package = prior_entries.iter_mut()
         .find(|entry| entry["name"] == "code-package").unwrap();
     let limits = package["limits"].as_str().unwrap()
@@ -640,7 +643,7 @@ fn cli_catalog_controls_and_invalid_calls() {
         .unwrap()
         .keys()
         .map(String::as_str)
-        .chain(["verify", "repo-audit"])
+        .chain(["verify", "repo-audit", "release-sequence"])
         .collect();
     assert_eq!(names, captured);
     assert_eq!(w.flow(&["-h"]).code(0).result, *help);

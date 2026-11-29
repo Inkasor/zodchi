@@ -56,7 +56,7 @@ impl Fixture {
                 "-c",
                 "user.name=Review Fixture",
                 "-c",
-                "user.email=fixture@example.test",
+                "user.email=fixture@localhost",
             ])
             .args(args)
             .output()

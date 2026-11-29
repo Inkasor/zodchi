@@ -1069,18 +1069,14 @@ impl Native<'_> {
 }
 
 fn origin_matches(url: &str, repo: &str) -> bool {
-    [
-        "https://github.com/",
-        "git@github.com:",
-        "ssh://git@github.com/",
-    ]
-    .into_iter()
-    .filter_map(|prefix| url.strip_prefix(prefix))
-    .any(|path| {
-        path.strip_suffix(".git")
-            .unwrap_or(path)
-            .eq_ignore_ascii_case(repo)
-    })
+    let path = url.strip_prefix("https://github.com/").or_else(|| {
+        if let Some(authority) = url.strip_prefix("ssh://") {
+            authority.strip_prefix("git@")?.strip_prefix("github.com/")
+        } else {
+            url.strip_prefix("git@")?.strip_prefix("github.com:")
+        }
+    });
+    path.is_some_and(|p| p.strip_suffix(".git").unwrap_or(p).eq_ignore_ascii_case(repo))
 }
 
 fn supported_platform() -> Option<&'static str> {
