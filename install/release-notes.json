@@ -1,6 +1,7 @@
 {
   "highlights": [
-    "Discover workflows with zodchi flow list and zodchi flow <workflow> --help. Use candidate-acceptance for a candidate build and release-acceptance for a deployed release.",
-    "1.0.8: zodchi flow wave runs a graph of packages, integrates them with checks and lands the reviewed result; flow integrate/land, flow attention, zodchi expert; line endings follow the repository; check caches stay bounded."
+    "Start with zodchi flow guide or zodchi flow guide --repo <dir>. Workflow help shows inputs, examples and how to resume. Use runs and attention with --repo to see work for one repository.",
+    "The native end-to-end suite runs through npm run e2e. It covers 189 scenarios and uses Rust fixtures for Codex. Release acceptance also checks a real Chromium browser.",
+    "Flow can queue approved packages for a branch, check their combined changes and keep a failed package in place for an owner decision. Use repo-audit to compare cited lines from two pinned repositories."
   ]
 }
