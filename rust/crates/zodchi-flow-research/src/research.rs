@@ -1780,8 +1780,10 @@ mod tests {
         let submitted = submitted_fact_batch(&resumed, step).unwrap();
         assert_eq!(submitted, facts);
 
-        let verdicts = json!({"verdicts": ["F1.1", "F1.2"].map(|id|
-            json!({"id":id,"verdict":"supported","note":"Checked the line."}))});
+        let verified_facts = ["F1.1", "F1.2"].map(|id| {
+            json!({"id": id, "verdict": "supported", "note": "Checked the line."})
+        });
+        let verdicts = json!({"verdicts": verified_facts});
         let mut reports = Vec::new();
         let stop = collect_verdicts(&facts, &verdicts, &mut reports, &mut Vec::new(), |fact| {
             fact_screening_problem(fact, &submitted, &attachments, &privacy)
