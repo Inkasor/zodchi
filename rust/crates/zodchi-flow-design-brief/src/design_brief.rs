@@ -365,6 +365,17 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                     result["question"] = json!(reason);
                     return Ok(Exit { code: 2, result });
                 }
+                let reason = if at == format!("invalid answer at {step}") {
+                    let command = format!("zodchi flow {NAME} --resume {id}");
+                    let step_arg = if step.contains(' ') {
+                        format!("\"{step}\"")
+                    } else {
+                        step.clone()
+                    };
+                    format!("{reason} Use `{command}` to revalidate the saved answer. For a new model attempt, run `{command} --rerun {step_arg}`.")
+                } else {
+                    reason
+                };
                 journal.append(
                     json!({ "kind": "stop", "step": step, "stoppedAt": at, "what": reason }),
                 )?;
@@ -1101,7 +1112,7 @@ fn screen_review(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std
         fields.retain(|field, _| matches!(field.as_str(), "id" | "severity" | "location" | "problem" | "consequence" | "fix"));
         for (field, value) in fields {
             if !value.is_string() {
-                return Err("The review findings need text fields.".into());
+                return Err(format!("findings[{}].{field} must be text.", index + 1));
             }
             let was_blocking = field == "severity" && !matches!(value.as_str(), Some("nit" | "pre-existing"));
             if screen_field(value, &format!("findings[{}].{field}", index + 1), screening) && was_blocking {
@@ -1115,8 +1126,10 @@ fn screen_review(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std
 
 fn screen_optional_list(answer: &mut Value, field: &str, screening: &mut AnswerScreening<'_>) -> std::result::Result<(), String> {
     if let Some(items) = answer.get_mut(field) {
-        let items = items.as_array_mut().filter(|items| items.iter().all(Value::is_string))
-            .ok_or_else(|| format!("The answer needs text entries in {field}."))?;
+        let items = items.as_array_mut().ok_or_else(|| format!("{field} must be an array."))?;
+        if let Some(index) = items.iter().position(|item| !item.is_string()) {
+            return Err(format!("{field}[{}] must be text.", index + 1));
+        }
         screen_list(items, field, screening);
     }
     Ok(())
@@ -1214,43 +1227,41 @@ fn validate_plan(material: &Value, answer: &mut Value, screening: &mut AnswerScr
     let available = |alias: &str| {
         design_material::repository_alias(material, alias) || material["extracts"].get(alias).is_some()
     };
-    let Some(planned) = answer["questions"].as_array_mut().filter(|list| {
-        if given.is_empty() {
-            (3..=5).contains(&list.len())
-        } else {
-            list.len() == given.len()
-        }
-    }) else {
-        return Err("The plan returned a different number of questions.".into());
+    let Some(planned) = answer["questions"].as_array_mut() else {
+        return Err("questions must be an array.".into());
     };
+    if given.is_empty() {
+        if !(3..=5).contains(&planned.len()) {
+            return Err("questions must contain three to five entries.".into());
+        }
+    } else if planned.len() != given.len() {
+        return Err("questions must contain one entry per supplied question.".into());
+    }
     for (index, item) in planned.iter_mut().enumerate() {
-        let files = item["files"].as_array();
-        if item["question"].as_str().is_none_or(|question| question.trim().is_empty())
-            || files.is_none_or(|files| files.iter().any(|file| {
-                file.as_str().is_none_or(|alias| !has_repos && !available(alias))
-            }))
-        {
-            return Err(
-                "The plan needs a question and available file aliases for every slot.".into(),
-            );
+        let field = format!("questions[{}]", index + 1);
+        if item["question"].as_str().is_none_or(|question| question.trim().is_empty()) {
+            return Err(format!("{field}.question must be nonempty text."));
+        }
+        let files = item["files"].as_array().ok_or_else(|| format!("{field}.files must be an array."))?;
+        if let Some(index) = files.iter().position(|file| {
+            file.as_str().is_none_or(|alias| !has_repos && !available(alias))
+        }) {
+            return Err(format!("{field}.files[{}] must be an available file alias.", index + 1));
         }
         if item.get("notCode").is_some_and(|value| !value.is_boolean()) {
-            return Err("A question's notCode must be true or false.".into());
+            return Err(format!("{field}.notCode must be true or false."));
         }
-        let field = format!("questions[{}]", index + 1);
         if let Some(requested) = given.get(index) {
             if requested["files"].as_array().into_iter().flatten()
-                .any(|file| !files.expect("has files").contains(file))
+                .any(|file| !files.contains(file))
             {
-                return Err(
-                    "The plan changed a supplied question or removed its required sources.".into(),
-                );
+                return Err(format!("{field}.files must retain the required source aliases."));
             }
             if item["question"] != requested["question"] {
                 let changed = screen_field(&mut item["question"], &format!("{field}.question"), screening);
                 let question = item["question"].as_str().expect("screened question").trim_end();
                 if !changed || requested["question"].as_str().map(str::trim_end) != Some(question) {
-                    return Err("The plan changed a supplied question or removed its required sources.".into());
+                    return Err(format!("{field}.question must match the supplied question."));
                 }
                 item["question"] = requested["question"].clone();
             }
@@ -1301,7 +1312,10 @@ fn plan_gap<'a>(material: &Value, questions: &'a Value) -> Option<PlanGap<'a>> {
 }
 
 fn normalize_draft(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> std::result::Result<(), String> {
-    let text = normalize_headings(answer["markdown"].as_str().unwrap_or("").trim());
+    let Some(markdown) = answer["markdown"].as_str() else {
+        return Err("markdown must be text.".into());
+    };
+    let text = normalize_headings(markdown.trim());
     if !text
         .lines()
         .next()
@@ -1313,25 +1327,29 @@ fn normalize_draft(answer: &mut Value, screening: &mut AnswerScreening<'_>) -> s
         })
     {
         return Err(format!(
-            "The Markdown must start with a `# <title>` line and include the standalone headings `{}` and `{}`.",
+            "markdown must start with a `# <title>` line and include the standalone headings `{}` and `{}`.",
             REQUIRED_HEADINGS[0], REQUIRED_HEADINGS[1],
         ));
     }
     answer["markdown"] = json!(text);
     let Some(decisions) = answer["ownerDecisions"].as_array_mut() else {
-        return Err("The draft needs ownerDecisions.".into());
+        return Err("ownerDecisions must be an array.".into());
     };
     for (index, item) in decisions.iter_mut().enumerate() {
-        let Some(options) = item["options"].as_array().filter(|options| options.len() >= 2 && options.iter().all(Value::is_string)) else {
-            return Err("Each owner decision needs at least two options.".into());
+        let field = format!("ownerDecisions[{}]", index + 1);
+        let Some(options) = item["options"].as_array().filter(|options| options.len() >= 2) else {
+            return Err(format!("{field}.options must be an array with at least two entries."));
         };
+        if let Some(index) = options.iter().position(|option| !option.is_string()) {
+            return Err(format!("{field}.options[{}] must be text.", index + 1));
+        }
         if !item["question"].is_string() {
-            return Err("Each owner decision needs a question.".into());
+            return Err(format!("{field}.question must be text."));
         }
         if !options.contains(&item["default"]) {
             // The owner still chooses from the supplied options. An ambiguous suggestion is not a choice.
             if let Some(default) = item.get_mut("default") {
-                screen_field(default, &format!("ownerDecisions[{}].default", index + 1), screening);
+                screen_field(default, &format!("{field}.default"), screening);
             }
             item["default"] = Value::Null;
         }
