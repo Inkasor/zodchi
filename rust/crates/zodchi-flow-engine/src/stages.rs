@@ -58,6 +58,20 @@ pub fn has_stage_table(workflow: &str) -> bool {
     table(workflow).is_some()
 }
 
+/// Distinct public stage labels in the order declared by the table.
+/// A workflow without a table derives its labels from recorded steps.
+pub fn declared_labels(workflow: &str) -> Option<Vec<&'static str>> {
+    table(workflow).map(|steps| {
+        let mut labels = Vec::new();
+        for &(_, label) in steps {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels
+    })
+}
+
 fn table(workflow: &str) -> Option<&'static [(&'static str, &'static str)]> {
     STAGES
         .iter()

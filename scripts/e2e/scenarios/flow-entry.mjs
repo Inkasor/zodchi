@@ -232,6 +232,11 @@ export default function register(h) {
 
   async function checkAnalysisWriter(t) {
     const f = flowWorld(t, "flow-entry-analysis-writer");
+    const config = path.join(f.r, ".zodchi", "verify.json");
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, JSON.stringify({ writerBlockedTools: ["cargo"] }));
+    gitOut(f.r, ["add", ".zodchi/verify.json"]);
+    gitOut(f.r, ["commit", "-qm", "Declare a writer build guard"]);
     const hardWriter = { provider: "codex", model: "fixture-analysis-writer", effort: "high" };
     const models = { hardWriter: { candidates: [hardWriter] } };
     const invalid = await f.flow(["--args", f.args({ kind: "other", models }), "--dry-run"]);
@@ -245,13 +250,25 @@ export default function register(h) {
       [0, true, hardWriter, ["write", "review 1"]], "the analysis package runs with the hardWriter candidate");
     const intent = readJsonl(path.join(result.json.journal, "events.jsonl")).find(event => event.kind === "intent" && event.step === "write");
     t.eq(intent?.model, hardWriter.model, "the dispatched writer uses the selected candidate");
+    t.eq(intent.writerBuildGuard, { mode: "rule-only", reason: "writer has no shell" }, "the expert route records rule-only enforcement");
+    t.ok(result.err.includes("rule-only writer build enforcement (writer has no shell)"),
+      "the expert route reports rule-only enforcement at turn start");
+    const status = await zodchi(t, f.w, ["flow", "status", result.json.runId], { cwd: f.r });
+    t.eq([status.code, status.json?.writerToolDenials], [0, { count: 0, latest: null }],
+      "status exposes the expert guard with zero denials");
+    const [turn] = readJsonl(path.join(f.w.codex, "fake-turns.jsonl"));
+    t.ok(turn.prompt.includes("Do not build or run tests") && !turn.config["shell_environment_policy.set"],
+      "the expert receives the prohibition without shell configuration");
   }
 
   async function checkWave(t) {
     const f = flowWorld(t, "flow-entry-wave");
     const config = path.join(f.r, ".zodchi", "verify.json");
     fs.mkdirSync(path.dirname(config), { recursive: true });
-    fs.writeFileSync(config, JSON.stringify({ full: { run: "local", commands: ["node smoke.mjs --fail"] } }));
+    fs.writeFileSync(config, JSON.stringify({
+      full: { run: "local", commands: ["node smoke.mjs --fail"] },
+      writerEnv: { FLOW_WAVE_FIXTURE: "preserved" },
+    }));
     gitOut(f.r, ["add", ".zodchi/verify.json"]);
     gitOut(f.r, ["commit", "-qm", "Declare full verification"]);
     const args = f.args({ wave: true, mode: "agent", verify: ["node smoke.mjs --fail"] });
@@ -265,9 +282,12 @@ export default function register(h) {
       "wave still runs checks and skips the failing verify command");
     t.ok(!res.json?.fullVerification, "full verification also waits for wave integration");
     const [writer, reviewer] = readJsonl(path.join(f.w.codex, "fake-turns.jsonl"));
-    t.ok(writer.prompt.includes("Do not build or run tests") && writer.prompt.includes("The lead builds")
+    t.ok(writer.prompt.includes("Do not build or run tests")
+      && writer.prompt.includes("The lead builds and runs end-to-end verification after wave integration.")
       && !writer.prompt.includes("Run relevant checks from this workspace before handing off"),
       "the writer leaves builds and tests to the lead");
+    t.eq(writer.config["shell_environment_policy.set"], { FLOW_WAVE_FIXTURE: "preserved" },
+      "legacy configurations still set the writer environment without a guard list");
     t.ok(reviewer.prompt.includes("End-to-end verification runs at wave integration.")
       && reviewer.prompt.includes("Missing local end-to-end evidence alone is not an important finding."),
       "the review prompt explains the deferred evidence");
@@ -323,6 +343,8 @@ export default function register(h) {
       ["Missing --out.", "Missing value for --archive."], "the release parser uses the advertised flag kinds");
     t.ok(usage.json.configFiles.find(({ path }) => path === "~/.zodchi/flow.json")?.keys.includes("credits"),
       "usage lists flow.json credit configuration");
+    t.ok(usage.json.configFiles.find(({ path }) => path === ".zodchi/verify.json")?.keys.includes("writerBlockedTools"),
+      "usage lists the project writer build guard configuration");
     t.ok(["ZODCHI_AGENT", "CODEX_HOME"].every((key) => usage.json.environment.includes(key)), "usage lists environment names");
     t.eq(Object.keys(usage.json.exitCodes), ["0", "1", "2", "3"], "usage lists the exit codes");
     t.eq(Object.keys(usage.json.exitCodes["3"]).sort(), ["pending", "sign-in"], "usage describes both meanings of code 3");

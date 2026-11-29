@@ -1,10 +1,17 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use zodchi_flow_engine::{Exit, catalog::SHIPPED, git::Git};
+use zodchi_flow_engine::{Exit, catalog, git::Git, stages};
 
 const PACKAGE_ARGS: &str = include_str!("../../zodchi-flow-engine/src/args.rs");
 const PACKAGE_START: &str = include_str!("../../zodchi-flow-code-package/src/code_package.rs");
 const BRANCH_REVIEW: &str = include_str!("../../zodchi-flow-branch-review/src/branch_review.rs");
+const RESEARCH: &str = include_str!("../../zodchi-flow-research/src/research.rs");
+const DESIGN_BRIEF: &str = include_str!("../../zodchi-flow-design-brief/src/design_brief.rs");
+const VERIFY: &str = include_str!("../../zodchi-flow-engine/src/verify.rs");
+const WORKSPACE_AUDIT: &str = include_str!("../../zodchi-flow-workspace-audit/src/workspace_audit.rs");
+const INCIDENT_TRIAGE: &str = include_str!("../../zodchi-flow-incident-triage/src/incident_triage.rs");
+const OPS_SCRIPT: &str = include_str!("../../zodchi-flow-ops-script/src/ops_script.rs");
+const ACCEPTANCE: &str = include_str!("../../zodchi-flow-acceptance/src/acceptance/plan.rs");
 
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     let (_, tail) = source
@@ -31,7 +38,7 @@ fn array_names(source: &str) -> impl Iterator<Item = &str> {
 fn help(workflow: &str) -> Value {
     let result = zodchi_flow::cli(&[workflow.into(), "--help".into()]).unwrap();
     assert_eq!(result.code, 0, "{workflow} help");
-    let catalog: Value = serde_json::from_str(SHIPPED).unwrap();
+    let catalog = catalog::shipped_help();
     let entry = catalog["workflows"]
         .as_array()
         .expect("workflow catalog")
@@ -40,6 +47,90 @@ fn help(workflow: &str) -> Value {
         .unwrap_or_else(|| panic!("{workflow} is missing from the catalog"));
     assert_eq!(&result.result, entry);
     result.result
+}
+
+#[test]
+fn detailed_help_matches_workflow_input_inventories() {
+    // Read the actual top-level guards. Verify's guard is for overrides only,
+    // and remote is an explicit compatibility refusal in ops-script.
+    let guard = |source, start| between(between(source, start, ".contains(&key.as_str())"), "![", "]");
+    let common = between(ACCEPTANCE, "let common = [", "];");
+    let extras = between(ACCEPTANCE, "let extras: &[&str] = if workflow == RELEASE {", "let allowed:");
+    let candidate = between(extras, "} else if workflow == CANDIDATE {", "} else {");
+    let release = extras.split_once("} else if").unwrap().0;
+    for (name, fields, additional) in [
+        ("research", guard(RESEARCH, "fn prepare("), ""),
+        ("design-brief", guard(DESIGN_BRIEF, "fn prepare("), ""),
+        ("verify", guard(VERIFY, "fn for_commit("), ""),
+        ("workspace-audit", guard(WORKSPACE_AUDIT, "fn prepare("), ""),
+        ("incident-triage", guard(INCIDENT_TRIAGE, "fn prepare("), ""),
+        ("ops-script", guard(OPS_SCRIPT, "fn parse_mode("), ""),
+        ("candidate-acceptance", common, between(candidate, "&[", "]")),
+        ("release-acceptance", common, between(release, "&[", "]")),
+        ("player-acceptance", common, ""),
+    ] {
+        let entry = help(name);
+        let documented = documented_names(&entry);
+        let accepted: BTreeSet<_> = array_names(fields)
+            .chain(array_names(additional))
+            .filter(|field| (name, *field) != ("ops-script", "remote"))
+            .collect();
+        assert_eq!(documented, accepted, "{name}");
+        for required in entry["required"].as_array().unwrap() {
+            let required = required.as_str().unwrap();
+            let mut path = required.split('.');
+            let top = path.next().unwrap();
+            if name == "verify" {
+                assert!(entry["positionals"][top].is_string());
+            } else {
+                assert!(documented.contains(top), "{name}: {required}");
+            }
+            let example = path.fold(&entry["example"][top], |value, part| &value[part]);
+            assert!(!example.is_null(), "{name}: example missing {required}");
+        }
+        assert_eq!(
+            entry["answerForms"].as_array().unwrap().is_empty(),
+            matches!(name, "verify" | "incident-triage" | "candidate-acceptance" | "release-acceptance" | "player-acceptance"),
+            "{name}"
+        );
+        let args = if name == "verify" {
+            assert_eq!(
+                entry["commands"]["start"],
+                "zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]"
+            );
+            assert!(!zodchi_flow::starts_run(&["verify".into(), "--args".into(), "args.json".into()]));
+            vec!["verify", "HEAD", "--repo", ".", "--args", "args.json", "--only", "checks", "--detach"]
+        } else {
+            let command = entry["commands"]["start"].as_str().unwrap();
+            command.split_whitespace().skip(2).collect()
+        };
+        assert!(
+            zodchi_flow::starts_run(&args.into_iter().map(String::from).collect::<Vec<_>>()),
+            "{name} start"
+        );
+    }
+}
+
+#[test]
+fn detailed_help_stages_follow_engine_coverage() {
+    let catalog = catalog::shipped_help();
+    for entry in catalog["workflows"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        if entry.get("commands").is_none() {
+            assert!(entry.get("stages").is_none(), "{name}");
+            continue;
+        }
+        let stages = &help(name)["stages"];
+        if let Some(labels) = stages::declared_labels(name) {
+            assert_eq!(*stages, json!({"coverage": "declared", "labels": labels}));
+        } else {
+            assert_eq!(stages["coverage"], "generic", "{name}");
+            assert!(stages.get("labels").is_none(), "{name}");
+            assert!(stages["description"].is_string(), "{name}");
+            let derived = stages::public_stage(name, "recorded step 12.3").unwrap();
+            assert_eq!((derived.name, derived.round, derived.attempt), ("recorded step", Some(12), Some(3)));
+        }
+    }
 }
 
 fn documented_names(entry: &Value) -> BTreeSet<&str> {

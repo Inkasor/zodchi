@@ -66,7 +66,7 @@ The engine validates arguments before claiming files.
 | `extendClaim` | `true`: legacy preauthorization in expert mode. The default waits for an explicit scope decision before application |
 | `checkTimeoutMin` | time limit in minutes of one setup or check command, default 60 |
 | `allowInputLines` | `["path:line", …]` lines at the base commit that the input check refuses but the owner has checked are not secrets (a test fixture, for example). The engine keeps their content digests, allows the same content at every gate of the run, and journals path, line and digest, never the text. Private words and key blocks cannot be allowed |
-| `wave` | `true` for a package in a parallel wave: the writer is told not to build, `verify` is skipped (checks still run), the reviewer knows the lead verifies after integration, and the result says `verifiedBy: "wave-integration"` |
+| `wave` | `true` for a package in a parallel wave. Flow runs the cheap checks and leaves end-to-end verification to wave integration. The reviewer sees that policy and the result says `verifiedBy: "wave-integration"`. |
 | `kind` | `"code"` (default) or `"analysis"`; analysis tasks take the `hardWriter` pick of the role table |
 | `tmp`, `commit: true` | accepted for compatibility; the journal replaces `tmp` |
 
@@ -117,10 +117,9 @@ The engine pins the regular file's resolved path and SHA-256 in the run and chec
 including on resume. Only writer shells receive the configured variable. Keep the executable installed at the
 same path and restore the same bytes if a resumed run reports a changed pin.
 
-Project setup should install the project's Node and Playwright dependencies in the isolated writer workspace. Tests
-must pass the configured variable as Playwright's `executablePath` and select `headless: true`. If the author's
-sandbox cannot launch the browser, report the writer check as failed with the launch error and use the configured
-candidate-acceptance check on the project's runner.
+Project setup can install the project's Node and Playwright dependencies in the isolated workspace. Browser tests
+must pass the configured variable as Playwright's `executablePath` and select `headless: true`. Flow verifies the
+candidate after the writer hands off.
 
 ## Managing a run
 
@@ -193,14 +192,29 @@ verification files protected.
 - `writerEnv` sets variables for the agent writer and its `setup` commands. It follows the `env` rules and also
   reserves the configured browser variable. Setup receives both sets, with `writerEnv` taking precedence on shared
   names. Checks and verification use `env`. Flow pins the effective writer variables in the journal.
+- `writerBlockedTools` lists up to 16 bare command names such as `["cargo", "rustc"]`. Each name starts with an ASCII
+  letter or digit and can also contain `-`, `_` or `+`, up to 64 characters. Paths, extensions and Zodchi executable
+  names are reserved. Flow deduplicates the pinned list, using lowercase on Windows. A missing list leaves the
+  writer's shell configuration as before.
 
 In `writerEnv` values, `{writerCache}` resolves to `<home>/flow-cache/<repo-slug>/writer`, using the same repository
 slug as `{cache}`. Flow creates the folder when used and adds it to the writer's Codex sandbox writable roots.
-For Cargo, `"writerEnv": { "CARGO_TARGET_DIR": "{writerCache}/target", "CARGO_BUILD_JOBS": "4" }` lets writers reuse
-compiled dependencies and limits each build to four jobs. Cargo coordinates concurrent builds in the shared target
-folder with its own lock. If the local Codex version or platform ignores the writable-root setting, builds that write
-there fail in the writer sandbox. Remove the variable that uses `{writerCache}` from the project configuration in
-that environment.
+Set build-specific variables such as `CARGO_BUILD_JOBS` in `env` for the verifier.
+
+Writers hand off code without building or testing in every round, including repairs and continuations. A local Codex
+agent with a configured tool list receives native stand-ins at the front of its shell PATH. Child processes that inherit
+that PATH also find the stand-ins, including native `.exe` lookup on Windows. Absolute executable paths, a replaced PATH,
+shell aliases or functions, and commands resolved earlier by the host's executable search are outside this guard's
+coverage. The written rule applies to every invocation. Tool-free experts and executors without native support proceed
+under the written rule, with rule-only enforcement reported at turn start and in the journal when the list is configured.
+A failure to prepare supported stand-ins stops the turn before submission.
+
+Each invocation that reaches a stand-in exits nonzero and writes a small receipt to that turn's inbox outside the
+checkout. Flow grants write access to the inbox itself and keeps the stand-ins outside the writer's added writable
+roots. Flow projects valid completed receipts once, after the turn or on resume. The standard `zodchi flow status <id>`
+response for guarded runs includes `writerToolDenials.count` and `writerToolDenials.latest`. The denial records contain
+the invocation ID, run and turn coordinates, tool basename and time. Inherited PATH is applied only to the private
+gateway job, outside the saved Flow request and prompt.
 
 Engine-run setup, checks and verify commands share one slot across repositories and `ZODCHI_HOME` values.
 On Windows every launch for an account takes the lock in `%LOCALAPPDATA%\zodchi\locks\` first and records its

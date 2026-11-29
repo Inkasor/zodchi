@@ -73,8 +73,28 @@ export default function register({ scenario, flowWorld, gitOut, zodchi }) {
     fs.writeFileSync(path.join(root, "second.txt"), "changes before copying");
     const args = path.join(f.w.dir, "audit.json");
     const reply = path.join(f.w.dir, "reply.json");
-    fs.writeFileSync(args, JSON.stringify({ root, archive }));
     const run = argv => zodchi(t, f.w, ["flow", ...argv], { cwd: f.r, env: f.w.env });
+    const term = "QuokkaArchiveÉchantillon";
+    const terms = path.join(f.w.dir, "terms.txt");
+    fs.writeFileSync(terms, `\uFEFF\n  ${term}  \n`);
+    const search = { terms };
+    const privateArchive = path.join(f.w.dir, `copy-for-${term.toLowerCase()}`);
+    fs.writeFileSync(args, JSON.stringify({ root, archive: privateArchive, search }));
+    const refused = await run(["workspace-audit", "--args", args]);
+    t.eq([refused.code, refused.json?.refused ?? null],
+      [2, "The archive destination contains a private term at index 2. Choose a destination without it."],
+      "the refusal identifies the private term by its original line index");
+    t.ok(!(refused.out + refused.err).toLowerCase().includes(term.toLowerCase()), "the refusal output contains no private term");
+    const flows = path.join(f.w.zhome, "flows");
+    t.ok(!fs.existsSync(flows) || fs.readdirSync(flows).length === 0, "the refusal creates no audit journal");
+
+    fs.writeFileSync(args, JSON.stringify({ root, archive, search }));
+    const clean = await run(["workspace-audit", "--args", args]);
+    t.eq([clean.code, clean.json?.status ?? null], [2, "waiting"], "search with a clean destination reaches the owner gate");
+    const cleanInventory = JSON.parse(fs.readFileSync(clean.json.inventory, "utf8"));
+    t.ok(Object.hasOwn(cleanInventory, "search") && !fs.existsSync(archive), "the clean start publishes the search inventory before copying");
+
+    fs.writeFileSync(args, JSON.stringify({ root, archive }));
     const opened = await run(["workspace-audit", "--args", args]);
     t.eq([opened.code, opened.json?.status], [2, "waiting"], "the workflow hands the inventory to the owner");
     const id = opened.json.runId;

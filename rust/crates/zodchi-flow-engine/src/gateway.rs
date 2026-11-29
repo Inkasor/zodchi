@@ -1,6 +1,6 @@
 //! A model step records its exact request before submission, then reattaches to its recorded job by key.
 
-use crate::{agent, boundary::{REVIEWER_GATEWAY_ROLE, WRITER_GATEWAY_ROLE}, budget::Budget, checks, executor::{self, Executor}, input_common, journal::Journal, models::Pick, verify::WriterSettings};
+use crate::{agent, boundary::{REVIEWER_GATEWAY_ROLE, WRITER_GATEWAY_ROLE}, budget::Budget, checks, executor::{self, Executor}, input_common, journal::Journal, models::Pick, verify::WriterSettings, writer_guard};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use zodchi_core::{appserver::{SAFETY_BLOCKED, SAFETY_MESSAGE}, config::Config, job::LIMIT_PROMPT, util::{sha256_hex, GatewayError, Result}};
@@ -99,6 +99,63 @@ fn configure_writer_role(role: &mut Value, writer: Option<&WriterSettings>, brow
     }
     if let Some(cache) = &writer.cache {
         add_writer_cache_root(config, cache)?;
+    }
+    Ok(())
+}
+
+fn configure_writer_guard(role: &mut Value, journal: &Journal, guard: &Value) -> Result<()> {
+    let Some(token) = guard["token"].as_str().filter(|token| writer_guard::valid_identifier(token)) else {
+        return Err(GatewayError("The pinned writer guard has an invalid inbox identifier.".into()));
+    };
+    writer_guard::check_prepared(journal, token)?;
+    let config = role.as_object_mut().ok_or_else(|| GatewayError("writer role is not an object".into()))?
+        .entry("config").or_insert_with(|| json!({}));
+    let config = config.as_object_mut().ok_or_else(|| GatewayError("writer role config is not an object".into()))?;
+    let inbox = std::path::absolute(writer_guard::inbox(journal, token))?;
+    add_writer_cache_root(config, &inbox)?;
+    let nested = config.get("shell_environment_policy").is_some();
+    let policy = |field: &str| {
+        config.get(&format!("shell_environment_policy.{field}"))
+            .or_else(|| config.get("shell_environment_policy").and_then(|table| table.get(field)))
+            .cloned()
+    };
+    let inherit = policy("inherit");
+    let exclude = policy("exclude");
+    let include = policy("include_only");
+    let set = shell_environment_set(config)?;
+    let explicit_path = set.iter().find(|(name, _)| {
+        if cfg!(windows) { name.eq_ignore_ascii_case("PATH") } else { *name == "PATH" }
+    });
+    let matches_path = |patterns: &[Value]| {
+        patterns.iter().filter_map(Value::as_str).any(|pattern| {
+            let expression = regex::escape(pattern).replace(r"\*", ".*").replace(r"\?", ".");
+            regex::Regex::new(&format!("(?i)^{expression}$")).is_ok_and(|pattern| pattern.is_match("PATH"))
+        })
+    };
+    let excludes_path = exclude.as_ref().and_then(Value::as_array).is_some_and(|patterns| matches_path(patterns));
+    let filtered_path = include.as_ref().and_then(Value::as_array)
+        .is_some_and(|patterns| !patterns.is_empty() && !matches_path(patterns));
+    let path = match explicit_path {
+        _ if filtered_path => None,
+        Some((_, value)) => Some(value.as_str().ok_or_else(|| GatewayError("The writer shell PATH must be text.".into()))?.into()),
+        None if inherit.as_ref().and_then(Value::as_str) == Some("none") || excludes_path => None,
+        None => std::env::var_os("PATH"),
+    };
+    let bin = std::path::absolute(writer_guard::bin(journal, token))?;
+    let path = std::env::join_paths(std::iter::once(bin).chain(path.iter().flat_map(|path| std::env::split_paths(path))))
+        .map_err(|error| GatewayError(format!("Cannot prepend native writer stand-ins to PATH: {error}")))?;
+    let path = path.to_str().ok_or_else(|| GatewayError("The writer shell PATH must be Unicode.".into()))?;
+    set_shell_variable(set, "PATH", json!(path));
+    if let Some(Value::Array(mut allowed)) = include.filter(|_| filtered_path) {
+        allowed.push(json!("PATH"));
+        if nested {
+            config.remove("shell_environment_policy.include_only");
+            if let Some(table) = config.get_mut("shell_environment_policy") {
+                table["include_only"] = json!(allowed);
+            }
+        } else {
+            config.insert("shell_environment_policy.include_only".into(), json!(allowed));
+        }
     }
     Ok(())
 }
@@ -281,6 +338,7 @@ fn run_call(
         return Err(stop("provider safety", SAFETY_MESSAGE.into()));
     }
     let agent_writer = writer_workspace.is_some() && role == agent::ROLE;
+    let package_writer = agent_writer || role == WRITER_GATEWAY_ROLE;
     let browser = browser.filter(|pin| agent_writer && !pin.is_null());
     let check_browser = || -> std::result::Result<(), CallError> { if let Some(pin) = browser {
         let variable = pin["variable"].as_str().unwrap_or("");
@@ -289,6 +347,7 @@ fn run_call(
         if current["path"] != pin["path"] || current["sha256"] != pin["sha256"] { return Err(stop("browser prerequisite", "The pinned browser executable changed; restore it before resuming.".into())); }
     } Ok(()) };
     let infra = |error: GatewayError| stop("infrastructure", error.0);
+    let guard_error = |error: GatewayError| stop("writer build guard prerequisite", error.0);
     let reserve = |journal: &Journal| {
         if budget.is_some_and(|budget| budget.exhausted(journal)) {
             return Err(stop("budget", "The package budget for new model calls is exhausted.".into()));
@@ -314,7 +373,7 @@ fn run_call(
     }
     let mut retries = intents.len().saturating_sub(1) as u32;
     let file = format!("requests/{}.json", slug(&base));
-    let (mut key, stored, mut fresh) = if let Some(last) = intents.last() {
+    let (mut key, stored, guard, mut fresh) = if let Some(last) = intents.last() {
         let key = last["key"].as_str().unwrap_or("");
         let name = last["request"].as_str().unwrap_or("");
         let stored = journal.read_value(name).filter(|request| last["digest"] == sha256_hex(request.to_string()));
@@ -324,18 +383,19 @@ fn run_call(
         if last["executor"] != exec.name() {
             return Err(stop("infrastructure", format!("job {key} uses {}; restore that executor to inspect its outcome", last["executor"])));
         }
-        (key.to_string(), stored, false)
+        (key.to_string(), stored, last["writerBuildGuard"].clone(), false)
     } else {
         reserve(journal)?;
         check_browser()?;
-        let writer = agent_writer.then(|| {
+        let writer = package_writer.then(|| {
             let run = journal.read_value("run.json").ok_or_else(|| GatewayError("The run pin is missing.".into()))?;
             let variable = browser.and_then(|pin| pin["variable"].as_str());
             WriterSettings::from_pin(&run["verificationPlan"], variable)
         }).transpose().map_err(infra)?;
         let suffix = owner_suffix(journal, cfg, owner_private_places).map_err(infra)?;
         let mut prompt = prompt;
-        if let Some(writer) = writer.as_ref().filter(|writer| !writer.env.is_empty()) {
+        let shell_writer = writer.as_ref().filter(|_| agent_writer);
+        if let Some(writer) = shell_writer.filter(|writer| !writer.env.is_empty()) {
             let scrubber = input_common::Scrubber::new(cfg).map_err(infra)?;
             agent::describe_writer_environment(&mut prompt, writer, &scrubber, owner_private_places);
         }
@@ -356,8 +416,8 @@ fn run_call(
             } else {
                 exec.role(role, pick, schema)
             }.map_err(infra)?;
-            configure_writer_role(&mut request_role, writer.as_ref(), browser).map_err(infra)?;
-            if let Some(writer) = &writer {
+            configure_writer_role(&mut request_role, shell_writer, browser).map_err(infra)?;
+            if let Some(writer) = shell_writer {
                 agent::create_writer_cache(writer).map_err(infra)?;
             }
             json!({ "role": request_role, "prompt": prompt })
@@ -366,18 +426,50 @@ fn run_call(
             stored["keepThread"] = json!(false);
         }
         allow_credits(exec.as_ref(), cfg, &mut stored);
+        let guard = if let Some(writer) = writer.as_ref().filter(|writer| !writer.blocked_tools.is_empty()) {
+            if let Some(reason) = writer_guard::rule_only_reason(exec.name(), &pick.provider, agent_writer, cfg!(any(unix, windows))) {
+                json!({ "mode": "rule-only", "reason": reason })
+            } else {
+                let guard = writer_guard::prepare(journal, &writer.blocked_tools).map_err(guard_error)?;
+                // Check the merged role before pinning an intent. Keep the ambient PATH out of the pinned request.
+                configure_writer_guard(&mut stored["role"].clone(), journal, &guard).map_err(guard_error)?;
+                guard
+            }
+        } else {
+            Value::Null
+        };
         journal.write_value(&file, &stored).map_err(infra)?;
-        journal.append(json!({
+        let mut intent = json!({
             "kind": "intent", "step": step, "round": round, "attempt": attempt, "effect": "gateway job",
             "digest": sha256_hex(stored.to_string()), "key": base, "request": file,
             "role": role, "model": pick.model, "effort": pick.effort, "executor": exec.name(),
-        })).map_err(infra)?;
-        (base.clone(), stored, true)
+        });
+        if !guard.is_null() {
+            intent["writerBuildGuard"] = guard.clone();
+        }
+        journal.append(intent).map_err(infra)?;
+        (base.clone(), stored, guard, true)
     };
     loop {
         if fresh {
             eprintln!("{id}: {step} · {}/{} {} · {key}", pick.provider, pick.model, pick.effort);
-            let created = exec.submit(&key, &stored).map_err(infra)?;
+            let mut submission = stored.clone();
+            if guard["mode"] == "native" {
+                configure_writer_guard(&mut submission["role"], journal, &guard).map_err(guard_error)?;
+                eprintln!("{id}: {step} · native writer build guard active");
+            } else if let Some(reason) = guard["reason"].as_str() {
+                eprintln!("{id}: {step} · rule-only writer build enforcement ({reason})");
+            }
+            // An earlier version may have saved a prompt before the no-build rule was introduced.
+            if package_writer {
+                if let Some(prompt) = submission["prompt"].as_str().filter(|prompt| !prompt.contains(agent::NO_BUILD_RULE)) {
+                    let prompt = prompt.replace("Run relevant checks from this workspace before handing off.", agent::NO_BUILD_RULE)
+                        .replace(" Use the prepared dependencies for your checks.", "");
+                    submission["prompt"] = json!(if prompt.contains(agent::NO_BUILD_RULE) { prompt }
+                        else { format!("{prompt}\n\n{}", agent::NO_BUILD_RULE) });
+                }
+            }
+            let created = exec.submit(&key, &submission).map_err(infra)?;
             crate::boundary::cut(&format!("submit {step}"));
             journal.append(json!({ "kind": "submitted", "step": step, "attempt": attempt, "key": key, "created": created })).map_err(infra)?;
         } else if !exec.exists(&key) {
@@ -393,6 +485,10 @@ fn run_call(
             return Ok(Step::Pending(key));
         }
         let fin = exec.wait_final(&key).map_err(infra)?;
+        if guard["mode"] == "native" {
+            crate::boundary::cut(&format!("writer guard completed {step}"));
+            writer_guard::collect(journal).map_err(guard_error)?;
+        }
         let status = fin["status"].as_str().unwrap_or("");
         let timed_out_writer = writer_workspace.is_some() && status == "timeout" && fin["turnStartedAt"].is_string();
         let credits = if exec.name() == "local-gateway" && pick.provider == "codex"
@@ -444,12 +540,16 @@ fn run_call(
             check_browser()?;
             retries += 1;
             key = format!("{base}-r{}", retries + 1);
-            journal.append(json!({
+            let mut intent = json!({
                 "kind": "intent", "step": step, "round": round, "attempt": attempt, "effect": "gateway job",
                 "digest": sha256_hex(stored.to_string()), "key": key, "request": file,
                 "role": role, "model": pick.model, "effort": pick.effort,
                 "after": summary(&fin), "executor": exec.name(),
-            })).map_err(infra)?;
+            });
+            if !guard.is_null() {
+                intent["writerBuildGuard"] = guard.clone();
+            }
+            journal.append(intent).map_err(infra)?;
             fresh = true;
             continue;
         } else {
@@ -483,6 +583,7 @@ mod tests {
         let settings = WriterSettings {
             env: [("CARGO_BUILD_JOBS".into(), "4".into()), ("APP_TEST_CHROME".into(), "other".into())].into(),
             cache: Some(cache.clone()),
+            ..WriterSettings::default()
         };
         let pin = json!({ "variable": "APP_TEST_CHROME", "path": "pinned-browser" });
 
@@ -504,7 +605,7 @@ mod tests {
         let mut role = json!({ "config": { "sandbox_workspace_write": {
             "writable_roots": [existing], "network_access": false,
         }}});
-        let settings = WriterSettings { env: [("CARGO_BUILD_JOBS".into(), "4".into())].into(), cache: None };
+        let settings = WriterSettings { env: [("CARGO_BUILD_JOBS".into(), "4".into())].into(), ..WriterSettings::default() };
         configure_writer_role(&mut role, Some(&settings), None).unwrap();
         assert_eq!(role["config"]["sandbox_workspace_write"]["writable_roots"], json!([existing]));
 

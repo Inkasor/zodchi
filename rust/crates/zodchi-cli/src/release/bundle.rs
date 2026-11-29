@@ -39,6 +39,7 @@ const ARCH: &str = if cfg!(target_arch = "x86_64") {
 const PLUGIN: &str = "marketplace/plugins/zodchi";
 const BUILD_INFO: &str = "marketplace/plugins/zodchi/zodchi-build.json";
 static BUILD_STAMP: &str = concat!("\0ZODCHI_BUILD_COMMIT=", env!("ZODCHI_BUILD_COMMIT"), "\0");
+const CATALOG_SOURCE: &str = include_str!("../../../../../workflows/catalog.json");
 const FLOW_SKILL: &str = "marketplace/plugins/zodchi/skills/zodchi-flow/SKILL.md";
 const SKILLS: &[&str] = &["verify", "zodchi-flow"];
 const REQUIRED: &[&str] = &[
@@ -221,18 +222,29 @@ fn check_build_source(
 
 pub(super) fn build_marketplace(root: &Path, source: &Path) -> Result<Value> {
     let commit = source_head(source).filter(|_| source_is_clean(source));
-    write_marketplace(root, source, commit.as_deref())
+    let catalog = marketplace_catalog(source)?;
+    write_marketplace(root, source, commit.as_deref(), &catalog)
 }
 
-fn write_marketplace(root: &Path, source: &Path, commit: Option<&str>) -> Result<Value> {
+fn marketplace_catalog(source: &Path) -> Result<Value> {
     let declared = read_json(&source.join("package.json"))?;
     if declared["version"] != VERSION {
         return fail("Build the CLI from the version being packaged.");
     }
     let catalog = regular(&source.join("workflows/catalog.json"))?;
-    if json_bytes(&catalog, "workflow catalog")? != zodchi_flow::cli(&["list".into()])?.result {
+    let compiled = json_bytes(CATALOG_SOURCE.as_bytes(), "compiled workflow catalog")?;
+    if json_bytes(&catalog, "workflow catalog")? != compiled {
         return fail("The CLI and marketplace contain different workflow catalogs.");
     }
+    Ok(zodchi_flow::cli(&["list".into()])?.result)
+}
+
+fn write_marketplace(
+    root: &Path,
+    source: &Path,
+    commit: Option<&str>,
+    catalog: &Value,
+) -> Result<Value> {
     let folder = "./plugins/zodchi";
     let plugin = root.join(folder);
     fs::create_dir(root)?;
@@ -284,11 +296,7 @@ fn write_marketplace(root: &Path, source: &Path, commit: Option<&str>) -> Result
         let file = Path::new("docs").join(doc);
         write_new(&plugin.join(&file), &regular(&source.join(file))?, false)?;
     }
-    write_new(
-        &plugin.join("assets/workflows/catalog.json"),
-        &catalog,
-        false,
-    )?;
+    write_json(&plugin.join("assets/workflows/catalog.json"), catalog)?;
     write_new(
         &plugin.join("hooks/hooks.json"),
         &regular(&source.join("install/session-start-hooks.json"))?,
@@ -372,9 +380,10 @@ pub(super) fn build_release(
     contents.insert("LICENSE".into(), regular(&source.join("LICENSE"))?);
     contents.insert("models.json".into(), regular(&source.join("models.json"))?);
     files(&source.join("roles"), "roles/", &mut contents)?;
+    let catalog = marketplace_catalog(source)?;
     fs::create_dir(root)?;
     let marketplace = root.join("marketplace");
-    write_marketplace(&marketplace, source, commit.as_deref())?;
+    write_marketplace(&marketplace, source, commit.as_deref(), &catalog)?;
     for (file, bytes) in &contents {
         write_new(&root.join(file), bytes, file == CLI)?;
     }

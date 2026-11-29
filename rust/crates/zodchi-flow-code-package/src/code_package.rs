@@ -25,7 +25,6 @@ use engine::{
     verify,
 };
 use serde_json::{json, Map, Value};
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -51,7 +50,7 @@ const PATCH_SCHEMA_V1: &str = include_str!("../flows/code-package/v1/patch.schem
 const PATCH_SCHEMA_V2: &str = include_str!("../flows/code-package/v2/patch.schema.json");
 pub(crate) const REVIEW_SCHEMA: &str = include_str!("../flows/code-package/v1/review.schema.json");
 const WAVE_INTEGRATION: &str = "wave-integration";
-const WAVE_WRITER_RULE: &str = "Do not build or run tests. The lead builds and runs end-to-end verification after integration.";
+const WAVE_WRITER_RULE: &str = "The lead builds and runs end-to-end verification after wave integration.";
 const WRITER_NO_PROGRESS: &str = "writer no progress";
 const WRITER_PROGRESS_REPLIES: [&str; 2] = ["continue", "rerun"];
 const MAX_STALLED_TURNS: u64 = 2;
@@ -916,15 +915,19 @@ fn check_rules(args: &Args, plan: &verify::Plan) -> String {
 }
 
 fn expert_rules(args: &Args) -> String {
-    let wave = if args.wave { format!("\n\n{WAVE_WRITER_RULE}") } else { String::new() };
-    RULES.replace("{{waveRules}}", &wave)
+    let mut rule = format!("\n\n{}", agent::NO_BUILD_RULE);
+    if args.wave {
+        rule.push(' ');
+        rule.push_str(WAVE_WRITER_RULE);
+    }
+    RULES.replace("{{waveRules}}", &rule)
 }
 
-fn agent_rules(wave: bool) -> Cow<'static, str> {
+fn agent_rules(wave: bool) -> String {
     if wave {
-        Cow::Owned(AGENT_RULES.replace("Run relevant checks from this workspace before handing off.", WAVE_WRITER_RULE))
+        AGENT_RULES.replace(agent::NO_BUILD_RULE, &format!("{} {WAVE_WRITER_RULE}", agent::NO_BUILD_RULE))
     } else {
-        Cow::Borrowed(AGENT_RULES)
+        AGENT_RULES.to_owned()
     }
 }
 
@@ -949,9 +952,6 @@ fn agent_preamble(
     let mut text = format!("Step: {turn} (code-package v1, run {id})\n\n{rules}\nAllowed files:\n{boundary}\n\n{checks}\n\n{notes}");
     if !plan.setup.is_empty() {
         text.push_str("\n\nThe engine completed the configured setup in this workspace.");
-        if !args.wave {
-            text.push_str(" Use the prepared dependencies for your checks.");
-        }
     }
     if let Some(variable) = browser["variable"].as_str() {
         text.push_str(&format!("\n\nThe pinned browser executable is available in the shell variable {variable}. Project tests choose headless mode."));
