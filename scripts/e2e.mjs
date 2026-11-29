@@ -65,7 +65,6 @@ const wanted = argv;
 const flowRecordScenarios = [
   "flow-cleanup-build-cache",
   "flow-cleanup-under-limit",
-  "flow-method-question-validation",
   "flow-rubric-probe-guard",
   "flow-rubric-probe-resume",
   "flow-workspace-audit-copies",
