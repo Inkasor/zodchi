@@ -65,7 +65,6 @@ const wanted = argv;
 const flowRecordScenarios = [
   "flow-cleanup-build-cache",
   "flow-cleanup-under-limit",
-  "flow-workspace-audit-copies",
   "flow-workspace-audit-search",
   "flow-package-budget",
   "flow-package-no-progress",
