@@ -67,7 +67,7 @@ if (scratchOption && !recordOption) throw new Error("--scratch-root requires --r
 const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
 if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
-if (record && (argv.length !== 1 || !["gateway-wait-keys-first-missing", "cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs", "flow-isolated-apply", "flow-wave-validate"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+if (record && (argv.length !== 1 || !["cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs", "flow-isolated-apply", "flow-wave-validate"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
 // Windows keeps the executable of a detached worker locked until it exits. Keep candidate test workers off the
 // build artifacts so the next package can rebuild into the same Cargo target directory.
 const runBinDir = WIN && (binOption || profile === "check") ? path.join(scratch, "bin") : binDir;
