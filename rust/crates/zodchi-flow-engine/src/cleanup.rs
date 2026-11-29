@@ -4,6 +4,7 @@ use crate::{
     boundary::Exit,
     checks,
     journal::{self, Journal},
+    writer_guard,
 };
 use serde_json::{json, Value};
 use std::{
@@ -140,7 +141,7 @@ fn linked(meta: &Metadata) -> bool {
 }
 
 /// Check the ancestors before looking at the leaf. symlink_metadata alone only checks the leaf.
-fn checked(path: &Path) -> Result<Option<Metadata>> {
+pub(crate) fn checked(path: &Path) -> Result<Option<Metadata>> {
     let mut current = PathBuf::new();
     let mut leaf = None;
     for part in path.components() {
@@ -169,7 +170,7 @@ fn checked(path: &Path) -> Result<Option<Metadata>> {
     Ok(leaf)
 }
 
-fn entries(path: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn entries(path: &Path) -> Result<Vec<PathBuf>> {
     if checked(path)?.is_none() {
         return Ok(Vec::new());
     }
@@ -320,7 +321,7 @@ fn read_json(path: &Path) -> Result<Option<Value>> {
     }
 }
 
-fn size(path: &Path, meta: Metadata) -> io::Result<u64> {
+fn size(path: &Path, meta: Metadata, excluded: Option<&Path>) -> io::Result<u64> {
     if !meta.is_dir() {
         return Ok(meta.len());
     }
@@ -329,6 +330,9 @@ fn size(path: &Path, meta: Metadata) -> io::Result<u64> {
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
+            if excluded.is_some_and(|path| path == entry.path().as_path()) {
+                continue;
+            }
             let meta = entry.metadata()?;
             if linked(&meta) {
                 continue;
@@ -394,6 +398,7 @@ enum Kind {
     CheckCache,
     BuildCache,
     JournalTemp,
+    WriterGuard,
     Journal,
     RetiredJournal,
     DevBuild,
@@ -406,6 +411,10 @@ impl Kind {
         matches!(self, Self::Writer | Self::Candidate | Self::CheckTemp)
     }
 
+    fn blocks_retirement_on_failure(self) -> bool {
+        self.is_external_scratch() || self == Self::WriterGuard
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Writer => "writer-workspace",
@@ -415,6 +424,7 @@ impl Kind {
             Self::CheckCache => "check-cache",
             Self::BuildCache => "build-cache",
             Self::JournalTemp => "journal-temp",
+            Self::WriterGuard => "writer-guard-bin",
             Self::Journal => "journal",
             Self::RetiredJournal => "retired-journal",
             Self::DevBuild => "dev-build",
@@ -440,6 +450,7 @@ impl Item {
         kind: Kind,
         run: Option<&str>,
         reason: &'static str,
+        excluded: Option<&Path>,
     ) -> Result<Option<Self>> {
         let Some(meta) = checked(&path)? else {
             return Ok(None);
@@ -453,7 +464,7 @@ impl Item {
         if let Some(expected) = expected {
             return fail(format!("Expected a {expected}: {}", path.display()));
         }
-        let bytes = size(&path, meta)
+        let bytes = size(&path, meta, excluded)
             .map_err(|e| GatewayError(format!("Cannot measure {}: {e}", path.display())))?;
         Ok(Some(Self {
             path,
@@ -507,7 +518,14 @@ impl Report {
             Decision::Remove(reason) => (reason, true),
             Decision::Keep(reason) => (reason, false),
         };
-        let item = match Item::measure(path, kind, run, reason) {
+        // A separately planned guard is removed before its enclosing journal.
+        let excluded = self.items.last()
+            .filter(|item| {
+                remove && kind == Kind::Journal && item.kind == Kind::WriterGuard
+                    && item.run.as_deref() == run
+            })
+            .map(|item| item.path.as_path());
+        let item = match Item::measure(path, kind, run, reason, excluded) {
             Ok(Some(item)) => item,
             Ok(None) => return,
             Err(error) => {
@@ -526,6 +544,46 @@ impl Report {
             || matches!(reason, LIVE | SCRATCH_INCOMPLETE | AMBIGUOUS_HOME)
         {
             self.kept.push(item);
+        }
+    }
+
+    fn record_writer_guard(&mut self, dir: &Path, id: &str, run: &Run, decision: Decision) {
+        let Decision::Remove(reason) = decision else {
+            return;
+        };
+        let path = dir.join(writer_guard::BIN);
+        match writer_guard::Scratch::scan(&path, run.writer_blocked_tools.as_ref()) {
+            Ok(Some(scratch)) => self.items.push(Item {
+                path,
+                kind: Kind::WriterGuard,
+                run: Some(id.to_owned()),
+                bytes: scratch.bytes,
+                reason,
+                removed: false,
+                moved_to: None,
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                self.incomplete_scratch.insert(id_key(id));
+                self.errors.push(error.0);
+            }
+        }
+    }
+
+    fn record_removal(&mut self, index: usize, result: Result<()>, guard_bytes_freed: Option<u64>) {
+        let item = &mut self.items[index];
+        item.removed = result.is_ok();
+        if let Some(bytes) = guard_bytes_freed {
+            item.bytes = bytes;
+            self.freed = self.freed.saturating_add(bytes);
+        } else if item.removed && item.moved_to.is_none() {
+            self.freed = self.freed.saturating_add(item.bytes);
+        }
+        if let Err(error) = result {
+            if item.kind.blocks_retirement_on_failure() {
+                self.incomplete_scratch.insert(id_key(item.run.as_deref().expect("run-owned scratch")));
+            }
+            self.errors.push(format!("{}: {}", item.path.display(), error.0));
         }
     }
 
@@ -548,7 +606,7 @@ enum Decision {
 }
 
 const LIVE: &str = "run has a live worker or lock owner";
-const SCRATCH_INCOMPLETE: &str = "some external run scratch could not be checked or removed";
+const SCRATCH_INCOMPLETE: &str = "some run scratch could not be checked or removed";
 const AMBIGUOUS_HOME: &str = "owning journal home is unconfirmed for this package record";
 
 #[derive(Default)]
@@ -665,6 +723,7 @@ struct Run {
     pin: Option<String>,
     sources: BTreeSet<String>,
     dependencies: BTreeSet<String>,
+    writer_blocked_tools: Option<Value>,
 }
 
 fn run_state(
@@ -722,6 +781,7 @@ fn run_state(
         pin: run["buildCommit"].as_str().map(String::from),
         sources: journal::source_ids(run).map(id_key).collect(),
         dependencies,
+        writer_blocked_tools: run["verificationPlan"].get("writerBlockedTools").cloned(),
     })
 }
 
@@ -823,7 +883,7 @@ fn run_decision(
     if !run.finished {
         return Keep("run has not finished");
     }
-    if matches!(kind, Kind::Writer | Kind::JournalTemp | Kind::CheckTemp) {
+    if matches!(kind, Kind::Writer | Kind::JournalTemp | Kind::CheckTemp | Kind::WriterGuard) {
         return Remove("run finished");
     }
     if kind == Kind::Journal && !journals {
@@ -1526,8 +1586,11 @@ fn collect(
             report.record(path.clone(), Kind::RetiredJournal, None, decision);
         }
     }
-    for (id, _) in runs.by_id.values() {
+    for (id, run) in runs.by_id.values() {
         let path = journal::flows_dir(home).join(id);
+        if let Some(run) = run {
+            report.record_writer_guard(&path, id, run, decide(Kind::WriterGuard, id));
+        }
         let mut decision = decide(Kind::Journal, id);
         if matches!(decision, Decision::Remove(_))
             && (report.external_scan_failed || report.incomplete_scratch.contains(&id_key(id)))
@@ -1611,9 +1674,11 @@ fn apply(
     report: &mut Report,
     slot_owners: &impl Fn() -> Result<Vec<Value>>,
 ) {
-    // The plan lists external workspaces and check temps before their journals.
+    // The plan lists external workspaces, check temps and writer stand-ins before their journals.
     let mut failed_writer_caches = BTreeSet::new();
-    for item in &mut report.items {
+    for index in 0..report.items.len() {
+        let item = &mut report.items[index];
+        let mut guard_bytes_freed = None;
         let result = match item.kind {
             Kind::BuildCache => {
                 let age = Duration::from_secs(u64::from(options.retention_hours) * 3600);
@@ -1643,31 +1708,24 @@ fn apply(
             {
                 fail(SCRATCH_INCOMPLETE)
             }
-            _ => remove_run_item(home, profile_packages, item, cutoff, options.journals),
+            _ => remove_run_item(
+                home,
+                profile_packages,
+                item,
+                cutoff,
+                options.journals,
+                &mut guard_bytes_freed,
+            ),
         };
-        match result {
-            Ok(()) => {
-                item.removed = true;
-                if item.moved_to.is_none() {
-                    report.freed = report.freed.saturating_add(item.bytes);
-                }
-            }
-            Err(e) => {
-                if item.kind == Kind::CheckCache && item.path.parent() == Some(home.join("flow-cache").as_path()) {
-                    if let Some(slug) = name(&item.path) {
-                        failed_writer_caches.insert(slug.to_owned());
-                    }
-                }
-                if item.kind.is_external_scratch() {
-                    report
-                        .incomplete_scratch
-                        .insert(id_key(item.run.as_deref().expect("run-owned scratch")));
-                }
-                report
-                    .errors
-                    .push(format!("{}: {}", item.path.display(), e.0));
+        if result.is_err()
+            && item.kind == Kind::CheckCache
+            && item.path.parent() == Some(home.join("flow-cache").as_path())
+        {
+            if let Some(slug) = name(&item.path) {
+                failed_writer_caches.insert(slug.to_owned());
             }
         }
+        report.record_removal(index, result, guard_bytes_freed);
     }
 }
 
@@ -1731,6 +1789,7 @@ fn remove_run_item(
     item: &Item,
     cutoff: i128,
     journals: bool,
+    guard_bytes_freed: &mut Option<u64>,
 ) -> Result<()> {
     let id = item.run.as_deref().expect("run-owned item");
     let (journal, record) = open_run(home, id)?;
@@ -1765,14 +1824,36 @@ fn remove_run_item(
     ) {
         return fail(reason);
     }
+    if item.kind == Kind::WriterGuard {
+        return remove_writer_guard(item, &journal, &run, guard_bytes_freed);
+    }
     if item.kind != Kind::Journal {
         return remove_tree(&item.path);
+    }
+    if checked(&journal.file(writer_guard::BIN))?.is_some() {
+        return fail(SCRATCH_INCOMPLETE);
     }
     let retired = retire_journal(home, id, &mut lock)?;
     crate::boundary::cut("journal retired");
     drop(lock);
     remove_tree(&retired)
         .map_err(|e| GatewayError(format!("Retired journal at {}: {}", retired.display(), e.0)))
+}
+
+fn remove_writer_guard(
+    item: &Item,
+    journal: &Journal,
+    run: &Run,
+    guard_bytes_freed: &mut Option<u64>,
+) -> Result<()> {
+    let path = journal.file(writer_guard::BIN);
+    if item.path != path {
+        return fail("writer stand-ins are outside the run's guard directory");
+    }
+    let Some(scratch) = writer_guard::Scratch::scan(&path, run.writer_blocked_tools.as_ref())? else {
+        return fail("writer stand-in directory no longer exists");
+    };
+    scratch.remove(guard_bytes_freed.insert(0))
 }
 
 fn retire_journal(home: &Path, id: &str, lock: &mut journal::RunLock) -> Result<PathBuf> {
@@ -2023,7 +2104,7 @@ fn clean_finished(home: &Path, temp: &Path, id: &str) -> Result<()> {
         if !run.finished || run.workers.active {
             return Ok(());
         }
-        clean_scratch(home, temp, id, &journal, &mut report);
+        clean_scratch(home, temp, id, &journal, &run, &mut report);
     }
     if !report.items.is_empty() || !report.errors.is_empty() {
         let mut event = report.json(true);
@@ -2033,7 +2114,7 @@ fn clean_finished(home: &Path, temp: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn clean_scratch(home: &Path, temp: &Path, id: &str, journal: &Journal, report: &mut Report) {
+fn clean_scratch(home: &Path, temp: &Path, id: &str, journal: &Journal, run: &Run, report: &mut Report) {
     let decision = Decision::Remove("run finished");
     report.record(
         home.join(WRITERS).join(id),
@@ -2042,6 +2123,7 @@ fn clean_scratch(home: &Path, temp: &Path, id: &str, journal: &Journal, report: 
         decision,
     );
     report.record(journal.file("tmp"), Kind::JournalTemp, Some(id), decision);
+    report.record_writer_guard(&journal.dir, id, run, decision);
     match entries(&journal::flows_dir(home)).and_then(|dirs| {
         let ids: BTreeSet<_> = dirs
             .iter()
@@ -2059,16 +2141,15 @@ fn clean_scratch(home: &Path, temp: &Path, id: &str, journal: &Journal, report: 
         }
         Err(e) => report.errors.push(e.0),
     }
-    for item in &mut report.items {
-        match remove_tree(&item.path) {
-            Ok(()) => {
-                item.removed = true;
-                report.freed = report.freed.saturating_add(item.bytes);
-            }
-            Err(e) => report
-                .errors
-                .push(format!("{}: {}", item.path.display(), e.0)),
-        }
+    for index in 0..report.items.len() {
+        let item = &report.items[index];
+        let mut guard_bytes_freed = None;
+        let result = if item.kind == Kind::WriterGuard {
+            remove_writer_guard(item, journal, run, &mut guard_bytes_freed)
+        } else {
+            remove_tree(&item.path)
+        };
+        report.record_removal(index, result, guard_bytes_freed);
     }
 }
 
@@ -2152,6 +2233,261 @@ mod tests {
 
     fn planned(report: &Report, path: &Path) -> bool {
         report.items.iter().any(|item| item.path == path)
+    }
+
+    const GUARD_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    const STAND_IN: &[u8] = b"stand-in";
+
+    fn guard_fixture(f: &Fixture, id: &str, finished: bool) -> (PathBuf, PathBuf) {
+        f.json(&format!("flows/{id}/run.json"), json!({
+            "verificationPlan": {"writerBlockedTools": ["cargo", "rustc", "git"]},
+        }));
+        let intent = json!({
+            "kind": "intent", "step": "write", "round": 1, "attempt": 1,
+            "writerBuildGuard": {"mode": "native", "token": GUARD_TOKEN, "sinceMs": 0},
+        });
+        let end = if finished {
+            f.json(&format!("flows/{id}/result.json"), json!({"approved": false}));
+            json!({"kind": "finished", "verdict": "changes_requested", "at": OLD})
+        } else {
+            json!({"kind": "waiting", "reason": "outside claim"})
+        };
+        f.file(&format!("flows/{id}/events.jsonl"), format!("{intent}\n{end}\n").as_bytes());
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let source = f.file(&format!("flows/{id}/{}/.stand-in{suffix}", writer_guard::BIN), STAND_IN);
+        let base = source.parent().unwrap();
+        let token_dir = base.join(GUARD_TOKEN);
+        fs::create_dir(&token_dir).unwrap();
+        for alias in ["cargo", "rustc"] {
+            fs::hard_link(&source, token_dir.join(format!("{alias}{suffix}"))).unwrap();
+        }
+        fs::copy(&source, token_dir.join(format!("git{suffix}"))).unwrap();
+        let receipt = f.json(
+            &format!("flows/{id}/writer-guard-inboxes/{GUARD_TOKEN}/{GUARD_TOKEN}.json"),
+            json!({"tool": "cargo", "invokedAtMs": 1}),
+        );
+        (base.to_owned(), receipt)
+    }
+
+    #[test]
+    fn finished_run_cleanup_reclaims_stand_ins_and_keeps_evidence() {
+        let f = Fixture::new();
+        let (automatic, automatic_receipt) = guard_fixture(&f, "automatic", true);
+        let (manual, manual_receipt) = guard_fixture(&f, "manual", true);
+        let bytes = 2 * STAND_IN.len() as u64;
+
+        clean_finished(&f.home, &f.temp, "automatic").unwrap();
+        assert!(!automatic.exists() && automatic_receipt.is_file());
+        let (journal, _) = Journal::open(&f.home, "automatic").unwrap();
+        let events = journal.snapshot().unwrap();
+        assert!(events.iter().any(|event| event["kind"] == writer_guard::DENIAL));
+        let cleanup = events.last().unwrap();
+        assert_eq!(cleanup["kind"], "cleanup");
+        assert_eq!(cleanup["bytesFreed"], bytes);
+        assert_eq!(cleanup["items"][0]["kind"], "writer-guard-bin");
+        assert_eq!(cleanup["items"][0]["removed"], true);
+
+        let preview = f.report(Options::default());
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        assert_eq!(preview.items.len(), 1);
+        assert!(planned(&preview, &manual));
+        assert_eq!(preview.items[0].bytes, bytes);
+        assert_eq!(preview.freed, 0);
+        assert!(manual.is_dir());
+        let applied = f.report(Options { apply: true, ..Options::default() });
+        assert!(applied.errors.is_empty(), "{:?}", applied.errors);
+        assert_eq!(applied.freed, bytes);
+        assert!(applied.items[0].removed);
+        assert!(!manual.exists() && manual_receipt.is_file());
+        assert!(f.home.join("flows/manual/result.json").is_file());
+        assert!(f.report(Options::default()).items.is_empty());
+    }
+
+    #[test]
+    fn finished_runs_reclaim_guard_files_left_before_the_first_intent() {
+        let f = Fixture::new();
+        let partial = b"partial copy";
+        for id in ["interrupted-copy", "interrupted-aliases"] {
+            f.expired(id);
+            f.json(
+                &format!("flows/{id}/run.json"),
+                json!({"verificationPlan": {"writerBlockedTools": ["cargo", "rustc"]}}),
+            );
+            f.file(
+                &format!("flows/{id}/{}/.{GUARD_TOKEN}.tmp", writer_guard::BIN),
+                partial,
+            );
+        }
+
+        clean_finished(&f.home, &f.temp, "interrupted-copy").unwrap();
+        let (journal, _) = Journal::open(&f.home, "interrupted-copy").unwrap();
+        assert!(!journal.file(writer_guard::BIN).exists());
+        let events = journal.snapshot().unwrap();
+        assert_eq!(events.last().unwrap()["bytesFreed"], partial.len() as u64);
+
+        let id = "interrupted-aliases";
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let source = f.file(
+            &format!("flows/{id}/{}/.stand-in{suffix}", writer_guard::BIN),
+            STAND_IN,
+        );
+        let base = source.parent().unwrap();
+        let token = base.join("11111111111111111111111111111111");
+        fs::create_dir(&token).unwrap();
+        fs::hard_link(&source, token.join(format!("cargo{suffix}"))).unwrap();
+
+        let bytes = (partial.len() + STAND_IN.len()) as u64;
+        let preview = f.report(Options::default());
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        assert_eq!(preview.items.len(), 1);
+        assert!(planned(&preview, base));
+        assert_eq!(preview.items[0].bytes, bytes);
+
+        let applied = f.report(Options {
+            apply: true,
+            journals: true,
+            ..Options::default()
+        });
+        assert!(applied.errors.is_empty(), "{:?}", applied.errors);
+        assert!(applied.items.iter().any(|item| {
+            item.path == base && item.removed && item.bytes == bytes
+        }));
+        assert!(!base.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn guard_cleanup_rejects_unexpected_aliases_in_unjournaled_token_directories() {
+        let f = Fixture::new();
+        let id = "unknown-alias";
+        f.expired(id);
+        f.json(
+            &format!("flows/{id}/run.json"),
+            json!({"verificationPlan": {"writerBlockedTools": ["cargo"]}}),
+        );
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let alias = f.file(
+            &format!("flows/{id}/{}/{GUARD_TOKEN}/custom{suffix}", writer_guard::BIN),
+            b"unrelated file",
+        );
+
+        let report = f.report(Options {
+            apply: true,
+            journals: true,
+            ..Options::default()
+        });
+        assert!(report.errors.iter().any(|error| {
+            error.contains("Unexpected writer stand-in alias")
+        }));
+        assert_eq!(report.freed, 0);
+        assert!(alias.is_file() && f.home.join(format!("flows/{id}/result.json")).is_file());
+    }
+
+    #[test]
+    fn apply_keeps_the_guard_estimate_if_the_run_becomes_live() {
+        let f = Fixture::new();
+        let id = "new-worker";
+        let (base, _) = guard_fixture(&f, id, true);
+        let mut report = f.report(Options::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.items.len(), 1);
+        let bytes = report.items[0].bytes;
+        assert!(bytes > 0);
+
+        f.json(
+            &format!("flows/{id}/worker.json"),
+            json!({"pid": std::process::id()}),
+        );
+        let options = Options {
+            apply: true,
+            ..Options::default()
+        };
+        apply(&f.home, None, &options, 0, &mut report, &|| Ok(Vec::new()));
+        assert!(report.errors.iter().any(|error| error.contains(LIVE)));
+        let json = report.json(true);
+        assert_eq!(json["items"][0]["removed"], false);
+        assert_eq!(json["items"][0]["sizeBytes"], bytes);
+        assert_eq!(json["totalBytes"], bytes);
+        assert_eq!(json["bytesFreed"], 0);
+        assert!(base.is_dir());
+    }
+
+    #[test]
+    fn waiting_live_and_open_claim_runs_keep_writer_stand_ins() {
+        let f = Fixture::new();
+        let (waiting, _) = guard_fixture(&f, "waiting", false);
+        let (live, _) = guard_fixture(&f, "live", true);
+        let (locked, _) = guard_fixture(&f, "locked", true);
+        let (open, _) = guard_fixture(&f, "open-claim", true);
+        f.json("flows/live/worker.json", json!({"pid": std::process::id()}));
+        f.json("flows/locked/lock/owner.json", json!({"pid": std::process::id()}));
+        f.json("flows/open-claim/result.json", json!({"claimLeftOpen": "claim.json"}));
+        for id in ["waiting", "open-claim"] {
+            clean_finished(&f.home, &f.temp, id).unwrap();
+        }
+        let report = f.report(Options { apply: true, journals: true, ..Options::default() });
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.items.is_empty());
+        for path in [waiting, live, locked, open] {
+            assert!(path.join(GUARD_TOKEN).is_dir());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn linked_guard_paths_block_removal_and_allow_retry_after_restoring_ownership() {
+        for link_base in [true, false] {
+            let f = Fixture::new();
+            let (base, receipt) = guard_fixture(&f, "linked", true);
+            let link = if link_base { base.clone() } else { base.join(GUARD_TOKEN) };
+            let outside = f.root.join("outside");
+            fs::rename(&link, &outside).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            #[cfg(windows)]
+            create_junction(&link, &outside).expect("junction fixture unavailable");
+
+            let failed = f.report(Options { apply: true, journals: true, ..Options::default() });
+            assert!(failed.errors.iter().any(|error| error.contains("link or reparse point")));
+            assert!(failed.items.is_empty());
+            assert_eq!(failed.freed, 0);
+            assert!(receipt.is_file() && fs::read_dir(&outside).unwrap().count() > 0);
+
+            #[cfg(unix)]
+            fs::remove_file(&link).unwrap();
+            #[cfg(windows)]
+            fs::remove_dir(&link).unwrap();
+            fs::rename(&outside, &link).unwrap();
+            let retried = f.report(Options { apply: true, ..Options::default() });
+            assert!(retried.errors.is_empty(), "{:?}", retried.errors);
+            assert_eq!(retried.freed, 2 * STAND_IN.len() as u64);
+            assert!(!base.exists() && receipt.is_file());
+        }
+    }
+
+    #[test]
+    fn journal_retirement_counts_guard_files_once_and_ignores_external_hard_link_bytes() {
+        let f = Fixture::new();
+        let (base, receipt) = guard_fixture(&f, "old", true);
+        let suffix = std::env::consts::EXE_SUFFIX;
+        // The first alias has already been removed. An external link still names the source.
+        fs::remove_file(base.join(GUARD_TOKEN).join(format!("cargo{suffix}"))).unwrap();
+        let outside = f.root.join("outside-stand-in");
+        fs::hard_link(base.join(format!(".stand-in{suffix}")), &outside).unwrap();
+        let journal = base.parent().unwrap();
+        let journal_bytes = [journal.join("run.json"), journal.join("result.json"), journal.join("events.jsonl"), receipt]
+            .iter().map(|path| fs::metadata(path).unwrap().len()).sum::<u64>();
+        let bytes = journal_bytes + STAND_IN.len() as u64;
+
+        let preview = f.report(Options { journals: true, ..Options::default() });
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        assert_eq!(preview.items.len(), 2);
+        assert_eq!(preview.items[0].bytes, STAND_IN.len() as u64);
+        assert_eq!(preview.json(false)["totalBytes"], bytes);
+        let applied = f.report(Options { apply: true, journals: true, ..Options::default() });
+        assert!(applied.errors.is_empty(), "{:?}", applied.errors);
+        assert_eq!(applied.freed, bytes);
+        assert!(!journal.exists());
+        assert_eq!(fs::read(outside).unwrap().as_slice(), STAND_IN);
     }
 
     #[test]
