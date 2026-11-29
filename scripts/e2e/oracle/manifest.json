@@ -558,7 +558,10 @@
   {
    "id": "flow-isolated-apply",
    "source": "scripts/e2e/scenarios/flow-isolated.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_isolated.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; checked fixture and receipt references; commit dd1cee50d121; flow verify 20261129-124221-329588"
+   }
   },
   {
    "id": "flow-isolated-stops",
