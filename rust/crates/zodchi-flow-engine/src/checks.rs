@@ -1001,8 +1001,10 @@ fn run_legacy_commands(cmds: &[String], source: &str, cwd: &Path, logs: &Path, l
     })
 }
 
+type ProcessObserver<'a> = dyn FnMut(Phase, u32, Option<&str>) -> Result<()> + 'a;
+
 #[allow(clippy::too_many_arguments)]
-pub fn run_commands(cmds: &[String], source: &str, cwd: &Path, logs: &Path, limit: Duration, environment: &CommandEnvironment<'_>, stop_on_failure: bool, on: &mut dyn FnMut(Phase, u32, Option<&str>) -> Result<()>) -> (Vec<Value>, bool) {
+pub fn run_commands(cmds: &[String], source: &str, cwd: &Path, logs: &Path, limit: Duration, environment: &CommandEnvironment<'_>, stop_on_failure: bool, on: &mut ProcessObserver<'_>) -> (Vec<Value>, bool) {
     let bash = find_bash();
     let _ = fs::create_dir_all(logs);
     let mut out = Vec::new();

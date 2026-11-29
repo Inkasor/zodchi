@@ -245,7 +245,7 @@ impl Plan {
             |env| {
                 // Setup can select a different Rust toolchain or target from the check commands.
                 let host = |env: &BTreeMap<String, String>| rust_host(git, base, paths, env);
-                if setup_env.as_ref().is_some_and(|setup| setup != env && !uses_msvc(setup, &host)) {
+                if setup_env.as_ref().is_some_and(|setup| setup != env && !uses_msvc(setup, host)) {
                     return None;
                 }
                 host(env)

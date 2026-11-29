@@ -246,7 +246,7 @@ pub(crate) fn scan_build_cache(root: &Path) -> Result<CacheScan> {
         if artifact_dir(relative) && relative.components().count() > if relative.starts_with("rust") { 4 } else { 3 } {
             // A folder a running build has just created or changed is as fresh as a file it writes. Listing a folder
             // refreshes its access time, so only its last change counts.
-            if let Some(time) = fs::symlink_metadata(&dir).and_then(|meta| meta.modified()).ok() {
+            if let Ok(time) = fs::symlink_metadata(&dir).and_then(|meta| meta.modified()) {
                 scan.dirs.push((dir, children, time));
             }
         }
@@ -289,8 +289,8 @@ impl CacheScan {
         let mut dirs: Vec<_> = self.dirs.iter().filter(|(_, _, time)| *time < cutoff).collect();
         dirs.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
         for (dir, _, _) in dirs {
-            if checked(&dir)?.is_none() { continue; }
-            match fs::remove_dir(&dir) {
+            if checked(dir)?.is_none() { continue; }
+            match fs::remove_dir(dir) {
                 Ok(()) => {},
                 Err(e) if matches!(e.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound) => {},
                 Err(e) => return Err(e.into()),

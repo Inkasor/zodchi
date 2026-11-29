@@ -246,8 +246,7 @@ pub fn ask(journal: &mut Journal, cfg: &Config, call: Call<'_>, validate: impl F
 }
 
 pub fn ask_without_resubmission(journal: &mut Journal, cfg: &Config, call: Call<'_>, validate: impl Fn(&Value) -> std::result::Result<(), String>) -> std::result::Result<Value, CallError> {
-    run_call(journal, cfg, call, None, None, None, &[], None, None, false, |data| validate(data))
-        .map(Step::completed)
+    ask_with(journal, cfg, call, CallOptions { no_resubmission: true, ..Default::default() }, |data| validate(data))
 }
 
 pub fn ask_normalizing(
@@ -256,25 +255,36 @@ pub fn ask_normalizing(
     call: Call<'_>,
     validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
 ) -> std::result::Result<Value, CallError> {
-    ask_with(journal, cfg, call, None, None, None, &[], validate)
+    ask_with(journal, cfg, call, CallOptions::default(), validate)
 }
 
 pub fn ask_budgeted(journal: &mut Journal, cfg: &Config, call: Call<'_>, budget: Option<Budget>, browser: Option<&Value>, owner_private_places: &[(String, &str)], validate: impl Fn(&Value) -> std::result::Result<(), String>) -> std::result::Result<Value, CallError> {
-    ask_with(journal, cfg, call, None, budget, browser, owner_private_places, |data| validate(data))
+    ask_with(journal, cfg, call, CallOptions { budget, browser, owner_private_places, ..Default::default() }, |data| validate(data))
 }
 
 pub fn ask_decision(
     journal: &mut Journal, cfg: &Config, call: Call<'_>, material: Decision<'_>,
     validate: impl Fn(&Value) -> std::result::Result<(), String>,
 ) -> std::result::Result<Value, CallError> {
-    ask_with(journal, cfg, call, Some(material), None, None, &[], |data| validate(data))
+    ask_with(journal, cfg, call, CallOptions { decision: Some(material), ..Default::default() }, |data| validate(data))
+}
+
+#[derive(Default)]
+struct CallOptions<'a> {
+    decision: Option<Decision<'a>>,
+    budget: Option<Budget>,
+    browser: Option<&'a Value>,
+    owner_private_places: &'a [(String, &'a str)],
+    local: Option<LocalMode<'a>>,
+    scrub: Option<&'a dyn Fn(&str) -> String>,
+    no_resubmission: bool,
 }
 
 fn ask_with(
-    journal: &mut Journal, cfg: &Config, call: Call<'_>, decision: Option<Decision<'_>>, budget: Option<Budget>, browser: Option<&Value>, owner_private_places: &[(String, &str)],
+    journal: &mut Journal, cfg: &Config, call: Call<'_>, options: CallOptions<'_>,
     validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
 ) -> std::result::Result<Value, CallError> {
-    run_call(journal, cfg, call, decision, budget, browser, owner_private_places, None, None, true, validate)
+    run_call(journal, cfg, call, options, validate)
         .map(Step::completed)
 }
 
@@ -304,7 +314,7 @@ pub fn local_step(
     journal: &mut Journal, cfg: &Config, call: Call<'_>, mode: LocalMode<'_>, scrub: &dyn Fn(&str) -> String,
     validate: impl Fn(&Value) -> std::result::Result<(), String>,
 ) -> std::result::Result<Step, CallError> {
-    run_call(journal, cfg, call, None, None, None, &[], Some(mode), Some(scrub), true, |data| validate(data))
+    run_call(journal, cfg, call, CallOptions { local: Some(mode), scrub: Some(scrub), ..Default::default() }, |data| validate(data))
 }
 
 /// Every request a workflow stores for the local gateway asks for credits when the owner allowed them in flow.json,
@@ -325,9 +335,10 @@ pub fn owner_suffix(journal: &Journal, cfg: &Config, private_places: &[(String, 
 }
 
 fn run_call(
-    journal: &mut Journal, cfg: &Config, call: Call<'_>, decision: Option<Decision<'_>>, budget: Option<Budget>, browser: Option<&Value>, owner_private_places: &[(String, &str)], local: Option<LocalMode<'_>>, scrub: Option<&dyn Fn(&str) -> String>, allow_resubmission: bool,
+    journal: &mut Journal, cfg: &Config, call: Call<'_>, options: CallOptions<'_>,
     validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
 ) -> std::result::Result<Step, CallError> {
+    let CallOptions { decision, budget, browser, owner_private_places, local, scrub, no_resubmission } = options;
     let Call { id, step, round, role, pick, schema, prompt, writer_workspace } = call;
     let attempt = journal.attempt(step);
     if let Some(done) = journal.last("done", step, attempt) {
@@ -525,7 +536,7 @@ fn run_call(
             data
         } else if timed_out_writer {
             json!({ "status": "more", "summary": "The writer's turn timed out. Inspect the private workspace for edits written before the timeout.", "questions": [] })
-        } else if allow_resubmission && exec.died_before_turn(&fin) && retries < 2 {
+        } else if !no_resubmission && exec.died_before_turn(&fin) && retries < 2 {
             if matches!(local, Some(LocalMode::Drain(_))) {
                 return Ok(Step::Retryable(key));
             }

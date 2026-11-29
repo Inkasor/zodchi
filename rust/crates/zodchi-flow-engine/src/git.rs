@@ -1104,7 +1104,7 @@ impl Git {
                 reader.output.read_exact(&mut bytes)?;
                 let mut newline = [0];
                 reader.output.read_exact(&mut newline)?;
-                if newline != [b'\n'] { return Err(std::io::ErrorKind::InvalidData.into()); }
+                if newline != *b"\n" { return Err(std::io::ErrorKind::InvalidData.into()); }
             }
             Ok(Some((fields[0].to_owned(), fields[1].to_owned(), mode, bytes)))
         })();
