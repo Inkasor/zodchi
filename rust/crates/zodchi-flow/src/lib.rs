@@ -109,6 +109,8 @@ pub fn environment_keys() -> impl Iterator<Item = &'static str> {
 
 pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--detach]
        zodchi flow code-package --args <file.json> --dry-run
+       zodchi flow branch-review --args <file.json> --dry-run
+       zodchi flow repo-audit --args <file.json> --dry-run
        zodchi flow release-sequence --args <file.json> --dry-run
        zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]
        zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]

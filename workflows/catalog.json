@@ -514,6 +514,7 @@
       ],
       "answerForms": [],
       "commands": {
+        "dryRun": "zodchi flow branch-review --args <file.json> --dry-run",
         "start": "zodchi flow branch-review --args <file.json> --detach",
         "resume": "zodchi flow branch-review --resume <id>",
         "inspect": "zodchi flow status <id> --handoff"

@@ -533,6 +533,9 @@ fn cli_catalog_controls_and_invalid_calls() {
     let recorded = baseline();
     let usage = recorded["usage"].as_str().unwrap()
         .replace("       zodchi flow <workflow> --resume", concat!(
+            "       zodchi flow branch-review --args <file.json> --dry-run\n",
+            "       zodchi flow repo-audit --args <file.json> --dry-run\n",
+            "       zodchi flow release-sequence --args <file.json> --dry-run\n",
             "       zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]\n",
             "       zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]\n",
             "       zodchi flow <workflow> --resume",
