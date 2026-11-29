@@ -13,6 +13,8 @@ const isolated = 'flow-isolated-apply';
 const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', isolated];
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, 'rust', 'target'));
+const manifestFile = 'scripts/e2e/oracle/manifest.json';
+const binaries = ['zodchi', 'zodchi-server'].map(name => name + suffix);
 
 // The root is bound as a whole, so its form must be the one Node's fs.realpathSync gives: a verbatim or device
 // path (behind a \\?\ or \\.\ prefix) is a different stimulus to the product, not a value that differs between runs.
@@ -96,14 +98,21 @@ const bound = kind => `"\u0000bound:${kind}\u0000"`;
 
 // Rewrites scalar tokens of a JSON text in place, keeping every other byte (whitespace and line endings
 // included). `visit(path, token)` returns the replacement or undefined. Returns null for text that is not JSON.
-function rewriteJson(text, visit) {
+function rewriteJson(text, visit, visitKey) {
   try { JSON.parse(text); } catch { return null; }
   const tokens = [...text.matchAll(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}\[\]:,]/g)];
   let i = 0; const replacements = [];
   const parse = path => {
     const t = tokens[i++];
     if (t[0] === '{') {
-      while (tokens[i][0] !== '}') { const key = JSON.parse(tokens[i++][0]); i++; parse([...path, key]); if (tokens[i][0] === ',') i++; }
+      while (tokens[i][0] !== '}') {
+        const key = JSON.parse(tokens[i++][0]);
+        const field = [...path, key];
+        visitKey?.(field);
+        i++;
+        parse(field);
+        if (tokens[i][0] === ',') i++;
+      }
       i++; return;
     }
     if (t[0] === '[') { let n = 0; while (tokens[i][0] !== ']') { parse([...path, n++]); if (tokens[i][0] === ',') i++; } i++; return; }
@@ -841,34 +850,197 @@ export function buildHarness() {
   return harness;
 }
 
+// Read the protected manifest in the candidate. A row pin also opts that ID in
+// after retirement. Explicit baseline replay is available for the other rows.
+export function selectNodeOracle(checkout, temp, scenario, pinned = false) {
+  if (!scenarios.includes(scenario)) throw new Error(`no paired comparator for ${scenario}`);
+  const text = fs.readFileSync(path.join(checkout, manifestFile), 'utf8');
+  const manifest = JSON.parse(text);
+  const keys = new Set();
+  rewriteJson(text, () => {}, field => {
+    const key = JSON.stringify(field);
+    if (keys.has(key)) throw new Error(`ambiguous oracle manifest field ${field.join('.')}`);
+    keys.add(key);
+  });
+  if (!Array.isArray(manifest?.scenarios)) throw new Error('oracle manifest requires a scenarios array');
+  const rows = manifest.scenarios.filter(row => row?.id === scenario);
+  if (rows.length !== 1) throw new Error(`expected one oracle manifest row for ${scenario}, found ${rows.length}`);
+  const explicit = Object.hasOwn(rows[0], 'nodeReplayRevision');
+  const env = oracleGitEnv(temp);
+  const candidateRevision = oracleGit(checkout, env, ['rev-parse', '--verify', 'HEAD'], 'candidate HEAD');
+  if (!explicit && !pinned) return { scenario, mode: 'live', revision: candidateRevision, candidateRevision };
+
+  const field = explicit ? 'nodeReplayRevision' : 'nodeRevision';
+  const revision = (explicit ? rows[0] : manifest)[field];
+  if (typeof revision !== 'string' || !oid.test(revision)) {
+    throw new Error(`${scenario} needs a full 40-character lowercase commit SHA in ${field}`);
+  }
+  const type = oracleGit(checkout, env, ['cat-file', '-t', revision], `locally available oracle commit ${revision} for ${scenario}`);
+  if (type !== 'commit') throw new Error(`oracle pin ${revision} for ${scenario} is a ${type}, expected a commit`);
+  return { scenario, mode: 'pinned', revision, candidateRevision };
+}
+
+function isolatedGitEnv(temp, env) {
+  return {
+    ...Object.fromEntries(Object.entries(env).filter(([key]) =>
+      /^(?:PATH|PATHEXT|COMSPEC|WINDIR|SYSTEMROOT|SYSTEMDRIVE|TMP|TEMP|TMPDIR|LANG|LC_.*)$/i.test(key))),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: path.join(temp, 'no-git-config'),
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_OPTIONAL_LOCKS: '0',
+  };
+}
+
+const profileEnv = home => ({ HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home });
+
+function oracleGitEnv(temp) {
+  return { ...isolatedGitEnv(temp, process.env), ...profileEnv(path.join(temp, 'no-oracle-home')), GIT_ALLOW_PROTOCOL: '' };
+}
+
+export function pairRunnerEnvs(checkout, temp, oracle, env = process.env) {
+  if (oracle.mode === 'pinned') {
+    const common = { ...isolatedGitEnv(temp, env), GIT_ALLOW_PROTOCOL: 'file', ZODCHI_E2E_ROOT: checkout };
+    // Each runner gets a fresh profile, including for tools that use APPDATA.
+    const runner = name => {
+      const home = path.join(temp, `${name}-home`);
+      fs.mkdirSync(home);
+      return { ...common, ...profileEnv(home) };
+    };
+    return { node: runner('node'), rust: runner('rust') };
+  }
+  const live = oracle.scenario === isolated
+    ? Object.fromEntries(Object.entries(env).filter(([key]) => !/^GIT_(AUTHOR|COMMITTER)_DATE$/i.test(key)))
+    : env;
+  return { node: live, rust: live };
+}
+
+function oracleGit(cwd, env, args, label) {
+  const result = spawnSync('git', ['-c', 'core.warnAmbiguousRefs=true', ...args], {
+    cwd, env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', windowsHide: true,
+  });
+  if (result.status !== 0 || /ambiguous ref|refname .* ambiguous/i.test(result.stderr ?? '')) {
+    throw new Error(`${label}: ${result.error?.message || result.stderr?.trim() || result.status}`);
+  }
+  return result.stdout.replace(/\r?\n$/, '');
+}
+
+function checkoutOracle(checkout, source, env, revision) {
+  const objects = oracleGit(checkout, env, ['rev-parse', '--path-format=absolute', '--git-path', 'objects'], 'candidate object directory');
+  if (!path.isAbsolute(objects) || /[\r\n]/.test(objects)) throw new Error('invalid candidate object directory');
+  oracleGit(source, env, ['init', '--quiet', '--template=', '--object-format=sha1'], 'initialize private oracle repository');
+  // A private Git index and HEAD support fixtures that run git at their source
+  // root (for example, marketplace builds). Only object reads reach the candidate.
+  fs.writeFileSync(path.join(source, '.git', 'objects', 'info', 'alternates'), objects + '\n');
+  oracleGit(source, env, ['checkout', '--detach', '--quiet', revision], `check out oracle commit ${revision}`);
+  const head = oracleGit(source, env, ['rev-parse', '--verify', 'HEAD'], 'oracle HEAD');
+  const root = oracleGit(source, env, ['rev-parse', '--show-toplevel'], 'oracle Git source root');
+  if (head !== revision || path.relative(fs.realpathSync(source), fs.realpathSync(root)) !== '') {
+    throw new Error(`incorrect Git source root or HEAD for oracle ${revision}`);
+  }
+}
+
+export function recordNodeOracle(checkout, temp, oracle, bin, env) {
+  const { scenario, mode, revision } = oracle;
+  const pinned = mode === 'pinned';
+  const nodeRoot = path.join(temp, 'node');
+  const nodeOut = path.join(temp, 'node-out');
+  const record = path.join(temp, 'node.json');
+  for (const dir of [nodeRoot, nodeOut]) fs.mkdirSync(dir);
+  const source = pinned ? fs.mkdtempSync(path.join(temp, 'node-source-')) : checkout;
+  try {
+    if (pinned) checkoutOracle(checkout, source, oracleGitEnv(temp), revision);
+    const entry = path.join(source, 'scripts/e2e.mjs');
+    const adapter = path.join(source, 'scripts/e2e/record-submit.mjs');
+    for (const file of [entry, ...(['cli-submit-pipe', isolated].includes(scenario) ? [adapter] : [])]) {
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`Node oracle ${revision} for ${scenario} is missing ${path.relative(source, file)}`);
+      }
+    }
+    const preload = scenario === isolated ? ['--import', pathToFileURL(adapter).href] : [];
+    const node = spawnSync(process.execPath, [...preload, entry, '--no-build', '--bin-dir', bin, '--out', nodeOut,
+      '--record', record, '--scratch-root', nodeRoot, scenario], { cwd: nodeRoot, env, stdio: 'inherit' });
+    if (node.status !== 0) throw new Error(`Node scenario failed for ${scenario} at ${revision}: ${node.error?.message || node.status}`);
+    if (!fs.existsSync(record)) throw new Error(`Node oracle ${revision} did not produce a recording for ${scenario}`);
+    const data = JSON.parse(fs.readFileSync(record, 'utf8'));
+    if (data?.scenario !== scenario || data.root !== fs.realpathSync(nodeRoot) || data.verdict !== 'pass' ||
+        !Array.isArray(data.commands) || !data.commands.length || !Array.isArray(data.assertions) || !data.assertions.length) {
+      throw new Error(`Node oracle ${revision} did not produce a passing recording for ${scenario}`);
+    }
+    return data;
+  } finally {
+    if (pinned) fs.rmSync(source, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+const sha256File = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const binHashes = dir => Object.fromEntries(binaries.map(name => [name, sha256File(path.join(dir, name))]));
+
+function help() {
+  console.log(`Usage: node scripts/e2e-pair.mjs [--pinned] [--mutate NAME] SCENARIO
+
+Paired scenarios: ${scenarios.join(', ')}
+
+To retire an ID, set nodeReplayRevision on its row in ${manifestFile}
+to the full lowercase 40-character Git commit that last recorded that scenario.
+Run: node scripts/e2e-pair.mjs --pinned SCENARIO
+
+The row pin also enables replay for ordinary runs of that ID. Without a row pin,
+ordinary runs use the live Node suite and --pinned uses the manifest's nodeRevision.
+The exact commit must already be available locally. Both runners use the candidate
+flow-check binaries. Pinned replay uses the same Git settings and separate scratch
+profiles for both runners. Node uses fixture files from the pin and Rust uses
+fixture files from the candidate checkout. The run's output directory contains
+pair.json and raw records.`);
+}
+
 function main() {
   const args = process.argv.slice(2);
+  if (args.length === 1 && ['--help', '-h'].includes(args[0])) return help();
+  const pinnedIndex = args.indexOf('--pinned');
+  if (pinnedIndex >= 0) args.splice(pinnedIndex, 1);
   const mutationIndex = args.indexOf('--mutate');
   const mutation = mutationIndex < 0 ? null : args.splice(mutationIndex, 2)[1];
   if (args.length !== 1 || !scenarios.includes(args[0])) throw new Error(`expected one of: ${scenarios.join(', ')}`);
   const id = args[0];
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'zodchi-pair-'));
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'zodchi-pair-'));
   const nodeRoot = path.join(temp, 'node'); const rustRoot = path.join(temp, 'rust');
-  const nodeOut = path.join(temp, 'node-out'); const rustOut = path.join(temp, 'rust-out');
-  for (const dir of [nodeRoot, rustRoot, nodeOut, rustOut]) fs.mkdirSync(dir);
+  const rustOut = path.join(temp, 'rust-out');
+  for (const dir of [rustRoot, rustOut]) fs.mkdirSync(dir);
   const bin = path.join(target, 'flow-check');
-  const record = path.join(temp, 'node.json');
-  const harness = buildHarness();
-  const env = id === isolated
-    ? Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(AUTHOR|COMMITTER)_DATE$/i.test(key)))
-    : process.env;
-  const preload = id === isolated ? ['--import', pathToFileURL(path.join(project, 'scripts/e2e/record-submit.mjs')).href] : [];
-  const node = spawnSync(process.execPath, [...preload, path.join(project, 'scripts/e2e.mjs'), '--no-build', '--bin-dir', bin, '--out', nodeOut, '--record', record, '--scratch-root', nodeRoot, id], { cwd: nodeRoot, env, stdio: 'inherit' });
-  if (node.status !== 0) throw new Error(`Node scenario failed: ${node.status}; ${temp}`);
-  const rustArgs = ['--bin-dir', bin, '--out', rustOut, '--scratch-root', rustRoot];
-  if (mutation) rustArgs.push('--mutate', mutation);
-  rustArgs.push(id);
-  const rust = spawnSync(harness, rustArgs, { cwd: rustRoot, env, stdio: 'inherit' });
-  if (rust.status !== 0) throw new Error(`Rust scenario failed: ${rust.error?.message || rust.status}; ${temp}`);
-  const nodeExe = process.platform === 'win32' ? path.join(nodeRoot, 'bin', `zodchi${suffix}`) : path.join(bin, `zodchi${suffix}`);
-  const rustExe = path.join(bin, `zodchi${suffix}`);
-  if (!fs.readFileSync(nodeExe).equals(fs.readFileSync(rustExe))) throw new Error('scratch executable bytes');
-  compare(JSON.parse(fs.readFileSync(record)), JSON.parse(fs.readFileSync(path.join(rustOut, `${id}.json`))), nodeExe, rustExe);
+  const result = { scenario: id, mutation, verdict: 'fail' };
+  const receipt = path.join(temp, 'pair.json');
+  try {
+    const oracle = selectNodeOracle(project, temp, id, pinnedIndex >= 0);
+    const env = pairRunnerEnvs(project, temp, oracle);
+    result.oracle = { mode: oracle.mode, revision: oracle.revision };
+    result.comparator = { revision: oracle.candidateRevision, sha256: sha256File(fileURLToPath(import.meta.url)) };
+    const harness = buildHarness();
+    result.harness = { revision: oracle.candidateRevision, sha256: sha256File(harness) };
+    result.executables = { node: sha256File(process.execPath), candidate: binHashes(bin) };
+    const left = recordNodeOracle(project, temp, oracle, bin, env.node);
+    const nodeBin = process.platform === 'win32' ? path.join(nodeRoot, 'bin') : bin;
+    result.executables.oracle = binHashes(nodeBin);
+    result.executables.rust = binHashes(bin);
+    if (!isDeepStrictEqual(result.executables.oracle, result.executables.candidate) ||
+        !isDeepStrictEqual(result.executables.rust, result.executables.candidate)) throw new Error('scratch executable bytes');
+
+    const rustArgs = ['--bin-dir', bin, '--out', rustOut, '--scratch-root', rustRoot];
+    if (mutation) rustArgs.push('--mutate', mutation);
+    rustArgs.push(id);
+    const rust = spawnSync(harness, rustArgs, { cwd: rustRoot, env: env.rust, stdio: 'inherit' });
+    if (rust.status !== 0) throw new Error(`Rust scenario failed: ${rust.error?.message || rust.status}`);
+    if (!isDeepStrictEqual(binHashes(bin), result.executables.candidate)) throw new Error('candidate executable bytes changed');
+    compare(left, JSON.parse(fs.readFileSync(path.join(rustOut, `${id}.json`))),
+      path.join(nodeBin, binaries[0]), path.join(bin, binaries[0]));
+    result.verdict = 'pass';
+  } catch (error) {
+    result.error = error.message;
+    throw new Error(`${error.message}; ${receipt}`);
+  } finally {
+    fs.writeFileSync(receipt, JSON.stringify(result, null, 2) + '\n');
+  }
+  console.log(`pair result: ${receipt}`);
   console.log(`parity: ${id}`);
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

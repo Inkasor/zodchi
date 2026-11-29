@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { buildHarness, compare, compareWaveInputs } from './e2e-pair.mjs';
+import { buildHarness, compare, compareWaveInputs, pairRunnerEnvs, recordNodeOracle, selectNodeOracle } from './e2e-pair.mjs';
 import { flowFixtureSpawnSync } from './e2e/record-submit.mjs';
 
 {
@@ -77,6 +77,162 @@ function fixture(root, exe) {
   }
   return { scenario, root, commands, assertions, verdict: 'pass' };
 }
+
+// A retired registration, its imported fixture and the recorder exist only at the approved commit.
+{
+  const runnerSettings = env => Object.fromEntries(Object.entries(env).filter(([key]) =>
+    /^(?:GIT_.*|ZODCHI_E2E_ROOT|ZODCHI_PAIR_TEST_AMBIENT)$/i.test(key)));
+  const profileSettings = env => Object.fromEntries(['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']
+    .map(key => [key, env[key]]));
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'zodchi retired pair ')));
+  try {
+    const checkout = path.join(temp, 'candidate checkout');
+    const bin = path.join(checkout, 'candidate binaries');
+    const exe = path.join(bin, process.platform === 'win32' ? 'zodchi.exe' : 'zodchi');
+    const entry = 'scripts/e2e.mjs';
+    const input = 'scripts/e2e/fixture.txt';
+    const manifest = 'scripts/e2e/oracle/manifest.json';
+    fs.mkdirSync(path.join(checkout, 'scripts/e2e/oracle'), { recursive: true });
+    fs.mkdirSync(bin);
+    const productBytes = Buffer.from([0, 42, 255, 10]);
+    fs.writeFileSync(exe, productBytes);
+    const put = (file, text) => fs.writeFileSync(path.join(checkout, file), text);
+    const git = (...args) => {
+      const result = spawnSync('git', ['-c', 'user.name=Pair Fixture', '-c', 'user.email=pair@localhost',
+        '-c', 'commit.gpgSign=false', ...args], { cwd: checkout, encoding: 'utf8', windowsHide: true });
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+      return result.stdout.trim();
+    };
+    const commit = message => {
+      git('add', '--', 'scripts');
+      git('commit', '-qm', message);
+      return git('rev-parse', 'HEAD');
+    };
+    const retired = `console.error('No scenario ' + process.argv.at(-1)); process.exitCode = 1;\n`;
+    git('init', '-q', '--template=', '--initial-branch=candidate');
+    put(entry, retired);
+    const baseline = commit('predates registration');
+    put(entry, 'console.log("scenario completed without recorder");\n');
+    const unrecorded = commit('predates recording');
+
+    put(input, 'approved fixture\n');
+    put(entry, `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+assert.equal(path.relative(root, fs.realpathSync(git('rev-parse', '--show-toplevel'))), '');
+assert.equal(git('status', '--porcelain'), '');
+assert.equal(git('rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD');
+assert.equal(fs.readFileSync(new URL('./e2e/fixture.txt', import.meta.url), 'utf8').trim(), 'approved fixture');
+const scenario = ${JSON.stringify(scenario)};
+assert.equal(process.argv.at(-1), scenario);
+assert.ok(process.argv.includes('--no-build'));
+const option = name => process.argv[process.argv.indexOf(name) + 1];
+const candidate = path.join(option('--bin-dir'), path.basename(${JSON.stringify(exe)}));
+const scratch = fs.realpathSync(option('--scratch-root'));
+const command = process.platform === 'win32' ? path.join(scratch, 'bin', path.basename(candidate)) : candidate;
+if (command !== candidate) {
+  fs.mkdirSync(path.dirname(command));
+  fs.copyFileSync(candidate, command);
+}
+const fixture = ${fixture.toString()};
+const runnerSettings = ${runnerSettings.toString()};
+const profileSettings = ${profileSettings.toString()};
+const oracleHead = git('rev-parse', 'HEAD');
+assert.equal(git('ls-remote', root, 'HEAD'), oracleHead + '\\tHEAD');
+fs.writeFileSync(option('--record'), JSON.stringify({
+  ...fixture(scratch, command), oracleHead, binaryBytes: [...fs.readFileSync(command)],
+  runnerEnv: runnerSettings(process.env), profileEnv: profileSettings(process.env)
+}));
+`);
+    const reference = commit('registered and recorded');
+    put(entry, retired);
+    put(input, 'wrong candidate fixture\n');
+    const writeManifest = (pin, base = baseline) => put(manifest, JSON.stringify({
+      nodeRevision: base,
+      scenarios: [{ id: scenario, ...(pin === undefined ? {} : { nodeReplayRevision: pin }) }],
+    }));
+    writeManifest(undefined);
+    const candidate = commit('retire the registration');
+    put(entry, retired + '// dirty candidate bytes\n');
+    const branch = git('symbolic-ref', 'HEAD');
+    const index = fs.readFileSync(path.join(checkout, '.git/index'));
+    const before = Buffer.from(retired + '// dirty candidate bytes\n');
+    const ambient = { ...process.env, GIT_ALLOW_PROTOCOL: 'https', GIT_CONFIG_COUNT: '1', ZODCHI_PAIR_TEST_AMBIENT: 'inherited' };
+    const replay = (pinned = false) => {
+      const run = fs.mkdtempSync(path.join(temp, 'replay '));
+      try {
+        const oracle = selectNodeOracle(checkout, run, scenario, pinned);
+        const env = pairRunnerEnvs(checkout, run, oracle, ambient);
+        return { oracle, data: recordNodeOracle(checkout, run, oracle, bin, env.node), env, run };
+      } finally {
+        assert.ok(!fs.readdirSync(run).some(name => name.startsWith('node-source-')));
+      }
+    };
+    assert.equal(selectNodeOracle(checkout, temp, scenario).mode, 'live');
+    assert.throws(() => replay(), /Node scenario failed/);
+    assert.throws(() => replay(true), new RegExp(`Node scenario failed.*${baseline}`));
+
+    writeManifest(reference);
+    const { oracle, data, env, run } = replay();
+    assert.deepEqual(oracle, { scenario, mode: 'pinned', revision: reference, candidateRevision: candidate });
+    assert.equal(data.oracleHead, reference);
+    assert.deepEqual(Buffer.from(data.binaryBytes), productBytes);
+    assert.deepEqual(data.runnerEnv, runnerSettings(env.rust));
+    assert.equal(data.runnerEnv.GIT_ALLOW_PROTOCOL, 'file');
+    assert.equal(data.runnerEnv.GIT_CONFIG_NOSYSTEM, '1');
+    assert.equal(data.runnerEnv.GIT_CONFIG_GLOBAL, path.join(run, 'no-git-config'));
+    assert.equal(data.runnerEnv.ZODCHI_E2E_ROOT, checkout);
+    assert.ok(!Object.hasOwn(data.runnerEnv, 'GIT_CONFIG_COUNT'));
+    assert.ok(!Object.hasOwn(data.runnerEnv, 'ZODCHI_PAIR_TEST_AMBIENT'));
+    assert.deepEqual(data.profileEnv, profileSettings(env.node));
+    for (const [name, nodePath] of Object.entries(data.profileEnv)) {
+      assert.equal(nodePath, path.join(run, 'node-home'));
+      assert.equal(env.rust[name], path.join(run, 'rust-home'));
+    }
+    const separateRoot = path.join(temp, 'rust fixture');
+    assert.notEqual(data.root, separateRoot);
+    const actualNodeExe = process.platform === 'win32' ? path.join(data.root, 'bin', path.basename(exe)) : exe;
+    compare(data, fixture(separateRoot, exe), actualNodeExe, exe);
+    assert.equal(replay(true).data.oracleHead, reference);
+
+    writeManifest(undefined, reference);
+    assert.equal(replay(true).data.oracleHead, reference);
+    writeManifest(undefined, null);
+    assert.throws(() => replay(true), /full .* in nodeRevision/);
+    for (const invalid of [null, 'HEAD', reference.slice(0, 12)]) {
+      writeManifest(invalid, reference);
+      assert.throws(() => replay(true), /full .* in nodeReplayRevision/);
+    }
+    writeManifest('f'.repeat(40), reference);
+    assert.throws(() => replay(), /locally available oracle commit/);
+    writeManifest(git('rev-parse', 'HEAD^{tree}'), reference);
+    assert.throws(() => replay(), /is a tree, expected a commit/);
+    writeManifest(baseline, reference);
+    assert.throws(() => replay(), /Node scenario failed/);
+    writeManifest(unrecorded, reference);
+    assert.throws(() => replay(), /did not produce a recording/);
+    put(manifest, JSON.stringify({ scenarios: [{ id: scenario }, { id: scenario }] }));
+    assert.throws(() => replay(true), /found 2/);
+    put(manifest, `{"scenarios":[{"id":"${scenario}","nodeReplayRevision":"${baseline}","nodeReplayRevision":"${reference}"}]}`);
+    assert.throws(() => replay(), /ambiguous oracle manifest field/);
+    assert.throws(() => selectNodeOracle(checkout, temp, 'unimplemented'), /no paired comparator/);
+
+    assert.equal(git('rev-parse', 'HEAD'), candidate);
+    assert.equal(git('symbolic-ref', 'HEAD'), branch);
+    assert.deepEqual(fs.readFileSync(path.join(checkout, '.git/index')), index);
+    assert.deepEqual(fs.readFileSync(path.join(checkout, entry)), before);
+    assert.equal(fs.readFileSync(path.join(checkout, input), 'utf8'), 'wrong candidate fixture\n');
+    assert.deepEqual(fs.readFileSync(exe), productBytes);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
 const nodeExe = path.resolve('node-exe'); const rustExe = path.resolve('rust-exe');
 const a = fixture(path.resolve('node-root'), nodeExe); const b = fixture(path.resolve('rust-root'), rustExe);
 compare(a, b, nodeExe, rustExe);
@@ -650,6 +806,19 @@ if (process.argv.includes('--unit-only')) process.exit(0);
 const run = (...args) => spawnSync(process.execPath, [pair, ...args, scenario], { encoding: 'utf8' });
 const positive = run();
 assert.equal(positive.status, 0, positive.stderr);
+const receipt = positive.stdout.match(/^pair result: (.+)\r?$/m);
+assert.ok(receipt, positive.stdout);
+const result = JSON.parse(fs.readFileSync(receipt[1], 'utf8'));
+assert.equal(result.scenario, scenario);
+assert.equal(result.verdict, 'pass');
+assert.match(result.oracle.revision, /^[a-f0-9]{40}$/);
+assert.equal(result.comparator.revision, result.harness.revision);
+assert.match(result.comparator.sha256, /^[a-f0-9]{64}$/);
+assert.match(result.harness.sha256, /^[a-f0-9]{64}$/);
+assert.deepEqual(result.executables.oracle, result.executables.candidate);
+assert.deepEqual(result.executables.rust, result.executables.candidate);
+assert.equal(Object.keys(result.executables.candidate).length, 2);
+for (const hash of Object.values(result.executables.candidate)) assert.match(hash, /^[a-f0-9]{64}$/);
 const project = path.resolve(path.dirname(pair), '..');
 const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, 'rust', 'target'));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'zodchi-relative-bin-'));
