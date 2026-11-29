@@ -1858,7 +1858,12 @@ mod tests {
             let mut input = [0];
             std::io::stdin().read_exact(&mut input).unwrap();
             assert_eq!(input, *b"g");
-            let _worker = job_fixture(&root, "worker").stdin(Stdio::null()).spawn().unwrap();
+            // The outer test settles the job after the leader exits.
+            let _worker_handle: std::os::windows::io::OwnedHandle = job_fixture(&root, "worker")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap()
+                .into();
             wait_for_file(&ready);
         } else {
             write_json_atomic(&ready, &json!(std::process::id())).unwrap();

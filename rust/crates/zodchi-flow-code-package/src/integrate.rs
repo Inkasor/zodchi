@@ -109,34 +109,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Request<'_>> {
     Ok(Request::Integrate { id, reference, from, checks })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{parse, parse_land, Request};
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
-    }
-
-    #[test]
-    fn integration_options_keep_check_order_and_reject_duplicates() {
-        let input = args(&["run", "--onto", "refs/zodchi/integration/a", "--check", "one", "--check", "two", "--from", "base"]);
-        let Request::Integrate { id, reference, from, checks } = parse(&input).unwrap() else { panic!("wrong request") };
-        assert_eq!((id, reference, from), ("run", "refs/zodchi/integration/a", Some("base")));
-        assert_eq!(checks, ["one", "two"]);
-        assert!(parse(&args(&["run", "--onto", "a", "--onto", "b"])).is_err());
-        assert!(parse(&args(&["run", "--check"])).is_err());
-    }
-
-    #[test]
-    fn land_accepts_only_a_ref_and_optional_expectation() {
-        let input = args(&["refs/zodchi/integration/a", "--expect", "abc"]);
-        let request = parse_land(&input).unwrap();
-        assert_eq!((request.reference, request.expect), ("refs/zodchi/integration/a", Some("abc")));
-        assert!(parse_land(&args(&["--expect", "abc"])).is_err());
-        assert!(parse_land(&args(&["ref", "--expect", ""])).is_err());
-    }
-}
-
 /// Never accept a branch, tag, or malformed name in a ref-mutating operation.
 pub(crate) fn validate_ref(git: &Git, reference: &str) -> Result<()> {
     if !reference.starts_with("refs/zodchi/integration/")
@@ -505,4 +477,32 @@ pub(crate) fn land_request(git: &Git, home: &Path, request: LandRequest<'_>) -> 
     state["landed"] = json!({"branch": branch, "commit": tip, "count": count});
     save(&dir, &state)?;
     Ok(json!({"status":"landed", "branch":branch, "commit":tip, "reference":request.reference}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, parse_land, Request};
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn integration_options_keep_check_order_and_reject_duplicates() {
+        let input = args(&["run", "--onto", "refs/zodchi/integration/a", "--check", "one", "--check", "two", "--from", "base"]);
+        let Request::Integrate { id, reference, from, checks } = parse(&input).unwrap() else { panic!("wrong request") };
+        assert_eq!((id, reference, from), ("run", "refs/zodchi/integration/a", Some("base")));
+        assert_eq!(checks, ["one", "two"]);
+        assert!(parse(&args(&["run", "--onto", "a", "--onto", "b"])).is_err());
+        assert!(parse(&args(&["run", "--check"])).is_err());
+    }
+
+    #[test]
+    fn land_accepts_only_a_ref_and_optional_expectation() {
+        let input = args(&["refs/zodchi/integration/a", "--expect", "abc"]);
+        let request = parse_land(&input).unwrap();
+        assert_eq!((request.reference, request.expect), ("refs/zodchi/integration/a", Some("abc")));
+        assert!(parse_land(&args(&["--expect", "abc"])).is_err());
+        assert!(parse_land(&args(&["ref", "--expect", ""])).is_err());
+    }
 }

@@ -124,8 +124,7 @@ pub fn cli(args: &[String]) -> Result<Output> {
     let result = match command {
         Command::Build | Command::Marketplace => {
             let source_arg = options.get("--source");
-            let source =
-                source_arg.map_or_else(env::current_dir, |path| std::path::absolute(path))?;
+            let source = source_arg.map_or_else(env::current_dir, std::path::absolute)?;
             let out = std::path::absolute(required("--out")?)?;
             if matches!(command, Command::Build) {
                 bundle::build_release(

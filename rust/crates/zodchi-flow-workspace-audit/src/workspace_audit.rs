@@ -351,79 +351,6 @@ impl<'a> SearchResults<'a> {
     }
 }
 
-#[cfg(test)]
-mod matcher_tests {
-    use super::{
-        glob_matches, indexed_terms, match_line, redact_metadata, search_reader, FileHash,
-        SearchSpec,
-    };
-    use std::io::BufReader;
-    use zodchi_core::util::sha256_hex;
-
-    #[test]
-    fn exclusion_globs_respect_directory_boundaries() {
-        assert!(glob_matches("excluded", "excluded"));
-        assert!(glob_matches("**/cache", "cache"));
-        assert!(glob_matches("**/cache", "one/two/cache"));
-        assert!(!glob_matches("**/cache", "mycache"));
-        assert!(!glob_matches("**/cache", "one/mycache"));
-        assert!(glob_matches("dir/?.txt", "dir/я.txt"));
-        assert!(!glob_matches("dir/*", "dir/nested/file"));
-    }
-
-    #[test]
-    fn metadata_redaction_preserves_original_unicode_boundaries() {
-        let terms = indexed_terms("\nİ\nneedle\nΟΣ\n");
-        assert_eq!(
-            redact_metadata("İ-NEedLE-İ-ΟΣ.txt/ΟΣ", &terms),
-            "[term 2]-[term 3]-[term 2]-[term 4].txt/[term 4]"
-        );
-    }
-
-    #[test]
-    fn counts_case_insensitive_unicode_matches_with_original_line_indices() {
-        let terms = indexed_terms("\u{feff}unused\n\nПРИВЕТ\n");
-        let mut counts = vec![(0, Vec::new()); terms.len()];
-        match_line("Привет и привет", &terms, &mut counts, 1);
-        match_line("ПРИВЕТ", &terms, &mut counts, 3);
-        assert_eq!(terms[1].0, 3);
-        assert_eq!(counts[1], (3, vec![1, 3]));
-    }
-
-    #[test]
-    fn streaming_search_rejects_binary_and_oversized_input() {
-        let mut spec = SearchSpec {
-            terms: indexed_terms("needle\n"),
-            exclude: Vec::new(),
-            max_bytes: 100,
-        };
-        let text = b"Needle needle\nother\nNEEDLE";
-        let mut hash = FileHash::default();
-        let counts = search_reader(&mut BufReader::new(&text[..]), &mut hash, &spec)
-            .unwrap()
-            .unwrap();
-        assert_eq!(counts[0], (3, vec![1, 3]));
-        assert_eq!(hash.bytes, text.len() as u64);
-        assert_eq!(hash.digest(), sha256_hex(text));
-
-        for (bytes, limit) in [
-            (&b"needle\n\0\ntrailing bytes"[..], 100),
-            (&b"needle\n\xff\ntrailing bytes"[..], 100),
-            (&b"needle\nline exceeds the limit"[..], 10),
-        ] {
-            spec.max_bytes = limit;
-            let mut hash = FileHash::default();
-            let mut reader = BufReader::new(bytes);
-            assert!(search_reader(&mut reader, &mut hash, &spec)
-                .unwrap()
-                .is_none());
-            hash.read_remaining(&mut reader).unwrap();
-            assert_eq!(hash.bytes, bytes.len() as u64);
-            assert_eq!(hash.digest(), sha256_hex(bytes));
-        }
-    }
-}
-
 pub fn start(raw: &Value, launch: Option<Launch>) -> Result<Exit> {
     match (prepare(raw), launch) {
         (Ok((id, journal)), Some(launch)) => launch(&journal, &id),
@@ -459,7 +386,7 @@ fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        return meta.file_attributes() & 0x400 != 0; // FILE_ATTRIBUTE_REPARSE_POINT
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
     }
     #[cfg(not(windows))]
     false
@@ -971,4 +898,77 @@ fn finish_event(journal: &mut Journal) -> Result<()> {
         journal.append(json!({ "kind": "finished", "step": "result" }))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod matcher_tests {
+    use super::{
+        glob_matches, indexed_terms, match_line, redact_metadata, search_reader, FileHash,
+        SearchSpec,
+    };
+    use std::io::BufReader;
+    use zodchi_core::util::sha256_hex;
+
+    #[test]
+    fn exclusion_globs_respect_directory_boundaries() {
+        assert!(glob_matches("excluded", "excluded"));
+        assert!(glob_matches("**/cache", "cache"));
+        assert!(glob_matches("**/cache", "one/two/cache"));
+        assert!(!glob_matches("**/cache", "mycache"));
+        assert!(!glob_matches("**/cache", "one/mycache"));
+        assert!(glob_matches("dir/?.txt", "dir/я.txt"));
+        assert!(!glob_matches("dir/*", "dir/nested/file"));
+    }
+
+    #[test]
+    fn metadata_redaction_preserves_original_unicode_boundaries() {
+        let terms = indexed_terms("\nİ\nneedle\nΟΣ\n");
+        assert_eq!(
+            redact_metadata("İ-NEedLE-İ-ΟΣ.txt/ΟΣ", &terms),
+            "[term 2]-[term 3]-[term 2]-[term 4].txt/[term 4]"
+        );
+    }
+
+    #[test]
+    fn counts_case_insensitive_unicode_matches_with_original_line_indices() {
+        let terms = indexed_terms("\u{feff}unused\n\nПРИВЕТ\n");
+        let mut counts = vec![(0, Vec::new()); terms.len()];
+        match_line("Привет и привет", &terms, &mut counts, 1);
+        match_line("ПРИВЕТ", &terms, &mut counts, 3);
+        assert_eq!(terms[1].0, 3);
+        assert_eq!(counts[1], (3, vec![1, 3]));
+    }
+
+    #[test]
+    fn streaming_search_rejects_binary_and_oversized_input() {
+        let mut spec = SearchSpec {
+            terms: indexed_terms("needle\n"),
+            exclude: Vec::new(),
+            max_bytes: 100,
+        };
+        let text = b"Needle needle\nother\nNEEDLE";
+        let mut hash = FileHash::default();
+        let counts = search_reader(&mut BufReader::new(&text[..]), &mut hash, &spec)
+            .unwrap()
+            .unwrap();
+        assert_eq!(counts[0], (3, vec![1, 3]));
+        assert_eq!(hash.bytes, text.len() as u64);
+        assert_eq!(hash.digest(), sha256_hex(text));
+
+        for (bytes, limit) in [
+            (&b"needle\n\0\ntrailing bytes"[..], 100),
+            (&b"needle\n\xff\ntrailing bytes"[..], 100),
+            (&b"needle\nline exceeds the limit"[..], 10),
+        ] {
+            spec.max_bytes = limit;
+            let mut hash = FileHash::default();
+            let mut reader = BufReader::new(bytes);
+            assert!(search_reader(&mut reader, &mut hash, &spec)
+                .unwrap()
+                .is_none());
+            hash.read_remaining(&mut reader).unwrap();
+            assert_eq!(hash.bytes, bytes.len() as u64);
+            assert_eq!(hash.digest(), sha256_hex(bytes));
+        }
+    }
 }

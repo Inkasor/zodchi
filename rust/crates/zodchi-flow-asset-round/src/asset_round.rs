@@ -365,15 +365,15 @@ fn take_lock(file: &Path, id: &str) -> Result<()> {
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&file)
+        .open(file)
     {
         Ok(mut owner) => {
             owner.write_all(id.as_bytes())?;
             owner.sync_all()?;
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::read_to_string(&file).is_ok_and(|owner| owner != id)
-                || fs::read_to_string(&file).is_err()
+            if fs::read_to_string(file).is_ok_and(|owner| owner != id)
+                || fs::read_to_string(file).is_err()
             {
                 return fail("Another run owns the asset ledger. Resume that run before starting a new round.");
             }

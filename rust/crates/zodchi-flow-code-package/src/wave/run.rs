@@ -1306,7 +1306,7 @@ mod tests {
         let intent = json!({"kind": "wave-resume-intent", "wave": wave, "node": "a",
             "runId": id, "seq": 7, "dispatchMarker": true});
         assert!(resume_not_dispatched(&home, id, wave, &intent));
-        assert!(pending_resume(&[intent.clone()], wave, "a", id).is_some());
+        assert!(pending_resume(std::slice::from_ref(&intent), wave, "a", id).is_some());
         assert!(!resume_not_dispatched(&home, id, wave, &json!({"seq": 7})));
         package.write_value(&resume_marker(wave, 7), &json!({"seq": 7})).unwrap();
         assert!(!resume_not_dispatched(&home, id, wave, &intent));

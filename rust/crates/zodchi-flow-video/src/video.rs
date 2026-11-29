@@ -505,13 +505,11 @@ impl Video {
                 assert_artifact(&self.dir, &event["result"])?;
                 event["result"].clone()
             }
-            None => match self.make_render(step, attempt, &path, variant, &row) {
-                Ok(verified) => {
-                    self.journal.append(json!({ "kind": "render verified", "step": step, "attempt": attempt, "result": verified }))?;
-                    verified
-                }
-                Err(error) => return Err(error),
-            },
+            None => {
+                let verified = self.make_render(step, attempt, &path, variant, &row)?;
+                self.journal.append(json!({ "kind": "render verified", "step": step, "attempt": attempt, "result": verified }))?;
+                verified
+            }
         };
         if manifest::update_render(&mut self.manifest, &row["id"], &verified, None)? {
             self.save()?;

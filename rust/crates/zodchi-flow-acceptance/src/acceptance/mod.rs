@@ -804,9 +804,14 @@ impl Engine {
             fail("The player returned a nonzero exit code.")
         };
         let result = match checked {
-            Ok((observed, failures, artifacts, frames)) => {
-                json!({ "id": name, "status": if tool["inputDesktopPreserved"] == false { "blocked" } else if failures.is_empty() { "pass" } else { "fail" },
-                "observed": observed, "differences": failures, "artifacts": artifacts, "frames": frames, "tool": tool })
+            Ok(PlayerObservation {
+                observed,
+                differences,
+                artifacts,
+                frames,
+            }) => {
+                json!({ "id": name, "status": if tool["inputDesktopPreserved"] == false { "blocked" } else if differences.is_empty() { "pass" } else { "fail" },
+                "observed": observed, "differences": differences, "artifacts": artifacts, "frames": frames, "tool": tool })
             }
             Err(error) => {
                 json!({ "id": name, "status": "blocked", "reason": error.0, "tool": tool })
@@ -854,11 +859,14 @@ fn frame_list(dir: &Path, names: &Value) -> Result<Vec<Value>> {
         .collect()
 }
 
-fn player_observation(
-    dir: &Path,
-    spec: &Value,
-    earlier: &[Value],
-) -> Result<(Value, Vec<String>, Vec<Value>, Vec<Value>)> {
+struct PlayerObservation {
+    observed: Value,
+    differences: Vec<String>,
+    artifacts: Vec<Value>,
+    frames: Vec<Value>,
+}
+
+fn player_observation(dir: &Path, spec: &Value, earlier: &[Value]) -> Result<PlayerObservation> {
     let path: PathBuf = media::owned(dir, text(spec, "receipt"))?;
     let observed = media::read_json(&path)?;
     let mut differences = Vec::new();
@@ -888,5 +896,10 @@ fn player_observation(
         }
         artifacts.push(pin);
     }
-    Ok((observed, differences, artifacts, frames))
+    Ok(PlayerObservation {
+        observed,
+        differences,
+        artifacts,
+        frames,
+    })
 }

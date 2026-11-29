@@ -159,11 +159,11 @@ mod windows_job {
         for c in arg.encode_wide() {
             if c == b'\\' as u16 { slashes += 1; continue; }
             let count = if c == b'"' as u16 { slashes * 2 + 1 } else { slashes };
-            output.extend(std::iter::repeat(b'\\' as u16).take(count));
+            output.extend(std::iter::repeat_n(b'\\' as u16, count));
             output.push(c);
             slashes = 0;
         }
-        output.extend(std::iter::repeat(b'\\' as u16).take(slashes * 2));
+        output.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
         output.push(b'"' as u16);
     }
 
@@ -643,7 +643,10 @@ fn direct_interpreter(_script: &Path) -> Result<PathBuf, String> { Err("Direct c
 fn validate_direct(check: &[String], script: &Path) -> Result<(), String> {
     if check.first().map(String::as_str) != Some("{copy}") { return Ok(()); }
     #[cfg(windows)]
-    { let _ = script; return Err("Direct checks are unavailable on Windows; declare an interpreter".into()); }
+    {
+        let _ = script;
+        Err("Direct checks are unavailable on Windows; declare an interpreter".into())
+    }
     #[cfg(not(windows))]
     {
         direct_interpreter(script)?;
@@ -799,7 +802,7 @@ fn repair_scope(args: &Args) -> Option<(PathBuf, Vec<String>)> {
                 let ext = ext.to_str()?;
                 if !["py", "sh", "bash"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)) { return None; }
             }
-            if script_kind(source).ok()?.is_none() { return None; }
+            script_kind(source).ok()??;
         }
         let path = fs::canonicalize(source).ok()?;
         let relative = path.strip_prefix(&repo).ok()?;
@@ -1618,9 +1621,9 @@ pub(crate) fn validate_check_argv(words: &[String]) -> Result<(), String> {
 
 fn validate_interpreter_parity(check: &[String], sudo: &[String]) -> Result<(), String> {
     let matches = if check.first().map(String::as_str) == Some("{copy}") {
-        sudo.get(0).map(String::as_str) == Some("sudo") && sudo.get(1).map(String::as_str) == Some("{script}")
+        sudo.first().map(String::as_str) == Some("sudo") && sudo.get(1).map(String::as_str) == Some("{script}")
     } else {
-        sudo.get(0).map(String::as_str) == Some("sudo")
+        sudo.first().map(String::as_str) == Some("sudo")
             && sudo.get(1) == check.first()
             && sudo.get(2).map(String::as_str) == Some("{script}")
     };
@@ -1945,7 +1948,7 @@ mod tests {
         let configured_bash = checks::find_bash();
         let bash = find_tool(configured_bash.to_str().unwrap()).expect("the flow engine requires bash");
         let tools = Tools { bash, python: None, shellcheck: None };
-        let snapshot = capture_snapshot(&base, &[source.clone()]).unwrap();
+        let snapshot = capture_snapshot(&base, std::slice::from_ref(&source)).unwrap();
         let results = static_checks(&snapshot, &tools, &base.join("cache"), &mut 0).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].code, Some(0));

@@ -1238,18 +1238,19 @@ fn launch(journal: &Journal, id: &str, rerun: Option<&str>) -> Result<Exit> {
 }
 
 pub fn extend_budget(id: &str, options: &[String]) -> Result<Exit> {
-    if options.is_empty() || options.len() % 2 != 0 {
+    let (pairs, remainder) = options.as_chunks::<2>();
+    if pairs.is_empty() || !remainder.is_empty() {
         return fail(crate::USAGE);
     }
     let mut calls = None;
     let mut minutes = None;
-    for pair in options.chunks_exact(2) {
-        let destination = match pair[0].as_str() {
+    for [option, value] in pairs {
+        let destination = match option.as_str() {
             "--add-calls" => &mut calls,
             "--add-minutes" => &mut minutes,
             _ => return fail(crate::USAGE),
         };
-        let amount = pair[1]
+        let amount = value
             .parse::<u32>()
             .ok()
             .filter(|n| *n > 0)

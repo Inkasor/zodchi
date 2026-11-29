@@ -15,10 +15,32 @@ fn reaches(i: usize, target: usize, nodes: &[Node], ids: &HashMap<String, usize>
     if !seen.insert(i) { return false; }
     nodes[i].after.iter().any(|d| { let j = ids[d]; j == target || reaches(j, target, nodes, ids, seen) })
 }
-fn cycle(i: usize, nodes: &[Node], ids: &HashMap<String, usize>, marks: &mut [u8], stack: &mut Vec<usize>) -> Option<Vec<String>> {
-    marks[i] = 1; stack.push(i);
-    for dep in &nodes[i].after { let j = ids[dep]; if marks[j] == 1 { let pos = stack.iter().position(|&x| x == j).unwrap(); let mut c: Vec<_> = stack[pos..].iter().map(|&x| nodes[x].id.clone()).collect(); c.push(nodes[j].id.clone()); return Some(c); } if marks[j] == 0 { if let Some(c) = cycle(j,nodes,ids,marks,stack) { return Some(c); } } }
-    stack.pop(); marks[i] = 2; None
+fn cycle(
+    i: usize,
+    nodes: &[Node],
+    ids: &HashMap<String, usize>,
+    marks: &mut [u8],
+    stack: &mut Vec<usize>,
+) -> Option<Vec<String>> {
+    marks[i] = 1;
+    stack.push(i);
+    for dep in &nodes[i].after {
+        let j = ids[dep];
+        if marks[j] == 1 {
+            let pos = stack.iter().position(|&x| x == j).unwrap();
+            let mut c: Vec<_> = stack[pos..].iter().map(|&x| nodes[x].id.clone()).collect();
+            c.push(nodes[j].id.clone());
+            return Some(c);
+        }
+        if marks[j] == 0 {
+            if let Some(c) = cycle(j, nodes, ids, marks, stack) {
+                return Some(c);
+            }
+        }
+    }
+    stack.pop();
+    marks[i] = 2;
+    None
 }
 fn covers(a: &str, b: &str) -> bool { a == b || b.strip_prefix(a).is_some_and(|s| s.starts_with('/')) }
 fn safe_id(id: &str) -> bool {

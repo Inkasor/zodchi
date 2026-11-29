@@ -891,7 +891,7 @@ mod reader_tests {
         let git = Git::new(&dir);
         git.run(&["init", "-q"]).unwrap();
         git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "first"]).unwrap();
-        let mut owner = command_without_window(&std::env::current_exe().unwrap());
+        let mut owner = command_without_window(std::env::current_exe().unwrap());
         let mut owner = owner.args(["--exact", "git::reader_tests::reader_dies_with_forced_parent_exit", "--nocapture"])
             .env("ZODCHI_READER_EXIT_TEST", &dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

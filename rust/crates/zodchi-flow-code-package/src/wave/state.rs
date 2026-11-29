@@ -117,12 +117,24 @@ mod tests {
                     }
                 }
             }
-            for n in &plan.packages { if state.nodes[&n.id] == NodeState::Running { assert!(n.after.iter().all(|d| state.nodes[d] == NodeState::Integrated)); } if let NodeState::BlockedBy(root) = &state.nodes[&n.id] {
-                assert!(matches!(state.nodes[root],NodeState::Failed | NodeState::Broken));
-                let mut pending = n.after.clone(); let mut ancestor = false;
-                while let Some(id) = pending.pop() { if &id == root { ancestor = true; break; } pending.extend(plan.packages.iter().find(|p| p.id == id).unwrap().after.clone()); }
-                assert!(ancestor, "blocker {root} is not an ancestor of {}", n.id);
-            } }
+            for n in &plan.packages {
+                if state.nodes[&n.id] == NodeState::Running {
+                    assert!(n.after.iter().all(|d| state.nodes[d] == NodeState::Integrated));
+                }
+                if let NodeState::BlockedBy(root) = &state.nodes[&n.id] {
+                    assert!(matches!(state.nodes[root], NodeState::Failed | NodeState::Broken));
+                    let mut pending = n.after.clone();
+                    let mut ancestor = false;
+                    while let Some(id) = pending.pop() {
+                        if &id == root {
+                            ancestor = true;
+                            break;
+                        }
+                        pending.extend(plan.packages.iter().find(|p| p.id == id).unwrap().after.clone());
+                    }
+                    assert!(ancestor, "blocker {root} is not an ancestor of {}", n.id);
+                }
+            }
         } }
     }
     #[test]

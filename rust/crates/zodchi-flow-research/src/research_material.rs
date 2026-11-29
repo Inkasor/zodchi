@@ -211,63 +211,6 @@ fn screen_exact_paths(text: &str, places: &[(String, &str)]) -> String {
     result
 }
 
-#[cfg(test)]
-mod exact_path_tests {
-    use super::{screen_exact_paths, Privacy};
-    use crate::input_common;
-    use serde_json::json;
-    use zodchi_core::config::Config;
-
-    #[test]
-    fn mixed_spelling_prefers_longer_path_and_ignores_ascii_case() {
-        let places = vec![
-            (concat!("C:", r"\work/repo").to_owned(), "<repo>"),
-            (
-                concat!("C:", r"\work/repo\.\notes").to_owned(),
-                "<research>",
-            ),
-            (r"<repo>\.\notes/more".to_owned(), "<research>"),
-        ];
-        assert_eq!(
-            screen_exact_paths(
-                concat!("C:", r"\WORK/repo\.\notes and <repo>\.\notes/more"),
-                &places,
-            ),
-            "<research> and <research>"
-        );
-    }
-
-    #[test]
-    fn caller_repo_alias_does_not_hide_recorded_home_prefix() {
-        let home = std::env::temp_dir().join(crate::journal::new_run_id());
-        let repo = home.join("private-repo");
-        let tmp = repo.join("working-notes");
-        let sep = std::path::MAIN_SEPARATOR;
-        let repo_alias = format!("{}{sep}.{sep}private-repo", home.display());
-        let tmp_alias = format!("{repo_alias}/.{sep}working-notes");
-        let mut cfg = Config::tenant(&home, "fixture").unwrap();
-        cfg.home = home.clone();
-        let snapshot = json!({"salt":"fixture", "entries":[]});
-        let privacy = Privacy::with_aliases(
-            &cfg,
-            &snapshot,
-            &repo,
-            &tmp,
-            &json!({"repo":repo_alias, "tmp":tmp_alias}),
-        )
-        .unwrap();
-        let recorder_places = [
-            (home.to_string_lossy().into_owned(), "<zodchi-home>"),
-            (repo.to_string_lossy().into_owned(), "<repo>"),
-        ];
-        let recorded = input_common::scrub(&cfg, &tmp_alias, &recorder_places).unwrap();
-        assert!(recorded.starts_with("<zodchi-home>"), "{recorded}");
-        assert_eq!(privacy.text(&recorded), "<research>");
-        assert_eq!(privacy.text(&tmp_alias), "<research>");
-        assert_eq!(privacy.text("Use oak."), "Use oak.");
-    }
-}
-
 pub fn stage(raw: &Value, privacy: &Privacy) -> Result<Value> {
     let request = path(&raw["request"], "args.request")?;
     let request = privacy.text(&bounded(&request, 100_000, "request")?);
@@ -337,4 +280,61 @@ pub fn stage(raw: &Value, privacy: &Privacy) -> Result<Value> {
         staged.push(json!({"name": format!("{}-{alias}", i + 1), "text": text}));
     }
     Ok(json!({"request": request, "questions": staged_questions, "attachments": staged}))
+}
+
+#[cfg(test)]
+mod exact_path_tests {
+    use super::{screen_exact_paths, Privacy};
+    use crate::input_common;
+    use serde_json::json;
+    use zodchi_core::config::Config;
+
+    #[test]
+    fn mixed_spelling_prefers_longer_path_and_ignores_ascii_case() {
+        let places = vec![
+            (concat!("C:", r"\work/repo").to_owned(), "<repo>"),
+            (
+                concat!("C:", r"\work/repo\.\notes").to_owned(),
+                "<research>",
+            ),
+            (r"<repo>\.\notes/more".to_owned(), "<research>"),
+        ];
+        assert_eq!(
+            screen_exact_paths(
+                concat!("C:", r"\WORK/repo\.\notes and <repo>\.\notes/more"),
+                &places,
+            ),
+            "<research> and <research>"
+        );
+    }
+
+    #[test]
+    fn caller_repo_alias_does_not_hide_recorded_home_prefix() {
+        let home = std::env::temp_dir().join(crate::journal::new_run_id());
+        let repo = home.join("private-repo");
+        let tmp = repo.join("working-notes");
+        let sep = std::path::MAIN_SEPARATOR;
+        let repo_alias = format!("{}{sep}.{sep}private-repo", home.display());
+        let tmp_alias = format!("{repo_alias}/.{sep}working-notes");
+        let mut cfg = Config::tenant(&home, "fixture").unwrap();
+        cfg.home = home.clone();
+        let snapshot = json!({"salt":"fixture", "entries":[]});
+        let privacy = Privacy::with_aliases(
+            &cfg,
+            &snapshot,
+            &repo,
+            &tmp,
+            &json!({"repo":repo_alias, "tmp":tmp_alias}),
+        )
+        .unwrap();
+        let recorder_places = [
+            (home.to_string_lossy().into_owned(), "<zodchi-home>"),
+            (repo.to_string_lossy().into_owned(), "<repo>"),
+        ];
+        let recorded = input_common::scrub(&cfg, &tmp_alias, &recorder_places).unwrap();
+        assert!(recorded.starts_with("<zodchi-home>"), "{recorded}");
+        assert_eq!(privacy.text(&recorded), "<research>");
+        assert_eq!(privacy.text(&tmp_alias), "<research>");
+        assert_eq!(privacy.text("Use oak."), "Use oak.");
+    }
 }
