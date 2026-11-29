@@ -781,6 +781,7 @@ struct Run {
     review_md: Option<String>,
     patch_schema: &'static str,
     verify_plan: verify::Plan,
+    levels: Option<verify::levels::Policy>,
     check_paths: checks::ProjectPaths,
     browser: Value,
     writer: Pick,
@@ -1246,7 +1247,11 @@ pub(crate) fn start_run(
         }
     }
     let check_paths = checks::ProjectPaths::new(&cfg.home, &git)?;
-    let mut verify_plan = match verify::Plan::load(&git, &seed, &args, &check_paths) {
+    let (levels, mut verify_plan) = match verify::levels::Policy::admit(&git, &base, &seed, &args, &check_paths)
+        .and_then(|admitted| match admitted {
+            Some((policy, plan)) => Ok((Some(policy), plan)),
+            None => verify::Plan::load(&git, &seed, &args, &check_paths).map(|plan| (None, plan)),
+        }) {
         Ok(plan) => plan,
         Err(error) => return Ok(refused(&label, error.0)),
     };
@@ -1357,7 +1362,7 @@ pub(crate) fn start_run(
         inputs["allowInputLines"] = json!(receipts);
         inputs["argsSha256"] = json!(args_digest(raw));
     }
-    let run = json!({
+    let mut run = json!({
         "runId": id, "workflow": WORKFLOW, "version": VERSION, "mode": args.mode(), "patchSchema": 2,
         "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
         "repo": args.repo, "base": base, "branch": branch, "isolated": args.isolated,
@@ -1365,12 +1370,16 @@ pub(crate) fn start_run(
         "screening": screening,
         "inputs": inputs,
         "pair": { (args.writer_role()): writer.to_json(), "reviewer": reviewer.to_json(), "skipped": skipped },
+        "verificationMode": if levels.is_some() { verify::levels::MODE } else { "legacy" },
         "verificationPlan": verify_plan.to_json(), "reviewContext": args.review_context, "browser": browser,
         "policy": { "rounds": args.rounds, "fixes": args.fixes, "protected": args::BUILTIN_PROTECTED,
             "protect": args.protect, "allowCheckChanges": args.allow_check_changes, "extendClaim": args.extend_claim,
             "checkTimeoutMin": args.check_timeout_min, "continuations": args.continuations,
             "executors": executors, "checksEnvironment": "exported candidate tree, reduced environment" },
     });
+    if let Some(policy) = levels {
+        run["verificationPolicy"] = policy.pin();
+    }
     let mut journal = Journal::create(&cfg.home, &id, &run)?;
     if is_child { cut("code-package context"); }
     journal.write_text("brief.md", &brief)?;
@@ -1519,6 +1528,10 @@ impl Run {
         out.insert("openFindings".into(), json!([]));
         out.insert("verifiedBy".into(), json!("none"));
         let check_paths = checks::ProjectPaths::new(&cfg.home, &git)?;
+        let (levels, verify_plan) = match verify::levels::Policy::from_run(&git, &base, &seed, run, &args, &check_paths)? {
+            Some((policy, plan)) => (Some(policy), plan),
+            None => (None, verify::Plan::from_run(run, &args)?),
+        };
         let (git, project, branch) = if args.isolated {
             let stage = candidate_workspace(&cfg.home, &id);
             out.insert("workspace".into(), json!(stage));
@@ -1527,7 +1540,6 @@ impl Run {
         } else {
             (git, None, run["branch"].as_str().unwrap_or("").to_string())
         };
-        let verify_plan = verify::Plan::from_run(run, &args)?;
         let allowed_input_digests = match run["inputs"].get("allowInputLines") {
             Some(value) => input_allowance_digests(value.as_array()
                 .ok_or_else(|| GatewayError("The journal has invalid input line allowances.".into()))?)?,
@@ -1539,7 +1551,7 @@ impl Run {
             head: seed.clone(),
             branch,
             patch_schema: if run["patchSchema"] == json!(2) { PATCH_SCHEMA_V2 } else { PATCH_SCHEMA_V1 },
-            verify_plan, check_paths, allowed_input_digests,
+            verify_plan, levels, check_paths, allowed_input_digests,
             browser: run["browser"].clone(),
             id, args, cfg, git, project, journal, base, seed, history, brief, review_md, writer, reviewer, out,
             review_number: 0,
@@ -1676,6 +1688,9 @@ impl Run {
         let mut unverified = patch.unverified.clone();
         for n in 1..=self.args.rounds {
             let checks = self.checked(n)?;
+            if let Some(integration) = checks.get("integration") {
+                self.out.insert("integrationVerification".into(), integration.clone());
+            }
             let evidence: Vec<Value> = checks["evidence"].as_array().cloned().unwrap_or_default();
             if checks["ok"] != json!(true) {
                 if let (Some(project), Some(tree)) = (&self.project, checks["tree"].as_str()) {
@@ -2782,6 +2797,13 @@ impl Run {
     fn run_checks(&mut self, step: &str, round: u32, full_tree: Option<&str>) -> Step<Value> {
         self.step = step.to_string();
         if let Some(d) = self.done(step) {
+            if self.levels.is_some() && d["refused"] != "protected" {
+                let selected = self.integration_plan(step, round, d["tree"].as_str().unwrap_or(""));
+                let (plan, _) = self.infra(step, selected)?;
+                if d["integration"]["plan"] != plan {
+                    return self.infra(step, fail("The completed checks do not match the saved integration plan."));
+                }
+            }
             return self.checks_result(step, d);
         }
         let scratch = self.journal.file("tmp");
@@ -2805,8 +2827,24 @@ impl Run {
             return self.checks_result(step, result);
         }
         let full = full_tree.is_some();
-        let has_commands = if full { !self.verify_plan.full_local.is_empty() }
-            else { !self.verify_plan.checks.is_empty() || !self.verify_plan.verify.is_empty() };
+        let integration = if self.levels.is_some() {
+            let selected = self.integration_plan(step, round, &tree);
+            Some(self.infra(step, selected)?)
+        } else {
+            None
+        };
+        let integration_checks = integration.as_ref().map(|(_, commands)| {
+            if self.args.wave { &[][..] } else { commands.as_slice() }
+        });
+        let has_commands = if full {
+            !self.verify_plan.full_local.is_empty()
+        } else {
+            let has_verify = match integration_checks {
+                Some(commands) => !commands.is_empty(),
+                None => !self.verify_plan.verify.is_empty(),
+            };
+            !self.verify_plan.checks.is_empty() || has_verify
+        };
         if !has_commands {
             let result = json!({ "ok": true, "tree": tree, "evidence": [] });
             let r = self.record_done(step, round, result.clone());
@@ -2832,7 +2870,11 @@ impl Run {
             checks: if full { ("project.full", &self.verify_plan.full_local) } else {
                 (self.verify_plan.check_source, &self.verify_plan.checks)
             },
-            verify: (self.verify_plan.verify_source, if full { &[] } else { &self.verify_plan.verify }),
+            verify: match integration_checks {
+                Some(commands) => (verify::levels::INTEGRATION_SOURCE, commands),
+                None if full => (self.verify_plan.verify_source, &[]),
+                None => (self.verify_plan.verify_source, self.verify_plan.verify.as_slice()),
+            },
         };
         let run = batch.run(&mut slot, &mut self.journal, &self.check_paths, &self.verify_plan.project().cache,
             |staging| self.git.checkout_for_checks(&tree, staging));
@@ -2843,11 +2885,42 @@ impl Run {
                 return Err(Halt);
             }
         };
-        let result = json!({ "ok": checks::passed(&evidence), "tree": tree, "checkout": checkout, "evidence": evidence });
+        let mut result = json!({ "ok": checks::passed(&evidence), "tree": tree, "checkout": checkout, "evidence": evidence });
+        if let Some((plan, commands)) = integration {
+            let receipts: Vec<_> = evidence.iter().filter(|entry| entry["source"] == verify::levels::INTEGRATION_SOURCE).cloned().collect();
+            let status = if self.args.wave { "deferred" }
+                else if receipts.is_empty() { "not_run" }
+                else if receipts.len() == commands.len() && checks::passed(&receipts) { "passed" }
+                else { "failed" };
+            result["integration"] = json!({ "status": status, "plan": plan, "evidence": receipts });
+        }
         let r = self.record_done(step, round, result.clone());
         self.infra(step, r)?;
         cut(step);
         Ok(result)
+    }
+
+    /// One immutable selection per checks step, including across attempts of that step.
+    fn integration_plan(&mut self, step: &str, round: u32, tree: &str) -> Result<(Value, Vec<String>)> {
+        let policy = self.levels.as_ref().expect("managed verification");
+        let events = self.journal.events();
+        let mut saved = events.iter().filter(|event| event["step"] == step && event["kind"] == "integration plan");
+        if let Some(event) = saved.next() {
+            let plan = &event["plan"];
+            if saved.next().is_some() || event["round"] != round || event["digest"] != sha256_hex(plan.to_string()) {
+                return fail(format!("The saved integration plan for {step} is inconsistent. Recover the original journal before resuming."));
+            }
+            return Ok((plan.clone(), policy.replay(tree, plan)?));
+        }
+        if events.iter().any(|event| event["step"] == step && (event["effect"] == "run checks" || event["kind"] == "done")) {
+            return fail(format!("The saved integration plan for {step} is missing. Recover the original journal before resuming."));
+        }
+        let plan = policy.select(&self.git, tree)?;
+        let commands = policy.replay(tree, &plan)?;
+        self.journal.append(json!({ "kind": "integration plan", "step": step, "round": round,
+            "digest": sha256_hex(plan.to_string()), "plan": plan }))?;
+        cut(&format!("integration plan {step}"));
+        Ok((plan, commands))
     }
 
     /// A recorded run of the checks; one that found changed protected checks stops the package before review.
@@ -3726,7 +3799,7 @@ fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> Value {
     } else {
         "not verified by running: a command has no exit code"
     };
-    let by = if wave { WAVE_INTEGRATION } else { by };
+    let by = if wave && checks.get("integration").is_none() { WAVE_INTEGRATION } else { by };
     json!({ "verifiedBy": by, "evidence": evidence, "note": note, "stamp": stamp, "tree": checks["tree"], "checkout": checks["checkout"] })
 }
 

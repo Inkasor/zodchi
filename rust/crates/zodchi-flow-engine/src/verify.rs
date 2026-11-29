@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zodchi_core::{config::Config, util::{fail, iso, GatewayError, Result}};
 
+pub mod levels;
+
 pub const CONFIG: &str = ".zodchi/verify.json";
 pub const LEGACY_SKILL: &str = ".claude/skills/verify/SKILL.md";
 pub const PROJECT_SKILL: &str = ".agents/skills/verify/SKILL.md";
@@ -484,14 +486,18 @@ fn config_at(git: &Git, base: &str) -> Result<Option<Value>> {
         }
         return Ok(None);
     };
-    let value: Value = serde_json::from_slice(&bytes).map_err(|e| GatewayError(format!("{CONFIG}: {e}")))?;
+    Ok(Some(parse_config(&bytes)?))
+}
+
+fn parse_config(bytes: &[u8]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| GatewayError(format!("{CONFIG}: {e}")))?;
     let Some(fields) = value.as_object() else {
         return fail(format!("{CONFIG} must be an object"));
     };
-    if let Some(key) = fields.keys().find(|key| !["setup", "checks", "verify", "full", "tools", "cache", "env", "writerEnv", "writerBlockedTools"].contains(&key.as_str())) {
+    if let Some(key) = fields.keys().find(|key| !["setup", "checks", "verify", "full", "tools", "cache", "env", "writerEnv", "writerBlockedTools", "levels"].contains(&key.as_str())) {
         return fail(format!("{CONFIG}: unexpected field {key:?}"));
     }
-    Ok(Some(value))
+    Ok(value)
 }
 
 fn tools(value: Option<&Value>, current_os: &str) -> Result<Vec<String>> {

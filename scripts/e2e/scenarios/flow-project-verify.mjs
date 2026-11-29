@@ -240,7 +240,171 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       "blocked with findings keeps its existing journal sequence");
   }
 
-  scenario("flow-project-verify", "a review finding closes with pinned checks and full verification, and evidence gaps go to the writer or owner", async (t) => {
+  const lint = "node --check src/math.mjs";
+  const target = "node test/math.test.mjs";
+  const fail = "node smoke.mjs --fail";
+  const policyPath = ".zodchi/verify.json";
+  const fallback = "node --check misc/added.mjs";
+  const area = (paths, cargo, e2e, commands) => ({ paths, cargo, e2e, commands });
+  function tiered() {
+    return {
+      setup: [fail], checks: [fail], verify: [fail], full: { run: "local", commands: [fail] },
+      tools: ["node"], writerEnv: { FLOW_LEVELS_WRITER: "preserved" }, writerBlockedTools: ["cargo"],
+      levels: {
+        version: 1, package: [lint],
+        integration: {
+          areas: [area(["src/math.mjs"], ["math"], ["math-test"], [target])],
+          fallback: { cargo: [], e2e: ["smoke-fallback"], commands: [fallback] },
+        },
+        release: { run: "local", commands: [fail] },
+      },
+    };
+  }
+
+  async function tieredSolo(t) {
+    const f = flowWorld(t, "flow-project-verify-tiered-solo");
+    const config = tiered();
+    const renamed = "node --check lib/renamed.mjs";
+    const deleted = `node -e 'if (require("node:fs").existsSync("extra/remove.mjs")) process.exit(1)'`;
+    config.levels.integration.areas.push(
+      area(["src/old.mjs"], ["old"], [], ["node smoke.mjs"]),
+      area(["lib/"], ["new"], ["rename-test"], [renamed]),
+      area(["extra/"], [], ["delete-test"], [deleted]),
+    );
+    const content = "export const fixture = 1;\n";
+    fs.mkdirSync(path.join(f.r, "extra"));
+    for (const file of ["src/old.mjs", "extra/remove.mjs"]) fs.writeFileSync(path.join(f.r, file), content);
+    gitOut(f.r, ["add", "--", "src/old.mjs", "extra/remove.mjs"]);
+    gitOut(f.r, ["commit", "-qm", "Add coverage paths for the fixture"]);
+    const file = configure(f, config);
+    const base = gitOut(f.r, ["rev-parse", "HEAD"]);
+    const blob = gitOut(f.r, ["rev-parse", `HEAD:${policyPath}`]);
+
+    for (const key of ["checks", "verify", "setup"]) {
+      const override = await f.flow(["--args", f.args({ mode: "agent", checks: [], verify: [], [key]: [fail] })]);
+      t.ok(override.code === 2 && override.json?.refused?.includes(`args.${key}`), `tiered code-package refuses raw ${key} commands`);
+    }
+    const standaloneArgs = path.join(f.w.dir, "standalone.json");
+    fs.writeFileSync(standaloneArgs, JSON.stringify({ setup: ["node --check smoke.mjs"], checks: [lint] }));
+    const standalone = await cli(t, f, ["flow", "verify", base, "--only", "checks", "--args", standaloneArgs]);
+    t.eq([standalone.code, standalone.json?.commands?.map(e => [e.command, e.exitCode])],
+      [0, [["node --check smoke.mjs", 0], [lint, 0]]], "standalone verify still honors explicit overrides");
+
+    const baseBlob = f.modify("src/old.mjs", content, content).baseBlob;
+    f.answer("write", f.patch([
+      f.modify("src/math.mjs", STUB, FIXED),
+      { op: "rename", from: "src/old.mjs", path: "lib/renamed.mjs", baseBlob, content: null },
+      { op: "delete", from: null, path: "extra/remove.mjs", baseBlob, content: null },
+      { op: "create", from: null, path: "misc/added.mjs", baseBlob: null, content },
+    ]));
+    f.answer("review 1", f.review("approved"));
+    fs.writeFileSync(file, JSON.stringify({ levels: null }));
+    const cut = await f.flow(["--args", f.args({
+      files: ["src/math.mjs", "src/old.mjs", "lib/renamed.mjs", "extra/remove.mjs", "misc/added.mjs"], checks: [], verify: [],
+    })], { ZODCHI_FLOW_CUT: "integration plan checks 1" });
+    t.eq(cut.code, 75, "an uncommitted policy is ignored, and the selection is durable before checks");
+    const flows = path.join(f.w.zhome, "flows");
+    const id = fs.readdirSync(flows).find(name => readJsonl(path.join(flows, name, "events.jsonl"))
+      .some(event => event.kind === "integration plan"));
+    const journal = path.join(flows, id);
+    const events = path.join(journal, "events.jsonl");
+    const runFile = path.join(journal, "run.json");
+    const originalRun = fs.readFileSync(runFile, "utf8");
+    const first = readJsonl(events).find(event => event.kind === "integration plan");
+    const { plan } = first;
+    const commands = [target, "node smoke.mjs", renamed, deleted, fallback];
+    t.eq([plan.before, plan.after, [plan.policy.trust, plan.policy.seed, plan.policy.blob], plan.changedPaths, plan.uncoveredPaths, plan.fallback], [
+      base, plan.tree, [base, base, blob],
+      ["extra/remove.mjs", "lib/renamed.mjs", "misc/added.mjs", "src/math.mjs", "src/old.mjs"], ["misc/added.mjs"], true,
+    ], "both rename endpoints, the deletion and the fallback are recorded against the exact Git tree");
+    t.eq([plan.cargo, plan.e2e, plan.commands], [["math", "old", "new"], ["math-test", "rename-test", "delete-test", "smoke-fallback"], commands],
+      "the plan includes all selected areas and the bounded fallback");
+
+    for (const field of ["verificationPolicy", "verificationPlan"]) {
+      const run = JSON.parse(originalRun);
+      if (field === "verificationPolicy") run[field].blob = "missing";
+      else delete run[field];
+      fs.writeFileSync(runFile, JSON.stringify(run));
+      const denied = await f.flow(["--resume", id]);
+      t.ok(denied.code !== 0 && /pinned tiered-v1 verification policy or package plan/.test(denied.err),
+        `resume stops with a missing or malformed ${field}`);
+    }
+    const noPolicy = { ...JSON.parse(originalRun), base: f.base, seed: f.base };
+    fs.writeFileSync(runFile, JSON.stringify(noPolicy));
+    const missing = await f.flow(["--resume", id]);
+    t.ok(missing.code !== 0 && /pinned tiered-v1 policy is missing/.test(missing.err), "an admitted run requires the policy in its pinned Git object");
+    fs.writeFileSync(runFile, originalRun);
+    const receiptCut = await f.flow(["--resume", id], { ZODCHI_FLOW_CUT: "checks 1 project.levels.package #1" });
+    t.eq(receiptCut.code, 75, "the first package check finishes before the second cut");
+    const continued = await f.flow(["--resume", id], { ZODCHI_FLOW_CUT: "checks 1 project.levels.integration.verify #1" });
+    t.eq(continued.code, 75, "the next resume reaches the first integration receipt");
+    t.eq(readJsonl(events).filter(e => e.kind === "check ended" && e.step === "checks 1").map(e => e.result.command),
+      [lint, target], "the resume reuses the package check receipt");
+    const missingSelection = readJsonl(events).map(event => event.kind === "integration plan" ? { ...event, kind: "fixture removed plan" } : event);
+    fs.writeFileSync(events, missingSelection.map(JSON.stringify).join("\n") + "\n");
+    const noSelection = await f.flow(["--resume", id]);
+    t.ok(noSelection.code === 2 && noSelection.json?.infra?.includes("saved integration plan for checks 1 is missing"),
+      "check recovery stops when its saved selection is missing");
+    const restored = readJsonl(events).map(event => event.kind === "fixture removed plan" ? first : event);
+    fs.writeFileSync(events, restored.map(JSON.stringify).join("\n") + "\n");
+    const result = await f.flow(["--resume", id, "--rerun", "checks 1"]);
+    t.eq([result.code, result.json?.approved, result.json?.verifiedBy, result.json?.fullVerification],
+      [0, true, "project.levels.integration.verify", undefined], "managed solo runs targeted checks and follows normal publication");
+    t.eq(result.json.verification.evidence.map(e => [e.command, e.exitCode]), [lint, ...commands].map(command => [command, 0]),
+      "only the committed package and integration commands ran and passed");
+    t.eq([result.json.integrationVerification.status, result.json.integrationVerification.plan, gitOut(f.r, ["rev-parse", "HEAD^{tree}"])],
+      ["passed", plan, plan.tree], "published solo tree and recovered selection agree");
+    const replayed = readJsonl(events);
+    t.eq(replayed.filter(event => event.kind === "integration plan"), [first], "resume and explicit retry use the exact single intent");
+    t.eq(replayed.filter(event => event.kind === "check ended" && event.step === "checks 1" && event.attempt === 2).length, 6,
+      "the explicit retry runs the complete frozen selection");
+    t.eq(replayed.find(event => event.step === "write" && event.writerBuildGuard)?.writerBuildGuard?.mode, "rule-only",
+      "the tool-free writer keeps the no-build rule");
+  }
+
+  async function tieredWave(t) {
+    const f = flowWorld(t, "flow-project-verify-tiered-wave");
+    const config = tiered();
+    const file = configure(f, { ...config, levels: { ...config.levels, version: 2 } });
+    const malformed = await f.flow(["--args", f.args({ checks: [], verify: [], wave: true })]);
+    t.ok(malformed.code === 2 && malformed.json?.refused?.includes("expected version 1"), "a malformed opt-in stops at admission");
+    fs.writeFileSync(path.join(f.r, "guard-fixture.mjs"), `import assert from "node:assert/strict";
+      import { spawnSync } from "node:child_process";
+      import fs from "node:fs";
+      import path from "node:path";
+      const turn = fs.readFileSync(path.join(process.env.CODEX_HOME, "fake-turns.jsonl"), "utf8").trim().split("\\n").map(JSON.parse).at(-1);
+      const set = turn.config["shell_environment_policy.set"];
+      assert.equal(set.FLOW_LEVELS_WRITER, "preserved");
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH"));
+      const command = process.platform === "win32" ? "cargo.exe" : "cargo";
+      const guard = set.PATH.split(path.delimiter)[0].replace(/^"|"$/g, "");
+      const result = spawnSync(path.join(guard, command), ["--version"], { env: { ...env, ...set }, encoding: "utf8", timeout: 15000 });
+      assert.equal(result.status, 126, result.stderr || result.error?.message);
+      assert.match(result.stderr, /cargo is blocked during the writer turn/);
+    `);
+    gitOut(f.r, ["add", "--", "guard-fixture.mjs"]);
+    gitOut(f.r, ["commit", "-qm", "Add native writer denial fixture"]);
+    configure(f, config);
+    const changed = JSON.stringify({ levels: { ...config.levels, package: [fail] } });
+    f.answer("write", { status: "done", summary: "Wave candidate", criteria: [], questions: [], changedFiles: [], checks: [],
+      flowWrites: { "src/math.mjs": FIXED, [policyPath]: changed }, flowNodeTest: "guard-fixture.mjs" });
+    f.answer("review 1", f.review("approved"));
+    const result = await f.flow(["--args", f.args({ mode: "agent", isolated: true, wave: true, files: ["src/math.mjs", policyPath],
+      allowCheckChanges: [policyPath], checks: [], verify: [],
+    })]);
+    t.eq([result.code, result.json?.approved, result.json?.verifiedBy, result.json?.fullVerification],
+      [0, true, "project.levels.package", undefined], "the wave runs only the committed no-build subset");
+    t.eq(result.json?.verification?.evidence?.map(e => [e.command, e.exitCode]), [[lint, 0]],
+      "the wave uses the original package command");
+    t.eq([result.json?.integrationVerification?.status, result.json?.integrationVerification?.evidence,
+      result.json?.integrationVerification?.plan?.uncoveredPaths, fs.readFileSync(file, "utf8")],
+      ["deferred", [], [policyPath], JSON.stringify(config)], "wave integration remains deferred on a private candidate");
+    const events = readJsonl(eventsFile(result));
+    t.ok(events.some(event => event.kind === "writer tool denied" && event.tool === "cargo"), "managed agent still has physical W1 denial");
+    t.ok(!events.some(event => event.step?.startsWith("setup ") || event.step === "verify full"), "the wave has no setup or full verification step");
+  }
+
+  scenario("flow-project-verify", "legacy and tiered verification stay pinned through review, evidence gaps and resume", async (t) => {
     const f = flowWorld(t, "flow-project-verify");
     const file = configure(f, {
       checks: ["node --check src/math.mjs"],
@@ -284,6 +448,8 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     await reviewAgainAfterCuts(t);
     await reviewAgainAfterFailure(t);
     await blockedWithFindings(t);
+    await tieredSolo(t);
+    await tieredWave(t);
   });
 
   scenario("flow-project-verify-ci", "scoped verification overrides the default and records pending CI separately", async (t) => {
