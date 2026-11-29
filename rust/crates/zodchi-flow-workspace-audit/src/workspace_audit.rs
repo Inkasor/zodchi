@@ -711,8 +711,9 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
             .collect::<Option<Vec<&Value>>>()
     });
     let Some(selected) = selected else {
+        let by = if inventory.get("search").is_some() { "pathSha256 (search is enabled)" } else { "name" };
         let question = format!(
-            "Approve copies by precise inventory item name (or pathSha256 when search is enabled). Reply with a JSON object containing inventorySha256 {:?} and copy, an array of names marked archivable. An empty array keeps everything.",
+            "Approve copies by precise inventory item {by}. Reply with a JSON object containing inventorySha256 {:?} and copy, an array of names marked archivable. An empty array keeps everything.",
             inventory_digest
         );
         if journal
