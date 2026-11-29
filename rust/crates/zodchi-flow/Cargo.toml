@@ -28,6 +28,7 @@ serde_json.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+zodchi-flow-engine = { path = "../zodchi-flow-engine", features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [target.'cfg(unix)'.dev-dependencies]
