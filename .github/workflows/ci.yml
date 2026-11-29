@@ -3,7 +3,7 @@ name: Checks
 on:
   workflow_dispatch:
   push:
-    branches: [main, 'codex/zodchi-v*']
+    branches: [main]
     tags: ['**']
   pull_request:
 
@@ -18,6 +18,7 @@ env:
 
 jobs:
   select:
+    name: select${{ github.event_name == 'push' && ' (push)' || '' }}
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.coverage.outputs.mode }}
@@ -39,6 +40,7 @@ jobs:
         run: node -e 'require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "shards=" + JSON.stringify(Array.from({length:Number(process.env.CI_E2E_SHARDS)+Number(process.env.CI_E2E_BROWSER_SHARDS)}, (_,i)=>i)) + "\n")'
 
   build-windows:
+    name: build-windows${{ github.event_name == 'push' && ' (push)' || '' }}
     needs: select
     runs-on: windows-latest
     defaults:
@@ -84,6 +86,7 @@ jobs:
           if-no-files-found: error
 
   e2e-windows:
+    name: e2e-windows (${{ matrix.shard }}${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-windows]
     if: needs.select.outputs.mode != 'skip'
     strategy:
@@ -122,7 +125,7 @@ jobs:
           if-no-files-found: ignore
 
   test-windows:
-    name: test (windows-latest)
+    name: test (windows-latest${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-windows, e2e-windows]
     if: always()
     runs-on: windows-latest
@@ -131,6 +134,7 @@ jobs:
         if: ${{ needs.select.result != 'success' || needs.build-windows.result != 'success' || (needs.e2e-windows.result != 'success' && !(needs.select.outputs.mode == 'skip' && needs.e2e-windows.result == 'skipped')) }}
         run: exit 1
   build-macos:
+    name: build-macos${{ github.event_name == 'push' && ' (push)' || '' }}
     needs: select
     runs-on: macos-latest
     defaults:
@@ -176,6 +180,7 @@ jobs:
           if-no-files-found: error
 
   e2e-macos:
+    name: e2e-macos (${{ matrix.shard }}${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-macos]
     if: needs.select.outputs.mode != 'skip'
     strategy:
@@ -214,7 +219,7 @@ jobs:
           if-no-files-found: ignore
 
   test-macos:
-    name: test (macos-latest)
+    name: test (macos-latest${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-macos, e2e-macos]
     if: always()
     runs-on: macos-latest
@@ -223,6 +228,7 @@ jobs:
         if: ${{ needs.select.result != 'success' || needs.build-macos.result != 'success' || (needs.e2e-macos.result != 'success' && !(needs.select.outputs.mode == 'skip' && needs.e2e-macos.result == 'skipped')) }}
         run: exit 1
   build-ubuntu:
+    name: build-ubuntu${{ github.event_name == 'push' && ' (push)' || '' }}
     needs: select
     runs-on: ubuntu-latest
     defaults:
@@ -268,6 +274,7 @@ jobs:
           if-no-files-found: error
 
   e2e-ubuntu:
+    name: e2e-ubuntu (${{ matrix.shard }}${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-ubuntu]
     if: needs.select.outputs.mode != 'skip'
     strategy:
@@ -306,7 +313,7 @@ jobs:
           if-no-files-found: ignore
 
   test-ubuntu:
-    name: test (ubuntu-latest)
+    name: test (ubuntu-latest${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-ubuntu, e2e-ubuntu]
     if: always()
     runs-on: ubuntu-latest

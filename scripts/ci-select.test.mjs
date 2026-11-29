@@ -1,9 +1,21 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { test } from "node:test";
 import { browserShardCount, ciShardPlan, loadDurations, parseJobs, phasePlan, phaseShardLabel, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
 
 const skip = { mode: "skip", scenarios: [] };
 const full = { mode: "full", scenarios: [] };
+
+test("CI triggers and job names keep pull request checks distinct from pushes", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.match(workflow, /  workflow_dispatch:\s*\n  push:\s*\n    branches: \[main\]\s*\n    tags: \['\*\*'\]\s*\n  pull_request:/);
+  for (const os of ["windows", "macos", "ubuntu"]) {
+    assert.ok(workflow.includes(`  test-${os}:\n    name: test (${os}-latest\${{ github.event_name == 'push' && ', push' || '' }})`));
+    assert.ok(workflow.includes(`  build-${os}:\n    name: build-${os}\${{ github.event_name == 'push' && ' (push)' || '' }}`));
+    assert.ok(workflow.includes(`  e2e-${os}:\n    name: e2e-${os} (\${{ matrix.shard }}\${{ github.event_name == 'push' && ', push' || '' }})`));
+  }
+  assert.ok(workflow.includes("  select:\n    name: select${{ github.event_name == 'push' && ' (push)' || '' }}"));
+});
 const researchFile = "scripts/e2e/scenarios/flow-research.mjs";
 const researchScenarios = [
   "flow-research-config-pin",
