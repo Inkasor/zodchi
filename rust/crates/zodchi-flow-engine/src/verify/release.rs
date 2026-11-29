@@ -1,0 +1,321 @@
+//! The release gate runs a committed policy against an exact commit. A caller
+//! can select the commit to check and can name a run when consuming its evidence.
+use super::levels::{oid, Policy, ReleasePolicy};
+use super::{finish, new_run, repository, NAME, STEP, VERSION};
+use crate::checks::{self, CheckBatch, CheckOutcome, CheckSlot, CommandEnvironment, ProjectPaths};
+use crate::git::Git;
+use crate::journal::{self, Journal};
+use crate::{input_common, Exit};
+use serde_json::{json, Value};
+use std::fs::{self, OpenOptions};
+use std::path::Path;
+use std::time::Duration;
+use zodchi_core::{config::Config, util::{fail, GatewayError, Result}};
+
+const TRUSTED_REF: &str = "refs/remotes/origin/HEAD";
+const SOURCE: &str = "project.levels.release";
+
+/// A release commit and the policy admitted from the repository's trusted ref.
+/// Keep this target pinned while a release sequence consumes its evidence.
+pub struct Target {
+    git: Git,
+    commit: String,
+    tree: String,
+    policy_commit: String,
+    policy_blob: String,
+    policy: ReleasePolicy,
+    config: Value,
+}
+
+/// Passing release evidence. Obtain it through `Target::require_receipt`.
+#[derive(Debug)]
+pub struct Receipt {
+    pub run_id: String,
+    pub commit: String,
+    pub tree: String,
+    pub policy_commit: String,
+    pub policy_blob: String,
+    pub outcomes: Vec<CommandOutcome>,
+    // Only this module can construct a receipt. JSON is the report projection.
+    plan: Value,
+}
+
+#[derive(Debug)]
+pub struct CommandOutcome {
+    pub command: String,
+    pub exit_code: i32,
+    pub ms: u64,
+    pub log: String,
+    pub note: String,
+}
+
+impl CommandOutcome {
+    fn from_event(row: &Value) -> Option<Self> {
+        Some(Self {
+            command: row["command"].as_str()?.to_owned(),
+            exit_code: row["exitCode"].as_i64()?.try_into().ok()?,
+            ms: row["ms"].as_u64()?,
+            log: row["log"].as_str()?.to_owned(),
+            note: row["note"].as_str()?.to_owned(),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "command": self.command, "source": SOURCE, "exitCode": self.exit_code,
+            "log": self.log, "ms": self.ms, "note": self.note })
+    }
+}
+
+impl Receipt {
+    pub fn to_json(&self) -> Value {
+        json!({ "version": 1, "runId": self.run_id, "commit": self.commit, "tree": self.tree,
+            "releasePlan": self.plan, "outcomes": self.outcomes.iter().map(CommandOutcome::to_json).collect::<Vec<_>>() })
+    }
+}
+
+fn resolve(git: &Git, reference: &str, kind: &str) -> Result<String> {
+    let id = git.run(&["--no-replace-objects", "rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{reference}^{{{kind}}}")])?;
+    let id = id.trim();
+    if !oid(id) {
+        return fail(format!("Cannot resolve {reference:?} to a Git {kind} ID."));
+    }
+    Ok(id.to_owned())
+}
+
+impl Target {
+    pub fn resolve(reference: &str, repo: Option<&Path>) -> Result<Self> {
+        let git = repository(repo)?;
+        let trust = resolve(&git, TRUSTED_REF, "commit").map_err(|_| GatewayError(format!(
+            "Release verification requires the locally available trusted commit {TRUSTED_REF}."
+        )))?;
+        let commit = resolve(&git, reference, "commit")?;
+        Self::pinned(git, commit, trust)
+    }
+
+    fn pinned(git: Git, commit: String, policy_commit: String) -> Result<Self> {
+        if !oid(&commit) || !oid(&policy_commit) || resolve(&git, &commit, "commit")? != commit
+            || resolve(&git, &policy_commit, "commit")? != policy_commit
+        {
+            return fail("Release verification requires pinned commit IDs.");
+        }
+        let tree = resolve(&git, &commit, "tree")?;
+        let (policy_blob, policy, config) = Policy::for_release(&git, &policy_commit)?;
+        Ok(Self { git, commit, tree, policy_commit, policy_blob, policy, config })
+    }
+
+    fn plan(&self) -> Value {
+        let mut plan = self.policy.to_json();
+        plan["version"] = json!(1);
+        plan["policyCommit"] = json!(self.policy_commit);
+        plan["policyBlob"] = json!(self.policy_blob);
+        plan
+    }
+
+    fn matches(&self, run: &Value, id: &str) -> bool {
+        run["workflow"] == NAME && run["version"] == VERSION && run["runId"] == id
+            && run["commit"] == self.commit && run["tree"] == self.tree
+            && run["releasePlan"] == self.plan()
+    }
+
+    /// Require an engine-owned, completed receipt for this pinned target.
+    /// The run ID locates evidence in Flow's journal store, where it is checked
+    /// against the committed policy and the durable command records.
+    pub fn require_receipt(&self, home: &Path, id: &str) -> Result<Receipt> {
+        let (journal, run) = Journal::open(home, id)?;
+        if !self.matches(&run, id) || fs::canonicalize(pinned_string(&run, "repo")?)? != fs::canonicalize(&self.git.root)? {
+            return fail(format!("Run {id} does not match the release checkout, commit, tree and policy."));
+        }
+        let events = journal.snapshot()?;
+        let result = journal.read_value("result.json").unwrap_or(Value::Null);
+        if !journal::finished_event(&events, Some(&result)).is_some_and(|e| e["step"] == STEP && e["verdict"] == "passed") {
+            return fail(format!("Run {id} has no completed passing release receipt."));
+        }
+        self.validate_result(id, &events, &result)
+    }
+
+    fn validate_result(&self, id: &str, events: &[Value], result: &Value) -> Result<Receipt> {
+        let missing = || GatewayError(format!("Run {id} has no valid passing release receipt."));
+        let receipt = self.receipt(id, events).ok_or_else(missing)?;
+        let report = receipt.to_json();
+        if result["releaseReceipt"] != report || result["verdict"] != "passed"
+            || result["runId"] != id || result["commit"] != self.commit || result["tree"] != self.tree
+            || result["releasePlan"] != self.plan() || result["commands"] != report["outcomes"]
+        {
+            return Err(missing());
+        }
+        Ok(receipt)
+    }
+
+    fn receipt(&self, id: &str, events: &[Value]) -> Option<Receipt> {
+        let ReleasePolicy::Local { commands } = &self.policy else { return None };
+        let last_rerun = events.iter().rposition(|e| e["kind"] == "rerun" && e["step"] == STEP);
+        let current = &events[last_rerun.map_or(0, |i| i + 1)..];
+        let intent = current.iter().find(|e| e["kind"] == "intent" && e["step"] == STEP)?;
+        if intent["head"] != self.commit || intent["tree"] != self.tree {
+            return None;
+        }
+        let mut checks = current.iter().filter(|e| e["step"] == STEP && e["attempt"] == intent["attempt"]
+            && matches!(e["kind"].as_str(), Some("check started" | "check ended")));
+        let mut outcomes = Vec::new();
+        for (index, command) in commands.iter().enumerate() {
+            let (start, end) = (checks.next()?, checks.next()?);
+            let row = &end["result"];
+            let outcome = CommandOutcome::from_event(row)?;
+            if start["kind"] != "check started" || end["kind"] != "check ended"
+                || start["pid"].as_u64().is_none() || start["pid"] != end["pid"]
+                || [start, end].iter().any(|e| e["tree"] != self.tree || e["commandIndex"] != index + 1)
+                || &outcome.command != command || outcome.exit_code != 0 || outcome.to_json() != *row
+            {
+                return None;
+            }
+            outcomes.push(outcome);
+        }
+        if checks.next().is_some() {
+            return None;
+        }
+        Some(Receipt { run_id: id.into(), commit: self.commit.clone(), tree: self.tree.clone(),
+            policy_commit: self.policy_commit.clone(), policy_blob: self.policy_blob.clone(),
+            outcomes, plan: self.plan() })
+    }
+}
+
+pub fn prepare(reference: &str, repo: Option<&Path>) -> Result<(String, Journal)> {
+    let target = Target::resolve(reference, repo)?;
+    let cfg = Config::new(Some(&target.git.root))?;
+    let home = std::path::absolute(&cfg.home)?;
+    let flows = journal::flows_dir(&home);
+    fs::create_dir_all(&flows)?;
+    // Serialize discovery and creation. The normal run lock covers execution.
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(flows.join(".release-verify.lock"))?;
+    lock.lock()?;
+    let repo = fs::canonicalize(&target.git.root)?;
+    for entry in fs::read_dir(&flows)? {
+        let entry = entry?;
+        let Ok(id) = entry.file_name().into_string() else { continue };
+        let Ok((journal, run)) = Journal::open(&home, &id) else { continue };
+        if !target.matches(&run, &id) || run["repo"].as_str().and_then(|p| fs::canonicalize(p).ok()).as_ref() != Some(&repo) {
+            continue;
+        }
+        // A new explicit invocation can try again after a known red result
+        // or an operator closure. Interrupted attempts keep their run ID.
+        if let Some(result) = journal.read_value("result.json") {
+            if matches!(result["verdict"].as_str(), Some("failed" | "closed"))
+                && journal::finished_event(&journal.snapshot()?, Some(&result))
+                    .is_some_and(|event| event["verdict"] == result["verdict"])
+            {
+                continue;
+            }
+        }
+        return Ok((id, journal));
+    }
+    new_run(&home, &target.git, &target.commit, &target.tree, json!({
+        "releasePlan": target.plan(), "inputs": { "args": {} },
+    }))
+}
+
+fn pinned_string<'a>(object: &'a Value, field: &str) -> Result<&'a str> {
+    object[field].as_str().ok_or_else(|| GatewayError(format!("The release run has no pinned {field}.")))
+}
+
+pub(super) fn resume(cfg: &Config, home: &Path, journal: &mut Journal, run: &Value, id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Exit> {
+    if given.is_some() {
+        return fail("Release verification accepts no --args overrides.");
+    }
+    let git = Git::new(Path::new(pinned_string(run, "repo")?));
+    let target = Target::pinned(git, pinned_string(run, "commit")?.to_owned(), pinned_string(&run["releasePlan"], "policyCommit")?.to_owned())?;
+    if !target.matches(run, id) {
+        return fail(format!("Run {id} has an inconsistent pinned release plan."));
+    }
+    if let Some(result) = journal.read_value("result.json") {
+        if retry.is_some() {
+            return fail(format!("Run {id} has finished. Start a new release verification to retry a failed result."));
+        }
+        if result["verdict"] == "passed" {
+            target.validate_result(id, journal.events(), &result)?;
+        }
+        return finish(journal, result, true);
+    }
+
+    let mut result = json!({ "runId": id, "workflow": NAME, "version": VERSION,
+        "journal": journal.dir, "commit": target.commit, "tree": target.tree,
+        "releasePlan": target.plan(), "commands": [] });
+    let ReleasePolicy::Local { commands } = &target.policy else {
+        if retry.is_some() {
+            return fail("The committed release policy requires CI evidence for this exact commit.");
+        }
+        return stop(journal, result, "waiting-ci", "The committed release policy requires CI evidence for this exact commit. This verifier has no CI evidence provider.");
+    };
+    if let Some(step) = retry {
+        if step != STEP || !journal.last_event().is_some_and(|e| e["kind"] == "stop" && e["step"] == step) {
+            return fail("--rerun verify requires a stopped release verification.");
+        }
+        journal.append(json!({ "kind": "rerun", "step": STEP }))?;
+    }
+
+    let attempt = journal.attempt(STEP);
+    let paths = ProjectPaths::new(home, &target.git)?;
+    let mut project = super::ProjectSettings::configured(&target.config, &paths.cache)?;
+    project.select_tools(&target.config, std::env::consts::OS, commands.iter().map(String::as_str),
+        |env| super::rust_host(&target.git, &target.commit, &paths, env));
+    let run_checks = |journal: &mut Journal| {
+        checks::preflight()?;
+        checks::preflight_tools(&project.tools)?;
+        let mut slot = CheckSlot::acquire(home, journal, STEP, attempt)?;
+        checks::reap_unended(journal)?;
+        let logs = journal.file(&format!("logs/release-{attempt}"));
+        let batch = CheckBatch {
+            step: STEP, round: 1, attempt, tree: &target.tree, head: Some(&target.commit),
+            logs: &logs, limit: Duration::from_secs(3600),
+            environment: CommandEnvironment { repo: Some(&target.git.root), extra: Some(&project.env) },
+            checks: (SOURCE, commands), verify: ("verify", &[]),
+        };
+        batch.run(&mut slot, journal, &paths, &project.cache, |staging| {
+            let snapshot = target.git.init_snapshot(staging)?;
+            snapshot.run(&["--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+                "checkout", "--detach", "--quiet", "--no-recurse-submodules", &target.commit])?;
+            if resolve(&snapshot, "HEAD", "commit")? != target.commit {
+                return fail("The release verification checkout does not match the pinned commit.");
+            }
+            Ok(())
+        })
+    };
+    let checked = run_checks(journal);
+    let mut places = input_common::places(cfg, &[json!({ "root": target.git.root })]);
+    places.extend(paths.private_places());
+    let scrubber = input_common::Scrubber::new(cfg)?;
+    let evidence = || journal.all("check ended", STEP, attempt).into_iter()
+        .filter_map(|e| e.get("result").cloned()).collect::<Vec<_>>();
+    match checked {
+        Ok(CheckOutcome::Finished { evidence, .. }) if evidence.len() == commands.len()
+            && evidence.iter().all(|row| row["exitCode"].is_i64()) => {
+            result["commands"] = json!(evidence);
+            if checks::passed(&evidence) {
+                let receipt = target.receipt(id, journal.events()).ok_or_else(|| GatewayError("Release command records are incomplete or inconsistent.".into()))?;
+                result["verdict"] = json!("passed");
+                result["releaseReceipt"] = receipt.to_json();
+            } else {
+                result["verdict"] = json!("failed");
+            }
+            finish(journal, result, false)
+        }
+        outcome => {
+            result["commands"] = json!(evidence());
+            let why = match outcome {
+                Ok(CheckOutcome::Unknown(why)) | Err(GatewayError(why)) => why,
+                Ok(CheckOutcome::Finished { .. }) => "A release command has no known exit code. Inspect the journal and command logs before explicitly retrying.".into(),
+            };
+            stop(journal, result, "stopped", &scrubber.text(&why, &places))
+        }
+    }
+}
+
+fn stop(journal: &mut Journal, mut result: Value, verdict: &str, reason: &str) -> Result<Exit> {
+    result["verdict"] = json!(verdict);
+    result["stoppedAt"] = json!(STEP);
+    result["infra"] = json!(reason);
+    if !journal.last_event().is_some_and(|e| e["kind"] == "stop" && e["step"] == STEP && e["what"] == reason) {
+        journal.append(json!({ "kind": "stop", "step": STEP, "stoppedAt": STEP, "what": reason }))?;
+    }
+    Ok(Exit { result, code: 2 })
+}

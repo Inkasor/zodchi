@@ -142,8 +142,7 @@ require the usual protected-path approval.
   or the diff is empty. Flow combines all matching areas and then the fallback,
   deduplicating each list in order of first occurrence.
 - `release` declares either `{ "run": "ci" }` or `{ "run": "local", "commands": [...] }`
-  with a nonempty command array. Flow pins the declaration for future release
-  consumers.
+  with a nonempty command array. The explicit release gate uses that declaration.
 
 The candidate plan comes from the Git diff between the target base and actual
 candidate tree. Both sides of a rename and the paths of deleted files count.
@@ -160,14 +159,49 @@ uses the normal commit and review route. A wave runs the package commands and
 reports `integrationVerification.status: deferred` with the exact plan and
 empty integration receipts. Its `verification.evidence` reports what ran in
 the package. Repositories using the legacy manifest and old journal plans
-retain their existing behavior. Standalone `zodchi flow verify` continues to
-use its legacy fields and explicit overrides.
+retain their existing behavior. Standalone `zodchi flow verify` without
+`--release` continues to use its legacy fields and explicit overrides.
 
-The shared incremental build adapter and consumption of this plan by serial
-wave integration are follow-on work. Queue, land, publication and release
-admission continue to use their existing contracts. Zodchi's own manifest
-remains in the legacy format until the integration runner can consume levels.
-The CLI usage projection is also a follow-on.
+## Verify a release commit
+
+```sh
+zodchi flow verify <revision> --release [--repo <dir>] [--detach]
+zodchi flow verify --resume <run-id>
+```
+
+Flow resolves the revision to a commit and reads `.zodchi/verify.json` from the
+commit at the repository's local `refs/remotes/origin/HEAD`. Keep that trusted
+default-branch reference current before starting release verification. Flow
+requires the reference and a valid `levels` policy and resolves both commits
+locally. It takes the release commands, tool requirements, cache paths and
+environment from the trusted policy. `--args` and `--only` are unavailable in
+release mode.
+
+A local release run executes every `levels.release.commands` entry in order in
+an isolated checkout of the selected commit. JSON output includes `runId`,
+`verdict`, `commit`, `tree`, `releasePlan`, and `commands`. The plan includes
+the trusted policy commit and blob, execution mode and ordered commands for
+local mode. Each outcome includes its command, exit code, duration, log path
+and note. A passing run exits with code 0 and includes `releaseReceipt`.
+Detached starts return a run ID for status and resume.
+
+Flow reuses a passing receipt for the same checkout, release commit and policy
+commit and blob. A squash creates a new commit and needs its own verification,
+even when Git reports the same tree. An interrupted run keeps its run ID. Flow
+uses durable completed outcomes and resumes pending commands when their
+checkout is still available. An uncertain command stops the run with code 2.
+Inspect its journal and logs, then use `--resume <run-id> --rerun verify` if
+repeating the commands is safe. To retry a completed red run, start release
+verification again.
+
+With `levels.release.run` set to `ci`, release verification returns
+`verdict: waiting-ci` and code 2 until a CI evidence provider is available. A
+release consumer can resolve an engine `verify::release::Target` and call
+`require_receipt` with the Flow home and run ID. That method validates the
+stored receipt against the pinned target and durable command outcomes.
+Ordinary verification, package checks, queue drain, land and local packaging
+builds issue no release receipt. Local packaging builds remain available on
+their existing entry points.
 
 ## Writing REVIEW.md
 
