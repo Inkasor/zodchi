@@ -1293,7 +1293,7 @@ pub fn flow_dev_revision(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
                 "the refusal names the executable and checkout commits",
                 wrong_build.err.contains(&first_commit) && wrong_build.err.contains(&flow.base),
             )?;
-            let fresh_cli = flow.repo.join("rust/target/release").join(&launcher_name);
+            let fresh_cli = flow.repo.join("rust").join("target").join("release").join(&launcher_name);
             check(
                 w,
                 "the refusal gives the command to run with the source checkout's executable",
