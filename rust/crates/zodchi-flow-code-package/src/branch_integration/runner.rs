@@ -843,6 +843,9 @@ mod tests {
 
     #[test]
     fn skip_archives_a_red_head_and_preserves_the_green_prefix_and_fifo() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("! grep -q '^FAIL' code.txt");
         f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
         f.enqueue("red", &ORIGINAL.replace("bottom", "FAIL"));
@@ -886,6 +889,9 @@ mod tests {
 
     #[test]
     fn replacement_of_a_conflict_requires_current_approval_and_its_own_checks() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("grep -q '^TOP' code.txt");
         f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
         f.enqueue("conflict", &ORIGINAL.replace("top", "OTHER"));
@@ -952,6 +958,9 @@ mod tests {
 
     #[test]
     fn neither_owner_action_clears_a_check_start_with_no_result() {
+        if ran_in_child() {
+            return;
+        }
         let f = Fixture::new("false");
         f.enqueue("head", &ORIGINAL.replace("top", "TOP"));
         f.enqueue("later", &ORIGINAL.replace("bottom", "LATER"));
