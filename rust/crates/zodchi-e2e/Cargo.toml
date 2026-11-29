@@ -7,4 +7,5 @@ default-run = "zodchi-e2e"
 
 [dependencies]
 serde_json.workspace = true
+time.workspace = true
 zodchi-flow-engine = { path = "../zodchi-flow-engine" }

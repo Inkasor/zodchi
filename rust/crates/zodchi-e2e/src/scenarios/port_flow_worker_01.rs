@@ -431,50 +431,11 @@ fn now_ms() -> io::Result<u64> {
 
 // Parse the UTC timestamps printed by the CLI, including fractional seconds.
 fn utc_ms(text: &str) -> Option<u64> {
-    let (date, clock) = text.strip_suffix('Z')?.split_once('T')?;
-    let mut date = date.split('-');
-    let year: u64 = date.next()?.parse().ok()?;
-    let month: usize = date.next()?.parse().ok()?;
-    let day: u64 = date.next()?.parse().ok()?;
-    let leap = |year: u64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = [
-        31,
-        if leap(year) { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if date.next().is_some()
-        || !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=days[month - 1]).contains(&day)
-    {
+    if !text.ends_with('Z') {
         return None;
     }
-    let mut clock = clock.split(':');
-    let hour: u64 = clock.next()?.parse().ok()?;
-    let minute: u64 = clock.next()?.parse().ok()?;
-    let second_text = clock.next()?;
-    let (second, fraction) = second_text.split_once('.').unwrap_or((second_text, "000"));
-    let seconds: u64 = second.parse().ok()?;
-    let millis: u64 = fraction.parse().ok()?;
-    if clock.next().is_some() || hour > 23 || minute > 59 || seconds > 59 || fraction.len() != 3 {
-        return None;
-    }
-    let elapsed = (1970..year)
-        .map(|y| if leap(y) { 366 } else { 365 })
-        .sum::<u64>()
-        + days[..month - 1].iter().sum::<u64>()
-        + day
-        - 1;
-    Some((((elapsed * 24 + hour) * 60 + minute) * 60 + seconds) * 1000 + millis)
+    let at = time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
+    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
 }
 
 fn reader_homes(home: &Path, second: &Path) -> io::Result<[TreeState; 2]> {
