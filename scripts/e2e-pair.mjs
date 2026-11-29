@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { createPairScratch } from './e2e/pair-scratch.mjs';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const id = 'gateway-wait-keys-first-missing';
@@ -1149,7 +1150,7 @@ const sha256File = file => createHash('sha256').update(fs.readFileSync(file)).di
 const binHashes = dir => Object.fromEntries(binaries.map(name => [name, sha256File(path.join(dir, name))]));
 
 function help() {
-  console.log(`Usage: node scripts/e2e-pair.mjs [--pinned] [--mutate NAME] SCENARIO
+  console.log(`Usage: node scripts/e2e-pair.mjs [--pinned] [--keep-binaries] [--mutate NAME] SCENARIO
 
 Paired scenarios: ${scenarios.join(', ')}
 
@@ -1163,7 +1164,10 @@ The exact commit must already be available locally. Both runners use the candida
 flow-check binaries. Pinned replay uses the same Git settings and separate scratch
 profiles for both runners. Node uses fixture files from the pin and Rust uses
 fixture files from the candidate checkout. The run's output directory contains
-pair.json and raw records.`);
+pair.json and raw records.
+
+On Windows, successful pairs remove the two verified Node scratch executable
+copies after writing pair.json. Use --keep-binaries to retain them for debugging.`);
 }
 
 function main() {
@@ -1173,9 +1177,12 @@ function main() {
   if (pinnedIndex >= 0) args.splice(pinnedIndex, 1);
   const mutationIndex = args.indexOf('--mutate');
   const mutation = mutationIndex < 0 ? null : args.splice(mutationIndex, 2)[1];
+  const keepIndex = args.indexOf('--keep-binaries');
+  if (keepIndex >= 0) args.splice(keepIndex, 1);
   if (args.length !== 1 || !scenarios.includes(args[0])) throw new Error(`expected one of: ${scenarios.join(', ')}`);
   const id = args[0];
-  const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'zodchi-pair-'));
+  const scratch = createPairScratch(fs.realpathSync(os.tmpdir()));
+  const temp = scratch.root;
   const nodeRoot = path.join(temp, 'node'); const rustRoot = path.join(temp, 'rust');
   const rustOut = path.join(temp, 'rust-out');
   for (const dir of [rustRoot, rustOut]) fs.mkdirSync(dir);
@@ -1215,6 +1222,13 @@ function main() {
     throw new Error(`${error.message}; ${receipt}`);
   } finally {
     fs.writeFileSync(receipt, JSON.stringify(result, null, 2) + '\n');
+  }
+  if (process.platform === 'win32') {
+    try {
+      scratch.cleanup(result, keepIndex >= 0);
+    } catch (error) {
+      console.warn(`pair scratch cleanup failed: ${error.message}; ${receipt}`);
+    }
   }
   console.log(`pair result: ${receipt}`);
   console.log(`parity: ${id}`);
