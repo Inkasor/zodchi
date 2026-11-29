@@ -139,7 +139,22 @@ function checkWait(command, jobs, written) {
   assert.equal(Buffer.from(command.stdoutBytes).toString('utf8'), JSON.stringify(expected, null, 2) + '\n');
 }
 
-function inspect(record, out, started, finished) {
+function checkLaneFixtures(record, delivery, fixture) {
+  const [git, ...commands] = record.commands;
+  assert.equal(git.program, 'git');
+  assert(!Object.hasOwn(git, 'codexBin'), 'Git is outside the fixture trial');
+  assert(commands.length > 0, 'expected CLI commands in the trial');
+  const check = (command, label) => {
+    assert.equal(command.program, cli, `${label} CLI executable`);
+    assert(Object.hasOwn(command, 'codexBin'), `${label} missing ZODCHI_CODEX_BIN receipt`);
+    assert.equal(command.codexBin, fixture, `${label} wrong ZODCHI_CODEX_BIN executable`);
+    return command.codexBin;
+  };
+  commands.forEach((command, index) => check(command, `step ${index + 1}`));
+  return check(delivery, 'delivery wait');
+}
+
+function inspect(record, delivery, started, finished) {
   const world = path.join(record.root, scenario);
   const repo = path.join(world, 'repo');
   const gateway = path.join(repo, '.agent-tmp', 'gateway');
@@ -221,7 +236,6 @@ function inspect(record, out, started, finished) {
   assert.deepEqual(initialWait.argv, ['wait', '--all', '--keys', keys.join(','), '--wait-sec', '30']);
   checkWait(initialWait, jobs, keys.map(() => []));
 
-  const delivery = json(path.join(out, 'delivery', 'command.json'));
   const list = path.join(repo, 'trial-delivery.json');
   assert.deepEqual([delivery.program, delivery.cwd, delivery.timedOut], [cli, repo, false]);
   assert.deepEqual(delivery.argv, ['wait', '--all', '--list', list, '--wait-sec', '30']);
@@ -290,7 +304,10 @@ function lane(name, fixture) {
   assert.equal(run.status, 0, `${name} harness exit (see ${out})`);
   const record = json(path.join(out, scenario + '.json'));
   assert.equal(record.root, scratch);
-  return { record, effects: inspect(record, out, started, Date.now()) };
+  const finished = Date.now();
+  const delivery = json(path.join(out, 'delivery', 'command.json'));
+  proof.lanes[name].actualCodexBin = checkLaneFixtures(record, delivery, fixture);
+  return { record, delivery, effects: inspect(record, delivery, started, finished) };
 }
 
 const proof = { pin, node, verdict: 'fail', lanes: {} };
@@ -338,7 +355,18 @@ try {
   const changedEffect = structuredClone(candidate.effects);
   changedEffect.jobs.structured.delivered += 'changed';
   assert.throws(() => compareEffects(original.effects, changedEffect), /job and delivery effects differ/);
-  proof.negativeControls = ['rejected command exit changed', 'structured delivery bytes changed'];
+  const wrongFixture = structuredClone(candidate.record);
+  wrongFixture.commands[1].codexBin = script;
+  assert.throws(() => checkLaneFixtures(wrongFixture, candidate.delivery, native),
+    /step 1 wrong ZODCHI_CODEX_BIN executable/);
+  const missingReceipt = structuredClone(candidate.delivery);
+  delete missingReceipt.codexBin;
+  assert.throws(() => checkLaneFixtures(candidate.record, missingReceipt, native),
+    /delivery wait missing ZODCHI_CODEX_BIN receipt/);
+  proof.negativeControls = [
+    'rejected command exit changed', 'structured delivery bytes changed',
+    'wrong fixture executable receipt', 'missing delivery fixture receipt',
+  ];
   proof.verdict = 'pass';
 } catch (error) {
   proof.error = String(error);

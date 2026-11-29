@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -246,8 +246,7 @@ impl World {
         })
     }
 
-    // The fixture trial supplies an absolute path for the CLI in its own world.
-    // Git and independent worlds still use the ordinary fixture environment.
+    // Once selected, every child in this world must use this CLI and fixture.
     pub fn set_command_fixture(&mut self, program: &Path, fixture: PathBuf) -> io::Result<()> {
         if !fixture.is_absolute() || !fixture.is_file() {
             return Err(io::Error::other(format!(
@@ -259,27 +258,36 @@ impl World {
         Ok(())
     }
 
-    // The environment of every child, as Node's world() gives it.
-    fn configure(&self, mut command: Command) -> Command {
-        let fixture = self
-            .command_fixture
-            .as_ref()
-            .filter(|(program, _)| program == Path::new(command.get_program()))
-            .map(|(_, fixture)| fixture.clone())
-            .unwrap_or_else(|| {
-                self.checkout.join(if self.flow {
-                    "scripts/e2e/fake-codex-flow.mjs"
-                } else {
-                    "scripts/e2e/fake-codex.mjs"
-                })
-            });
+    fn spawn(
+        &self,
+        command: &mut Command,
+        overrides: &[(&str, &str)],
+        entry: &mut Value,
+    ) -> io::Result<Child> {
+        let fixture = if let Some((program, fixture)) = &self.command_fixture {
+            if program != Path::new(command.get_program()) {
+                return Err(io::Error::other(format!(
+                    "trial fixture requires CLI {}, got {}",
+                    program.display(),
+                    Path::new(command.get_program()).display()
+                )));
+            }
+            fixture.clone()
+        } else {
+            self.checkout.join(if self.flow {
+                "scripts/e2e/fake-codex-flow.mjs"
+            } else {
+                "scripts/e2e/fake-codex.mjs"
+            })
+        };
+        // The environment of every child, as Node's world() gives it.
         command
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("ZODCHI_HOME", &self.zhome)
             .env("CODEX_HOME", &self.codex)
             .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
-            .env("ZODCHI_CODEX_BIN", fixture)
+            .env("ZODCHI_CODEX_BIN", &fixture)
             .env(
                 "ZODCHI_ROLES",
                 if self.flow {
@@ -293,7 +301,29 @@ impl World {
         if self.flow {
             command.env_remove("ZODCHI_FLOW_CUT");
         }
-        command
+        command.envs(overrides.iter().copied());
+        if self.command_fixture.is_none() {
+            return command.spawn();
+        }
+
+        // Read the configured value after all overrides, at the spawn boundary.
+        let actual = command
+            .get_envs()
+            .find(|(key, _)| *key == "ZODCHI_CODEX_BIN")
+            .and_then(|(_, value)| value);
+        if actual != Some(fixture.as_os_str()) {
+            return Err(io::Error::other(format!(
+                "trial fixture requires ZODCHI_CODEX_BIN={}, got {actual:?}",
+                fixture.display()
+            )));
+        }
+        let actual = actual
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| io::Error::other("trial fixture path cannot be recorded as UTF-8"))?
+            .to_owned();
+        let child = command.spawn()?;
+        entry["codexBin"] = json!(actual);
+        Ok(child)
     }
 
     /// A command the scenario spawns itself with stdout piped and stderr inherited (cli-submit-pipe). The record
@@ -317,17 +347,19 @@ impl World {
         use std::io::{Read, Write};
         use std::sync::mpsc;
         let n = self.commands.len();
-        self.commands.push(json!({"program": program.to_string_lossy(), "argv": args, "cwd": cwd.to_string_lossy(), "code": null, "stdout": "", "stderr": "", "stdoutBytes": [], "stderrBytes": [], "timedOut": false}));
+        let mut entry = json!({"program": program.to_string_lossy(), "argv": args, "cwd": cwd.to_string_lossy(), "code": null, "stdout": "", "stderr": "", "stdoutBytes": [], "stderrBytes": [], "timedOut": false});
         let stderr_file = self.out.join(format!("{n}.stderr"));
         let spawned = File::create(&stderr_file).and_then(|err| {
-            self.configure(Command::new(program))
+            let mut command = Command::new(program);
+            command
                 .args(args)
                 .current_dir(cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(err)
-                .spawn()
+                .stderr(err);
+            self.spawn(&mut command, &[], &mut entry)
         });
+        self.commands.push(entry);
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -489,15 +521,14 @@ impl World {
                     }
                 }
             }
-            let mut child = self
-                .configure(Command::new(program))
-                .envs(overrides.iter().copied())
+            let mut command = Command::new(program);
+            command
                 .args(args)
                 .current_dir(cwd)
                 .stdin(Stdio::null())
                 .stdout(File::create(&stdout)?)
-                .stderr(File::create(&stderr)?)
-                .spawn()?;
+                .stderr(File::create(&stderr)?);
+            let mut child = self.spawn(&mut command, overrides, &mut entry)?;
             let deadline = Instant::now() + Duration::from_secs(120);
             let status = loop {
                 if let Some(status) = child.try_wait()? {
@@ -598,6 +629,29 @@ mod tests {
         assert!(first.assertions.is_empty());
         assert!(second.codex.join("fake-auth.json").is_file());
         cleanup(second, out);
+    }
+
+    #[test]
+    fn trial_fixture_rejects_a_different_cli_before_spawn() {
+        let (mut w, out) = world("trial-fixture-mismatch");
+        let cwd = w.dir.clone();
+        let fixture = cwd.join("selected-fixture");
+        fs::write(&fixture, "").unwrap();
+        let cli = cwd.join("expected-cli");
+        let wrong = cwd.join("wrong-cli");
+        w.set_command_fixture(&cli, fixture).unwrap();
+
+        let err = w.command(&wrong, &[], &cwd).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "trial fixture requires CLI {}, got {}",
+                cli.display(),
+                wrong.display()
+            )
+        );
+        assert!(w.commands[0].get("codexBin").is_none());
+        cleanup(w, out);
     }
 
     #[test]

@@ -56,9 +56,6 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
     });
     let fixture = std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_FIXTURE");
     let result = (|| {
-        if let Some(path) = &fixture {
-            w.set_command_fixture(&exe, path.as_os_str().into())?;
-        }
         fs::create_dir_all(&w.repo)?;
         let repo = w.repo.clone();
         let root = w.root.clone();
@@ -75,6 +72,10 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
         )?;
         w.assertion("git init repo".into(), code == 0)?;
         fs::write(repo.join(".gitignore"), ".agent-tmp/\n")?;
+        // The Git setup uses the ordinary environment. All following children are CLI calls.
+        if let Some(path) = &fixture {
+            w.set_command_fixture(&exe, path.as_os_str().into())?;
+        }
         submit_preflight(&mut w, &exe)
     })();
     let verdict = match &result {
