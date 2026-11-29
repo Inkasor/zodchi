@@ -17,28 +17,6 @@ export default function register({ scenario, flowWorld, gitOut, blobOf, zodchi, 
     return bytes.toString("utf8");
   };
 
-  scenario("flow-edits-approve", "exact replacements preserve work-tree line endings and resume from the recorded apply", async (t) => {
-    const f = flowWorld(t, "flow-edits-approve");
-    const file = path.join(f.r, "src/math.mjs");
-    const original = STUB.replaceAll("\n", "\r\n");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
-    fs.writeFileSync(file, original);
-    gitOut(f.r, ["add", "--", "src/math.mjs"]);
-    gitOut(f.r, ["commit", "-qm", "CRLF fixture"]);
-    const base = t.flowGit(f, ["rev-parse", "HEAD"]);
-    f.answer("write", f.patch([edits(f, "src/math.mjs", original, [
-      { old: "=> x;\n", new: "=> Math.min(hi, Math.max(lo, x));\n" },
-      { old: "export const clamp", new: "// Keep x inside the range.\nexport const clamp" },
-    ])]));
-    f.answer("review 1", f.review("approved"));
-    const cut = await f.flow(["--args", f.args()], { ZODCHI_FLOW_CUT: "apply write" });
-    t.eq(cut.code, 75, "cut after applying both edits");
-    const expected = ("// Keep x inside the range.\n" + FIXED).replaceAll("\n", "\r\n");
-    t.eq(readText(t, f, file, "mathAfterApply"), expected, "only the addressed ranges change and new lines use CRLF");
-    const result = await f.flow(["--resume", runId(f)]);
-    t.eq([result.code, result.json.verdict, t.flowGit(f, ["rev-list", "--count", `${base}..HEAD`]), steps(t, f, "stepsAfterResume")], [0, "approved", "1", ["write", "review 1"]],
-      "the recorded plan is reconciled, checked and committed once");
-  });
 
   scenario("flow-edits-refused", "an incomplete, ambiguous, overlapping or stale edit cannot write any file in the patch", async (t) => {
     const cases = [

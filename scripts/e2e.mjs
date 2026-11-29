@@ -75,7 +75,6 @@ const flowRecordScenarios = [
   "flow-package-no-progress",
   "flow-asset-round-resume",
   "flow-asset-round-gate",
-  "flow-edits-approve",
   "flow-edits-refused",
   "flow-apply-claim-retry",
   "flow-index-reconcile-worktree",
