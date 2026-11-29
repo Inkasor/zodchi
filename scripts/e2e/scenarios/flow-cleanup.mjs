@@ -10,7 +10,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
   const readEvents = (journal) => fs.readFileSync(path.join(journal, "events.jsonl"), "utf8")
     .trim().split("\n").map(JSON.parse);
   const observePaths = (t, name, ...files) =>
-    t.observe?.(name, files.map(file => [file, fs.existsSync(file)]));
+    t.observeCleanup?.(name, files.map(file => [file, fs.existsSync(file)]));
   const fixtureRead = (root, file, encoding = "utf8") => {
     const relative = path.relative(fs.realpathSync(root), fs.realpathSync(file));
     if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
@@ -47,11 +47,11 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
     });
   };
   const sweepEvents = (t, f, result) => {
-    if (t.observe && (!/^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$/.test(result.runId) ||
+    if (t.observeCleanup && (!/^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$/.test(result.runId) ||
       !samePath(result.journal, path.join(f.w.zhome, "flows", result.runId)))) {
       throw new Error("cleanup observation has the wrong journal");
     }
-    const events = t.observe
+    const events = t.observeCleanup
       ? fixtureRead(f.w.zhome, path.join(result.journal, "events.jsonl")).trim().split("\n").map(JSON.parse)
       : readEvents(result.journal);
     return events.filter(event => event.action === "build-cache sweep");
@@ -66,7 +66,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
   };
   const packageArgs = (t, f, name, extra) => {
     const args = f.args(extra);
-    t.observe?.(name, [args, fixtureRead(f.w.dir, args)]);
+    t.observeCleanup?.(name, [args, fixtureRead(f.w.dir, args)]);
     return ["--args", args];
   };
   const mainRef = f => fixtureRead(f.r, path.join(f.r, ".git", "refs", "heads", "main"));
@@ -105,22 +105,22 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
 `);
     gitOut(f.r, ["add", "--", "make-old.mjs"]);
     gitOut(f.r, ["commit", "-qm", "Add cache fixture"]);
-    t.observe?.("underBase", mainRef(f));
+    t.observeCleanup?.("underBase", mainRef(f));
     f.answer("write", f.patch([f.modify(math, STUB, FIXED)]));
     f.answer("review 1", f.review("approved"));
-    if (t.observe && fs.existsSync(ready)) throw new Error("artifact path already exists before the check");
+    if (t.observeCleanup && fs.existsSync(ready)) throw new Error("artifact path already exists before the check");
     const result = await f.flow(packageArgs(t, f, "packageArgs", { checks: ["node make-old.mjs"], verify: [] }));
     t.eq(result.code, 0, "the check completes");
-    t.observe?.("packageHead", mainRef(f));
-    const artifact = t.observe ? fixtureRead(f.w.dir, ready) : fs.readFileSync(ready, "utf8");
+    t.observeCleanup?.("packageHead", mainRef(f));
+    const artifact = t.observeCleanup ? fixtureRead(f.w.dir, ready) : fs.readFileSync(ready, "utf8");
     t.ok(fs.existsSync(artifact), "the under-limit cache retains its old artifact");
-    if (t.observe && !samePath(artifact, path.join(result.json.rounds[0].checks.checkout, "target", "debug", "deps", "old"))) {
+    if (t.observeCleanup && !samePath(artifact, path.join(result.json.rounds[0].checks.checkout, "target", "debug", "deps", "old"))) {
       throw new Error("artifact path was not produced by the expected check checkout");
     }
-    t.observe?.("artifact", [ready, artifact, fixtureRead(f.w.zhome, artifact)]);
+    t.observeCleanup?.("artifact", [ready, artifact, fixtureRead(f.w.zhome, artifact)]);
     const sweeps = sweepEvents(t, f, result.json);
     t.ok(!sweeps.length, "no automatic sweep is journaled");
-    t.observe?.("underSweeps", sweeps);
+    t.observeCleanup?.("underSweeps", sweeps);
   });
 
   scenario("flow-cleanup-command", "preview and reclaim disk space while preserving an interrupted application", async (t) => {
@@ -131,11 +131,11 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
     const approved = await f.flow(packageArgs(t, f, "packageArgs", { isolated: true }));
     t.eq([approved.code, approved.json?.application?.status], [0, "pending"], "an isolated candidate is approved");
     const { runId, journal, candidate } = approved.json;
-    if (t.observe) {
+    if (t.observeCleanup) {
       if (!/^\d{8}-\d{6}-[0-9a-f]{6}$/.test(runId)) throw new Error("invalid isolated candidate run");
       const ref = path.join(f.r, ".git", "refs", "zodchi", "candidates", runId, "1");
       const workspace = path.join(f.w.zhome, "flow-candidates", runId);
-      t.observe("candidateRefs", [
+      t.observeCleanup("candidateRefs", [
         fixtureRead(f.r, ref),
         fixtureRead(f.w.zhome, path.join(workspace, ".git", "refs", "heads", "flow-candidate")),
       ]);
@@ -152,7 +152,7 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
     t.eq(JSON.parse(pendingContents).runId, runId, "the pending receipt points at this run");
     t.eq([JSON.parse(claimContents).run, JSON.parse(claimContents).status],
       [runId, "open"], "the interrupted application owns the shared claim");
-    t.observe?.("cutRecords", [[claim, claimContents], [pending, pendingContents]]);
+    t.observeCleanup?.("cutRecords", [[claim, claimContents], [pending, pendingContents]]);
 
     const old = new Date(Date.now() - 3 * 86_400_000).toISOString();
     const events = readEvents(journal).map(event => event.kind === "finished" ? { ...event, at: old } : event);
@@ -203,9 +203,9 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
         `the default profile reports ${path.basename(file)} without archiving it`);
       const current = fs.readFileSync(file, "utf8");
       t.eq(current, contents, `the default profile preserves ${path.basename(file)}`);
-      if (t.observe) defaultRecords.push([file, current]);
+      if (t.observeCleanup) defaultRecords.push([file, current]);
     }
-    t.observe?.("defaultRecords", defaultRecords);
+    t.observeCleanup?.("defaultRecords", defaultRecords);
 
     const preview = await flow(t, f, flags, env);
     t.eq([preview.code, preview.json?.bytesFreed], [0, 0], "the default invocation is a dry run");
@@ -236,10 +236,10 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
     }
     const destination = lookup(applied.json, stale).movedTo;
     t.eq(path.relative(packages, destination).split(path.sep)[0], ".removed", "the stale claim is archived under packages");
-    const archived = t.observe ? fixtureRead(packages, destination) : fs.readFileSync(destination, "utf8");
+    const archived = t.observeCleanup ? fixtureRead(packages, destination) : fs.readFileSync(destination, "utf8");
     t.eq(JSON.parse(archived), staleClaim, "the archived claim retains its contents");
     t.ok(fs.existsSync(journal) && fs.existsSync(pending), "the journal and pending application survive cleanup");
-    t.observe?.("staleArchive", [destination, archived]);
+    t.observeCleanup?.("staleArchive", [destination, archived]);
     observePaths(t, "applyPaths", goneCheck, goneCache, marker, existingCheck, existingCache,
       writers, temp, unused, stale, journal, pending);
 
@@ -247,7 +247,7 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
     const head = gitOut(f.r, ["rev-parse", "HEAD"]);
     t.eq([resumed.code, resumed.json?.status, head],
       [0, "applied", candidate.commit], "the interrupted application reaches the approved commit");
-    t.observe?.("appliedHead", head);
+    t.observeCleanup?.("appliedHead", head);
 
     fs.renameSync(journal, path.join(f.w.dir, "retired-journal"));
     const sharedRecords = [claim, pending].map(file => [file, fs.readFileSync(file, "utf8")]);
@@ -258,9 +258,9 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
       const current = lookup(sharedPreview.json, file)?.removed === false && fs.readFileSync(file, "utf8");
       t.ok(current === contents,
         `preview lists and keeps the shared ${path.basename(file)} after its journal disappears`);
-      if (t.observe) previewRecords.push([file, current]);
+      if (t.observeCleanup) previewRecords.push([file, current]);
     }
-    t.observe?.("sharedRecords", previewRecords);
+    t.observeCleanup?.("sharedRecords", previewRecords);
 
     const sharedCleanup = await flow(t, f, ["cleanup", "--claims", "--apply"], env);
     t.eq(sharedCleanup.code, 0, "the owning custom home can archive the stale shared records");
@@ -270,14 +270,14 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
       t.ok(item?.removed && !fs.existsSync(file), `cleanup archives the shared ${path.basename(file)}`);
       t.eq(path.relative(legacyPackages, item.movedTo).split(path.sep)[0], ".removed",
         "the shared record is archived in the default profile");
-      const current = t.observe ? fixtureRead(legacyPackages, item.movedTo) : fs.readFileSync(item.movedTo, "utf8");
+      const current = t.observeCleanup ? fixtureRead(legacyPackages, item.movedTo) : fs.readFileSync(item.movedTo, "utf8");
       t.eq(current, contents, "the archived record retains its contents");
-      if (t.observe) sharedArchives.push([item.movedTo, current, fs.existsSync(file)]);
+      if (t.observeCleanup) sharedArchives.push([item.movedTo, current, fs.existsSync(file)]);
     }
-    t.observe?.("sharedArchives", sharedArchives);
+    t.observeCleanup?.("sharedArchives", sharedArchives);
 
     // Exercise inspection failures only where this process is subject to Unix mode bits.
-    t.observe?.("inspectionGuard", process.platform === "win32" ? "windows" : "unix");
+    t.observeCleanup?.("inspectionGuard", process.platform === "win32" ? "windows" : "unix");
     if (process.platform !== "win32") {
       const errors = cleanupWorld(t, "flow-cleanup-cache-inspection-errors");
       const checks = path.join(errors.w.zhome, "flow-checks");
@@ -299,7 +299,7 @@ fs.writeFileSync(${JSON.stringify(ready)}, file);
       try {
         let denied = false;
         try { fs.readdirSync(blockedWriter); } catch (error) { denied = error.code === "EACCES"; }
-        t.observe?.("inspectionDenied", denied);
+        t.observeCleanup?.("inspectionDenied", denied);
         if (denied) {
           const result = await flow(t, errors, ["cleanup", "--apply"]);
           t.ok(result.json?.errors.length > 0, "inspection failures remain reported");
@@ -327,11 +327,11 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
 `);
     gitOut(busy.r, ["add", "--", "wait-check.mjs"]);
     gitOut(busy.r, ["commit", "-qm", "Add waiting check"]);
-    t.observe?.("busyBase", mainRef(busy));
+    t.observeCleanup?.("busyBase", mainRef(busy));
     busy.answer("write", busy.patch([busy.modify(math, STUB, FIXED)]));
     busy.answer("review 1", busy.review("approved"));
     write(path.join(busy.w.zhome, "flow.json"), JSON.stringify({ cacheLimitGb: 0 }));
-    if (t.observe && fs.existsSync(ready)) throw new Error("check marker already exists before launch");
+    if (t.observeCleanup && fs.existsSync(ready)) throw new Error("check marker already exists before launch");
     const running = busy.flow(packageArgs(t, busy, "busyArgs", { checks: ["node wait-check.mjs"], verify: [] }));
     let oldBuild;
     try {
@@ -343,11 +343,11 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
       const record = path.join(busyCheck, "repository.json");
       const saved = fs.readFileSync(record, "utf8");
       t.ok(samePath(JSON.parse(saved).path, busy.r), "checkout publication preserves the repository record");
-      t.observe?.("busyRecord", [ready, fixtureRead(busy.w.dir, ready), record, saved]);
+      t.observeCleanup?.("busyRecord", [ready, fixtureRead(busy.w.dir, ready), record, saved]);
       write(record, JSON.stringify({ path: path.join(busy.w.dir, "missing-repository"), lastUsed: old }));
       write(path.join(busyCache, "payload"), "busy cache");
       const protectedResult = await flow(t, busy, ["cleanup", "--apply"]);
-      t.observe?.("busyKeptBefore", busySizes(busy, protectedResult.json));
+      t.observeCleanup?.("busyKeptBefore", busySizes(busy, protectedResult.json));
       t.eq(protectedResult.code, 0, "cleanup runs while the check slot is busy");
       t.ok(fs.existsSync(busyCheck) && fs.existsSync(busyCache), "cleanup keeps both directories of a busy cache");
       observePaths(t, "busyCaches", busyCheck, busyCache);
@@ -356,20 +356,20 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
       const oldTime = new Date(Date.now() - 48 * 3600_000);
       fs.utimesSync(oldBuild, oldTime, oldTime);
       const protectedBuild = await flow(t, busy, ["cleanup", "--apply"]);
-      t.observe?.("busyKeptAfter", busySizes(busy, protectedBuild.json));
+      t.observeCleanup?.("busyKeptAfter", busySizes(busy, protectedBuild.json));
       t.ok(fs.existsSync(oldBuild), "the busy slot protects build artifacts");
       observePaths(t, "busyBuild", oldBuild);
       write(record, saved);
     } finally {
       write(release, "release");
       const completed = await running;
-      t.observe?.("busyHead", mainRef(busy));
+      t.observeCleanup?.("busyHead", mainRef(busy));
       t.ok(!fs.existsSync(oldBuild), "the over-limit cache is swept after the check");
       const sweeps = sweepEvents(t, busy, completed.json);
       t.ok(sweeps.some(event => event.bytesBefore > event.bytesAfter),
         "the automatic sweep records its byte counts");
       observePaths(t, "busyAfter", oldBuild);
-      t.observe?.("busySweeps", sweeps);
+      t.observeCleanup?.("busySweeps", sweeps);
     }
   });
 
@@ -400,7 +400,7 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
     const retired = path.join(flows, retiredName);
     t.ok(!fs.existsSync(old) && fs.existsSync(path.join(retired, "journal", "run.json")), "the journal was moved into the retirement directory");
     observePaths(t, "retiredMove", old, path.join(retired, "journal", "run.json"));
-    t.observe?.("retiredLock", fixtureRead(retired, path.join(retired, "journal", "lock", "owner.json")));
+    t.observeCleanup?.("retiredLock", fixtureRead(retired, path.join(retired, "journal", "lock", "owner.json")));
     await reclaim("retired-journal", retired);
 
     f.answer("write", f.patch([f.modify(math, STUB, FIXED)]));
@@ -416,14 +416,14 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
     const stage = path.join(parent, stageName);
     t.ok(fs.existsSync(path.join(stage, math)) && !fs.existsSync(path.join(parent, "checkout")), "the candidate tree is still staged");
     observePaths(t, "stagePaths", path.join(stage, math), path.join(parent, "checkout"));
-    t.observe?.("stageRun", runId);
-    t.observe?.("stageAlternates", fixtureRead(stage, path.join(stage, ".git", "objects", "info", "alternates")));
-    t.observe?.("stageCommit", stageCommit(stage));
-    t.observe?.("stageMath", fixtureRead(stage, path.join(stage, math)));
+    t.observeCleanup?.("stageRun", runId);
+    t.observeCleanup?.("stageAlternates", fixtureRead(stage, path.join(stage, ".git", "objects", "info", "alternates")));
+    t.observeCleanup?.("stageCommit", stageCommit(stage));
+    t.observeCleanup?.("stageMath", fixtureRead(stage, path.join(stage, math)));
     await reclaim("check-stage", stage);
     const resumed = await f.flow(["--resume", runId]);
     t.eq([resumed.code, resumed.json?.approved], [0, true], "the interrupted package stages a new checkout and resumes to approval");
-    t.observe?.("packageHead", mainRef(f));
+    t.observeCleanup?.("packageHead", mainRef(f));
 
     const partial = path.join(flows, ".cleanup-partial");
     const evidence = path.join(partial, "journal", "events.jsonl");
@@ -439,7 +439,7 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
     const actualPending = fs.readFileSync(pending, "utf8");
     t.eq(evidenceContents, "remaining journal evidence\n", "the partial legacy journal survives");
     t.eq(actualPending, pendingContents, "the pending application receipt survives");
-    t.observe?.("partialRecords", [[evidence, evidenceContents], [pending, actualPending]]);
+    t.observeCleanup?.("partialRecords", [[evidence, evidenceContents], [pending, actualPending]]);
     fs.unlinkSync(pending);
     await reclaim("retired-journal", partial);
   });

@@ -897,6 +897,17 @@ for (const [argv, declared, extra] of [
     assert.throws(() => compare(left, changed, nodeExe, rustExe), pattern);
   }
 }
+{
+  const nodeSource = path.resolve('historical-source');
+  const native = path.join(path.dirname(rustExe), 'zodchi-e2e-fake-codex-flow' + (process.platform === 'win32' ? '.exe' : ''));
+  const oracle = path.join(nodeSource, 'scripts', 'e2e', 'fake-codex-flow.mjs');
+  const recorded = (program, codexBin) => ({
+    scenario: 'flow-method-question-resume', commands: [{ program, codexBin }],
+  });
+  for (const [left, right] of [[native, native], [oracle, oracle], [undefined, native]]) {
+    assert.throws(() => compare(recorded(nodeExe, left), recorded(rustExe, right), nodeExe, rustExe, nodeSource), /wrong Flow fixture/);
+  }
+}
 if (process.argv.includes('--unit-only')) process.exit(0);
 const run = (...args) => spawnSync(process.execPath, [pair, ...args, scenario], { encoding: 'utf8' });
 const positive = run();

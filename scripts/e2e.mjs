@@ -82,7 +82,8 @@ if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch ro
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
 const recordFlow = Boolean(record && flowRecordScenarios.includes(record.scenario));
 if (record && (argv.length !== 1 || (!recordFlow && !["cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "flow-isolated-apply", "flow-wave-validate", "cli-commands"].includes(record.scenario)) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
-if (recordFlow) record.observations = [];
+const recordCleanup = recordFlow && record.scenario.startsWith("flow-cleanup-");
+if (recordFlow) record.observations = recordCleanup ? Object.create(null) : [];
 const recordCli = record?.scenario === "cli-commands";
 const cliEnv = env => recordCli ? { env: Object.fromEntries([
   "HOME", "USERPROFILE", "ZODCHI_HOME", "CODEX_HOME", "ZODCHI_ROLES", "ZODCHI_CODEX_BIN",
@@ -128,7 +129,12 @@ class Trace {
     this.file = path.join(traces, `${name}.log`);
     this.lines = [];
     this.cleanups = [];
+    if (recordCleanup) this.observeCleanup = (key, value) => {
+      if (Object.hasOwn(record.observations, key)) throw new Error(`duplicate cleanup observation: ${key}`);
+      record.observations[key] = value;
+    };
   }
+  get recordingFlow() { return recordFlow; }
   log(text) {
     this.lines.push(redact(text));
   }
@@ -222,6 +228,7 @@ function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = 
       const err = fs.readFileSync(`${base}.err`, "utf8") + spawnError;
       if (record) {
         const entry = { program, argv: args, cwd: cwd || process.cwd(), code, stdout: out, stderr: err, stdoutBytes: [...fs.readFileSync(`${base}.out`)], stderrBytes: [...fs.readFileSync(`${base}.err`)], inputBytes, waveInputs, timedOut, ...cliEnv(env) };
+        if (recordFlow && program === ZODCHI) entry.codexBin = env.ZODCHI_CODEX_BIN;
         if (recordCli && ["account", "check"].includes(args[0])) {
           const file = path.join(env.CODEX_HOME, "fake-exited");
           entry.fakeExitedBytes = fs.existsSync(file) ? [...fs.readFileSync(file)] : null;

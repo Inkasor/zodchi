@@ -52,9 +52,25 @@ function mismatch(field, expected, actual, roots) {
   return `${field}: expected ${display(expected)}; actual ${display(actual)}`;
 }
 
-export function compare(a, b, nodeExe, rustExe) {
+function bindFlowFixture(record, executable, expected) {
+  const commands = record.commands.map((command, index) => {
+    if (command.program !== executable) {
+      if (Object.hasOwn(command, 'codexBin')) throw new Error(`unexpected fixture on command ${index}`);
+      return command;
+    }
+    if (command.codexBin !== expected) throw new Error(`wrong Flow fixture on command ${index}`);
+    return { ...command, codexBin: '<flow-fixture>' };
+  });
+  return { ...record, commands };
+}
+
+export function compare(a, b, nodeExe, rustExe, nodeSource = project) {
   const flowCompare = flowComparators.get(a.scenario) ?? flowComparators.get(b.scenario);
-  if (flowCompare) return flowCompare(a, b, nodeExe, rustExe);
+  if (flowCompare) {
+    const left = bindFlowFixture(a, nodeExe, path.join(nodeSource, 'scripts', 'e2e', 'fake-codex-flow.mjs'));
+    const right = bindFlowFixture(b, rustExe, path.join(path.dirname(rustExe), 'zodchi-e2e-fake-codex-flow' + suffix));
+    return flowCompare(left, right, nodeExe, rustExe);
+  }
   if (a.scenario === cliCommands || b.scenario === cliCommands) return compareCliCommands(a, b, nodeExe, rustExe);
   if (a.scenario === isolated && b.scenario === isolated) return compareIsolated(a, b, nodeExe, rustExe);
   if (a.scenario !== id || b.scenario !== id) return compareJobs(a, b, nodeExe, rustExe);
@@ -1129,7 +1145,7 @@ function checkoutOracle(checkout, source, env, revision) {
   }
 }
 
-export function recordNodeOracle(checkout, temp, oracle, bin, env) {
+export function recordNodeOracle(checkout, temp, oracle, bin, env, sourceReceipt) {
   const { scenario, mode, revision } = oracle;
   const pinned = mode === 'pinned';
   const nodeRoot = path.join(temp, 'node');
@@ -1157,6 +1173,7 @@ export function recordNodeOracle(checkout, temp, oracle, bin, env) {
       throw new Error(`Node oracle ${revision} did not produce a passing recording for ${scenario}`);
     }
     if (scenario === cliCommands) verifyCliCheckout(data, source);
+    if (sourceReceipt) sourceReceipt.checkout = source;
     return data;
   } finally {
     if (pinned) fs.rmSync(source, { recursive: true, force: true, maxRetries: 3 });
@@ -1214,7 +1231,8 @@ function main() {
     const harness = buildHarness();
     result.harness = { revision: oracle.candidateRevision, sha256: sha256File(harness) };
     result.executables = { node: sha256File(process.execPath), candidate: binHashes(bin) };
-    const left = recordNodeOracle(project, temp, oracle, bin, env.node);
+    const nodeSource = {};
+    const left = recordNodeOracle(project, temp, oracle, bin, env.node, nodeSource);
     const nodeBin = process.platform === 'win32' ? path.join(nodeRoot, 'bin') : bin;
     result.executables.oracle = binHashes(nodeBin);
     result.executables.rust = binHashes(bin);
@@ -1232,7 +1250,7 @@ function main() {
       verifyCliCheckout(right, project);
       result.roles = { node: roleReceipt(left), rust: roleReceipt(right) };
     }
-    compare(left, right, path.join(nodeBin, binaries[0]), path.join(bin, binaries[0]));
+    compare(left, right, path.join(nodeBin, binaries[0]), path.join(bin, binaries[0]), nodeSource.checkout);
     result.verdict = 'pass';
   } catch (error) {
     result.error = error.message;
