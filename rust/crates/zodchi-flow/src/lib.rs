@@ -395,6 +395,15 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
         return match path {
             [] => Ok(Exit { code: 0, result: json!({ "usage": USAGE, "catalog": compiled_catalog() }) }),
             [name] if name == "cleanup" => cleanup::cli(&args[1..]),
+            [name] if name == "integrate" => {
+                let mut exit = command_help::usage_for(path).ok_or_else(|| GatewayError(USAGE.into()))?;
+                let usage = exit.result["usage"].as_str().expect("integration help has usage");
+                exit.result["usage"] = json!(format!("{usage}{}", concat!(
+                    "\n       zodchi flow integrate --skip <run-id> --onto refs/heads/<branch> --reason <text>",
+                    "\n       zodchi flow integrate --replace <run-id> --with <approved-run-id> --onto refs/heads/<branch> --reason <text>",
+                )));
+                Ok(exit)
+            }
             [name] if !command_help::is_control(name) => {
                 let entry = registry::catalog_entry(name)
                     .ok_or_else(|| GatewayError(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.")))?;

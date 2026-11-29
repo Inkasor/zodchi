@@ -1,6 +1,8 @@
 //! Admission and durable FIFO storage for local branch integration.
 
+mod recovery;
 mod runner;
+pub(crate) use recovery::resolve_head;
 pub(crate) use runner::drain;
 
 use crate::candidate::{approved_candidate, latest};
@@ -59,24 +61,43 @@ fn direct_commit(git: &Git, reference: &str) -> Result<Option<String>> {
 pub(crate) fn enqueue(git: &Git, home: &Path, id: &str, target: &str) -> Result<Value> {
     target_tip(git, target)?;
     let common = common_dir(git)?;
+    let (journal, repo) = candidate_run(home, id, &common, target)?;
+    let queue = Queue::new(home, &common, target)?;
+    // Serialize admission before taking the run lock so concurrent retries can wait
+    // for each other and validate the same receipt before returning its position.
+    let locked = queue.lock()?;
+    let _run_lock = journal.lock()?;
+    let (entry, tip) = approved_entry(git, home, id, target, &journal, &repo)?;
+    if let Some(reason) = runner::target_drift(&queue.read()?, &tip) {
+        return fail(reason);
+    }
+    locked.append(entry)
+}
+
+fn candidate_run(home: &Path, id: &str, common: &Path, target: &str) -> Result<(Journal, PathBuf)> {
     let (journal, run) = Journal::open(home, id)?;
     let repo = run["repo"]
         .as_str()
         .map(Path::new)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| GatewayError(format!("Run {id} has no absolute repository path.")))?;
-    if common_dir(&Git::new(repo))? != common {
+    if common_dir(&Git::new(repo))?.as_path() != common {
         return fail("Candidate belongs to a different repository.");
     }
     if run["branch"] != target {
         return fail("Candidate belongs to a different target branch.");
     }
+    Ok((journal, repo.to_path_buf()))
+}
 
-    let queue = Queue::new(home, &common, target)?;
-    // Serialize admission before taking the run lock so concurrent retries can wait
-    // for each other and validate the same receipt before returning its position.
-    let locked = queue.lock()?;
-    let _run_lock = journal.lock()?;
+fn approved_entry(
+    git: &Git,
+    home: &Path,
+    id: &str,
+    target: &str,
+    journal: &Journal,
+    repo: &Path,
+) -> Result<(Value, String)> {
     let events = journal.snapshot()?;
     let mut source = Source::load(home, repo, id)?;
     if source.run["branch"] != target {
@@ -96,19 +117,17 @@ pub(crate) fn enqueue(git: &Git, home: &Path, id: &str, target: &str) -> Result<
         return fail("The retained candidate has been replaced since approval.");
     }
     let tip = target_tip(git, target)?;
-    if !git.test(&["merge-base", "--is-ancestor", &approved.base, &tip])? {
+    if !git.test(&["--no-replace-objects", "merge-base", "--is-ancestor", &approved.base, &tip])? {
         return fail("The approved base is no longer an ancestor of the target branch.");
     }
-    if let Some(reason) = runner::target_drift(&queue.read()?, &tip) {
-        return fail(reason);
-    }
-    locked.append(json!({
+    let entry = json!({
         "runId": id,
         "base": approved.base,
         "commit": approved.commit,
         "tree": approved.tree,
         "candidateRef": candidate_ref,
-    }))
+    });
+    Ok((entry, tip))
 }
 
 pub(crate) fn status(git: &Git, home: &Path, target: &str) -> Result<Value> {
@@ -146,6 +165,21 @@ impl<'a> Queue<'a> {
             .create(true)
             .truncate(false)
             .open(self.dir.join("lock"))?;
+        self.lock_file(file)
+    }
+
+    fn lock_existing(&self) -> Result<LockedQueue<'_, 'a>> {
+        let file = OpenOptions::new().read(true).write(true).open(self.dir.join("lock"));
+        match file {
+            Ok(file) => self.lock_file(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fail("This branch has no queue to recover.")
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn lock_file(&self, file: File) -> Result<LockedQueue<'_, 'a>> {
         file.lock()?;
         Ok(LockedQueue {
             queue: self,
@@ -170,6 +204,7 @@ impl<'a> Queue<'a> {
             || state["gitCommonDir"] != self.common
             || state["target"] != self.target
             || !state["entries"].is_array()
+            || state.get("ownerDecisions").is_some_and(|decisions| !decisions.is_array())
         {
             return fail(format!(
                 "Invalid branch integration queue {}.",
@@ -180,6 +215,13 @@ impl<'a> Queue<'a> {
     }
 }
 
+fn recorded_decision<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
+    state["ownerDecisions"]
+        .as_array()?
+        .iter()
+        .find(|decision| decision["entry"]["runId"] == id)
+}
+
 struct LockedQueue<'queue, 'scope> {
     queue: &'queue Queue<'scope>,
     _lock: File,
@@ -188,6 +230,9 @@ struct LockedQueue<'queue, 'scope> {
 impl LockedQueue<'_, '_> {
     fn append(&self, entry: Value) -> Result<Value> {
         let mut state = self.queue.read()?;
+        if entry["runId"].as_str().is_some_and(|id| recorded_decision(&state, id).is_some()) {
+            return fail("An owner decision already removed this run from the queue.");
+        }
         let entries = state["entries"]
             .as_array_mut()
             .expect("validated queue entries");
