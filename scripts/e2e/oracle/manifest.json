@@ -293,12 +293,14 @@
   {
    "id": "flow-fork-publish-guard",
    "source": "scripts/e2e/scenarios/flow-check-records.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-review-check-records",
    "source": "scripts/e2e/scenarios/flow-check-records.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-check-slot",
@@ -353,12 +355,14 @@
   {
    "id": "flow-cleanup-command",
    "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-cleanup-interrupted",
    "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-research-drain-failed-peer",
@@ -453,27 +457,32 @@
   {
    "id": "flow-edits-approve",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-edits-refused",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-index-reconcile-worktree",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-index-rollback",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-claim-close-error",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-entry-local",
@@ -587,12 +596,14 @@
   {
    "id": "flow-method-question-resume",
    "source": "scripts/e2e/scenarios/flow-method-question.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-method-question-validation",
    "source": "scripts/e2e/scenarios/flow-method-question.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-ops-script",
@@ -677,12 +688,14 @@
   {
    "id": "flow-rubric-probe-guard",
    "source": "scripts/e2e/scenarios/flow-rubric-probe.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-rubric-probe-resume",
    "source": "scripts/e2e/scenarios/flow-rubric-probe.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-server-approve",
@@ -747,7 +760,8 @@
   {
    "id": "flow-workspace-audit-copies",
    "source": "scripts/e2e/scenarios/flow-workspace-audit.mjs",
-   "rust": null
+   "rust": null,
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-writer-env",
@@ -957,19 +971,22 @@
    "id": "flow-apply-claim-retry",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
    "rust": null,
-   "added": "2026-11-29"
+   "added": "2026-11-29",
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-cleanup-build-cache",
    "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
    "rust": null,
-   "added": "2026-11-29"
+   "added": "2026-11-29",
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-cleanup-under-limit",
    "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
    "rust": null,
-   "added": "2026-11-29"
+   "added": "2026-11-29",
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-isolated-line-endings",
@@ -1011,7 +1028,8 @@
    "id": "flow-workspace-audit-search",
    "source": "scripts/e2e/scenarios/flow-workspace-audit.mjs",
    "rust": null,
-   "added": "2026-11-29"
+   "added": "2026-11-29",
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   }
  ]
 }
