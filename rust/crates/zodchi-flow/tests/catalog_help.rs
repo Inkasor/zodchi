@@ -215,3 +215,91 @@ fn branch_review_help_matches_validator() {
         "unknownHelpProbe",
     );
 }
+
+fn cli_args(words: &[&str]) -> Vec<String> {
+    words.iter().copied().map(String::from).collect()
+}
+
+#[test]
+fn control_help_uses_the_public_command_forms() {
+    for (name, required) in [
+        ("status", &["--short [--json]", "--handoff [--text]"][..]),
+        ("wait", &["--all [--repo <directory>]", "--on stage", "--after <cursor|start>"]),
+        ("runs", &["--active", "--live", "--repo", "--short"]),
+        ("attention", &["--repo", "--short", "--json"]),
+        ("guide", &["--repo", "--json"]),
+        ("cancel", &["--reason <text>"]),
+        ("close", &["--reason <text>"]),
+        ("cleanup", &["--apply", "--retention-days", "--retention-hours", "--claims"]),
+        ("integrate", &["--onto <ref>", "--from <commit>", "--check <command>", "--status <ref>",
+            "--enqueue <run-id> --onto refs/heads/<branch>", "--queue-status refs/heads/<branch>",
+            "--drain refs/heads/<branch>"]),
+        ("land", &["--expect <commit>"]),
+        ("wave", &["validate <plan>", "retry <wave-id> --final", "skip <wave-id>"]),
+        ("budget", &["--add-calls <n>", "--add-minutes <n>"]),
+        ("remark", &["--file <text>"]),
+        ("reply", &["--file <text>", "--answered 1,2|all", "--no-new-decisions", "--allow-files"]),
+        ("apply", &["<run-id>"]),
+        ("list", &["--repo <directory>"]),
+    ] {
+        let prefix = format!("zodchi flow {name} ");
+        for flag in ["-h", "--help"] {
+            let args = cli_args(&[name, flag]);
+            let (exit, text) = zodchi_flow::terminal_cli(&args).unwrap();
+            assert_eq!(exit.code, 0, "{name} {flag}");
+            assert!(text.is_none());
+            assert!(!zodchi_flow::starts_run(&args));
+            let usage = exit.result["usage"].as_str().unwrap();
+            assert!(usage.starts_with(&format!("Usage: {prefix}")));
+            assert!(usage.lines().all(|line| line.contains(prefix.as_str())));
+            for form in required {
+                assert!(usage.contains(*form), "{name} help is missing {form}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wave_help_can_target_a_subcommand() {
+    let long = zodchi_flow::cli(&cli_args(&["wave", "retry", "--help"])).unwrap();
+    let short = zodchi_flow::cli(&cli_args(&["wave", "retry", "-h"])).unwrap();
+    assert_eq!((long.code, short.code), (0, 0));
+    assert_eq!(long.result, short.result);
+    let usage = long.result["usage"].as_str().unwrap();
+    assert!(usage.contains("retry <wave-id> <node> --reason <text>"));
+    assert!(usage.contains("retry <wave-id> --final"));
+    assert!(usage.lines().all(|line| line.contains("zodchi flow wave retry ")));
+
+    let run = zodchi_flow::cli(&cli_args(&["wave", "run", "--help"])).unwrap();
+    assert_eq!(run.code, 0);
+    assert_eq!(run.result["usage"], "Usage: zodchi flow wave run <plan> [--detach]");
+}
+
+#[test]
+fn help_preserves_workflow_catalog_and_parser_errors() {
+    let listed = zodchi_flow::cli(&cli_args(&["list"])).unwrap();
+    assert_eq!(listed.code, 0);
+    for flag in ["-h", "--help"] {
+        let root = zodchi_flow::cli(&cli_args(&[flag])).unwrap();
+        assert_eq!(root.code, 0);
+        assert_eq!(root.result["catalog"], listed.result);
+        for workflow in ["code-package", "verify"] {
+            let args = cli_args(&[workflow, flag]);
+            assert!(!zodchi_flow::starts_run(&args));
+            let exit = zodchi_flow::cli(&args).unwrap();
+            assert_eq!(exit.code, 0);
+            assert_eq!(exit.result, help(workflow));
+        }
+    }
+    assert!(help("verify")["positionals"]["commit-or-ref"].is_string());
+
+    for (args, expected) in [
+        (&["unknown-workflow", "-h"][..], "No workflow \"unknown-workflow\""),
+        (&["wave", "unknown", "--help"][..], "Usage: zodchi flow"),
+        (&["wait", "--timeout-min", "--help"][..], "--timeout-min needs a finite"),
+        (&["list", "--bad"][..], "No workflow \"list\""),
+    ] {
+        let error = zodchi_flow::cli(&cli_args(args)).err().expect("invalid call");
+        assert!(error.0.starts_with(expected), "{args:?}: {}", error.0);
+    }
+}

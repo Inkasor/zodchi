@@ -9,11 +9,33 @@ use zodchi_core::util::{fail, iso, GatewayError, Result};
 #[allow(unused_imports)]
 pub(crate) use crate::input_common::{args_digest, args_match, model_context, scrub, Scrubber};
 
+const MAX_INPUT_BYTES: usize = 8192;
+const MAX_TEXT_CHARS: usize = 2000;
+
 pub(crate) fn read_input(file: &str, media_reply: bool) -> Result<String> {
-    let mut raw = String::new();
-    fs::File::open(file)?.take(8193).read_to_string(&mut raw)?;
-    if raw.len() > 8192 || raw.trim().is_empty() || (!media_reply && raw.chars().count() > 2000) || raw.contains('\0') {
-        return fail("Workflow input must contain between 1 and 2000 characters of text.");
+    read_input_from(fs::File::open(file)?, media_reply)
+}
+
+fn read_input_from(reader: impl Read, media_reply: bool) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    // The lookahead byte may be the start of a multibyte character.
+    if bytes.len() > MAX_INPUT_BYTES {
+        if media_reply {
+            return fail(format!("Media reply JSON exceeds {MAX_INPUT_BYTES} bytes. Shorten the JSON and retry."));
+        }
+        return fail(format!("Text input exceeds {MAX_INPUT_BYTES} bytes. Shorten or summarize it and retry."));
+    }
+    let raw = String::from_utf8(bytes)
+        .map_err(|_| GatewayError("Workflow input is invalid UTF-8. Save the file as UTF-8 and retry.".into()))?;
+    if raw.contains('\0') {
+        return fail("Workflow input contains a NUL character. Remove it and retry.");
+    }
+    if raw.trim().is_empty() {
+        return fail("Workflow input is empty or whitespace-only. Provide a nonempty input file and retry.");
+    }
+    if !media_reply && raw.chars().count() > MAX_TEXT_CHARS {
+        return fail(format!("Text input exceeds {MAX_TEXT_CHARS} characters. Shorten or summarize it and retry."));
     }
     Ok(raw)
 }
@@ -255,4 +277,69 @@ pub(crate) fn record_answer(journal: &mut Journal, id: &str, mut event: Value, a
     }
     journal.append(event)?;
     Ok(Exit { result, code: 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_byte_limit_when_lookahead_splits_a_character() {
+        let input = format!("{}\u{1f642}", "a".repeat(MAX_INPUT_BYTES));
+        assert_eq!(
+            read_input_from(input.as_bytes(), false).unwrap_err().0,
+            "Text input exceeds 8192 bytes. Shorten or summarize it and retry."
+        );
+        assert_eq!(
+            read_input_from(input.as_bytes(), true).unwrap_err().0,
+            "Media reply JSON exceeds 8192 bytes. Shorten the JSON and retry."
+        );
+    }
+
+    #[test]
+    fn reports_invalid_utf8_in_files_within_the_byte_limit() {
+        for input in [&b"fixture\xff"[..], &b"fixture\xf0\x9f"[..]] {
+            assert_eq!(
+                read_input_from(input, false).unwrap_err().0,
+                "Workflow input is invalid UTF-8. Save the file as UTF-8 and retry."
+            );
+        }
+    }
+
+    #[test]
+    fn distinguishes_nul_from_empty_or_blank_input() {
+        assert_eq!(
+            read_input_from(&b"fixture\0text"[..], false).unwrap_err().0,
+            "Workflow input contains a NUL character. Remove it and retry."
+        );
+        for input in ["", " \r\n\t\u{2003}"] {
+            assert_eq!(
+                read_input_from(input.as_bytes(), false).unwrap_err().0,
+                "Workflow input is empty or whitespace-only. Provide a nonempty input file and retry."
+            );
+        }
+    }
+
+    #[test]
+    fn text_limit_counts_multibyte_characters_and_surrounding_whitespace() {
+        let mut input = "\u{1f642}".repeat(MAX_TEXT_CHARS);
+        assert_eq!(read_input_from(input.as_bytes(), false).unwrap(), input);
+        input.push('\n');
+        assert_eq!(
+            read_input_from(input.as_bytes(), false).unwrap_err().0,
+            "Text input exceeds 2000 characters. Shorten or summarize it and retry."
+        );
+    }
+
+    #[test]
+    fn media_json_can_use_the_full_byte_limit() {
+        let mut input = json!({ "decision": "reject", "ownerWords": "Fixture" }).to_string();
+        input.push_str(&" ".repeat(MAX_INPUT_BYTES - input.len()));
+        assert_eq!(read_input_from(input.as_bytes(), true).unwrap(), input);
+        input.push(' ');
+        assert_eq!(
+            read_input_from(input.as_bytes(), true).unwrap_err().0,
+            "Media reply JSON exceeds 8192 bytes. Shorten the JSON and retry."
+        );
+    }
 }

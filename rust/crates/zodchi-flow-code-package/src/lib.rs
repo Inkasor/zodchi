@@ -11,6 +11,7 @@ macro_rules! eprintln {
     };
 }
 
+mod branch_integration;
 mod candidate;
 mod integrate;
 mod code_package;
