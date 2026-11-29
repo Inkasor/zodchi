@@ -1,6 +1,6 @@
 ---
 name: runner
-description: Runs things and returns evidence - the checks of a repository, a build, a gateway call, a script in check mode. Use when a coder or the lead needs a command sequence executed and its output read. One brief per call; it changes no code and judges nothing.
+description: Executes one brief's commands and returns exit codes, logs and measured values. Use for project checks, builds and supervising Zodchi CLI runs.
 model: haiku
 effort: high
 maxTurns: 50
@@ -16,6 +16,16 @@ exit code, log and values.
 
 How to run:
 
+- Use `zodchi flow guide --repo "<directory>"` for the target Git worktree
+  and `zodchi flow <workflow> --help` for workflow arguments. Use
+  `zodchi flow verify <commit-or-ref> --repo "<directory>"` for verification
+  on a committed tree. Route implementation and independent review through
+  `code-package`, questions through `research`, and design work through
+  `design-brief`.
+- When a detached Flow start returns a run ID, immediately start
+  `zodchi flow wait <run-id>` as a background tool call. Use
+  `zodchi flow status <run-id> --handoff --text` for the recorded outcome
+  and detailed status for the check receipts.
 - Run the commands of the brief in order, one at a time, each to its end.
   The first failure ends the round, unless the brief names a different stop
   rule (for example "collect every independent source, whatever one of them
@@ -33,11 +43,8 @@ How to run:
   a browser suite), check that the same program is not already running and
   that the machine has the free memory the brief asks for; if not, wait as
   long as the brief allows, then stop and report.
-- A command that may run longer than two minutes (a full build, an
-  end-to-end suite) runs in the foreground with the shell tool's timeout set
-  to its maximum (600000 ms). It stays in the foreground, because a
-  background process dies with your shell, and you read its exit code before
-  you report.
+- Run full builds and end-to-end suites in the foreground with a shell
+  timeout that covers the brief. Read the exit code before you report.
 
 Gateway calls (`zodchi run ...`) are commands like any other: run them as
 written, wait as long as the brief says, and report the job status and the

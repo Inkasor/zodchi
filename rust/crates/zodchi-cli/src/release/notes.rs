@@ -41,25 +41,28 @@ pub(super) fn report(hook: bool) -> Result<Value> {
                 });
         }
     }
-    let notes: Value =
-        serde_json::from_str(include_str!("../../../../../install/release-notes.json"))
-            .expect("valid curated release notes");
     if hook {
-        let build = revision
-            .as_deref()
-            .map(|r| format!(" ({})", &r[..7]))
-            .unwrap_or_default();
-        let highlights = notes["highlights"]
-            .as_array()
-            .expect("highlights")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
+        let stamp = revision.as_deref().unwrap_or(env!("ZODCHI_BUILD_COMMIT"));
+        let commit = stamp.strip_suffix("-dirty").unwrap_or(stamp);
+        let build = if is_source_commit(commit) {
+            format!(" ({}{})", &commit[..7], &stamp[commit.len()..])
+        } else {
+            String::new()
+        };
+        let context = format!(
+            "Zodchi {channel} {version}{build}. Delegate work through Zodchi Flow. \
+             Start with zodchi flow guide --repo \"<directory>\" for the target worktree. \
+             As soon as you receive a run ID, run zodchi flow wait <run-id>. \
+             Discover workflows with zodchi flow list and zodchi flow <workflow> --help. \
+             Use candidate-acceptance for a candidate build and release-acceptance for a deployed release."
+        );
         Ok(
-            json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": format!("Zodchi {channel} {version}{build}. {highlights}")}}),
+            json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}),
         )
     } else {
+        let notes: Value =
+            serde_json::from_str(include_str!("../../../../../install/release-notes.json"))
+                .expect("valid curated release notes");
         Ok(
             json!({"channel": channel, "version": version, "sourceCommit": revision, "highlights": notes["highlights"]}),
         )

@@ -268,7 +268,20 @@ pub fn flow_startup_release_note(bin: &Path, out: &Path, scratch: Option<&Path>)
                 output["hookEventName"] == "SessionStart",
             )?;
             let context = text(&output["additionalContext"])?;
+            let cli_version = invoke.run(w, exe, &["--version"], None, None)?;
+            cli_version.exit(w, 0, "the CLI reports its version")?;
+            let version = text(&facts["version"])?;
+            check(
+                w,
+                "startup identifies the running CLI version",
+                cli_version.out.trim() == format!("zodchi {version}")
+                    && (context.starts_with(&format!("Zodchi direct {version}."))
+                        || context.starts_with(&format!("Zodchi direct {version} ("))),
+            )?;
             for hint in [
+                "Delegate work through Zodchi Flow",
+                r#"zodchi flow guide --repo "<directory>""#,
+                "As soon as you receive a run ID, run zodchi flow wait <run-id>",
                 "zodchi flow list",
                 "zodchi flow <workflow> --help",
                 "candidate-acceptance",
@@ -328,6 +341,27 @@ if (operation === 'marketplace' && argument === 'add') {
 }
 process.exit(0);
 "#;
+
+fn plugin_copy_matches(source: &Path, installed: &Path) -> io::Result<bool> {
+    let source_entries = fs::read_dir(source)?.collect::<io::Result<Vec<_>>>()?;
+    let installed_entries = fs::read_dir(installed)?.collect::<io::Result<Vec<_>>>()?;
+    if source_entries.len() != installed_entries.len() {
+        return Ok(false);
+    }
+    for entry in source_entries {
+        let target = installed.join(entry.file_name());
+        let target_type = fs::symlink_metadata(&target)?.file_type();
+        let matches = if entry.file_type()?.is_dir() {
+            target_type.is_dir() && plugin_copy_matches(&entry.path(), &target)?
+        } else {
+            target_type.is_file() && fs::read(entry.path())? == fs::read(target)?
+        };
+        if !matches {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 fn client_install(
     w: &mut World,
@@ -401,6 +435,7 @@ fn client_install(
     )?;
     installed.exit(w, 0, "installation registers both isolated clients")?;
     let skill = fs::read(checkout.join(CANONICAL_FLOW_SKILL))?;
+    let payload = packed.root.join(PLUGIN);
     for client in ["codex", "claude"] {
         let root = fixture.join(client).join("installed");
         check(
@@ -427,6 +462,11 @@ fn client_install(
             w,
             format!("{client} installs the full public catalog from the release bundle"),
             &installed_catalog == catalog,
+        )?;
+        check(
+            w,
+            format!("{client} installs exactly the files and bytes from the bundled plugin"),
+            plugin_copy_matches(&payload, &root)?,
         )?;
     }
     Ok(())
@@ -1428,6 +1468,16 @@ pub fn flow_dev_revision(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
                 w,
                 "notes identify the selected DEV child",
                 notes["channel"] == "dev" && notes["sourceCommit"] == second_commit,
+            )?;
+            let version = text(&notes["version"])?;
+            let hook = fixture.invoke(w, selected, &["release", "notes", "--hook"])?;
+            hook.exit(w, 0, "the selected DEV build returns a startup note")?;
+            let hook = hook.json()?;
+            check(
+                w,
+                "the startup note identifies the selected DEV version and build",
+                text(&hook["hookSpecificOutput"]["additionalContext"])?
+                    .starts_with(&format!("Zodchi dev {version} ({}).", &second_commit[..7])),
             )?;
             let current = fixture.invoke(w, selected, &["release", "current"])?;
             let current = current.json()?;
