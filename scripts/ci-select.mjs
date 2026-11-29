@@ -89,8 +89,9 @@ const scenarioName = /^[a-z0-9][a-z0-9-]*$/;
 // Accepted parity cites the paired run, candidate commit and verification receipt.
 const parityReceipt = /^\d{4}-\d{2}-\d{2} .+ Node\/Rust paired run; .+; commit [0-9a-f]{7,40}; flow verify \S+$/;
 
-export function loadCoverage() {
-  const { scenarios } = JSON.parse(fs.readFileSync(oracleManifest, "utf8"));
+// Programmatic callers can provide a fixture file that goes through the same manifest checks.
+export function loadCoverage(coverageManifest = oracleManifest) {
+  const { scenarios } = JSON.parse(fs.readFileSync(coverageManifest, "utf8"));
   const pinned = new Map();
   const ports = new Map();
   for (const { id, source, rust, provisional } of scenarios) {
@@ -121,9 +122,9 @@ async function readRegistrations(file) {
   return registered;
 }
 
-export async function selectChanges(files, versionOnly = new Set(), readSource = readRegistrations) {
+export async function selectChanges(files, versionOnly = new Set(), readSource = readRegistrations, coverageManifest) {
   if (!files.length) return full;
-  const { pinned, ports } = loadCoverage();
+  const { pinned, ports } = loadCoverage(coverageManifest);
   const sources = new Set();
   const names = new Set();
   for (const file of files) {
@@ -317,7 +318,7 @@ function listNodeScenarios(node) {
     const prefix = `No scenario ${sentinel}. Scenarios:`;
     const message = listing.stderr?.trim();
     if (listing.status !== 1 || (message !== prefix && !message?.startsWith(prefix + " "))) {
-      throw new Error(`Could not list Node scenarios: ${listing.error?.message || message || listing.signal || listing.status}`);
+      throw new Error(`Could not list Node scenarios: ${listing.error?.code ?? listing.signal ?? `exit ${listing.status}`}`);
     }
     const names = message.slice(prefix.length).trim();
     return checkedRegistry(names ? names.split(", ") : [], "Node");
@@ -329,7 +330,7 @@ function listNodeScenarios(node) {
 function listRustScenarios([program, ...args]) {
   const listing = spawnSync(program, [...args, "--list"], { cwd: root, encoding: "utf8", timeout: 30_000 });
   if (listing.status !== 0) {
-    throw new Error(`Could not list Rust scenarios: ${listing.error?.message || listing.stderr?.trim() || listing.signal || listing.status}`);
+    throw new Error(`Could not list Rust scenarios: ${listing.error?.code ?? listing.signal ?? `exit ${listing.status}`}`);
   }
   let names;
   try {
@@ -347,13 +348,11 @@ function runChild([program, ...prefix], args, env = process.env, stdio = "inheri
   return new Promise(resolve => {
     const child = spawn(program, [...prefix, ...args], { cwd: root, env, stdio, windowsHide: true });
     child.once("error", error => {
-      console.error(error.message);
       resolve({ status: 1, exitCode: null, signal: null, error: error.message });
     });
     child.once("close", (exitCode, signal) => {
       if (exitCode === -1073741502 || exitCode === 3221225794) {
-        const error = `${program} could not initialize (0xC0000142, exit ${exitCode})`;
-        console.error(error);
+        const error = `${path.basename(program)} could not initialize (0xC0000142, exit ${exitCode})`;
         resolve({ status: 2, exitCode, signal, error });
       } else {
         resolve({ status: exitCode === 0 || exitCode === 2 ? exitCode : 1, exitCode, signal });
@@ -365,14 +364,48 @@ function runChild([program, ...prefix], args, env = process.env, stdio = "inheri
 async function runNodeShard(names, out, { node, binDir }) {
   if (!names.length) return 0;
   for (const name of names) fs.rmSync(path.join(out, `${name}.log`), { force: true });
-  const { status: code } = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, ...names]);
+  const { status: code, error } = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, ...names]);
+  if (error) console.error(shortDiagnostic(redact(error)));
   if (code !== 0) return code;
   const missing = names.filter(name => !fs.existsSync(path.join(out, `${name}.log`)));
   if (missing.length) console.error(`Missing Node traces: ${missing.join(", ")}`);
   return missing.length ? 1 : 0;
 }
 
-const redact = text => text.replace(/zs_[A-Za-z0-9_-]+/g, "zs_<redacted>").replace(/(Bearer\s+)\S+/gi, "$1<redacted>");
+const homePaths = [os.homedir(), process.env.HOME, process.env.USERPROFILE].filter(home => home && home.length > 3);
+const homePrefixes = new RegExp([
+  String.raw`[a-z]:[/\\]+Users[/\\]+[^/\\\r\n"']+`,
+  String.raw`/(?:home|Users)/[^/\r\n"']+|/root(?=/|$)`,
+  ...new Set(homePaths.map(home => home.split(/[/\\]/)
+    .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[/\\\\]+"))),
+].join("|"), "gi");
+
+const redact = text => text.replace(homePrefixes, "<home>")
+  .replace(/zs_[A-Za-z0-9_-]+/g, "zs_<redacted>").replace(/(Bearer\s+)\S+/gi, "$1<redacted>");
+
+function displayPath(file) {
+  const relative = path.relative(root, file);
+  return redact(path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep) ? file : relative);
+}
+
+function shortDiagnostic(text) {
+  return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ").trim().replace(/^(.{240}).+$/u, "$1…");
+}
+
+function runnerSummary(stderr) {
+  const lines = stderr.trimEnd().split(/\r?\n/);
+  // The harness displays an io::Error. Git errors and panics can include raw
+  // subprocess output or assertion values on subsequent lines.
+  if (lines.some(line => /^thread .* panicked at /.test(line))) return "runner panicked";
+  const git = lines.map(line => /^git(?: hash-object)? failed \((?:Some\(-?\d+\)|None)\)(?=:)/.exec(line)?.[0]).findLast(Boolean);
+  if (git) return git;
+  const terminal = lines.at(-1);
+  if (/^(?:assertion failed: |timed out waiting for |command timed out$|STATUS_DLL_INIT_FAILED$)/.test(terminal)) {
+    return shortDiagnostic(terminal.split(/[{\[]/, 1)[0]);
+  }
+  const osError = /\(os error -?\d+\)$/.exec(terminal);
+  return osError ? `runner I/O error ${osError[0]}` : "";
+}
 
 function publishRustTrace(name, raw, trace, code) {
   const receipt = path.join(raw, `${name}.json`);
@@ -400,22 +433,62 @@ function publishRustTrace(name, raw, trace, code) {
   fs.writeFileSync(trace, sanitized + "\n");
 }
 
+const logLimit = 64 * 1024;
+const headLimit = logLimit / 4;
+const tailLimit = logLimit - headLimit;
+const tailContext = 6; // Enough to see a Bearer prefix crossing the tail boundary.
+const truncationMarker = "[diagnostic truncated]\n";
+
+function boundedExcerpt(head, tail) {
+  const beginning = Buffer.from(head);
+  if (tail === undefined && beginning.length <= logLimit) return head;
+  const headWindow = beginning.subarray(0, headLimit);
+  const start = headWindow.subarray(0, headWindow.lastIndexOf(10) + 1);
+  const end = Buffer.from(tail ?? head);
+  const offset = Math.max(0, end.length - (logLimit - start.length - truncationMarker.length));
+  const tailWindow = end.subarray(offset);
+  const firstBreak = tailWindow.indexOf(10);
+  const suffix = offset === 0 || end[offset - 1] === 10
+    ? tailWindow
+    : tailWindow.subarray(firstBreak === -1 ? tailWindow.length : firstBreak + 1);
+  return start.toString("utf8") + truncationMarker + suffix.toString("utf8");
+}
+
 function publishRustLog(source, target) {
   try {
-    const limit = 64 * 1024;
-    const buffer = Buffer.alloc(limit + 1);
     const fd = fs.openSync(source, "r");
-    let length;
+    let excerpt;
     try {
-      length = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      const size = fs.fstatSync(fd).size;
+      const read = (length, position) => {
+        const buffer = Buffer.alloc(length);
+        const count = fs.readSync(fd, buffer, 0, length, position);
+        return buffer.toString("utf8", 0, count);
+      };
+      if (size <= logLimit) {
+        excerpt = boundedExcerpt(redact(read(size, 0)));
+      } else {
+        const head = read(headLimit, 0);
+        const tailOffset = Math.max(headLimit, size - tailLimit - tailContext);
+        const tail = read(size - tailOffset, tailOffset);
+        const firstBreak = tail.indexOf("\n");
+        // Keep whole lines at the cuts. The discarded partial line can end with a
+        // Bearer prefix (even when split by the cut), followed by a token on the next line.
+        const before = firstBreak === -1 ? "" : tail.slice(0, firstBreak).trimEnd().toLowerCase();
+        let end = firstBreak === -1 ? "" : redact(tail.slice(firstBreak + 1));
+        if (end && (before.endsWith("bearer") || "bearer".endsWith(before))) {
+          end = end.replace(/^(\s*)\S+/, "$1<redacted>");
+        }
+        excerpt = boundedExcerpt(redact(head.slice(0, head.lastIndexOf("\n") + 1)), end);
+      }
     } finally {
       fs.closeSync(fd);
     }
-    const text = buffer.toString("utf8", 0, Math.min(length, limit));
-    const excerpt = length > limit ? redact(text.slice(0, text.lastIndexOf("\n") + 1)) + "[diagnostic truncated]\n" : redact(text);
     fs.writeFileSync(target, excerpt);
+    return excerpt;
   } catch (error) {
-    console.error(`Could not publish Rust log: ${redact(error.message)}`);
+    console.error(`Could not publish Rust log: ${shortDiagnostic(redact(error.message))}`);
+    return "";
   }
 }
 
@@ -423,6 +496,7 @@ function publishRustDiagnostics(name, raw, out, result, receiptError) {
   const diagnostic = fs.mkdtempSync(path.join(out, `${name}-diagnostics-`));
   fs.writeFileSync(path.join(diagnostic, "diagnostic.json"),
     JSON.stringify({ scenario: name, ...result, error: result.error && redact(result.error), receiptError }, null, 2) + "\n");
+  let stderr = "";
   if (fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory()) {
     // The harness puts command streams in --out or a direct pending-N subdirectory.
     // The isolated world is a sibling of --out. Only regular, known log paths are published.
@@ -430,7 +504,8 @@ function publishRustDiagnostics(name, raw, out, result, receiptError) {
     for (const entry of fs.readdirSync(raw, { withFileTypes: true })) {
       const source = path.join(raw, entry.name);
       if (entry.isFile() && (commandLog.test(entry.name) || /^runner\.(?:stdout|stderr)$/.test(entry.name) || entry.name === `${name}.log`)) {
-        publishRustLog(source, path.join(diagnostic, entry.name));
+        const excerpt = publishRustLog(source, path.join(diagnostic, entry.name));
+        if (entry.name === "runner.stderr") stderr = excerpt;
       } else if (entry.isDirectory() && /^pending-\d+$/.test(entry.name)) {
         const logs = fs.readdirSync(source, { withFileTypes: true }).filter(log => log.isFile() && commandLog.test(log.name));
         if (!logs.length) continue;
@@ -440,7 +515,9 @@ function publishRustDiagnostics(name, raw, out, result, receiptError) {
       }
     }
   }
-  console.log(`Rust diagnostics for ${name} saved to ${diagnostic}`);
+  const reason = (result.status === 0 && receiptError) || (result.error && shortDiagnostic(redact(result.error))) ||
+    runnerSummary(stderr) || receiptError || (result.status === 2 ? "runner blocked" : "runner failed");
+  console.error(`Rust ${name}: ${reason}. Diagnostics: ${displayPath(diagnostic)}`);
 }
 
 async function runRustScenario(name, scratch, out, rust, binDir) {
@@ -472,17 +549,16 @@ async function runRustScenario(name, scratch, out, rust, binDir) {
   try {
     publishRustTrace(name, raw, trace, code);
   } catch (error) {
-    receiptError = redact(error.message);
-    console.error(`Rust trace for ${name}: ${receiptError}`);
+    receiptError = shortDiagnostic(redact(error.message));
   }
   if (code !== 0 || receiptError !== null) {
     try {
       publishRustDiagnostics(name, raw, out, result, receiptError);
     } catch (error) {
-      console.error(`Could not publish Rust diagnostics for ${name}: ${redact(error.message)}`);
+      console.error(`Could not publish Rust diagnostics for ${name}: ${shortDiagnostic(redact(error.message))}`);
     }
   }
-  console.log(`Rust ${name}: exit ${code}`);
+  console.log(`Rust ${name}: exit ${result.exitCode ?? result.signal ?? "unavailable"}`);
   return code === 0 && receiptError !== null ? 1 : code;
 }
 
@@ -512,10 +588,10 @@ async function runRustShard(names, out, { rust, binDir }) {
       try {
         fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
       } catch {
-        console.log(`Rust scratch still in use: ${scratch}`);
+        console.log(`Rust scratch still in use: ${displayPath(scratch)}`);
       }
     } else {
-      console.log(`Kept Rust scratch for inspection: ${scratch}`);
+      console.log(`Kept Rust scratch for inspection: ${displayPath(scratch)}`);
     }
   }
 }
@@ -531,12 +607,13 @@ export async function runE2e(plan, out, {
   binDir = path.resolve(env.CI_E2E_BIN_DIR || path.resolve(root, env.CARGO_TARGET_DIR || "rust/target", "debug")),
   node = [process.execPath, runner],
   rust = [path.join(binDir, exe("zodchi-e2e"))],
+  coverageManifest,
 } = {}) {
   if (plan.mode === "skip") return 0;
   if (!["full", "selected"].includes(plan.mode) || !Array.isArray(plan.scenarios)) {
     throw new Error("Invalid CI e2e plan");
   }
-  const { pinned, ports } = loadCoverage();
+  const { pinned, ports } = loadCoverage(coverageManifest);
   const nodeNames = listNodeScenarios(node);
   const rustNames = ports.size ? listRustScenarios(rust) : new Set();
   for (const id of ports.keys()) {
