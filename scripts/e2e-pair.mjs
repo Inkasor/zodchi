@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const id = 'gateway-wait-keys-first-missing';
-const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', 'flow-isolated-apply'];
+const isolated = 'flow-isolated-apply';
+const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', isolated];
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, 'rust', 'target'));
 
@@ -34,6 +36,7 @@ function mismatch(field, expected, actual, roots) {
 }
 
 export function compare(a, b, nodeExe, rustExe) {
+  if (a.scenario === isolated && b.scenario === isolated) return compareIsolated(a, b, nodeExe, rustExe);
   if (a.scenario !== id || b.scenario !== id) return compareJobs(a, b, nodeExe, rustExe);
   const fail = message => { throw new Error(message); };
   const equal = (x, y, field) => { if (!isDeepStrictEqual(x, y)) fail(mismatch(field, x, y, [a.root, b.root])); };
@@ -110,6 +113,328 @@ function rewriteJson(text, visit) {
   parse([]);
   for (const [at, length, replacement] of replacements.reverse()) text = text.slice(0, at) + replacement + text.slice(at + length);
   return text;
+}
+
+const flowRun = /^\d{8}-\d{6}-[0-9a-f]{6}(?![\s\S])/;
+const flowArgs = /^args-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json(?![\s\S])/;
+const oid = /^[0-9a-f]{40}(?![\s\S])/;
+const math = 'src/math.mjs';
+const branch = 'refs/heads/main';
+const stagingBranch = 'refs/heads/flow-candidate';
+const checkCommands = ['node test/math.test.mjs', 'node smoke.mjs'];
+
+function flowCheckout(home, repo) {
+  const slash = repo.replaceAll('\\', '/');
+  const folded = /^[A-Za-z]:\//.test(slash) ? slash.toLowerCase() : slash;
+  const name = folded.replace(/[^A-Za-z0-9]/gu, '-').slice(-16);
+  const digest = createHash('sha256').update(folded).digest('hex').slice(0, 12);
+  return path.join(home, 'flow-checks', name + '-' + digest, 'checkout');
+}
+
+function compareIsolated(a, b, nodeExe, rustExe) {
+  const equal = (x, y, label) => {
+    if (!isDeepStrictEqual(x, y)) throw new Error(mismatch(label, x, y, [a.root, b.root]));
+  };
+  const read = (file, label) => {
+    try { return fs.readFileSync(file); } catch (error) { throw new Error(label + ': ' + error.code); }
+  };
+  const parse = (bytes, label) => {
+    const text = Buffer.from(bytes).toString('utf8');
+    if (Buffer.from(text).equals(Buffer.from(bytes))) {
+      try { return JSON.parse(text); } catch {}
+    }
+    throw new Error(label + ' JSON');
+  };
+  const observe = (r, exe) => {
+    equal(r.verdict, 'pass', 'verdict');
+    if (!path.isAbsolute(r.root) || !plainRoot(r.root) || path.resolve(r.root) !== r.root) throw new Error('root form');
+    equal(r.commands.length, 12, 'step count');
+    equal(r.assertions.length, 24, 'assertion count');
+    if (r.assertions.some(x => x.passed !== true)) throw new Error('assertion failed');
+    const seed = path.join(r.root, 'flow-seed', 'repo');
+    const fixtures = [isolated, isolated + '-moved'].map(name => {
+      const dir = path.join(r.root, name);
+      return { dir, repo: path.join(dir, 'repo'), home: path.join(dir, 'zodchi-home') };
+    });
+    const steps = r.commands.map((c, i) => {
+      const label = 'step ' + i;
+      equal(c.program, i ? exe : 'git', label + ' executable');
+      equal(c.cwd, i ? fixtures[Number(i >= 9)].repo : r.root, label + ' cwd');
+      equal(c.timedOut, false, label + ' timeout');
+      equal(c.code, [0, 0, 0, 2, 75, 75, 75, 0, 0, 0, 75, 0][i], label + ' exit');
+      for (const field of ['stdoutBytes', 'stderrBytes']) {
+        if (!Array.isArray(c[field]) || c[field].some(n => !Number.isInteger(n) || n < 0 || n > 255))
+          throw new Error(label + ' ' + field);
+      }
+      return { ...c, stdout: Buffer.from(c.stdoutBytes).toString('latin1'), stderr: Buffer.from(c.stderrBytes).toString('latin1') };
+    });
+    equal(steps[0].argv, ['-c', 'init.defaultBranch=main', 'init', '-q', seed], 'git argv');
+
+    // Validate each complete token against its origin, then keep all surrounding bytes.
+    // The map keys describe exact JSON paths, including each array index.
+    function output(i, check) {
+      const label = 'step ' + i + ' stdoutBytes';
+      const c = steps[i];
+      const fields = new Map();
+      const bind = (p, value, kind) => fields.set(JSON.stringify(p), { value, kind });
+      const data = parse(c.stdoutBytes, label);
+      check(data, bind);
+      const visited = new Set();
+      c.stdout = rewriteJson(c.stdout, (p, token) => {
+        const key = JSON.stringify(p);
+        const field = fields.get(key);
+        if (!field) return;
+        if (visited.has(key)) throw new Error(label + ' duplicate ' + p.join('.'));
+        visited.add(key);
+        const decoded = Buffer.from(token, 'latin1').toString('utf8');
+        equal(decoded, JSON.stringify(field.value), label + ' ' + p.join('.'));
+        return bound('flow:' + field.kind);
+      });
+      equal(visited.size, fields.size, label + ' missing field');
+      return data;
+    }
+
+    const approved = (pkg, f, prefix, bind, pending) => {
+      const at = (p, v, kind) => bind([...prefix, ...p], v, kind ?? p.join('.'));
+      at(['runId'], f.run, 'run');
+      at(['journal'], f.journal);
+      at(['workspace'], f.workspace);
+      at(['write', 'changed', 0], f.workspace + '/' + math);
+      equal(pkg.write?.changed?.length, 1, 'write.changed count');
+      equal(pkg.base, f.base, 'package base');
+      equal(pkg.rounds?.length, f.rounds, 'round count');
+      equal(pkg.targetBranch, branch, 'target branch');
+      equal(pkg.verdict, 'approved', 'package verdict');
+      equal(pkg.approved, true, 'package approved');
+      const checks = (p, value, n, measured) => {
+        at([...p, 'checkout'], f.checkout, 'check checkout');
+        equal(value?.evidence?.length, checkCommands.length, 'check evidence count');
+        value.evidence.forEach((row, k) => {
+          const source = ['checks', 'args.verify'][k];
+          equal([row.command, row.source, row.exitCode], [checkCommands[k], source, 0], 'check evidence');
+          // PathBuf joins this directory as a single component containing a slash.
+          const expected = f.journal + path.sep + 'logs/checks-' + n + path.sep + ['checks-1.log', 'args-verify-1.log'][k];
+          at([...p, 'evidence', k, 'log'], expected, 'check log ' + n + ':' + source);
+          if (!Number.isSafeInteger(row.ms) || row.ms < 0) throw new Error('invalid check ms');
+          const key = n + ':' + source;
+          if (measured) f.measured.set(key, row.ms);
+          equal(row.ms, f.measured.get(key), 'repeated check ms');
+          at([...p, 'evidence', k, 'ms'], row.ms, 'check ms');
+        });
+      };
+      pkg.rounds.forEach((round, j) => {
+        const n = j + 1;
+        equal(round.n, n, 'round number');
+        equal(round.verdict, n === f.rounds ? 'approved' : 'changes_requested', 'round verdict');
+        equal(round.review?.verdict, round.verdict, 'review verdict');
+        equal(round.checks?.ok, true, 'checks verdict');
+        checks(['rounds', j, 'checks'], round.checks, n, pending);
+        checks(['rounds', j, 'verification'], round.verification, n, false);
+        at(['rounds', j, 'review', 'reviewFile'], f.journal + path.sep + 'reviews/review-' + n + '.json', 'review ' + n);
+        // isolatedEvidence proves these generated IDs from the candidate refs and staging chain.
+        at(['rounds', j, 'commit', 'commit'], round.commit.commit, 'candidate ' + n);
+        at(['rounds', j, 'commit', 'staging', 'commit'], round.commit.staging.commit, 'staging ' + n);
+        if (j) at(['rounds', j, 'commit', 'staging', 'parent'], pkg.rounds[j - 1].commit.staging.commit, 'staging ' + j);
+      });
+      checks(['verification'], pkg.verification, f.rounds, false);
+      const last = pkg.rounds.at(-1).commit;
+      equal([pkg.candidate?.round, pkg.candidate?.commit, pkg.candidate?.tree], [f.rounds, last?.commit, last?.tree], 'approved candidate');
+      at(['candidate', 'commit'], last.commit, 'candidate ' + f.rounds);
+      at(['candidate', 'ref'], f.ref, 'candidate ref');
+      if (pending) {
+        equal(pkg.application?.status, 'pending', 'pending application');
+        at(['application', 'command'], 'zodchi flow apply ' + f.run, 'application command');
+      } else {
+        at(['application', 'runId'], f.run, 'run');
+        at(['application', 'commit'], last.commit, 'candidate ' + f.rounds);
+      }
+    };
+
+    for (const [j, f] of fixtures.entries()) {
+      const i = j ? 9 : 1;
+      const c = steps[i];
+      const args = c.argv[3];
+      if (typeof args !== 'string' || !flowArgs.test(path.basename(args)) || args !== path.join(f.dir, path.basename(args)))
+        throw new Error('step ' + i + ' flow args argv');
+      equal(c.argv, ['flow', 'code-package', '--args', args], 'step ' + i + ' argv');
+      f.package = output(i, (pkg, bind) => {
+        if (typeof pkg?.runId !== 'string' || !flowRun.test(pkg.runId)) throw new Error('invalid runId');
+        Object.assign(f, {
+          run: pkg.runId, base: pkg.base, rounds: j ? 1 : 2, checkout: flowCheckout(f.home, f.repo),
+          journal: path.join(f.home, 'flows', pkg.runId), workspace: path.join(f.home, 'flow-candidates', pkg.runId),
+          measured: new Map(), args,
+        });
+        f.ref = 'refs/zodchi/candidates/' + f.run + '/' + f.rounds;
+        approved(pkg, f, [], bind, true);
+      });
+      // This progress message is the only stderr envelope with generated references.
+      const turns = j ? ['write', 'review 1'] : ['write', 'review 1', 'close 1', 'review 2'];
+      const eols = c.stderr.match(/\r?\n/g) ?? [];
+      const progress = run => turns.map((turn, k) => {
+        const model = turn.startsWith('review') ? 'fake-reviewer high' : 'fake-writer medium';
+        return run + ': ' + turn + ' · codex/' + model + ' · flow-' + run + '-' + turn.replace(' ', '-') + eols[k];
+      }).join('');
+      equal(eols.length, turns.length, 'step ' + i + ' stderrBytes progress count');
+      equal(c.stderr, Buffer.from(progress(f.run)).toString('latin1'), 'step ' + i + ' stderrBytes progress');
+      c.stderr = Buffer.from(progress('\u0000run\u0000')).toString('latin1');
+    }
+    const [first, moved] = fixtures;
+    if (first.run === moved.run) throw new Error('reused flow runId');
+    equal(moved.base, first.base, 'copied fixture base');
+    for (const [i, verb, trailing] of [[2, 'status', ['--handoff']], [3, 'apply', []], [4, 'apply', []],
+      [5, 'apply', []], [6, 'apply', []], [7, 'apply', []], [8, 'status', []], [10, 'apply', []], [11, 'apply', []]]) {
+      equal(steps[i].argv, ['flow', verb, (i >= 9 ? moved : first).run, ...trailing], 'step ' + i + ' argv');
+    }
+    for (const [i, cut] of [[4, 'files'], [5, 'index'], [6, 'branch'], [10, 'branch']]) {
+      equal(steps[i].stdout, '', 'step ' + i + ' stdoutBytes cut');
+      const diagnostic = 'zodchi flow: cut after candidate ' + cut + ' (ZODCHI_FLOW_CUT)';
+      if (![diagnostic + '\n', diagnostic + '\r\n'].includes(steps[i].stderr))
+        throw new Error('step ' + i + ' stderrBytes cut');
+    }
+    const status = (f, bind) => {
+      bind(['runId'], f.run, 'run');
+      bind(['repo'], f.repo, 'repo');
+      bind(['journal'], f.journal, 'journal');
+    };
+    output(2, (data, bind) => {
+      status(first, bind);
+      bind(['resultFile'], path.join(first.journal, 'result.json'), 'result file');
+      bind(['candidate', 'ref'], first.ref, 'candidate ref');
+      bind(['candidate', 'commit'], first.package.candidate.commit, 'candidate ' + first.rounds);
+      equal([data.base, data.candidate?.commit, data.candidate?.tree], [first.base, first.package.candidate.commit, first.package.candidate.tree], 'handoff candidate');
+      equal([data.review?.verdict, data.application?.status], ['approved', 'pending'], 'handoff verdict');
+    });
+    output(3, (data, bind) => {
+      bind(['runId'], first.run, 'run');
+      equal(data.status, 'blocked', 'conflict status');
+    });
+    for (const [i, f] of [[7, first], [11, moved]]) {
+      f.applied = output(i, (data, bind) => {
+        bind(['runId'], f.run, 'run');
+        equal([data.status, data.branch], ['applied', branch], 'application status');
+        if (i === 7) {
+          equal([data.commit, data.tree], [f.package.candidate.commit, f.package.candidate.tree], 'applied candidate');
+        } else {
+          equal(data.candidateCommit, f.package.candidate.commit, 'moved candidateCommit');
+          if (data.commit === data.candidateCommit) throw new Error('moved application reused the candidate');
+          bind(['candidateCommit'], f.package.candidate.commit, 'candidate ' + f.rounds);
+        }
+        bind(['commit'], data.commit, i === 7 ? 'candidate ' + f.rounds : 'moved application');
+      });
+    }
+    output(8, (data, bind) => {
+      status(first, bind);
+      approved(data.result, first, ['result'], bind, false);
+      equal(data.result, { ...first.package, application: first.applied }, 'completed status result');
+    });
+    equal(r.assertions[1]?.name, 'the fixture has its baseline commit ' + first.base, 'seed baseline assertion');
+    return { steps, fixtures, seed };
+  };
+
+  const left = observe(a, nodeExe), right = observe(b, rustExe);
+  equal(a.assertions, b.assertions, 'assertions');
+  left.steps.forEach((x, i) => {
+    const y = right.steps[i];
+    equal(x.stdout, y.stdout, 'step ' + i + ' stdoutBytes');
+    equal(x.stderr, y.stderr, 'step ' + i + ' stderrBytes');
+    equal(x.inputBytes, y.inputBytes, 'step ' + i + ' inputBytes');
+  });
+  equal(isolatedEvidence(left, read, parse, equal), isolatedEvidence(right, read, parse, equal), 'flow fixture evidence');
+}
+
+function isolatedEvidence({ seed, fixtures }, read, parse, equal) {
+  // The harness scratch directories are still live. Resolve the exact objects
+  // from their own repositories rather than accepting an ID from stdout alone.
+  const git = (repo, ...args) => {
+    const result = spawnSync('git', ['-C', repo, ...args], { windowsHide: true });
+    if (result.status !== 0) throw new Error('flow Git evidence ' + args[0] + ': ' + (result.error?.code ?? result.status));
+    return result.stdout;
+  };
+  const rev = (repo, spec) => git(repo, 'rev-parse', '--verify', '--end-of-options', spec).toString('utf8').trim();
+  const object = (repo, commit, parent, tree, label) => {
+    for (const id of [commit, parent, tree]) {
+      if (typeof id !== 'string' || !oid.test(id)) throw new Error(label + ' invalid object ID');
+    }
+    const bytes = git(repo, 'cat-file', 'commit', commit);
+    const prefix = Buffer.from('tree ' + tree + '\nparent ' + parent + '\n');
+    equal(bytes.subarray(0, prefix.length), prefix, label + ' parent and tree');
+    const metadata = bytes.subarray(prefix.length);
+    if (!metadata.subarray(0, 7).equals(Buffer.from('author '))) throw new Error(label + ' commit metadata');
+    return metadata;
+  };
+  // Independent runs author commits at different times. Preserve the exact
+  // identities, offsets, extra headers and message across runs.
+  const comparableMetadata = (metadata, label) => {
+    const headers = /^(author [^\r\n]* <[^>\r\n]*>) (0|[1-9]\d*) ([+-]\d{4})\n(committer [^\r\n]* <[^>\r\n]*>) (0|[1-9]\d*) ([+-]\d{4})\n/.exec(metadata.toString('latin1'));
+    if (!headers || ![headers[2], headers[5]].every(date => Number.isSafeInteger(Number(date))))
+      throw new Error(label + ' invalid commit dates');
+    return [headers[1], headers[3], headers[4], headers[6], metadata.subarray(headers[0].length)];
+  };
+  const base = rev(seed, 'HEAD');
+  return fixtures.map((f, i) => {
+    const pkg = f.package;
+    const applied = f.applied;
+    equal(f.base, base, 'seed HEAD');
+    equal(parse(read(f.args, 'flow args'), 'flow args'), {
+      label: 'clamp', brief: path.join(f.dir, 'brief.md'), repo: f.repo, files: [math],
+      checks: [checkCommands[0]], verify: [checkCommands[1]], isolated: true,
+    }, 'flow args file');
+    const run = parse(read(path.join(f.journal, 'run.json'), 'run receipt'), 'run receipt');
+    equal([run.runId, run.repo, run.base, run.branch, run.isolated], [f.run, f.repo, base, branch, true], 'run receipt');
+    equal(parse(read(path.join(f.journal, 'result.json'), 'result receipt'), 'result receipt'), pkg, 'result receipt');
+    const receipts = [];
+    const changed = (repo, from, to) => git(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', from, to).toString('utf8');
+    let staging = base;
+    let approvedMetadata;
+    for (const round of pkg.rounds) {
+      const label = 'round ' + round.n;
+      const commit = round.commit;
+      equal([commit.parent, commit.staging.parent], [base, staging], label + ' parents');
+      equal([round.checks.tree, round.verification.tree, commit.staging.tree], [commit.tree, commit.tree, commit.tree], label + ' trees');
+      equal(commit.staging.files, [math], label + ' staged paths');
+      equal(rev(f.repo, 'refs/zodchi/candidates/' + f.run + '/' + round.n), commit.commit, label + ' candidate ref');
+      approvedMetadata = object(f.repo, commit.commit, base, commit.tree, label + ' candidate');
+      staging = commit.staging.commit;
+      const stagedMetadata = object(f.workspace, staging, commit.staging.parent, commit.tree, label + ' staging');
+      equal(changed(f.repo, base, commit.commit), math + '\0', label + ' candidate paths');
+      equal(changed(f.workspace, commit.staging.parent, staging), math + '\0', label + ' staging paths');
+      receipts.push(comparableMetadata(approvedMetadata, label + ' candidate'), comparableMetadata(stagedMetadata, label + ' staging'));
+      for (const row of round.checks.evidence) receipts.push(read(row.log, label + ' check log'));
+      receipts.push(read(round.review.reviewFile, label + ' review receipt'));
+    }
+    equal(rev(f.workspace, stagingBranch), staging, 'staging head');
+    equal(pkg.verification.tree, pkg.candidate.tree, 'verified candidate tree');
+    equal(rev(f.repo, branch), applied.commit, 'applied branch');
+    equal(rev(f.repo, 'HEAD'), applied.commit, 'applied HEAD');
+    const parent = i ? rev(f.repo, 'HEAD^') : base;
+    const metadata = object(f.repo, applied.commit, parent, applied.tree, 'applied commit');
+    // The moved application calls Git::copy_commit in zodchi-flow-engine/src/git.rs.
+    // It rewrites the tree and parent lines and hashes the remaining bytes unchanged,
+    // so the approved commit's committer timestamp is preserved within the run.
+    equal(metadata, approvedMetadata, 'applied commit metadata');
+    equal(changed(f.repo, parent, applied.commit), math + '\0', 'applied paths');
+    const reviewed = git(f.repo, 'show', pkg.candidate.commit + ':' + math);
+    equal(git(f.repo, 'show', 'HEAD:' + math), reviewed, 'applied blob');
+    equal(git(f.repo, 'show', ':' + math), reviewed, 'applied index blob');
+    equal(read(path.join(f.repo, math), 'applied file'), reviewed, 'applied file bytes');
+    if (i) {
+      equal(rev(f.repo, 'HEAD~3'), base, 'moved target ancestry');
+      const empty = rev(f.repo, 'HEAD~2');
+      equal(changed(f.repo, base, empty), '', 'empty target commit paths');
+      equal(changed(f.repo, empty, parent), 'new-on-target.txt\0', 'moved target paths');
+      receipts.push(empty, parent, read(path.join(f.repo, 'new-on-target.txt'), 'moved target file'));
+    }
+    const journal = read(path.join(f.journal, 'events.jsonl'), 'application journal').toString('utf8');
+    const events = journal.trimEnd().split(/\r?\n/).map(line => parse(Buffer.from(line), 'journal row'));
+    const transition = events.filter(e => ['application intent', 'application finished'].includes(e.kind));
+    equal(transition.map(e => [e.kind, e.step]), [
+      ['application intent', 'apply candidate'], ['application finished', 'apply candidate'],
+    ], 'application journal transitions');
+    equal([transition[0].parent, transition[0].commit, transition[0].tree], [parent, applied.commit, applied.tree], 'application intent');
+    equal(transition[1].result, applied, 'application finished receipt');
+    receipts.push(git(f.repo, 'show', ':src/other.mjs'), read(path.join(f.repo, 'src/other.mjs'), 'unclaimed file'));
+    return receipts;
+  });
 }
 
 // The generated fields of a job record and the raw token each must be before it is bound. A null token stays
@@ -304,13 +629,10 @@ function compareJobs(a, b, nodeExe, rustExe) {
     equal(r.commands[0].cwd, r.root, 'git cwd');
     const initRepo = r.scenario.startsWith('flow-') ? path.join(r.root, 'flow-seed', 'repo') : repo;
     equal(r.commands[0].argv, ['-c', 'init.defaultBranch=main', 'init', '-q', initRepo], 'git argv');
-    let moved = false;
     r.commands.forEach((c, i) => {
       if (i) {
         equal(c.program, exe, `step ${i} executable`);
-        const movedRepo = path.join(r.root, 'flow-isolated-apply-moved', 'repo');
-        if (r.scenario === 'flow-isolated-apply' && c.cwd === movedRepo) moved = true;
-        equal(c.cwd, moved ? movedRepo : repo, `step ${i} cwd`);
+        equal(c.cwd, repo, `step ${i} cwd`);
       }
       equal(c.timedOut, false, `step ${i} timeout`);
       for (const field of ['stdoutBytes', 'stderrBytes', ...(c.inputBytes === undefined ? [] : ['inputBytes'])]) {
@@ -329,12 +651,6 @@ function compareJobs(a, b, nodeExe, rustExe) {
     const repo = path.join(r.root, r.scenario, 'repo');
     const initRepo = r.scenario.startsWith('flow-') ? path.join(r.root, 'flow-seed', 'repo') : repo;
     if (index === 0 && position === 4 && value === initRepo) return '<init-repo>';
-    if (r.scenario === 'flow-isolated-apply' && c.argv.slice(0, 3).join(' ') === 'flow code-package --args' && position === 3) {
-      const fixture = c.cwd === repo ? r.scenario : 'flow-isolated-apply-moved';
-      const dir = path.join(r.root, fixture);
-      if (path.dirname(value) !== dir || !/^args-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/.test(path.basename(value))) fail('flow args argv');
-      return `<${fixture}-args>`;
-    }
     if (r.scenario === 'flow-wave-validate' && position === 3 && c.argv.slice(0, 3).join(' ') === 'flow wave validate') {
       if (value !== path.join(r.root, r.scenario, 'wave.json')) fail('wave plan argv');
       return '<wave-plan>';
@@ -391,10 +707,6 @@ function compareJobs(a, b, nodeExe, rustExe) {
   equal(assertions(a), assertions(b), 'assertions');
   for (let i = 0; i < ac.length; i++) {
     const x = ac[i], y = bc[i];
-    if (i && a.scenario === 'flow-isolated-apply') {
-      const fixture = (r, c) => path.relative(r.root, c.cwd);
-      equal(fixture(a, x), fixture(b, y), `step ${i} cwd fixture`);
-    }
     if (a.scenario === 'flow-wave-validate' && x.argv.slice(0, 3).join(' ') === 'flow wave validate') {
       compareWaveInputs(x.waveInputs, y.waveInputs, a.root, b.root);
     }
@@ -542,12 +854,16 @@ function main() {
   const bin = path.join(target, 'flow-check');
   const record = path.join(temp, 'node.json');
   const harness = buildHarness();
-  const node = spawnSync(process.execPath, [path.join(project, 'scripts/e2e.mjs'), '--no-build', '--bin-dir', bin, '--out', nodeOut, '--record', record, '--scratch-root', nodeRoot, id], { cwd: nodeRoot, stdio: 'inherit' });
+  const env = id === isolated
+    ? Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(AUTHOR|COMMITTER)_DATE$/i.test(key)))
+    : process.env;
+  const preload = id === isolated ? ['--import', pathToFileURL(path.join(project, 'scripts/e2e/record-submit.mjs')).href] : [];
+  const node = spawnSync(process.execPath, [...preload, path.join(project, 'scripts/e2e.mjs'), '--no-build', '--bin-dir', bin, '--out', nodeOut, '--record', record, '--scratch-root', nodeRoot, id], { cwd: nodeRoot, env, stdio: 'inherit' });
   if (node.status !== 0) throw new Error(`Node scenario failed: ${node.status}; ${temp}`);
   const rustArgs = ['--bin-dir', bin, '--out', rustOut, '--scratch-root', rustRoot];
   if (mutation) rustArgs.push('--mutate', mutation);
   rustArgs.push(id);
-  const rust = spawnSync(harness, rustArgs, { cwd: rustRoot, stdio: 'inherit' });
+  const rust = spawnSync(harness, rustArgs, { cwd: rustRoot, env, stdio: 'inherit' });
   if (rust.status !== 0) throw new Error(`Rust scenario failed: ${rust.error?.message || rust.status}; ${temp}`);
   const nodeExe = process.platform === 'win32' ? path.join(nodeRoot, 'bin', `zodchi${suffix}`) : path.join(bin, `zodchi${suffix}`);
   const rustExe = path.join(bin, `zodchi${suffix}`);

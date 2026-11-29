@@ -35,20 +35,34 @@ pub fn populate_seed(repo: &Path) -> io::Result<String> {
             concat!("fixture", "@", "example.org"),
         ],
         vec!["add", "-A"],
-        vec!["commit", "-q", "-m", "baseline"],
     ] {
         git(repo, &args)?;
     }
+    fixture_commit(repo, &["-q", "-m", "baseline"])?;
     git(repo, &["rev-parse", "HEAD"])
 }
 
 #[allow(dead_code)]
 pub fn git(repo: &Path, args: &[&str]) -> io::Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()?;
+    git_output(Command::new("git").arg("-C").arg(repo).args(args))
+}
+
+/// Use the same fixed dates as the Node oracle adapter for fixture-authored commits.
+pub fn fixture_commit(repo: &Path, args: &[&str]) -> io::Result<String> {
+    let date = "2026-01-01T00:00:00Z";
+    git_output(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .arg("commit")
+            .args(args)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date),
+    )
+}
+
+fn git_output(command: &mut Command) -> io::Result<String> {
+    let output = command.output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "git failed ({:?}): {}",

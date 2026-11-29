@@ -1,5 +1,5 @@
 use crate::{
-    flow_world::{git, FlowWorld, FIXED, STUB},
+    flow_world::{fixture_commit, git, FlowWorld, FIXED, STUB},
     harness::World,
 };
 use serde_json::{json, Value};
@@ -134,16 +134,16 @@ pub fn apply(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
             .unwrap_or("")
             .to_owned();
         let run = ready["runId"].as_str().unwrap_or("").to_owned();
-        git(
+        fixture_commit(
             &moved.repo,
-            &["commit", "-qm", "empty target commit", "--allow-empty"],
+            &["-qm", "empty target commit", "--allow-empty"],
         )?;
         fs::write(
             moved.repo.join("new-on-target.txt"),
             "Commit on the target.\n",
         )?;
         git(&moved.repo, &["add", "--", "new-on-target.txt"])?;
-        git(&moved.repo, &["commit", "-qm", "unrelated target change"])?;
+        fixture_commit(&moved.repo, &["-qm", "unrelated target change"])?;
         let tip = git(&moved.repo, &["rev-parse", "HEAD"])?;
         fs::write(moved.repo.join(other), "Staged work.\n")?;
         git(&moved.repo, &["add", "--", other])?;
