@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const NESTED_RUSTC_SOURCE = `const { spawnSync } = require("node:child_process");
+const child = spawnSync("rustc", ["--version", "private-fixture-tool-arg"], { encoding: "utf8" });
+process.stderr.write(child.stderr || child.error?.message || "");
+process.exit(child.status ?? 1);`;
+
 export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, samePath }) {
   scenario("flow-writer-env", "the writer environment and native build guard stay pinned through resume", async (t) => {
     const f = flowWorld(t, "flow-writer-env");
@@ -62,11 +67,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
           assert.ok(!result.stderr.includes("receipt could not be recorded"));
         };
         denied(spawn("cargo", ["--version", "private-fixture-tool-arg"], env), "cargo");
-        const nested = `const {spawnSync} = require("node:child_process");
-          const child = spawnSync("rustc", ["--version", "private-fixture-tool-arg"], {encoding: "utf8"});
-          process.stderr.write(child.stderr || child.error?.message || "");
-          process.exit(child.status ?? 1);`;
-        denied(spawn("node", ["-e", nested], env), "rustc");
+        denied(spawn("node", ["-e", ${JSON.stringify(NESTED_RUSTC_SOURCE)}], env), "rustc");
         assert.equal(spawn("node", ["-e", "process.stdout.write('benign')"], env).stdout, "benign");
         const inbox = turn.config["sandbox_workspace_write.writable_roots"].at(-1);
         fs.writeFileSync(path.join(inbox, "0".repeat(32) + ".json"), JSON.stringify({ tool: "node", invokedAtMs: Date.now() }));
@@ -134,6 +135,9 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
 
     const writers = path.join(f.w.zhome, "flow-writers", id);
     const events = fs.readFileSync(path.join(result.json.journal, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    const writerChecks = events.filter(event => event.kind === "done" && event.result?.checks?.length);
+    t.eq(writerChecks.map(event => [event.step, event.result.checks[0].exitCode]),
+      [["write", 0], ["write continue 1", 0]], "the guard fixture passes in both writer workspaces");
     const intents = events.filter(event => event.writerBuildGuard?.mode === "native");
     t.eq(intents.map(event => event.step), ["write", "write continue 1"], "both writer turns pin native enforcement");
     t.eq(new Set(intents.map(event => event.writerBuildGuard.token)).size, 2, "each turn has a separate inbox");
