@@ -271,6 +271,18 @@ function stubRunners(t) {
     fs.mkdirSync(out, { recursive: true });
     const codes = names.map(id => settings.codes?.[id] ?? 0);
     for (const [index, id] of names.entries()) {
+      if (kind === "rust" && settings.startupFailure === id) {
+        console.error("fixture discovery failed with Bearer synthetic-header");
+      }
+      if (kind === "rust" && settings.commandFailure === id) {
+        fs.writeFileSync(path.join(out, "0.stdout"), "command output zs_synthetic\\n");
+        const pending = path.join(out, "pending-0");
+        fs.mkdirSync(pending);
+        fs.writeFileSync(path.join(pending, "1.stderr"), "command diagnostic Bearer synthetic-header\\n");
+        fs.writeFileSync(path.join(out, "private-state.json"), "should stay in scratch");
+        const world = args[args.indexOf("--scratch-root") + 1];
+        fs.writeFileSync(path.join(world, "2.stderr"), "fixture state should stay in scratch");
+      }
       if (settings.missingTrace === id) continue;
       if (kind === "node") {
         fs.writeFileSync(path.join(out, id + ".log"), id);
@@ -401,6 +413,51 @@ test("mixed exit status gives failures precedence over blocks and checks success
   assert.equal(await stubs.run(plan), 1);
   assert.deepEqual(stubs.calls().map(({ names }) => names), [[pilot], [retired], [pilot], [retired],
     [pilot], [retired], [pilot], [retired], [pilot], [retired]]);
+});
+
+function rustDiagnostics(stubs, id) {
+  const out = path.join(stubs.out, "phase-2-shard-1", "rust");
+  const dirs = fs.readdirSync(out).filter(name => name.startsWith(`${id}-diagnostics-`));
+  return { out, dirs: dirs.map(name => path.join(out, name)) };
+}
+
+test("Rust failures before the scenario receipt publish the harness error and preserve the exit status", async t => {
+  const stubs = stubRunners(t);
+  stubs.settings.startupFailure = retired;
+  stubs.settings.missingTrace = retired;
+  stubs.settings.codes = { [retired]: 1 };
+  assert.equal(await stubs.run(selected(retired)), 1);
+  stubs.settings.codes[retired] = 2;
+  assert.equal(await stubs.run(selected(retired)), 2);
+
+  const { out, dirs } = rustDiagnostics(stubs, retired);
+  assert.equal(fs.existsSync(path.join(out, `${retired}.json`)), false);
+  const exits = dirs.map(dir => {
+    const diagnostic = JSON.parse(fs.readFileSync(path.join(dir, "diagnostic.json"), "utf8"));
+    assert.equal(diagnostic.scenario, retired);
+    assert.match(diagnostic.receiptError, /missing .*scenario receipt/);
+    assert.equal(fs.readFileSync(path.join(dir, "runner.stderr"), "utf8"), "fixture discovery failed with Bearer <redacted>\n");
+    assert.equal(diagnostic.status, diagnostic.exitCode);
+    return diagnostic.exitCode;
+  });
+  assert.deepEqual(exits.sort(), [1, 2]);
+});
+
+test("a failed Rust command keeps redacted stdout and pending stderr with its scenario receipt", async t => {
+  const stubs = stubRunners(t);
+  stubs.settings.commandFailure = retired;
+  stubs.settings.codes = { [retired]: 1 };
+  assert.equal(await stubs.run(selected(retired)), 1);
+
+  const { out, dirs } = rustDiagnostics(stubs, retired);
+  assert.equal(dirs.length, 1);
+  const [dir] = dirs;
+  const trace = JSON.parse(fs.readFileSync(path.join(out, `${retired}.json`), "utf8"));
+  assert.equal(trace.verdict, "fail");
+  assert.equal(trace.commands[0].stdoutBytes, undefined);
+  assert.equal(fs.readFileSync(path.join(dir, "0.stdout"), "utf8"), "command output zs_<redacted>\n");
+  assert.equal(fs.readFileSync(path.join(dir, "pending-0", "1.stderr"), "utf8"), "command diagnostic Bearer <redacted>\n");
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["0.stdout", "diagnostic.json", "pending-0", "runner.stderr", "runner.stdout"]);
 });
 
 const smokeBinDir = process.argv[2] === "--smoke" && process.argv[3];

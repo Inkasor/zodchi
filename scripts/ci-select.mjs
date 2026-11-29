@@ -343,19 +343,20 @@ function listRustScenarios([program, ...args]) {
 const combinedStatus = codes => codes.includes(1) ? 1 : codes.includes(2) ? 2 : 0;
 const exe = name => name + (process.platform === "win32" ? ".exe" : "");
 
-function runChild([program, ...prefix], args, env = process.env) {
+function runChild([program, ...prefix], args, env = process.env, stdio = "inherit") {
   return new Promise(resolve => {
-    const child = spawn(program, [...prefix, ...args], { cwd: root, env, stdio: "inherit", windowsHide: true });
+    const child = spawn(program, [...prefix, ...args], { cwd: root, env, stdio, windowsHide: true });
     child.once("error", error => {
       console.error(error.message);
-      resolve(1);
+      resolve({ status: 1, exitCode: null, signal: null, error: error.message });
     });
-    child.once("close", code => {
-      if (code === -1073741502 || code === 3221225794) {
-        console.error(`${program} could not initialize (0xC0000142, exit ${code})`);
-        resolve(2);
+    child.once("close", (exitCode, signal) => {
+      if (exitCode === -1073741502 || exitCode === 3221225794) {
+        const error = `${program} could not initialize (0xC0000142, exit ${exitCode})`;
+        console.error(error);
+        resolve({ status: 2, exitCode, signal, error });
       } else {
-        resolve(code === 0 || code === 2 ? code : 1);
+        resolve({ status: exitCode === 0 || exitCode === 2 ? exitCode : 1, exitCode, signal });
       }
     });
   });
@@ -364,35 +365,125 @@ function runChild([program, ...prefix], args, env = process.env) {
 async function runNodeShard(names, out, { node, binDir }) {
   if (!names.length) return 0;
   for (const name of names) fs.rmSync(path.join(out, `${name}.log`), { force: true });
-  const code = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, ...names]);
+  const { status: code } = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, ...names]);
   if (code !== 0) return code;
   const missing = names.filter(name => !fs.existsSync(path.join(out, `${name}.log`)));
   if (missing.length) console.error(`Missing Node traces: ${missing.join(", ")}`);
   return missing.length ? 1 : 0;
 }
 
+const redact = text => text.replace(/zs_[A-Za-z0-9_-]+/g, "zs_<redacted>").replace(/(Bearer\s+)\S+/gi, "$1<redacted>");
+
 function publishRustTrace(name, raw, trace, code) {
-  try {
-    const record = JSON.parse(fs.readFileSync(path.join(raw, `${name}.json`), "utf8"));
-    if (record.scenario !== name || !Array.isArray(record.commands) || !Array.isArray(record.assertions) ||
-        record.verdict !== ["pass", "fail", "blocked"][code]) {
-      throw new Error("scenario receipt disagrees with the Rust runner");
-    }
-    // Keep raw byte arrays and input snapshots for the local parity oracle. CI gets the
-    // recorded commands and assertions with the same token redaction as the Node traces.
-    const rawFields = new Set(["stdoutBytes", "stderrBytes", "inputBytes", "waveInputs"]);
-    const sanitized = JSON.stringify(record, (key, value) => {
-      if (rawFields.has(key)) return undefined;
-      return typeof value === "string"
-        ? value.replace(/zs_[A-Za-z0-9_-]+/g, "zs_<redacted>").replace(/(Bearer\s+)\S+/gi, "$1<redacted>")
-        : value;
-    }, 2);
-    fs.writeFileSync(trace, sanitized + "\n");
-    return code;
-  } catch (error) {
-    console.error(`Rust trace for ${name}: ${error.message}`);
-    return code === 0 ? 1 : code;
+  const receipt = path.join(raw, `${name}.json`);
+  if (!fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory() ||
+      !fs.lstatSync(receipt, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error("missing regular scenario receipt");
   }
+  const contents = fs.readFileSync(receipt, "utf8");
+  let record;
+  try {
+    record = JSON.parse(contents);
+  } catch {
+    throw new Error("invalid JSON in scenario receipt");
+  }
+  if (record?.scenario !== name || !Array.isArray(record.commands) || !Array.isArray(record.assertions) ||
+      record.verdict !== ["pass", "fail", "blocked"][code]) {
+    throw new Error("scenario receipt disagrees with the Rust runner");
+  }
+  // Keep raw byte arrays and input snapshots for the local parity oracle.
+  const rawFields = new Set(["stdoutBytes", "stderrBytes", "inputBytes", "waveInputs"]);
+  const sanitized = JSON.stringify(record, (key, value) => {
+    if (rawFields.has(key)) return undefined;
+    return typeof value === "string" ? redact(value) : value;
+  }, 2);
+  fs.writeFileSync(trace, sanitized + "\n");
+}
+
+function publishRustLog(source, target) {
+  try {
+    const limit = 64 * 1024;
+    const buffer = Buffer.alloc(limit + 1);
+    const fd = fs.openSync(source, "r");
+    let length;
+    try {
+      length = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const text = buffer.toString("utf8", 0, Math.min(length, limit));
+    const excerpt = length > limit ? redact(text.slice(0, text.lastIndexOf("\n") + 1)) + "[diagnostic truncated]\n" : redact(text);
+    fs.writeFileSync(target, excerpt);
+  } catch (error) {
+    console.error(`Could not publish Rust log: ${redact(error.message)}`);
+  }
+}
+
+function publishRustDiagnostics(name, raw, out, result, receiptError) {
+  const diagnostic = fs.mkdtempSync(path.join(out, `${name}-diagnostics-`));
+  fs.writeFileSync(path.join(diagnostic, "diagnostic.json"),
+    JSON.stringify({ scenario: name, ...result, error: result.error && redact(result.error), receiptError }, null, 2) + "\n");
+  if (fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory()) {
+    // The harness puts command streams in --out or a direct pending-N subdirectory.
+    // The isolated world is a sibling of --out. Only regular, known log paths are published.
+    const commandLog = /^\d+\.(?:stdout|stderr)$/;
+    for (const entry of fs.readdirSync(raw, { withFileTypes: true })) {
+      const source = path.join(raw, entry.name);
+      if (entry.isFile() && (commandLog.test(entry.name) || /^runner\.(?:stdout|stderr)$/.test(entry.name) || entry.name === `${name}.log`)) {
+        publishRustLog(source, path.join(diagnostic, entry.name));
+      } else if (entry.isDirectory() && /^pending-\d+$/.test(entry.name)) {
+        const logs = fs.readdirSync(source, { withFileTypes: true }).filter(log => log.isFile() && commandLog.test(log.name));
+        if (!logs.length) continue;
+        const target = path.join(diagnostic, entry.name);
+        fs.mkdirSync(target);
+        for (const log of logs) publishRustLog(path.join(source, log.name), path.join(target, log.name));
+      }
+    }
+  }
+  console.log(`Rust diagnostics for ${name} saved to ${diagnostic}`);
+}
+
+async function runRustScenario(name, scratch, out, rust, binDir) {
+  const raw = path.join(scratch, name, "out");
+  const world = path.join(scratch, name, "world");
+  const trace = path.join(out, `${name}.json`);
+  fs.mkdirSync(raw, { recursive: true });
+  fs.mkdirSync(world);
+  fs.rmSync(trace, { force: true });
+
+  // File-backed capture avoids waiting for a detached worker to close an inherited pipe.
+  const stdout = fs.openSync(path.join(raw, "runner.stdout"), "w");
+  let result;
+  try {
+    const stderr = fs.openSync(path.join(raw, "runner.stderr"), "w");
+    try {
+      result = await runChild(rust, ["--bin-dir", binDir, "--out", raw, "--scratch-root", world, name], {
+        ...process.env, ZODCHI_E2E_ROOT: root,
+      }, ["inherit", stdout, stderr]);
+    } finally {
+      fs.closeSync(stderr);
+    }
+  } finally {
+    fs.closeSync(stdout);
+  }
+
+  const { status: code } = result;
+  let receiptError = null;
+  try {
+    publishRustTrace(name, raw, trace, code);
+  } catch (error) {
+    receiptError = redact(error.message);
+    console.error(`Rust trace for ${name}: ${receiptError}`);
+  }
+  if (code !== 0 || receiptError !== null) {
+    try {
+      publishRustDiagnostics(name, raw, out, result, receiptError);
+    } catch (error) {
+      console.error(`Could not publish Rust diagnostics for ${name}: ${redact(error.message)}`);
+    }
+  }
+  console.log(`Rust ${name}: exit ${code}`);
+  return code === 0 && receiptError !== null ? 1 : code;
 }
 
 async function runRustShard(names, out, { rust, binDir }) {
@@ -412,16 +503,7 @@ async function runRustShard(names, out, { rust, binDir }) {
     }
     const results = [];
     for (const name of names) {
-      const raw = path.join(scratch, name);
-      const world = path.join(raw, "world");
-      const trace = path.join(out, `${name}.json`);
-      fs.mkdirSync(world, { recursive: true });
-      fs.rmSync(trace, { force: true });
-      const code = await runChild(rust, ["--bin-dir", runBinDir, "--out", raw, "--scratch-root", world, name], {
-        ...process.env, ZODCHI_E2E_ROOT: root,
-      });
-      results.push(publishRustTrace(name, raw, trace, code));
-      console.log(`Rust ${name}: exit ${code}`);
+      results.push(await runRustScenario(name, scratch, out, rust, runBinDir));
     }
     status = combinedStatus(results);
     return status;
