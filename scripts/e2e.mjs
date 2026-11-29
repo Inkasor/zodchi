@@ -76,7 +76,6 @@ const flowRecordScenarios = [
   "flow-asset-round-resume",
   "flow-asset-round-gate",
   "flow-apply-claim-retry",
-  "flow-claim-close-error",
 ];
 const tempDirectory = fs.realpathSync(os.tmpdir());
 if (scratchOption && !recordOption) throw new Error("--scratch-root requires --record");

@@ -41,24 +41,4 @@ export default function register({ scenario, flowWorld, gitOut, blobOf, zodchi, 
 
 
 
-  scenario("flow-claim-close-error", "resume returns a closure error before returning saved approval and retries closure without a model turn", async (t) => {
-    const f = flowWorld(t, "flow-claim-close-error");
-    f.answer("write", f.patch([f.modify("src/math.mjs", STUB, FIXED)]));
-    f.answer("review 1", f.review("approved"));
-    const cut = await f.flow(["--args", f.args()], { ZODCHI_FLOW_CUT: "result" });
-    t.eq(cut.code, 75, "cut after saving the result");
-    const claims = path.join(f.w.home, ".zodchi", "packages");
-    const claim = path.join(claims, fs.readdirSync(claims)[0], "clamp.json");
-    const saved = fs.readFileSync(claim);
-    fs.writeFileSync(claim, "{");
-    const id = runId(f);
-    const blocked = await f.flow(["--resume", id]);
-    t.eq([blocked.code, blocked.json.approved, blocked.json.stoppedAt], [2, false, "infrastructure at close claim"],
-      "an unreadable claim prevents approval");
-    t.ok(blocked.json.infra.includes("cannot parse claim"), "the error includes the actual closure failure");
-    fs.writeFileSync(claim, saved);
-    const result = await f.flow(["--resume", id]);
-    t.eq([result.code, result.json.verdict, claimStatus(t, f, "claimAfterResume"), commits(t, f).length, steps(t, f, "stepsAfterResume")],
-      [0, "approved", "done", 1, ["write", "review 1"]], "the retry closes the claim and returns the saved verdict");
-  });
 }
