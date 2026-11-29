@@ -33,6 +33,7 @@
         "required": [
           "id",
           "severity",
+          "blocker",
           "location",
           "problem",
           "consequence",
@@ -51,6 +52,15 @@
               "pre-existing"
             ],
             "description": "important: a real defect the change brings in, it blocks approval; nit: worth fixing, does not block; pre-existing: it was there before the change, does not block"
+          },
+          "blocker": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["reason"],
+            "description": "For a new later-round finding that blocks against the brief's review boundary, explain why it falls within that boundary. Use null otherwise.",
+            "properties": {
+              "reason": { "type": "string", "minLength": 1, "description": "Short reason tied to the brief's review boundary" }
+            }
           },
           "location": {
             "type": "string",

@@ -1,6 +1,6 @@
 {
   "highlights": [
     "Discover workflows with zodchi flow list and zodchi flow <workflow> --help. Use candidate-acceptance for a candidate build and release-acceptance for a deployed release.",
-    "1.0.6: faster engine and e2e: one git reader per repository, quicker job waits, e2e.mjs --jobs N; flow cleanup finds caches of deleted repositories; flow runs --active hides closed runs."
+    "1.0.8: zodchi flow wave runs a graph of packages, integrates them with checks and lands the reviewed result; flow integrate/land, flow attention, zodchi expert; line endings follow the repository; check caches stay bounded."
   ]
 }

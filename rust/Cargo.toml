@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/zodchi-e2e",
     "crates/zodchi-core",
     "crates/zodchi-cli",
     "crates/zodchi-server",
@@ -24,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.6"
+version = "1.0.8"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Inkasor/zodchi"

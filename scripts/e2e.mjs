@@ -5,7 +5,8 @@
 //
 //   node scripts/e2e.mjs [--cargo-profile <name>] [--no-build] [--bin-dir <dir>] [--keep] [--out <dir>] [--jobs <1-8>] [scenario ...]
 //
-//   --cargo-profile  Cargo profile and its rust/target subfolder, default release
+//   --cargo-profile  Cargo profile and its rust/target subfolder, default check (the flow-check profile: no LTO,
+//                    incremental; a one-crate change rebuilds in seconds). Use release to test release binaries.
 //   --no-build   use the binaries already built for that profile (CI builds them in the step before)
 //   --bin-dir    with --no-build, test a separate candidate without replacing the active release binaries
 //   --keep       keep the scratch folder (fixture repositories, data folders, Codex homes) after a pass too
@@ -26,6 +27,8 @@ import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { durationLookup, loadDurations, parseJobs, phasePlan, phaseShardLabel, shardResult } from "./ci-select.mjs";
 
@@ -42,23 +45,29 @@ const option = (name) => { const i = argv.indexOf(name); if (i < 0) return null;
 const noBuild = flag("--no-build");
 const keep = flag("--keep");
 const outOption = option("--out");
+const recordOption = option("--record");
+const scratchOption = option("--scratch-root");
 const binOption = option("--bin-dir");
 const cargoProfile = option("--cargo-profile");
 const jobsIndex = argv.indexOf("--jobs");
 const jobs = parseJobs(jobsIndex < 0 ? undefined : (option("--jobs") ?? ""));
-const profile = cargoProfile === null ? "release" : cargoProfile;
+const profile = cargoProfile === null ? "check" : cargoProfile;
 if (!/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(profile ?? "")) throw new Error("--cargo-profile requires a Cargo profile name");
 if (binOption && !noBuild) throw new Error("--bin-dir requires --no-build");
 // Cargo reserves "check" as a profile name. Use it as the suite's name for the flow-check binaries.
 const buildProfile = profile === "check" ? "flow-check" : profile;
-const cargoDir = profile === "dev" || profile === "test" ? "debug" : profile === "bench" ? "release" : profile;
+const cargoDir = profile === "dev" || profile === "test" ? "debug" : profile === "bench" ? "release" : buildProfile;
 const targetDir = path.resolve(process.env.CARGO_TARGET_DIR || path.join(ROOT, "rust", "target"));
 const binDir = binOption ? path.resolve(binOption) : path.join(targetDir, cargoDir);
 const binaries = ["zodchi" + EXE, "zodchi-server" + EXE];
 const wanted = argv;
 
 const tempDirectory = fs.realpathSync(os.tmpdir());
-const scratch = fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
+if (scratchOption && !recordOption) throw new Error("--scratch-root requires --record");
+const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
+if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
+const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
+if (record && (argv.length !== 1 || !["gateway-wait-keys-first-missing", "cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
 // Windows keeps the executable of a detached worker locked until it exits. Keep candidate test workers off the
 // build artifacts so the next package can rebuild into the same Cargo target directory.
 const runBinDir = WIN && (binOption || profile === "check") ? path.join(scratch, "bin") : binDir;
@@ -104,6 +113,7 @@ class Trace {
     this.lines.push(redact(text));
   }
   ok(cond, message) {
+    if (record) record.assertions.push({ name: message.replace(/ \(got .*$/, "").replace(/ \(offset -?\d+ ms\)$/, "").replace(/: [\s\S]*$/, ""), passed: Boolean(cond) });
     if (!cond) {
       this.log(`FAILED: ${message}`);
       throw new Failure(message);
@@ -141,6 +151,8 @@ let outputs = 0;
  *  it starts may inherit them, and a pipe would then stay open until the worker ends. */
 function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = {}) {
   return new Promise((resolve, reject) => {
+    const listIndex = args.indexOf("--list");
+    const inputBytes = record && listIndex >= 0 && args[listIndex + 1] && fs.existsSync(path.resolve(cwd || process.cwd(), args[listIndex + 1])) ? [...fs.readFileSync(path.resolve(cwd || process.cwd(), args[listIndex + 1]))] : undefined;
     const base = path.join(scratch, "outputs", String(++outputs));
     fs.mkdirSync(path.dirname(base), { recursive: true });
     const [outFd, errFd] = [fs.openSync(`${base}.out`, "w"), fs.openSync(`${base}.err`, "w")];
@@ -149,13 +161,17 @@ function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = 
     fs.closeSync(errFd);
     let spawnError = "";
     let ended = false;
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
     const end = (code) => {
       if (ended) return;
       ended = true;
       clearTimeout(timer);
       const out = fs.readFileSync(`${base}.out`, "utf8");
       const err = fs.readFileSync(`${base}.err`, "utf8") + spawnError;
+      if (record) {
+        record.commands.push({ program, argv: args, cwd: cwd || process.cwd(), code, stdout: out, stderr: err, stdoutBytes: [...fs.readFileSync(`${base}.out`)], stderrBytes: [...fs.readFileSync(`${base}.err`)], inputBytes, timedOut });
+      }
       let json = null;
       try { json = JSON.parse(out); } catch { /* not JSON */ }
       t.log(`$ ${label || path.basename(program)} ${args.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}${cwd ? `   (in ${cwd})` : ""}`);
@@ -198,7 +214,8 @@ function world(name, { signedIn = true, maxParallelJobs } = {}) {
 function repo(t, w, name = "repo", { ignore = true } = {}) {
   const dir = path.join(w.dir, name);
   fs.mkdirSync(dir, { recursive: true });
-  const r = spawnSync("git", ["-c", "init.defaultBranch=main", "init", "-q", dir], { env: w.env, encoding: "utf8", windowsHide: true });
+  const r = spawnSync("git", ["-c", "init.defaultBranch=main", "init", "-q", dir], { env: w.env, ...(record ? { cwd: scratch } : {}), encoding: record ? "buffer" : "utf8", windowsHide: true });
+  if (record) record.commands.push({ program: "git", argv: ["-c", "init.defaultBranch=main", "init", "-q", dir], cwd: scratch, code: r.status, stdoutBytes: r.stdout && [...r.stdout], stderrBytes: r.stderr && [...r.stderr], timedOut: false });
   checkStartup(r.status, "git");
   t.ok(r.status === 0, `git init ${name}`);
   if (ignore) fs.writeFileSync(path.join(dir, ".gitignore"), ".agent-tmp/\n");
@@ -1417,7 +1434,8 @@ function build() {
     if (missing.length) throw new Error(`Cargo did not report executables for ${missing.join(", ")}; log ${log}`);
     fs.mkdirSync(binDir, { recursive: true });
     for (const name of binaries) {
-      fs.copyFileSync(executables.get(name), path.join(binDir, name));
+      // Cargo already wrote the profile's own folder; copying a file onto itself would truncate it.
+      if (path.resolve(executables.get(name)) !== path.resolve(binDir, name)) fs.copyFileSync(executables.get(name), path.join(binDir, name));
     }
   }
   console.log(`build ${(ms / 1000).toFixed(1)} s (log ${log})`);
@@ -1425,6 +1443,12 @@ function build() {
 
 // More scenarios live in scripts/e2e/scenarios/*.mjs, one file per area, so parallel packages each add their own file
 // instead of editing this one. Each file's default export receives the helpers and registers with scenario().
+if (record?.scenario === "cli-submit-pipe") {
+  const { recordingSpawn } = await import(pathToFileURL(path.join(ROOT, "scripts", "e2e", "record-submit.mjs")).href);
+  fs.mkdirSync(path.join(scratch, "outputs"), { recursive: true });
+  childProcess.spawn = recordingSpawn(childProcess.spawn, { program: ZODCHI, record, stderrFile: path.join(scratch, "outputs", "direct-submit.err") });
+  syncBuiltinESMExports();
+}
 {
   const dir = path.join(ROOT, "scripts", "e2e", "scenarios");
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".mjs")).sort() : [];
@@ -1528,6 +1552,10 @@ for (const s of selectedScenarios) {
   const ms = Date.now() - started;
   if (outcome.skip) t.log(`SKIP: ${outcome.skip}`);
   if (outcome.blocked) t.log(`BLOCKED: ${outcome.blocked}`);
+  if (record) {
+    record.verdict = outcome.error ? "fail" : outcome.blocked ? "blocked" : outcome.skip ? "skip" : "pass";
+    fs.writeFileSync(recordOption, JSON.stringify(record, null, 2));
+  }
   t.write();
   if (outcome.error) {
     failed++;
@@ -1547,7 +1575,7 @@ for (const s of selectedScenarios) {
 const total = Date.now() - suiteStarted;
 const notRun = selectedScenarios.length - passed - failed - skipped - blocked;
 console.log(`\nscenarios ${(total / 1000).toFixed(1)} s: ${passed} passed, ${failed} failed, ${skipped} skipped, ${blocked} blocked, ${notRun} not run; traces in ${traces}`);
-if (!failed && !blocked && !keep) {
+if (!failed && !blocked && !keep && !record) {
   // Workers may hold a file for a moment after their job ended; what stays behind is in the temp folder.
   try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }); } catch { /* left in the temp folder */ }
 } else if (failed || blocked) {

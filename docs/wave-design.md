@@ -1,0 +1,77 @@
+# Waves: coordinating dependent packages
+
+Status: design for 1.0.8. Sources: a source audit of Stably AI's Orca orchestration layer (task graph, supervision, messaging, parallelism, egress, sandbox), Matt Pocock's skills `to-tickets`, `implement-spec`, `chief-of-staff` and `software-factory` (1.3.2), and two independent expert opinions (Astra 6.2 high, Fable 5.2 high) on 2026-11-28.
+
+## Why
+
+Large work runs as several `code-package` runs. Today the lead keeps the dependencies in its head, launches packages, waits with `flow wait`, applies candidates in a sensible order, serializes packages that share a file, and finds at the end that packages approved one by one do not compile together. The lead's background watcher can die without anyone noticing.
+
+## Principles
+
+1. **Done is proven by the program, never reported by a model.** A dependency is satisfied when its candidate is integrated on the wave's integration ref and the integration check passed on that exact tree. A worker's "done" (Orca) or a closed ticket (trackers) is not evidence.
+2. **Status is derived, not stored.** `derive(plan, journals) -> state` is a pure function over the wave journal and the package journals. No status column that a command can set to anything (Orca's task status is all-to-all).
+3. **No database, no daemon.** The wave is a journaled run like any other: an editable plan file, a wave journal for the wave's own decisions (launch, integrate, escalation, answer, plan revision), and the package journals for package outcomes. A killed process loses nothing; `flow wave resume` reconciles.
+4. **Failure propagates.** A failed, closed or unknown dependency marks its dependents `blocked-by(<id>)` with one escalation per root cause (Orca leaves them pending forever).
+5. **Budgets never reset.** Each plan node has an infrastructure budget (process lost, start failed) and a work budget (round limit, not converging, red integration, stall). `flow wave retry <node> --reason` adds to the budget and keeps the count.
+6. **Unknown effects are never repeated automatically.** Probeable effects (a commit, a ref move, a file write) are checked by the engine and settled without a retry; opaque ones go to the owner.
+7. **The lead plans; the owner decides exceptions.** The lead writes the plan, briefs and scope changes. The owner decides unknown effects, extra files and landing. Lead and owner share one OS user, so an owner decision is a record unless it is confirmed in an interactive terminal (`owner-only` questions).
+
+## Data
+
+**Plan** (`wave.json`, reviewable in Git):
+
+```json
+{ "label": "billing", "repo": "/abs/app", "maxParallel": 2,
+  "check": ["cargo check --workspace --locked"],
+  "derived": ["rust/Cargo.lock"],
+  "packages": [
+    { "id": "engine", "args": "packages/engine.json" },
+    { "id": "stripe", "args": "packages/stripe.json", "after": ["engine"] },
+    { "id": "registry", "args": "packages/registry.json", "after": ["engine", "stripe"] } ] }
+```
+
+At start the wave freezes the resolved inputs (plan, each brief and args file, their digests, repository, target ref, base commit) into the wave journal. A change is a journaled revision (`flow wave amend`), which may add nodes and edges and replace nodes that have not started; each revision is re-validated.
+
+**Node states (derived):** `pending`, `ready`, `running`, `waiting(question|scope|budget|answer)`, `held(claim by <run>)`, `approved`, `integrating`, `integrated`, `failed`, `blocked-by(<id>)`, `broken` (budget exhausted).
+
+**Attempts:** a node's attempts are package runs, linked in the wave journal by a stable `(wave, node, attempt)` key written as an intent before the launch, so a cut between intent and launch finds the run instead of starting a second one.
+
+## Integration
+
+Approved candidates go through the private integration ref `refs/zodchi/integration/<wave>` one at a time (`flow integrate`, 1.0.8 I1): overlay on the tip, run the wave's `check` on the exact tree through the check slot, move the ref by compare-and-swap only when green. A red integration blames the last candidate, which gets a rework round with the check output; dependents wait. Dependents start from a green tip that contains their dependencies. Files listed as `derived` (lockfiles) are not claimed by packages; the integration step regenerates them.
+
+The wave ends with a full check and an independent `branch-review` of the integration tip against the base, then `flow land` fast-forwards the target branch, only if the target did not move (otherwise integrate the new target first).
+
+## Program-enforced rules
+
+- the plan is acyclic; every `args` exists and names the wave's repository; every package is `isolated: true`;
+- packages that may run at the same time have disjoint files (prefix-aware); an overlap needs an `after` edge or a `derived` entry; a file held by an outside claim makes the node `held`, with the holder named, not failed;
+- one open attempt per node ("what stops two runs doing the same work");
+- at most `maxParallel` nodes running (default 2 on a 16 GB machine); checks keep the machine-wide slot;
+- integration one candidate at a time, in an order consistent with the graph;
+- `land` only after the final review on the same tip.
+
+## Supervision and escalation
+
+- Package runs are independent processes, not children of the wave process. The wave process is a reconciler: kill it, `flow wave resume` picks up.
+- Signals: process identity, age of the last journal event by phase, writer diff hash (no change over K continuations = stall), review findings trend (1.0.8 H1). Stalls are notices; hard budgets stop a run at an effect boundary in a resumable state.
+- `flow wave wait <id>` is a replaceable observer; it returns when the wave finished or needs the lead, with the escalation id and the exact reply command. `flow attention` (1.0.8 A1) lists everything waiting across runs and waves.
+- Escalations are a queue in the wave journal; the first answer wins, the answerer and allowed options are recorded, unrelated nodes keep running.
+- A waiting node holds its claim but no model session, slot or process.
+
+## What we do not take
+
+From Orca: worker self-reported success, an all-to-all status table, silent dependents after a failure, a bypassable circuit breaker, gates any coordinator can resolve without a record, a shared default worktree, full-access agents and a readable owner token, telemetry. From Matt Pocock's skills: a merger agent (the engine overlays), the tracker as the source of state (tickets are an input to the plan), autonomous triggers before the local wave is reliable.
+
+What we take: from Orca the separation of the graph from attempts, compare-and-set transitions, proven versus uncertain liveness, first-answer-wins questions; from Matt Pocock vertical slices, prefactoring first, expand–migrate–contract, `Blocked by` as plan input, a final review, brakes and loop limits, and the question "what stops two runs doing the same work" as a plan check.
+
+## Commands
+
+`zodchi flow wave validate <plan>`, `wave run <plan>`, `wave resume <id>`, `wave status <id> [--json]`, `wave wait <id>`, `wave amend <id> <plan>`, `wave retry <id> <node> --reason <text>`, `wave land <id>`, `wave import --tickets <dir>` (draft plan from `to-tickets` files).
+
+## Build order in 1.0.8
+
+1. Done in wave 1: review ledger and not-converging stop (H1), `flow attention` (A1), integration ref with `integrate`/`land` (I1), `zodchi expert` (E1).
+2. W1: plan format, `validate` (cycles, disjointness, args), `derive` with property tests on recorded journals.
+3. W2: `run`/`resume`/`status`/`wait` with launch intents, `maxParallel`, claim holding, failure propagation, budgets.
+4. W3: integration of approved nodes through I1, rework on red, final review and `land`; `amend`, `retry`, `import`.

@@ -111,10 +111,22 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow status <run-id>
        zodchi flow status <run-id> --handoff
        zodchi flow runs [--active]
+       zodchi flow attention [--json]
        zodchi flow wait <run-id>... | --all [--timeout-min N]
        zodchi flow cancel <run-id> --reason <text>
        zodchi flow close <run-id> --reason <text>
        zodchi flow apply <run-id>
+       zodchi flow integrate <run-id> --onto <ref> [--from <commit>] [--check <command> ...]
+       zodchi flow integrate --status <ref>
+       zodchi flow land <ref> [--expect <commit>]
+       zodchi flow wave validate <plan>
+       zodchi flow wave run <plan> [--detach]
+       zodchi flow wave resume <wave-id> [--detach]
+       zodchi flow wave status <wave-id> [--json]
+       zodchi flow wave wait <wave-id> [--timeout-min N]
+       zodchi flow wave retry <wave-id> <node> --reason <text>
+       zodchi flow wave skip <wave-id> <node> --reason <text>
+       zodchi flow wave land <wave-id>
        zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]
        zodchi flow budget <run-id> [--add-calls <n>] [--add-minutes <n>]
        zodchi flow remark <run-id> --file <text>
@@ -272,8 +284,8 @@ pub fn starts_run(args: &[String]) -> bool {
     if !name.starts_with(|c: char| c.is_ascii_lowercase())
         || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || matches!(name.as_str(),
-            "cleanup" | "runs" | "wait" | "cancel" | "close" | "list" | "status"
-                | "apply" | "budget" | "remark" | "reply")
+            "cleanup" | "runs" | "attention" | "wait" | "cancel" | "close" | "list" | "status"
+                | "apply" | "integrate" | "land" | "wave" | "budget" | "remark" | "reply")
     {
         return false;
     }
@@ -315,6 +327,31 @@ pub fn controlling_terminal() -> io::Result<fs::File> {
     Ok(terminal)
 }
 
+/// `zodchi flow wave ...`: the plan check and the reconciler of dependent packages (docs/wave-design.md).
+fn wave(args: &[String]) -> Result<Exit> {
+    use zodchi_flow_code_package::wave;
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["validate", plan] => zodchi_flow_code_package::validate_wave(plan),
+        ["run", plan] | ["run", plan, "--detach"] => wave::start(plan, words.len() == 3, control::launch_wave, control::WAVE_HOOKS),
+        ["resume", id] => wave::reconcile_locked(id, control::WAVE_HOOKS),
+        ["resume", id, "--detach"] => control::resume_wave(id),
+        ["status", id] | ["status", id, "--json"] => wave::status(id),
+        ["wait", id] => wave::wait(id, None),
+        ["wait", id, "--timeout-min", minutes] => {
+            let minutes = minutes.parse::<f64>().ok().filter(|m| m.is_finite() && *m >= 0.0).ok_or_else(|| {
+                GatewayError(format!("--timeout-min needs a finite, nonnegative duration in minutes.
+{USAGE}"))
+            })?;
+            wave::wait(id, Some(minutes))
+        }
+        ["retry", id, node, "--reason", reason] => wave::retry(id, node, reason),
+        ["skip", id, node, "--reason", reason] => wave::skip(id, node, reason),
+        ["land", id] => wave::land(id),
+        _ => fail(USAGE),
+    }
+}
+
 /// `zodchi flow <workflow> ...`: the result of the run.
 pub fn cli(args: &[String]) -> Result<Exit> {
     let Some(name) = args.first() else { return fail(USAGE) };
@@ -326,6 +363,7 @@ pub fn cli(args: &[String]) -> Result<Exit> {
     match name.as_str() {
         "cleanup" => return cleanup::cli(&args[1..]),
         "runs" => return runs::list(&args[1..]),
+        "attention" => return runs::attention(&args[1..]),
         "wait" => return runs::wait(&args[1..]),
         "cancel" | "close" => {
             let [_, id, flag, reason] = args else { return fail(USAGE) };
@@ -350,6 +388,9 @@ pub fn cli(args: &[String]) -> Result<Exit> {
         [command, id] if command == "status" => return control::status(id),
         [command, id, flag] if command == "status" && flag == "--handoff" => return control::handoff(id),
         [command, id] if command == "apply" => return zodchi_flow_code_package::apply(id),
+        [command, rest @ ..] if command == "wave" => return wave(rest),
+        [command, rest @ ..] if command == "integrate" => return zodchi_flow_code_package::integrate(rest),
+        [command, rest @ ..] if command == "land" => return zodchi_flow_code_package::land(rest),
         [command, id, rest @ ..] if command == "budget" => return control::extend_budget(id, rest),
         [command, id, flag, file] if command == "remark" && flag == "--file" => {
             return input::remark(id, file);

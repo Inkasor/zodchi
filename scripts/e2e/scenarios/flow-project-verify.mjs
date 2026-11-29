@@ -51,9 +51,10 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     const events = readJsonl(eventsFile(wait));
     for (const round of [1, 2]) {
       const done = events.findIndex((event) => event.kind === "done" && event.step === `review ${round}`);
-      t.eq(events.slice(done + 1, done + 3).map((event) => [event.kind, event.step]),
-        [["gaps", `review ${round}`], ["intent", `close ${round}`]], "the next action is a writer round");
-      t.eq(gapStates(events[done + 1].gaps), [["g1-1", "finding"], ["g1-2", "open"]],
+      // 1.0.8: each review first records its findings ledger, then its gaps.
+      t.eq(events.slice(done + 1, done + 4).map((event) => [event.kind, event.step]),
+        [["findings ledger", `review ${round}`], ["gaps", `review ${round}`], ["intent", `close ${round}`]], "the next action is a writer round");
+      t.eq(gapStates(events[done + 2].gaps), [["g1-1", "finding"], ["g1-2", "open"]],
         "the unresolved 'what' keeps its ID despite capitalization and whitespace changes");
     }
     const turns = readJsonl(path.join(f.w.codex, "fake-turns.jsonl"));
@@ -233,8 +234,9 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       [2, "review verdict blocked", "stopped", ["write", "review 1"]], "blocked with findings still finishes directly");
     const events = readJsonl(eventsFile(result));
     const review = events.findIndex((event) => event.kind === "intent" && event.step === "review 1");
+    // 1.0.8: the review records its findings ledger after it is done.
     t.eq(events.slice(review).filter((event) => event.kind !== "cleanup").map((event) => event.kind),
-      ["intent", "submitted", "done", "closing", "finished"],
+      ["intent", "submitted", "done", "findings ledger", "closing", "finished"],
       "blocked with findings keeps its existing journal sequence");
   }
 

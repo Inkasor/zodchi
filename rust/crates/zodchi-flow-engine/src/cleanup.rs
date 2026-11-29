@@ -12,7 +12,7 @@ use std::{
     io::{self, ErrorKind, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use zodchi_core::{
     config::{is_source_commit, user_home},
@@ -25,13 +25,14 @@ const PACKAGES: &str = "packages";
 const LARGE: u64 = 100_000_000;
 const DAY_MS: i128 = 86_400_000;
 const USAGE: &str =
-    "Usage: zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]";
+    "Usage: zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--retention-hours <n>] [--claims]";
 
 struct Options {
     apply: bool,
     journals: bool,
     claims: bool,
     retention_days: u16,
+    retention_hours: u16,
 }
 
 impl Default for Options {
@@ -41,6 +42,7 @@ impl Default for Options {
             journals: false,
             claims: false,
             retention_days: 14,
+            retention_hours: 24,
         }
     }
 }
@@ -49,6 +51,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self> {
         let mut options = Self::default();
         let mut days_set = false;
+        let mut hours_set = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -64,6 +67,12 @@ impl Options {
                             GatewayError("--retention-days needs an integer from 1 to 365.".into())
                         })?;
                     days_set = true;
+                }
+                "--retention-hours" if !hours_set => {
+                    options.retention_hours = args.next().and_then(|n| n.parse().ok())
+                        .filter(|n| (1..=8760).contains(n))
+                        .ok_or_else(|| GatewayError("--retention-hours needs an integer from 1 to 8760.".into()))?;
+                    hours_set = true;
                 }
                 _ => return fail(format!("Unexpected argument {arg:?}.\n{USAGE}")),
             }
@@ -171,6 +180,133 @@ fn entries(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// A single metadata walk records size and candidates for both retention thresholds.
+pub(crate) struct CacheScan {
+    pub before: u64,
+    files: Vec<(PathBuf, u64, SystemTime)>,
+    /// Output folders with their entries and their last change before the sweep.
+    dirs: Vec<(PathBuf, Vec<PathBuf>, SystemTime)>,
+}
+
+fn tracked_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    if checked(&root.join(".git"))?.is_none() { return Ok(BTreeSet::new()); }
+    // The engine's Git clears inherited repository variables and opens no console window.
+    let output = crate::git::Git::new(root).output(&["ls-files", "-z", "--cached"], &[], None)?;
+    if !output.status.success() {
+        return fail(format!("Cannot list tracked files in {}: {}", root.display(), String::from_utf8_lossy(&output.stderr)));
+    }
+    // Git emits UTF-8 paths on Windows; reject undecodable names instead of risking deletion.
+    let mut paths = BTreeSet::new();
+    for part in output.stdout.split(|byte| *byte == 0).filter(|part| !part.is_empty()) {
+        let path = std::str::from_utf8(part).map_err(|_| GatewayError("Non-UTF-8 tracked path in cache".into()))?;
+        paths.insert(root.join(path));
+    }
+    Ok(paths)
+}
+
+fn artifact_dir(relative: &Path) -> bool {
+    let parts: Vec<_> = relative.components().collect();
+    let offset = if parts.first().is_some_and(|p| p.as_os_str() == "rust") { 1 } else { 0 };
+    parts.len() >= offset + 3 && parts[offset].as_os_str() == "target"
+        && ["build", "deps", "incremental", ".fingerprint"].iter().any(|name| parts[offset + 2].as_os_str() == *name)
+}
+
+/// The later of the last write and the last access.
+fn last_use(meta: &Metadata) -> Option<SystemTime> {
+    Some(meta.modified().ok()?.max(meta.accessed().ok()?))
+}
+
+pub(crate) fn scan_build_cache(root: &Path) -> Result<CacheScan> {
+    let mut scan = CacheScan { before: 0, files: Vec::new(), dirs: Vec::new() };
+    if !checked(root)?.is_some_and(|meta| meta.is_dir()) { return Ok(scan); }
+    let tracked = tracked_paths(root)?;
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        let mut children = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            children.push(path.clone());
+            let meta = fs::symlink_metadata(&path)?;
+            if linked(&meta) { continue; }
+            let relative = path.strip_prefix(root).map_err(|e| GatewayError(e.to_string()))?;
+            if meta.is_dir() {
+                if tracked.contains(&path) { continue; }
+                dirs.push(path);
+            } else if meta.is_file() {
+                scan.before = scan.before.saturating_add(meta.len());
+                if artifact_dir(relative) && relative.components().count() > if relative.starts_with("rust") { 4 } else { 3 } && !tracked.contains(&path) {
+                    if let Some(time) = last_use(&meta) {
+                        scan.files.push((path, meta.len(), time));
+                    }
+                }
+            }
+        }
+        let relative = dir.strip_prefix(root).map_err(|e| GatewayError(e.to_string()))?;
+        if artifact_dir(relative) && relative.components().count() > if relative.starts_with("rust") { 4 } else { 3 } {
+            // A folder a running build has just created or changed is as fresh as a file it writes. Listing a folder
+            // refreshes its access time, so only its last change counts.
+            if let Some(time) = fs::symlink_metadata(&dir).and_then(|meta| meta.modified()).ok() {
+                scan.dirs.push((dir, children, time));
+            }
+        }
+    }
+    Ok(scan)
+}
+
+impl CacheScan {
+    fn eligible(&self, age: Duration) -> Result<(u64, bool)> {
+        let cutoff = SystemTime::now().checked_sub(age).ok_or_else(|| GatewayError("Invalid cache retention interval".into()))?;
+        let files: Vec<_> = self.files.iter().filter(|(_, _, time)| *time < cutoff).collect();
+        let mut removable: BTreeSet<PathBuf> = files.iter().map(|(path, _, _)| path.clone()).collect();
+        let mut dirs: Vec<_> = self.dirs.iter().filter(|(_, _, time)| *time < cutoff).collect();
+        dirs.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
+        let mut empty_dir = false;
+        for (path, children, _) in dirs {
+            if children.iter().all(|child| removable.contains(child)) {
+                removable.insert(path.clone());
+                empty_dir = true;
+            }
+        }
+        Ok((files.iter().fold(0u64, |n, (_, size, _)| n.saturating_add(*size)), !files.is_empty() || empty_dir))
+    }
+    pub(crate) fn remove(&self, age: Duration, removed: &mut u64) -> Result<()> {
+        let cutoff = SystemTime::now().checked_sub(age).ok_or_else(|| GatewayError("Invalid cache retention interval".into()))?;
+        for (path, _, time) in &self.files {
+            if *time >= cutoff { continue; }
+            // Recheck metadata immediately before unlinking; never follow a replacement link.
+            let meta = match fs::symlink_metadata(path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if linked(&meta) || !meta.is_file() || !last_use(&meta).is_some_and(|t| t < cutoff) { continue; }
+            checked(path)?;
+            fs::remove_file(path)?;
+            *removed = removed.saturating_add(meta.len());
+        }
+        // Removing entries refreshes a folder's own time, so the folder is judged by its time before the sweep.
+        let mut dirs: Vec<_> = self.dirs.iter().filter(|(_, _, time)| *time < cutoff).collect();
+        dirs.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
+        for (dir, _, _) in dirs {
+            if checked(&dir)?.is_none() { continue; }
+            match fs::remove_dir(&dir) {
+                Ok(()) => {},
+                Err(e) if matches!(e.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound) => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn sweep_build_cache(root: &Path, age: Duration, apply: bool) -> Result<u64> {
+    let scan = scan_build_cache(root)?;
+    if !apply { return Ok(scan.eligible(age)?.0); }
+    let mut removed = 0;
+    scan.remove(age, &mut removed)?;
+    Ok(removed)
+}
+
 fn read_json(path: &Path) -> Result<Option<Value>> {
     match checked(path)? {
         None => Ok(None),
@@ -256,6 +392,7 @@ enum Kind {
     CheckTemp,
     CheckStage,
     CheckCache,
+    BuildCache,
     JournalTemp,
     Journal,
     RetiredJournal,
@@ -276,6 +413,7 @@ impl Kind {
             Self::CheckTemp => "check-temp",
             Self::CheckStage => "check-stage",
             Self::CheckCache => "check-cache",
+            Self::BuildCache => "build-cache",
             Self::JournalTemp => "journal-temp",
             Self::Journal => "journal",
             Self::RetiredJournal => "retired-journal",
@@ -1382,6 +1520,7 @@ fn collect(
     }
     collect_check_caches(home, &mut report, &slot_owners);
     collect_check_stages(home, &mut report, &slot_owners);
+    collect_build_caches(home, options, &mut report);
     for path in &runs.retired {
         if let Some(decision) = report.scanned(retired_decision(path, &packages).map(Some)) {
             report.record(path.clone(), Kind::RetiredJournal, None, decision);
@@ -1435,6 +1574,24 @@ fn collect(
     report
 }
 
+fn collect_build_caches(home: &Path, options: &Options, report: &mut Report) {
+    let age = Duration::from_secs(u64::from(options.retention_hours) * 3600);
+    for (base, leaf) in [(checks::CHECKS_DIR, "checkout"), ("flow-cache", "writer")] {
+        for parent in report.scanned(entries(&home.join(base))) {
+            let parent_meta = report.scanned(fs::symlink_metadata(&parent).map_err(Into::into).map(Some));
+            if !parent_meta.is_some_and(|meta| !linked(&meta) && meta.is_dir()) { continue; }
+            // Whole-cache cleanup already accounts for these bytes.
+            if report.items.iter().any(|item| item.kind == Kind::CheckCache && item.path == parent) { continue; }
+            let root = parent.join(leaf);
+            let candidate = report.scanned(scan_build_cache(&root).and_then(|scan| scan.eligible(age)).map(Some));
+            if let Some((bytes, true)) = candidate {
+                report.items.push(Item { path: root, kind: Kind::BuildCache, run: None, bytes,
+                    reason: "inactive build artifacts", removed: false, moved_to: None });
+            }
+        }
+    }
+}
+
 fn remove_tree(path: &Path) -> Result<()> {
     match checked(path)? {
         Some(meta) if meta.is_dir() => Ok(fs::remove_dir_all(path)?), // std unlinks nested symlinks and junctions.
@@ -1458,6 +1615,14 @@ fn apply(
     let mut failed_writer_caches = BTreeSet::new();
     for item in &mut report.items {
         let result = match item.kind {
+            Kind::BuildCache => {
+                let age = Duration::from_secs(u64::from(options.retention_hours) * 3600);
+                match checks::with_idle_slot(home, || sweep_build_cache(&item.path, age, true)) {
+                    Ok(Some(bytes)) => { item.bytes = bytes; Ok(()) }
+                    Ok(None) => fail("the check slot is busy or has an unsettled child"),
+                    Err(error) => Err(error),
+                }
+            }
             Kind::DevBuild => remove_build(home, &item.path),
             Kind::CheckStage => remove_check_stage(home, &item.path, slot_owners),
             Kind::CheckCache if item.path.parent() == Some(home.join(checks::CHECKS_DIR).as_path())
@@ -1987,6 +2152,201 @@ mod tests {
 
     fn planned(report: &Report, path: &Path) -> bool {
         report.items.iter().any(|item| item.path == path)
+    }
+
+    #[test]
+    fn build_sweep_only_removes_inactive_artifacts() {
+        let f = Fixture::new();
+        let root = f.home.join("flow-cache/repo/writer");
+        let old = f.file("flow-cache/repo/writer/target/debug/deps/old", b"old");
+        let recent_access = f.file("flow-cache/repo/writer/target/debug/build/recent", b"recent");
+        let fresh = f.file("flow-cache/repo/writer/target/debug/incremental/fresh", b"fresh");
+        let source = f.file("flow-cache/repo/writer/src/lib.rs", b"source");
+        let receipt = f.file("flow-cache/repo/writer/.git/receipt", b"receipt");
+        let outside_output = f.file("flow-cache/repo/writer/target/debug/other/old", b"other");
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        for path in [&old, &recent_access, &source, &receipt, &outside_output] {
+            let times = fs::FileTimes::new().set_modified(past).set_accessed(past);
+            File::options().write(true).open(path).unwrap().set_times(times).unwrap();
+        }
+        File::options().write(true).open(&recent_access).unwrap()
+            .set_times(fs::FileTimes::new().set_accessed(SystemTime::now())).unwrap();
+        assert!(std::process::Command::new("git").arg("init").arg(&root).output().unwrap().status.success());
+        let age = Duration::from_secs(24 * 3600);
+        assert_eq!(sweep_build_cache(&root, age, false).unwrap(), 3);
+        assert!(old.exists());
+        assert_eq!(sweep_build_cache(&root, age, true).unwrap(), 3);
+        assert!(!old.exists());
+        for path in [&recent_access, &fresh, &source, &receipt, &outside_output] {
+            assert!(path.exists(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn build_sweep_preserves_tracked_artifacts() {
+        let f = Fixture::new();
+        let root = f.home.join("flow-cache/repo/writer");
+        let tracked = f.file("flow-cache/repo/writer/target/debug/build/tracked", b"tracked");
+        let generated = f.file("flow-cache/repo/writer/target/debug/build/generated", b"generated");
+        assert!(std::process::Command::new("git").arg("init").arg(&root).output().unwrap().status.success());
+        assert!(std::process::Command::new("git").arg("-C").arg(&root).args(["add", "-f", "target/debug/build/tracked"]).output().unwrap().status.success());
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        for path in [&tracked, &generated] {
+            File::options().write(true).open(path).unwrap().set_times(
+                fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        }
+        let age = Duration::from_secs(24 * 3600);
+        assert_eq!(sweep_build_cache(&root, age, false).unwrap(), 9);
+        assert_eq!(sweep_build_cache(&root, age, true).unwrap(), 9);
+        assert!(tracked.exists());
+        assert!(!generated.exists());
+    }
+
+    #[test]
+    fn build_sweep_preserves_initialized_submodule() {
+        let f = Fixture::new();
+        let root = f.home.join("flow-cache/repo/writer");
+        let generated = f.file("flow-cache/repo/writer/target/debug/build/generated", b"generated");
+        let source = f.file("submodule-source/checked-in", b"keep");
+        let source_root = source.parent().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(source_root, &["init"]);
+        git(source_root, &["add", "checked-in"]);
+        git(source_root, &["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "fixture"]);
+        git(&root, &["init"]);
+        // Git rejects a verbatim \\?\ path as a submodule URL; give it the plain drive spelling.
+        let url = source_root.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
+        git(&root, &["-c", "protocol.file.allow=always", "submodule", "add", "-f", &url, "target/debug/build/module"]);
+        let module = root.join("target/debug/build/module");
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        for path in [&generated, &module.join("checked-in"), &module.join(".git")] {
+            File::options().write(true).open(path).unwrap().set_times(
+                fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        }
+        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 9);
+        assert!(!generated.exists());
+        assert!(module.join("checked-in").exists());
+        assert!(module.join(".git").exists());
+    }
+
+    #[test]
+    fn build_sweep_ignores_file_at_output_directory_path() {
+        let f = Fixture::new();
+        let file = f.file("flow-cache/repo/writer/target/debug/build", b"keep");
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        File::options().write(true).open(&file).unwrap().set_times(
+            fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        let root = f.home.join("flow-cache/repo/writer");
+        assert_eq!(scan_build_cache(&root).unwrap().eligible(Duration::from_secs(24 * 3600)).unwrap(), (0, false));
+        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 0);
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn build_cache_listing_skips_directories_with_only_fresh_files() {
+        let f = Fixture::new();
+        f.file("flow-cache/repo/writer/target/debug/build/nested/fresh", b"fresh");
+        let root = f.home.join("flow-cache/repo/writer");
+        assert!(!planned(&f.report(Options::default()), &root));
+        fs::create_dir_all(root.join("target/debug/build/empty/deeper")).unwrap();
+        // A folder made just now can belong to a running build.
+        assert!(!planned(&f.report(Options::default()), &root));
+        for dir in ["target/debug/build/empty/deeper", "target/debug/build/empty"] {
+            age_dir(&root.join(dir));
+        }
+        assert!(planned(&f.report(Options::default()), &root));
+    }
+
+    fn age_dir(dir: &Path) {
+        let mut options = File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.access_mode(0x100).custom_flags(0x0200_0000); // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        options.open(dir).unwrap().set_times(fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+    }
+
+    #[test]
+    fn build_cache_listing_includes_zero_byte_candidates() {
+        let f = Fixture::new();
+        let file = f.file("flow-cache/repo/writer/target/debug/deps/empty", b"");
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        File::options().write(true).open(&file).unwrap().set_times(
+            fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        let report = f.report(Options::default());
+        assert!(planned(&report, &f.home.join("flow-cache/repo/writer")));
+    }
+
+    #[test]
+    fn build_cache_listing_skips_stage_marker_files() {
+        let f = Fixture::new();
+        f.file("flow-checks/stage-marker", b"marker");
+        let report = f.report(Options::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn build_sweep_handles_both_targets_and_removes_empty_subdirectories() {
+        let f = Fixture::new();
+        let root = f.home.join("flow-cache/repo/writer");
+        let first = f.file("flow-cache/repo/writer/target/release/.fingerprint/crate/old", b"one");
+        let second = f.file("flow-cache/repo/writer/rust/target/debug/build/crate/out/old", b"two");
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        for path in [&first, &second] {
+            File::options().write(true).open(path).unwrap().set_times(
+                fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        }
+        let fresh = root.join("rust/target/debug/build/fresh/out");
+        fs::create_dir_all(&fresh).unwrap();
+        for dir in [first.parent().unwrap(), second.parent().unwrap(), second.parent().unwrap().parent().unwrap()] {
+            age_dir(dir);
+        }
+        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 6);
+        assert!(fresh.is_dir(), "a fresh empty folder stays");
+        assert!(!first.parent().unwrap().exists());
+        assert!(!second.parent().unwrap().exists());
+        assert!(root.join("target/release/.fingerprint").is_dir());
+        assert!(root.join("rust/target/debug/build").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_sweep_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        let root = f.home.join("flow-cache/repo/writer");
+        let outside = f.file("outside/old", b"protected");
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        File::options().write(true).open(&outside).unwrap().set_times(
+            fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        let deps = root.join("target/debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        symlink(outside.parent().unwrap(), deps.join("link")).unwrap();
+        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 0);
+        assert!(outside.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_sweep_does_not_follow_junctions() {
+        let f = Fixture::new();
+        let root = f.home.join("flow-cache/repo/writer");
+        let outside = f.file("outside/old", b"protected");
+        let past = SystemTime::now() - Duration::from_secs(48 * 3600);
+        File::options().write(true).open(&outside).unwrap().set_times(
+            fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        let deps = root.join("target/debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        create_junction(&deps.join("link"), outside.parent().unwrap()).expect("junction fixture unavailable");
+        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 0);
+        assert!(outside.exists());
     }
 
     #[cfg(windows)]

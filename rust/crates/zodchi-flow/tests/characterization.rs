@@ -439,7 +439,41 @@ fn cli_catalog_controls_and_invalid_calls() {
             "       zodchi flow <workflow> --resume",
         ))
         .replace("--allow-files <file.json>\n", "--allow-files <file.json> [--file <text>]\n")
-        .replace("0 success or approved,", "0 success, approved or closed by the owner,");
+        .replace("0 success or approved,", "0 success, approved or closed by the owner,")
+        // 1.0.8: the attention list and the integration ref commands.
+        .replace("       zodchi flow runs [--active]
+", "       zodchi flow runs [--active]
+       zodchi flow attention [--json]
+")
+        .replace("       zodchi flow apply <run-id>
+", concat!(
+            "       zodchi flow apply <run-id>
+",
+            "       zodchi flow integrate <run-id> --onto <ref> [--from <commit>] [--check <command> ...]
+",
+            "       zodchi flow integrate --status <ref>
+",
+            "       zodchi flow land <ref> [--expect <commit>]
+",
+            // 1.0.8: the wave plan check and its reconciler.
+            "       zodchi flow wave validate <plan>
+",
+            "       zodchi flow wave run <plan> [--detach]
+",
+            "       zodchi flow wave resume <wave-id> [--detach]
+",
+            "       zodchi flow wave status <wave-id> [--json]
+",
+            "       zodchi flow wave wait <wave-id> [--timeout-min N]
+",
+            // 1.0.8 W3: owner decisions on one node and landing a finished wave.
+            "       zodchi flow wave retry <wave-id> <node> --reason <text>
+",
+            "       zodchi flow wave skip <wave-id> <node> --reason <text>
+",
+            "       zodchi flow wave land <wave-id>
+",
+        ));
     assert_eq!(help["usage"], usage.as_str());
     let mut prior_catalog = list.clone();
     let prior_entries = prior_catalog["workflows"].as_array_mut().unwrap();
@@ -1146,11 +1180,14 @@ fn worker_and_resume_reuse_the_interrupted_local_write() {
             .iter()
             .map(|e| e["kind"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["intent", "submitted", "done"]
+        // 1.0.8: each review records its findings ledger.
+        ["intent", "submitted", "done", "findings ledger"]
     );
     let review_request = dir.join(review_events[0]["request"].as_str().unwrap());
     let mut schema = read_json(&review_request)["role"]["outputSchema"].clone();
     schema.sort_all_objects();
+    // 1.0.8: the review schema gained the `blocker` field of the findings ledger, so its hash is the 1.0.8 one,
+    // recorded in the baseline in place of the 1.0.4 value.
     assert_eq!(
         sha256_hex(schema.to_string()),
         baseline()["codePackageReviewSchemaSha256"].as_str().unwrap()

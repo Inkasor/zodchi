@@ -42,7 +42,7 @@ jobs:
           bin="rust/target/release/zodchi${EXTENSION}"
           test "$("$bin" --version)" = "zodchi ${GITHUB_REF_NAME#v}"
       - name: Check the client package and native installation
-        run: node scripts/e2e.mjs --no-build --out "$RUNNER_TEMP/release-tests" flow-client-plugin flow-release-bundle
+        run: node scripts/e2e.mjs --cargo-profile release --no-build --out "$RUNNER_TEMP/release-tests" flow-client-plugin flow-release-bundle
       - name: Package this platform
         run: |
           mkdir "$RUNNER_TEMP/assets"

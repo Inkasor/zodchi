@@ -28,6 +28,7 @@ for (const file of tracked.filter(file => /\.[cm]?js$/i.test(file))) {
   const relative = path.relative(ROOT, file).replace(/\\/g, "/");
   const test = relative.startsWith("scripts/e2e/") || [
     "scripts/check.mjs", "scripts/e2e.mjs", "scripts/e2e-release.mjs",
+    "scripts/e2e-pair.mjs", "scripts/e2e-pair.test.mjs",
     "scripts/ci-select.mjs", "scripts/ci-select.test.mjs",
   ].includes(relative);
   if (relative !== browserDriver && !test) {

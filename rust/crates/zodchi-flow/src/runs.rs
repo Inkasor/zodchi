@@ -6,6 +6,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs,
     io::ErrorKind,
     path::Path,
@@ -147,6 +148,101 @@ fn observe(home: &Path, id: &str, live: bool, details: bool) -> Observation {
     Observation { row, approved }
 }
 
+/// The waves that own package runs: by linked run id, and by the launch label of
+/// an intent whose run was not linked yet.
+fn wave_owners(home: &Path, ids: &[String]) -> (HashMap<String, String>, HashMap<String, String>) {
+    let (mut runs, mut labels) = (HashMap::new(), HashMap::new());
+    for id in ids {
+        let Ok((journal, run)) = Journal::open(home, id) else { continue };
+        if run["workflow"] != "wave" { continue; }
+        let Ok(events) = journal.snapshot() else { continue };
+        for event in events {
+            if let Some(run) = event["runId"].as_str().filter(|_| event["kind"] == "wave-launch-run") {
+                runs.insert(run.to_owned(), id.clone());
+            }
+            if let Some(label) = event["label"].as_str().filter(|_| event["kind"] == "wave-launch-intent") {
+                labels.insert(label.to_owned(), id.clone());
+            }
+        }
+    }
+    (runs, labels)
+}
+
+fn attention_rows(home: &Path) -> Result<Vec<Value>> {
+    let flows = journal::flows_dir(home);
+    let now = SystemTime::now();
+    let mut rows = Vec::new();
+    let ids = run_ids(&flows)?;
+    let (wave_runs, wave_labels) = wave_owners(home, &ids);
+    for id in ids {
+        let dir = flows.join(&id);
+        let live = Journal::active_at(&dir);
+        let Observation { row, approved } = observe(home, &id, live, true);
+        if !row["error"].is_null() { continue; }
+        let Ok((journal, run)) = Journal::open(home, &id) else { continue };
+        let Ok(events) = journal.snapshot() else { continue };
+        let receipt = journal.read_value("worker-result.json").unwrap_or(Value::Null);
+        let last = last_state_event(&events).unwrap_or(&Value::Null);
+        let modified = journal::last_write(&dir);
+        let age = modified.map(|time| now.duration_since(time).unwrap_or_default().as_secs());
+        let status = row["status"].as_str().unwrap_or("");
+        let candidate = status == "finished" && approved && row["workflow"] == "code-package"
+            && run["inputs"]["args"]["isolated"] == true
+            && !events.iter().any(|event| event["kind"] == "application finished");
+        let kind = match status {
+            "waiting" => "waiting",
+            "stopped" => "stopped",
+            "interrupted" => "interrupted",
+            _ if candidate => "candidate",
+            "running" if live && age.is_some_and(|seconds| seconds > STALE_SECONDS) => "stale",
+            _ => continue,
+        };
+        // A wave integrates and lands its own packages: never offer to apply one.
+        let wave = wave_runs.get(&id).or_else(|| run["inputs"]["args"]["label"].as_str().and_then(|label| wave_labels.get(label)))
+            .filter(|_| row["workflow"] == "code-package");
+        let workflow = row["workflow"].as_str().unwrap_or("");
+        let resume = format!("zodchi flow {workflow} --resume {id}");
+        let close = format!("zodchi flow close {id} --reason <text>");
+        let commands = match kind {
+            "waiting" => vec![format!("zodchi flow reply {id} --file <text>"), resume, close],
+            "stopped" | "interrupted" => vec![resume, close],
+            "candidate" => match wave {
+                Some(wave) => vec![format!("zodchi flow wave status {wave}")],
+                None => vec![format!("zodchi flow apply {id}")],
+            },
+            _ => vec![],
+        };
+        let cause = row["question"].as_str().or_else(|| last["question"].as_str())
+            .or_else(|| last["what"].as_str()).or_else(|| last["reason"].as_str())
+            .or_else(|| last["stoppedAt"].as_str())
+            .or_else(|| receipt["reason"].as_str()).or_else(|| receipt["stoppedAt"].as_str())
+            .unwrap_or(match kind { "interrupted" => "Worker gone; run can be resumed", "candidate" => "Approved candidate awaits application", "stale" => "Live journal has not changed for over an hour", "waiting" => "Waiting for owner", _ => "Run stopped" });
+        let cause = match (kind, wave) {
+            ("candidate", Some(wave)) => format!("Approved candidate belongs to wave {wave}, which integrates it"),
+            _ => cause.split_whitespace().collect::<Vec<_>>().join(" "),
+        };
+        rows.push((modified, id.clone(), json!({
+            "runId": id, "workflow": row["workflow"], "label": row["label"], "kind": kind,
+            "cause": cause, "secondsSinceLastWrite": age, "commands": commands,
+        })));
+    }
+    rows.sort_by(|(a, ai, _), (b, bi, _)| a.cmp(b).then_with(|| ai.cmp(bi)));
+    Ok(rows.into_iter().map(|(_, _, row)| row).collect())
+}
+
+pub(crate) fn attention(args: &[String]) -> Result<Exit> {
+    if !args.is_empty() && args != ["--json"] { return fail(USAGE); }
+    let rows = attention_rows(&Config::new(None)?.home)?;
+    Ok(Exit { code: if rows.is_empty() { 0 } else { 2 }, result: Value::Array(rows) })
+}
+
+fn hint(home: &Path, shown: &[String]) {
+    if let Ok(rows) = attention_rows(home) {
+        let count = rows.iter().filter(|row| row["runId"].as_str().is_some_and(|id| !shown.iter().any(|shown| shown == id))).count();
+        if count > 0 { eprintln!("{count} runs need attention: zodchi flow attention"); }
+    }
+}
+
 pub(crate) fn list(args: &[String]) -> Result<Exit> {
     let active_only = match args {
         [] => false,
@@ -186,6 +282,7 @@ pub(crate) fn list(args: &[String]) -> Result<Exit> {
     rows.sort_by(|(a_time, a_id, _), (b_time, b_id, _)| {
         b_time.cmp(a_time).then_with(|| a_id.cmp(b_id))
     });
+    hint(&home, &rows.iter().map(|(_, id, _)| id.clone()).collect::<Vec<_>>());
     Ok(Exit {
         code: 0,
         result: Value::Array(rows.into_iter().map(|(_, _, row)| row).collect()),
@@ -299,6 +396,7 @@ pub(crate) fn wait(args: &[String]) -> Result<Exit> {
             .filter(|id| Journal::active_at(&flows.join(id)))
             .collect();
         if ids.is_empty() {
+            hint(&home, &[]);
             return fail("No live runs to wait for.");
         }
         ids
@@ -318,6 +416,7 @@ pub(crate) fn wait(args: &[String]) -> Result<Exit> {
             let live = Journal::active_at(&flows.join(id));
             let Observation { row, approved } = observe(&home, id, live, true);
             if row["status"] != "running" {
+                hint(&home, std::slice::from_ref(id));
                 return Ok(Exit {
                     code: if approved { 0 } else { 2 },
                     result: row,
@@ -328,6 +427,7 @@ pub(crate) fn wait(args: &[String]) -> Result<Exit> {
         let sleep = if let Some(timeout) = options.timeout {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                hint(&home, &ids);
                 return Ok(Exit {
                     code: 3,
                     result: json!({ "status": "timeout", "runs": rows }),

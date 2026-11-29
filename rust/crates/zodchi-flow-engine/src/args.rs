@@ -21,6 +21,9 @@ pub struct Args {
     pub wave: bool,
     pub browser: Option<(String, String)>,
     pub isolated: bool,
+    /// An explicit base commit for an isolated package (a wave dependent starts
+    /// from its integration tip); otherwise the base is HEAD.
+    pub base: Option<String>,
     budget: Option<crate::budget::Budget>,
     pub source_run: Option<String>,
     pub continuations: u32,
@@ -44,7 +47,7 @@ pub const BUILTIN_PROTECTED: &[&str] = &[
 
 const SUPPORTED: &[&str] = &[
     "label", "brief", "repo", "files", "tmp", "mode", "rounds", "fixes", "setup", "checks", "verify", "protect", "allowCheckChanges",
-    "models", "commit", "extendClaim", "checkTimeoutMin", "continuations", "isolated", "budget", "sourceRun", "reviewContext", "browser", "wave", "kind",
+    "models", "commit", "extendClaim", "checkTimeoutMin", "continuations", "isolated", "budget", "sourceRun", "reviewContext", "browser", "wave", "kind", "base",
 ];
 
 const UNSUPPORTED: [(&str, &str); 5] = [
@@ -218,6 +221,10 @@ pub fn parse(a: &Value) -> Result<Args, String> {
     let source_run = o.get("sourceRun").map(|v| v.as_str().filter(|id| crate::journal::is_run_id(id))
         .map(String::from).ok_or("args.sourceRun is a code-package run ID")).transpose()?;
     if source_run.is_some() && !isolated { return Err("args.sourceRun needs isolated mode for the retained candidate".into()); }
+    let base = o.get("base").map(|v| v.as_str()
+        .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .map(String::from).ok_or("args.base is a full commit id")).transpose()?;
+    if base.is_some() && !isolated { return Err("args.base needs isolated mode: the target branch stays where it is".into()); }
     let check_timeout_min = match o.get("checkTimeoutMin") {
         None | Some(Value::Null) => 60.0,
         Some(v) => match v.as_f64() {
@@ -237,6 +244,7 @@ pub fn parse(a: &Value) -> Result<Args, String> {
         wave: o.get("wave") == Some(&json!(true)),
         browser,
         isolated,
+        base,
         budget: o.get("budget").map(crate::budget::Budget::parse).transpose()?,
         source_run,
         continuations: if agent { count(o.get("continuations"), "continuations", 2, 0, 32)? } else { 0 },

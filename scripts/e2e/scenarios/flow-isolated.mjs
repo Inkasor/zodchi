@@ -8,9 +8,25 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
   const put = (f, p, text) => fs.writeFileSync(path.join(f.r, p), text);
   const cli = (t, f, args, env = {}) => zodchi(t, f.w, ["flow", ...args], { cwd: f.r, env: { ...f.w.env, ...env } });
 
+  scenario("flow-isolated-line-endings", "private checkouts follow repository line endings instead of global Git config", async (t) => {
+    const f = flowWorld(t, "flow-isolated-line-endings");
+    fs.writeFileSync(path.join(f.w.home, ".gitconfig"), "[core]\n autocrlf = true\n");
+    const original = get(f, math);
+    f.answer("write", f.patch([f.modify(math, original, FIXED)]));
+    f.answer("review 1", f.review("approved"));
+    const check = (crlf) => `node -e 'const s=require("node:fs").readFileSync("${math}","utf8"); if (s !== ${JSON.stringify(crlf ? FIXED.replace(/\n/g, "\r\n") : FIXED)}) process.exit(7)'`;
+    const lf = await f.flow(["--args", f.args({ isolated: true, checks: [check(false)] })]);
+    t.eq(lf.code, 0, "global autocrlf does not change LF checkout or prevent patches");
+    fs.writeFileSync(path.join(f.w.home, ".gitconfig"), "[core]\n autocrlf = false\n");
+    gitOut(f.r, ["config", "--local", "core.autocrlf", "true"]);
+    f.answer("write", { status: "done", flowWrites: { [math]: FIXED }, summary: "update", criteria: [], questions: [], changedFiles: [], checks: [] });
+    f.answer("review 1", f.review("approved"));
+    const crlf = await f.flow(["--args", f.args({ mode: "agent", isolated: true, checks: [check(true)] })]);
+    t.eq(crlf.code, 0, "repository autocrlf produces CRLF in the check checkout");
+  });
+
   scenario("flow-isolated-apply", "a candidate keeps the live checkout unchanged and the approved commit is applied once after cuts", async (t) => {
     const f = flowWorld(t, "flow-isolated-apply");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     const original = get(f, math);
     put(f, other, "// staged user work\n");
     gitOut(f.r, ["add", "--", other]);
@@ -47,7 +63,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     t.eq((await cli(t, f, ["status", runId])).json?.result?.application?.status ?? null, "applied", "status records completion of application");
 
     const moved = flowWorld(t, "flow-isolated-apply-moved");
-    gitOut(moved.r, ["config", "core.autocrlf", "false"]);
     moved.answer("write", moved.patch([moved.modify(math, get(moved, math), FIXED)]));
     moved.answer("review 1", moved.review("approved"));
     const ready = await moved.flow(["--args", moved.args({ isolated: true })]);
@@ -81,9 +96,99 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
       [FIXED, "Commit on the target.\n", "Staged work.", "Unstaged work.\n", ["write", "review 1"]], "recovery preserves the target's files and local staging without a new review");
   });
 
+  scenario("flow-isolated-integration", "a private integration ref advances only after checks and lands by fast-forward", async (t) => {
+    const f = flowWorld(t, "flow-isolated-integration");
+    const original = get(f, math);
+    const otherOriginal = get(f, other);
+    const approve = async (file, before, after, label) => {
+      f.answer("write", f.patch([f.modify(file, before, after)]));
+      f.answer("review 1", f.review("approved"));
+      // Each candidate is built on the stub base, where test/math.test.mjs fails until clamp is fixed: only the
+      // math candidate runs it; the others check with the smoke command, which passes on their own trees.
+      const checks = file === math ? ["node test/math.test.mjs"] : ["node smoke.mjs"];
+      return f.flow(["--args", f.args({ isolated: true, label, files: [file], checks })]);
+    };
+    const first = await approve(math, original, FIXED, "integration-first");
+    const second = await approve(other, otherOriginal, "// second candidate\n", "integration-second");
+    const third = await approve(other, otherOriginal, "// overlapping candidate\n", "integration-overlap");
+    const redCandidate = await approve("smoke.mjs", get(f, "smoke.mjs"), "// disjoint red candidate\n", "integration-red");
+    t.eq([first.code, second.code, third.code, redCandidate.code], [0, 0, 0, 0], "isolated candidates are approved on the same base");
+    const ref = "refs/zodchi/integration/wave";
+    const initialArgs = ["integrate", first.json.runId, "--onto", ref, "--from", f.base, "--check", "true"];
+    t.eq((await cli(t, f, initialArgs, { ZODCHI_FLOW_CUT: "integration check" })).code, 75, "creating command cuts after its check");
+    const one = await cli(t, f, initialArgs);
+    t.eq(one.code, 0, "first candidate integrates green");
+    const firstTip = gitOut(f.r, ["rev-parse", ref]);
+    t.eq(gitOut(f.r, ["rev-parse", `${firstTip}^{tree}`]), first.json.candidate.tree, "the first checked commit contains the approved tree");
+    await cli(t, f, ["integrate", first.json.runId, "--onto", ref, "--check", "true"]);
+    t.eq(gitOut(f.r, ["rev-parse", ref]), firstTip, "repeating an integrated candidate never moves the ref twice");
+    const combinedCheck = `node -e 'const f=require("node:fs"), r=(p)=>f.readFileSync(p,"utf8").replace(/\\r\\n/g,"\\n"); if(r("${math}")!==${JSON.stringify(FIXED)} || r("${other}")!=="// second candidate\\n") process.exit(7)'`;
+    const cut = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck], { ZODCHI_FLOW_CUT: "integration check" });
+    t.eq(cut.code, 75, "cut after checking before updating the ref");
+    const beforeResume = gitOut(f.r, ["rev-parse", ref]);
+    const refCut = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck], { ZODCHI_FLOW_CUT: "integration ref" });
+    t.eq(refCut.code, 75, "cut after updating the ref before finalization");
+    const pendingTip = gitOut(f.r, ["rev-parse", ref]);
+    const pendingStatus = await cli(t, f, ["integrate", "--status", ref]);
+    t.eq([pendingStatus.code, pendingStatus.json?.status, pendingStatus.json?.tip, pendingStatus.json?.checkedTip, pendingStatus.json?.pending?.commit, pendingStatus.json?.pending?.receipt?.ok],
+      [0, "pending", pendingTip, pendingTip, pendingTip, true], "status reports the checked ref awaiting finalization");
+    t.ok(pendingStatus.json?.reason?.includes("finalization"), "status explains the pending finalization");
+    const two = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck]);
+    const tip = gitOut(f.r, ["rev-parse", ref]);
+    t.eq([two.code, tip, gitOut(f.r, ["rev-parse", `${tip}^`])], [0, pendingTip, beforeResume], "resume advances exactly once from the checked parent");
+    const finalized = await cli(t, f, ["integrate", second.json.runId, "--onto", ref, "--check", combinedCheck]);
+    t.eq([finalized.code, finalized.json?.pending, finalized.json?.integrated?.filter((item) => item.runId === second.json.runId).length],
+      [0, null, 1], "recovery records the checked integration once");
+    t.eq(gitOut(f.r, ["rev-parse", `${tip}:${math}`]), gitOut(f.r, ["rev-parse", `${first.json.candidate.commit}:${math}`]), "the combined tree retains the first candidate's blob");
+    t.eq(gitOut(f.r, ["rev-parse", `${tip}:${other}`]), gitOut(f.r, ["rev-parse", `${second.json.candidate.commit}:${other}`]), "the combined tree contains the second candidate's blob");
+    t.eq((await cli(t, f, ["integrate", third.json.runId, "--onto", ref, "--check", "true"])).code, 2, "overlapping candidate is refused");
+    const red = await cli(t, f, ["integrate", redCandidate.json.runId, "--onto", ref, "--check", "false"]);
+    t.eq([red.code, gitOut(f.r, ["rev-parse", ref])], [2, tip], "a failed disjoint candidate leaves the checked tip unchanged");
+    const redStatus = await cli(t, f, ["integrate", "--status", ref]);
+    const attempt = redStatus.json?.lastRed;
+    t.eq([attempt?.runId, attempt?.receipt?.tree, attempt?.receipt?.ok, attempt?.receipt?.evidence?.[0]?.command, attempt?.receipt?.evidence?.[0]?.exitCode],
+      [redCandidate.json.runId, attempt?.tree, false, "false", 1], "status records the attempted tree and failed command receipt");
+    t.ok(typeof attempt?.tree === "string" && attempt.tree.length > 0, "the failed tree is recorded");
+    t.eq((await cli(t, f, ["land", ref])).code, 2, "a red integration cannot land");
+    const retry = await cli(t, f, ["integrate", first.json.runId, "--onto", ref, "--from", f.base, "--check", "true"]);
+    t.eq([retry.code, retry.json?.status, retry.json?.reason, retry.json?.candidateOutcome, retry.json?.result?.runId],
+      [0, "red", red.json.reason, "green", first.json.runId], "retry reports the green candidate and preserves the red queue outcome");
+    const recovered = await cli(t, f, ["integrate", redCandidate.json.runId, "--onto", ref, "--check", "true"]);
+    t.eq(recovered.code, 0, "a later green attempt restores the queue");
+    const finalTip = gitOut(f.r, ["rev-parse", ref]);
+    gitOut(f.r, ["update-ref", ref, f.base, finalTip]);
+    t.eq((await cli(t, f, ["integrate", first.json.runId, "--onto", ref])).code, 2, "retry refuses a ref that differs from recorded history");
+    const driftStatus = await cli(t, f, ["integrate", "--status", ref]);
+    t.eq([driftStatus.json?.status, driftStatus.json?.tip, driftStatus.json?.checkedTip], ["drift", f.base, finalTip], "status distinguishes a moved ref from the last checked tip");
+    t.ok(driftStatus.json?.reason?.includes("differs"), "status explains ref drift");
+    gitOut(f.r, ["update-ref", ref, finalTip, f.base]);
+    const status = await cli(t, f, ["integrate", "--status", ref]);
+    t.ok(JSON.stringify(status.json).includes(first.json.runId) && JSON.stringify(status.json).includes(second.json.runId), "status records both integrations");
+    t.eq((await cli(t, f, ["land", ref, "--expect", f.base])).code, 0, "green integration lands on the unchanged branch");
+    t.eq(gitOut(f.r, ["rev-parse", "HEAD"]), finalTip, "landing advances the branch to the checked tip");
+    gitOut(f.r, ["commit", "-qm", "branch moved", "--allow-empty"]);
+    t.eq((await cli(t, f, ["land", ref])).code, 2, "landing refuses a branch that moved beyond the integration tip");
+  });
+
+  scenario("flow-integration-empty-check-plan", "an empty check plan can be corrected without a stuck pending attempt", async (t) => {
+    const f = flowWorld(t, "flow-integration-empty-check-plan");
+    fs.mkdirSync(path.join(f.r, ".zodchi"), { recursive: true });
+    put(f, ".zodchi/verify.json", JSON.stringify({ checks: [] }));
+    gitOut(f.r, ["add", "--", ".zodchi/verify.json"]);
+    gitOut(f.r, ["commit", "-qm", "empty integration check plan"]);
+    f.answer("write", f.patch([f.modify(math, get(f, math), FIXED)]));
+    f.answer("review 1", f.review("approved"));
+    const ready = await f.flow(["--args", f.args({ isolated: true })]);
+    t.eq(ready.code, 0, "candidate is approved with its own checks");
+    const ref = "refs/zodchi/integration/no-checks";
+    const missing = await cli(t, f, ["integrate", ready.json.runId, "--onto", ref]);
+    t.ok(missing.code === 2 && missing.json?.reason?.includes("No integration checks"), "empty integration plan is refused");
+    const corrected = await cli(t, f, ["integrate", ready.json.runId, "--onto", ref, "--check", "true"]);
+    t.eq(corrected.code, 0, "an explicit check can correct the plan on the same ref");
+  });
+
   scenario("flow-isolated-stops", "failed checks, a refusal and target drift leave the live checkout alone", async (t) => {
     const f = flowWorld(t, "flow-isolated-stops");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     const original = get(f, math);
     const sameCheckout = () => [gitOut(f.r, ["rev-parse", "HEAD"]), get(f, math), gitOut(f.r, ["status", "--porcelain"])];
     const before = sameCheckout();
@@ -110,7 +215,6 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
 
   scenario("flow-isolated-successor", "a correction begins at the retained candidate and reviews its entire inherited change", async (t) => {
     const f = flowWorld(t, "flow-isolated-successor");
-    gitOut(f.r, ["config", "core.autocrlf", "false"]);
     const original = get(f, math);
     const otherOriginal = get(f, other);
     f.answer("write", f.patch([f.modify(math, original, FIXED), f.modify(other, otherOriginal, "// inherited change\n")]));

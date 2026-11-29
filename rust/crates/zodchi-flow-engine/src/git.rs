@@ -32,9 +32,492 @@ fn trace_batch(expression: &str, started: std::time::Instant, at: &std::panic::L
     if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(file) { let _ = writeln!(out, "{line}"); }
 }
 
+fn compare_backend<T: std::fmt::Debug + PartialEq>(operation: &str, answer: T, program: Result<T>) -> Result<T> {
+    match program {
+        Ok(program) if answer == program => Ok(program),
+        Ok(program) => fail(format!("{operation} backend mismatch: program={program:?}, gix={answer:?}")),
+        Err(error) => fail(format!("{operation} backend mismatch: program error={error}, gix={answer:?}")),
+    }
+}
+
 #[cfg(test)]
 mod reader_tests {
     use super::*;
+
+    #[test]
+    fn line_endings_follow_local_config() {
+        const CHILD: &str = "ZODCHI_EOL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+                .join(format!("eol-home-{:08x}", rand::random::<u32>()));
+            std::fs::create_dir_all(&home).unwrap();
+            let global = home.join("global");
+            let attributes = home.join("global-attributes");
+            std::fs::write(&attributes, "*.txt text eol=crlf\n").unwrap();
+            std::fs::write(&global, format!("[core]\n autocrlf = true\n eol = crlf\n attributesFile = {}\n", attributes.display().to_string().replace('\\', "/"))).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "git::reader_tests::line_endings_follow_local_config", "--nocapture"])
+                .env(CHILD, &home).env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1")
+                .status().unwrap();
+            let _ = std::fs::remove_dir_all(home);
+            assert!(status.success());
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let git = Git::new(&source);
+        git.run(&["init", "-q"]).unwrap();
+        std::fs::write(source.join("file.txt"), b"one\ntwo\n").unwrap();
+        std::fs::write(source.join("tree.dat"), b"one\ntwo\n").unwrap();
+        std::fs::write(source.join(".gitattributes"), "*.dat text eol=crlf\n").unwrap();
+        git.run(&["-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null", "add", "file.txt", "tree.dat", ".gitattributes"]).unwrap();
+        let tree = git.run(&["write-tree"]).unwrap();
+        assert_eq!(git.line_endings().unwrap(), ("false".into(), "native".into()));
+        for (label, expected) in [("default", &b"one\ntwo\n"[..]), ("include", &b"one\r\ntwo\r\n"[..]), ("bare", &b"one\r\ntwo\r\n"[..]), ("empty", &b"one\ntwo\n"[..]), ("local", &b"one\r\ntwo\r\n"[..])] {
+            match label {
+                "include" => {
+                    std::fs::write(root.join("global"), format!("[core]\n autocrlf = false\n attributesFile = {}\n", root.join("global-attributes").display().to_string().replace('\\', "/"))).unwrap();
+                    std::fs::write(source.join("included-config"), "[core]\n autocrlf = true\n").unwrap();
+                    git.run(&["config", "--local", "include.path", "../included-config"]).unwrap();
+                }
+                "bare" => {
+                    git.run(&["config", "--local", "--unset", "include.path"]).unwrap();
+                    std::fs::OpenOptions::new().append(true).open(source.join(".git/config")).unwrap().write_all(b"\n[core]\n autocrlf\n").unwrap();
+                }
+                "empty" => { git.run(&["config", "--local", "core.autocrlf", ""]).unwrap(); }
+                "local" => { git.run(&["config", "--local", "core.autocrlf", "true"]).unwrap(); }
+                _ => {}
+            }
+            let snapshot = root.join(format!("snapshot-{label}"));
+            std::fs::create_dir_all(&snapshot).unwrap();
+            git.checkout_for_checks(tree.trim(), &snapshot).unwrap();
+            assert_eq!(std::fs::read(snapshot.join("file.txt")).unwrap(), expected);
+            assert_eq!(std::fs::read(snapshot.join("tree.dat")).unwrap(), b"one\r\ntwo\r\n");
+            let export = root.join(format!("export-{label}"));
+            git.export(tree.trim(), &export, &root).unwrap();
+            assert_eq!(std::fs::read(export.join("file.txt")).unwrap(), expected);
+            assert_eq!(std::fs::read(export.join("tree.dat")).unwrap(), b"one\r\ntwo\r\n");
+            let selected = root.join(format!("selected-{label}"));
+            git.export_paths(tree.trim(), &selected, &root, Some(&["tree.dat".into()])).unwrap();
+            assert_eq!(std::fs::read(selected.join("tree.dat")).unwrap(), b"one\r\ntwo\r\n");
+        }
+    }
+
+    #[test]
+    fn group_two_program_oracle_baseline() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-group-two-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q", "--object-format=sha1"]).unwrap();
+        let top = git.run_env(&["rev-parse", "--show-toplevel"], &[], None).unwrap();
+        assert_eq!(std::fs::canonicalize(top.trim()).unwrap(), std::fs::canonicalize(&dir).unwrap());
+        for selected in [Backend::Both, Backend::Gix] {
+            assert_eq!(git.location_with_backend(&["rev-parse", "--show-toplevel"], selected).unwrap(), top);
+        }
+        assert_eq!(git.run_env(&["rev-parse", "--show-object-format"], &[], None).unwrap(), "sha1\n");
+        assert_eq!(git.object_format_with_backend(Backend::Both).unwrap(), "sha1\n");
+        assert_eq!(git.object_format_with_backend(Backend::Gix).unwrap(), "sha1\n");
+        let objects = git.run_env(&["rev-parse", "--path-format=absolute", "--git-path", "objects"], &[], None).unwrap();
+        if Path::new(objects.trim()).is_absolute() {
+            assert_eq!(std::fs::canonicalize(objects.trim()).unwrap(), std::fs::canonicalize(dir.join(".git/objects")).unwrap());
+        }
+        for selected in [Backend::Both, Backend::Gix] {
+            assert_eq!(git.location_with_backend(&["rev-parse", "--path-format=absolute", "--git-path", "objects"], selected).unwrap(), objects);
+        }
+        git.run(&["config", "user.name", "Local Oracle"]).unwrap();
+        assert_eq!(git.run_env(&["config", "--get", "user.name"], &[], None).unwrap(), "Local Oracle\n");
+        assert!(git.run_env(&["config", "--get", "zodchiOracle.missing"], &[], None).is_err());
+        for selected in [Backend::Program, Backend::Gix, Backend::Both] {
+            assert!(!git.is_fork_with_backend(selected).unwrap());
+        }
+        git.run(&["config", "remote.upstream.skipDefaultUpdate", "true"]).unwrap();
+        for selected in [Backend::Program, Backend::Gix, Backend::Both] {
+            assert!(git.is_fork_with_backend(selected).unwrap());
+        }
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_two_unix_location_fast_path_oracle() {
+        const CHILD: &str = "ZODCHI_LOCATION_ORACLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+                .join(format!("gix-oracle-home-{:08x}", rand::random::<u32>()));
+            std::fs::create_dir_all(&home).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "git::reader_tests::group_two_unix_location_fast_path_oracle", "--nocapture"]);
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") { child.env_remove(key); }
+            }
+            let status = child.env("HOME", &home).env("XDG_CONFIG_HOME", &home).env(CHILD, "1").status().unwrap();
+            let _ = std::fs::remove_dir_all(home);
+            assert!(status.success());
+            return;
+        }
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-location-oracle-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let git = Git::new(&dir);
+        git.run_env(&["init", "-q", "--object-format=sha1"], &[], None).unwrap();
+        let top = ["rev-parse", "--show-toplevel"];
+        let objects = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
+        for args in [&top[..], &objects[..]] {
+            let oracle = git.run_env(args, &[], None).unwrap();
+            if args == top || oracle == format!("{}\n", dir.join(".git/objects").display()) {
+                assert_eq!(git.location_fast(args).as_deref(), Some(oracle.as_str()));
+            } else {
+                assert!(git.location_fast(args).is_none());
+            }
+            for backend in [Backend::Gix, Backend::Both] {
+                assert_eq!(git.location_with_backend(args, backend).unwrap(), oracle);
+            }
+        }
+        let trailing = Git::new(&PathBuf::from(format!("{}/", dir.display())));
+        assert!(trailing.location_fast(&top).is_none());
+        for backend in [Backend::Gix, Backend::Both] {
+            assert_eq!(trailing.location_with_backend(&top, backend).unwrap(), trailing.run_env(&top, &[], None).unwrap());
+        }
+        let relocated = dir.join("relocated-objects");
+        std::fs::rename(dir.join(".git/objects"), &relocated).unwrap();
+        std::os::unix::fs::symlink(&relocated, dir.join(".git/objects")).unwrap();
+        assert!(git.location_fast(&objects).is_none());
+        let oracle = git.run_env(&objects, &[], None).unwrap();
+        assert_eq!(git.location_with_backend(&objects, Backend::Gix).unwrap(), oracle);
+        assert_eq!(git.location_with_backend(&objects, Backend::Both).unwrap(), oracle);
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn group_two_config_program_oracle_precedence_and_include() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-config-oracle-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        let global = dir.join("global-config");
+        let included = dir.join("included-config");
+        std::fs::write(&global, "[user]\n name = Global Oracle\n email = global-fixture\n").unwrap();
+        std::fs::write(&included, "[core]\n eol = lf\n").unwrap();
+        git.run(&["config", "user.name", "Local Oracle"]).unwrap();
+        git.run(&["config", "include.path", included.to_str().unwrap()]).unwrap();
+        let env = [("GIT_CONFIG_GLOBAL", global.into_os_string()), ("GIT_CONFIG_NOSYSTEM", "1".into())];
+        let args = ["config", "--null", "--get-regexp", r"^(user\.(name|email)|core\.(autocrlf|eol))$"];
+        let output = git.run_env(&args, &env, None).unwrap();
+        assert!(output.contains("user.name\nGlobal Oracle\0"));
+        assert!(output.contains("user.name\nLocal Oracle\0"));
+        assert!(output.find("user.name\nGlobal Oracle\0") < output.find("user.name\nLocal Oracle\0"));
+        assert!(output.contains("user.email\nglobal-fixture\0"));
+        assert!(output.contains("core.eol\nlf\0"));
+        assert!(!output.contains("core.autocrlf"));
+        // `--get` returns only the last value, including repeated values in
+        // the same source; a missing value is an error, not an empty string.
+        git.run(&["config", "--add", "user.name", "Last Local Oracle"]).unwrap();
+        assert_eq!(git.run_env(&["config", "--get", "user.name"], &env, None).unwrap(), "Last Local Oracle\n");
+        assert_eq!(git.run_env(&["config", "--get", "user.email"], &env, None).unwrap(), "global-fixture\n");
+        assert_eq!(git.run_env(&["config", "--get", "core.eol"], &env, None).unwrap(), "lf\n");
+        assert!(git.run_env(&["config", "--get", "core.autocrlf"], &env, None).is_err());
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn group_two_fork_oracle_legacy_remote() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-legacy-remote-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        let remotes = dir.join(".git/remotes");
+        std::fs::create_dir_all(&remotes).unwrap();
+        std::fs::write(remotes.join("upstream"), "URL: https://example.invalid/repo\n").unwrap();
+        // A legacy remotes file can be used by fetch, but `git remote` does
+        // not enumerate it. The fork marker follows the latter operation.
+        for selected in [Backend::Program, Backend::Gix, Backend::Both] {
+            assert!(!git.is_fork_with_backend(selected).unwrap());
+        }
+        std::fs::remove_file(remotes.join("upstream")).unwrap();
+        for selected in [Backend::Program, Backend::Gix, Backend::Both] {
+            assert!(!git.is_fork_with_backend(selected).unwrap());
+        }
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn group_two_object_format_empty_git_directory_uses_program() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-empty-git-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let outer = Git::new(&dir);
+        outer.run_env(&["init", "-q", "--object-format=sha1"], &[], None).unwrap();
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        let discovered = gix::discover(&inner).unwrap();
+        assert_eq!(std::fs::canonicalize(discovered.workdir().unwrap()).unwrap(), dir);
+        assert_ne!(discovered.git_dir(), inner.join(".git"));
+        let git = Git::new(&inner);
+        let oracle = git.run_env(&["rev-parse", "--show-object-format"], &[], None);
+        for selected in [Backend::Gix, Backend::Both] {
+            let actual = git.object_format_with_backend(selected);
+            match &oracle {
+                Ok(expected) => assert_eq!(actual.unwrap(), *expected),
+                Err(_) => assert!(actual.is_err()),
+            }
+        }
+        drop(discovered);
+        drop(git);
+        drop(outer);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn group_two_object_format_falls_back_for_git_files() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-group-two-layouts-{:08x}", rand::random::<u32>()));
+        let main = dir.join("main");
+        let linked = dir.join("linked");
+        let separate = dir.join("separate");
+        let gitdir = dir.join("separate-git");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&separate).unwrap();
+        let git = Git::new(&main);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["-c", "user.name=Oracle", "-c", "user.email=oracle-fixture",
+            "commit", "-q", "--allow-empty", "-m", "fixture"]).unwrap();
+        git.run(&["worktree", "add", "--detach", linked.to_str().unwrap()]).unwrap();
+        let separate_git = Git::new(&separate);
+        separate_git.run(&["init", "-q", "--separate-git-dir", gitdir.to_str().unwrap()]).unwrap();
+        for path in [&linked, &separate] {
+            assert!(path.join(".git").is_file());
+            let repo = Git::new(path);
+            for args in [&["rev-parse", "--show-toplevel"][..], &["rev-parse", "--path-format=absolute", "--git-path", "objects"][..]] {
+                let oracle = repo.run_env(args, &[], None).unwrap();
+                assert_eq!(repo.location_with_backend(args, Backend::Both).unwrap(), oracle);
+                assert_eq!(repo.location_with_backend(args, Backend::Gix).unwrap(), oracle);
+            }
+            let oracle = repo.run_env(&["rev-parse", "--show-object-format"], &[], None).unwrap();
+            assert_eq!(repo.object_format_with_backend(Backend::Both).unwrap(), oracle);
+            assert_eq!(repo.object_format_with_backend(Backend::Gix).unwrap(), oracle);
+        }
+        drop(git);
+        drop(separate_git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn branch_oracle_unborn_born_and_detached() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-branch-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        for expected_some in [true, true, false] {
+            let program = git.branch_program().unwrap();
+            assert_eq!(program.is_some(), expected_some);
+            let repo = gix::discover(&dir).unwrap();
+            let direct = repo.head_name().unwrap().map(|n| String::from_utf8_lossy(n.as_bstr().as_ref()).trim().to_owned());
+            assert_eq!(direct, program);
+            assert_eq!(git.branch_with_backend(Backend::Both).unwrap(), program);
+            if expected_some && git.run(&["rev-parse", "--verify", "HEAD"]).is_err() {
+                git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "first"]).unwrap();
+            } else if expected_some {
+                git.run(&["checkout", "--detach", "-q"]).unwrap();
+            }
+        }
+        drop(git);
+        // Git may create read-only loose objects on Windows; fixture is under the
+        // ignored scratch directory if the platform cannot remove them here.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn branch_oracle_indirect_and_unborn_symbolic_refs() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-indirect-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["symbolic-ref", "HEAD", "refs/heads/alias"]).unwrap();
+        git.run(&["symbolic-ref", "refs/heads/alias", "refs/heads/target"]).unwrap();
+        let direct = || gix::discover(&dir).unwrap().head_name().unwrap()
+            .map(|name| String::from_utf8_lossy(name.as_bstr().as_ref()).trim().to_owned());
+        assert_eq!(direct(), git.branch_program().unwrap());
+        assert_eq!(git.branch_with_backend(Backend::Both).unwrap(), git.branch_program().unwrap());
+        git.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "first"]).unwrap();
+        assert_eq!(direct(), git.branch_program().unwrap());
+        assert_eq!(git.branch_with_backend(Backend::Both).unwrap(), git.branch_program().unwrap());
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blob_hash_oracle_is_read_only() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-blob-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q", "--object-format=sha1"]).unwrap();
+        for bytes in [&b""[..], &b"line\r\nline\n"[..], &b"\0\xff\x80binary"[..]] {
+            let expected = git.blob_of_program(bytes).unwrap();
+            let direct = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes).unwrap().to_string();
+            assert_eq!(direct, expected);
+            assert_eq!(git.blob_of_with_backend(bytes, Backend::Both).unwrap(), expected);
+            assert!(!dir.join(".git/objects").join(&expected[..2]).join(&expected[2..]).exists());
+        }
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_probe_oracle_empty_and_populated() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-replace-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        assert!(git.no_replacements(Backend::Both));
+        std::fs::write(dir.join("first"), b"first").unwrap();
+        git.run(&["add", "--", "first"]).unwrap();
+        let first = git.run(&["write-tree"]).unwrap();
+        git.run(&["rm", "-q", "-f", "--", "first"]).unwrap();
+        std::fs::write(dir.join("second"), b"second").unwrap();
+        git.run(&["add", "--", "second"]).unwrap();
+        let second = git.run(&["write-tree"]).unwrap();
+        git.run(&["rm", "-q", "-f", "--", "second"]).unwrap();
+        std::fs::write(dir.join("third"), b"third").unwrap();
+        git.run(&["add", "--", "third"]).unwrap();
+        let third = git.run(&["write-tree"]).unwrap();
+        assert_eq!(git.changes_program(first.trim(), second.trim()).unwrap(), vec![("D".into(), "first".into()), ("A".into(), "second".into())]);
+        git.run(&["replace", first.trim(), third.trim()]).unwrap();
+        assert!(!git.no_replacements(Backend::Both));
+        assert_eq!(git.changes_gix(first.trim(), second.trim()), None);
+        let expected = vec![("A".into(), "second".into()), ("D".into(), "third".into())];
+        assert_eq!(git.changes_program(first.trim(), second.trim()).unwrap(), expected);
+        assert_eq!(git.changes_with_backend(first.trim(), second.trim(), Backend::Both).unwrap(), expected);
+        assert_eq!(git.branch_with_backend(Backend::Both).unwrap(), git.branch_program().unwrap());
+        assert_eq!(git.blob_of_with_backend(b"replacement\r\n\0", Backend::Both).unwrap(),
+            git.blob_of_program(b"replacement\r\n\0").unwrap());
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changes_ambiguous_object_path_falls_back() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-ambiguous-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        let tree = git.run(&["write-tree"]).unwrap();
+        let tree = tree.trim();
+        std::fs::write(dir.join(tree), b"ambiguous").unwrap();
+        assert_eq!(git.changes_gix(tree, tree), None);
+        assert!(git.changes_program(tree, tree).is_err());
+        assert!(git.changes_with_backend(tree, tree, Backend::Both).is_err());
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oracle_reports_program_error_and_gix_answer() {
+        let error = compare_backend("test", 42, Err(GatewayError("spawn failed".into()))).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("spawn failed"));
+        assert!(message.contains("42"));
+    }
+
+    #[test]
+    fn sha256_blob_falls_back_to_program() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-sha256-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        // Older Git versions need not support creating SHA-256 repositories.
+        if git.run(&["init", "-q", "--object-format=sha256"]).is_ok() {
+            let format = git.run_env(&["rev-parse", "--show-object-format"], &[], None).unwrap();
+            assert_eq!(git.object_format_with_backend(Backend::Both).unwrap(), format);
+            assert_eq!(git.object_format_with_backend(Backend::Gix).unwrap(), format);
+            let bytes = b"sha256\r\n\0\xff";
+            let expected = git.blob_of_program(bytes).unwrap();
+            assert_eq!(expected.len(), 64);
+            assert_eq!(git.blob_of_with_backend(bytes, Backend::Both).unwrap(), expected);
+            assert_eq!(git.blob_of_with_backend(bytes, Backend::Gix).unwrap(), expected);
+        }
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn alternate_store_branch_and_blob_oracle() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-alternate-{:08x}", rand::random::<u32>()));
+        let source = dir.join("source");
+        let clone = dir.join("clone");
+        std::fs::create_dir_all(&source).unwrap();
+        let original = Git::new(&source);
+        original.run(&["init", "-q"]).unwrap();
+        original.run(&["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "first"]).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        let git = Git::new(&clone);
+        git.run(&["init", "-q"]).unwrap();
+        let objects = std::fs::canonicalize(source.join(".git/objects")).unwrap();
+        let objects = objects.to_string_lossy();
+        let objects = objects.strip_prefix(r"\\?\").unwrap_or(&objects);
+        std::fs::write(clone.join(".git/objects/info/alternates"), format!("{objects}\n")).unwrap();
+        let head = original.run(&["rev-parse", "HEAD"]).unwrap();
+        let tree = original.run(&["rev-parse", "HEAD^{tree}"]).unwrap();
+        git.run(&["update-ref", "refs/heads/alternate", head.trim()]).unwrap();
+        git.run(&["symbolic-ref", "HEAD", "refs/heads/alternate"]).unwrap();
+        assert_eq!(git.branch_with_backend(Backend::Both).unwrap(), git.branch_program().unwrap());
+        for bytes in [&b"alternate\r\n"[..], &b"\0\xff"[..]] {
+            assert_eq!(git.blob_of_with_backend(bytes, Backend::Both).unwrap(), git.blob_of_program(bytes).unwrap());
+        }
+        assert!(git.no_replacements(Backend::Both));
+        assert_eq!(git.changes_gix(tree.trim(), tree.trim()), None);
+        assert_eq!(git.changes_with_backend(tree.trim(), tree.trim(), Backend::Both).unwrap(), Vec::new());
+        drop(git);
+        drop(original);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changes_oracle_rename_mode_and_delete() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("gix-changes-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        for name in ["delete", "mode", "rename"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        git.run(&["add", "--", "."]).unwrap();
+        let before = git.run(&["write-tree"]).unwrap();
+        git.run(&["rm", "-q", "-f", "--", "delete"]).unwrap();
+        git.run(&["mv", "--", "rename", "renamed"]).unwrap();
+        git.run(&["update-index", "--chmod=+x", "--", "mode"]).unwrap();
+        let after = git.run(&["write-tree"]).unwrap();
+        let expected = vec![
+            ("D".into(), "delete".into()),
+            ("M".into(), "mode".into()),
+            ("D".into(), "rename".into()),
+            ("A".into(), "renamed".into()),
+        ];
+        if !std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_")) {
+            assert_eq!(git.changes_gix(before.trim(), after.trim()), Some(expected.clone()));
+        }
+        assert_eq!(git.changes_with_backend(before.trim(), after.trim(), Backend::Both).unwrap(), expected);
+        assert_eq!(git.changes_with_backend(before.trim(), before.trim(), Backend::Both).unwrap(), Vec::new());
+        drop(git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// `cat-file --batch-command` exists since Git 2.36; older git keeps the one-shot calls, so these tests skip.
     fn batch_command_supported() -> bool {
@@ -277,6 +760,17 @@ pub struct Git {
 
 enum ReaderState { New, Failed, Running(Batch) }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend { Program, Gix, Both }
+
+fn backend() -> Backend {
+    match std::env::var("ZODCHI_GIT_BACKEND").as_deref() {
+        Ok("gix") => Backend::Gix,
+        Ok("both") => Backend::Both,
+        _ => Backend::Program,
+    }
+}
+
 struct Batch {
     child: Child,
     #[cfg(windows)]
@@ -368,10 +862,7 @@ impl Git {
         if matches!(*state, ReaderState::New) {
             // cat-file caches replacement refs. Check once at startup; refs added while
             // this reader is alive are intentionally outside this check's scope.
-            match self.output(&["for-each-ref", "--format=%(refname)", "refs/replace/"], &[], None) {
-                Ok(out) if out.status.success() && out.stdout.is_empty() => {},
-                _ => { *state = ReaderState::Failed; return None; }
-            }
+            if !self.no_replacements(backend()) { *state = ReaderState::Failed; return None; }
             static MODES: OnceLock<bool> = OnceLock::new();
             let modes = *MODES.get_or_init(|| self.output(&["cat-file", "--batch-check=%(objectmode)"], &[], Some(b"")).is_ok_and(|o| o.status.success()));
             let format = if modes { "--batch-command=%(objectname) %(objecttype) %(objectsize) %(objectmode)" } else { "--batch-command=%(objectname) %(objecttype) %(objectsize)" };
@@ -442,6 +933,41 @@ impl Git {
         }
     }
 
+    // A failure or a non-empty result always disables batching, just as the
+    // program probe does. Restrict discovery until other layouts are audited.
+    #[track_caller]
+    fn no_replacements(&self, selected: Backend) -> bool {
+        if selected != Backend::Program && self.root.join(".git").is_dir()
+            && !std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_")) {
+            if let Ok(repo) = gix::discover(&self.root) {
+                if let Ok(refs) = repo.references() {
+                    if let Ok(mut iter) = refs.prefixed("refs/replace/") {
+                        // A malformed ref is delegated to Git. A valid ref, or an
+                        // empty iterator, has a directly comparable answer.
+                        let gix_answer = match iter.next() {
+                            None => Some(true),
+                            Some(Ok(_)) => Some(false),
+                            Some(Err(_)) => None,
+                        };
+                        if let Some(gix_answer) = gix_answer {
+                            if selected == Backend::Gix { return gix_answer; }
+                            let answer = self.no_replacements_program();
+                            assert_eq!(answer, gix_answer, "replacement probe backend mismatch: program={answer:?}, gix={gix_answer:?}");
+                            return answer;
+                        }
+                    }
+                }
+            }
+        }
+        self.no_replacements_program()
+    }
+
+    #[track_caller]
+    fn no_replacements_program(&self) -> bool {
+        self.output(&["for-each-ref", "--format=%(refname)", "refs/replace/"], &[], None)
+            .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
+    }
+
     /// Use read-only Git settings for the preview's synchronous gates, including commands issued by shared helpers.
     #[doc(hidden)]
     pub fn with_preview<T>(run: impl FnOnce() -> T) -> T {
@@ -506,7 +1032,91 @@ impl Git {
 
     #[track_caller]
     pub fn run(&self, args: &[&str]) -> Result<String> {
+        if args == ["rev-parse", "--show-object-format"] {
+            return self.object_format_with_backend(backend());
+        }
+        if args == ["rev-parse", "--show-toplevel"] || args == ["rev-parse", "--path-format=absolute", "--git-path", "objects"] {
+            return self.location_with_backend(args, backend());
+        }
+        // Config reads and remote/fork lookup remain with Git in this rollout;
+        // their complete precedence and remote-name semantics need a separate audit.
         self.run_env(args, &[], None)
+    }
+
+    #[track_caller]
+    fn location_with_backend(&self, args: &[&str], selected: Backend) -> Result<String> {
+        if selected != Backend::Program {
+            if let Some(answer) = self.location_fast(args) {
+                if selected == Backend::Gix { return Ok(answer); }
+                return compare_backend("repository location", answer, self.run_env(args, &[], None));
+            }
+        }
+        self.run_env(args, &[], None)
+    }
+
+    fn location_fast(&self, args: &[&str]) -> Option<String> {
+        // Git's Windows path spelling and linked/common Git directories need a
+        // separate audit. Restrict this fast path to a physical Unix worktree
+        // root with a conventional .git directory and ordinary ASCII names.
+        #[cfg(unix)]
+        if !std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"))
+            && self.root.is_absolute() && self.root.join(".git").is_dir()
+            && !self.root.join(".git/commondir").exists()
+            && std::fs::canonicalize(&self.root).is_ok_and(|path| path.as_os_str() == self.root.as_os_str())
+            && self.full_ownership_trust()
+        {
+            if let Ok(repo) = gix::discover(&self.root) {
+                if repo.object_hash() == gix::hash::Kind::Sha1
+                    && repo.workdir().is_some_and(|path| path == self.root)
+                    && repo.git_dir() == self.root.join(".git") {
+                    let path = if args == ["rev-parse", "--show-toplevel"] {
+                        self.root.clone()
+                    } else {
+                        self.root.join(".git/objects")
+                    };
+                    if std::fs::canonicalize(&path).is_ok_and(|canonical| canonical == path) {
+                        if let Some(path) = path.to_str().filter(|path| path.is_ascii() && !path.contains(['\n', '\r'])) {
+                            let answer = format!("{path}\n");
+                            // Older Git versions may echo --path-format instead of
+                            // interpreting it. Establish parity with this executable
+                            // before using the objects-path result.
+                            if args == ["rev-parse", "--show-toplevel"]
+                                || self.run_env(args, &[], None).is_ok_and(|output| output == answer) {
+                                return Some(answer);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = args;
+        None
+    }
+
+    fn full_ownership_trust(&self) -> bool {
+        [self.root.as_path(), self.root.join(".git").as_path()].iter().all(|path|
+            matches!(gix::sec::Trust::from_path_ownership(path), Ok(gix::sec::Trust::Full)))
+    }
+
+    #[track_caller]
+    fn object_format_with_backend(&self, selected: Backend) -> Result<String> {
+        // Only claim SHA-1 for a conventional worktree with no Git environment
+        // overrides. Unsupported formats and repository layouts stay with Git.
+        if selected != Backend::Program && self.root.join(".git").is_dir() && self.full_ownership_trust()
+            && !std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_")) {
+            if let Ok(repo) = gix::discover(&self.root) {
+                if repo.workdir().is_some_and(|path| path == self.root)
+                    && repo.git_dir() == self.root.join(".git")
+                    && repo.object_hash() == gix::hash::Kind::Sha1 {
+                    let answer = "sha1\n".to_owned();
+                    if selected == Backend::Gix { return Ok(answer); }
+                    return compare_backend("object format", answer,
+                        self.run_env(&["rev-parse", "--show-object-format"], &[], None));
+                }
+            }
+        }
+        self.run_env(&["rev-parse", "--show-object-format"], &[], None)
     }
 
     /// Exit 0 is true, 1 is false, anything else an error.
@@ -532,6 +1142,28 @@ impl Git {
     /// The branch HEAD names, or None when HEAD is detached.
     #[track_caller]
     pub fn branch(&self) -> Result<Option<String>> {
+        self.branch_with_backend(backend())
+    }
+
+    #[track_caller]
+    fn branch_with_backend(&self, selected: Backend) -> Result<Option<String>> {
+        // Restrict this first implementation to ordinary worktrees. Git environment
+        // overrides and linked worktrees are left to the program adapter.
+        if selected != Backend::Program && self.root.join(".git").is_dir()
+            && !std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_")) {
+            if let Ok(repo) = gix::discover(&self.root) {
+                if let Ok(name) = repo.head_name() {
+                    let answer = name.map(|n| String::from_utf8_lossy(n.as_bstr().as_ref()).trim().to_owned());
+                    if selected == Backend::Gix { return Ok(answer); }
+                    return compare_backend("branch", answer, self.branch_program());
+                }
+            }
+        }
+        self.branch_program()
+    }
+
+    #[track_caller]
+    fn branch_program(&self) -> Result<Option<String>> {
         let out = self.output(&["symbolic-ref", "-q", "HEAD"], &[], None)?;
         let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
         Ok(if out.status.success() && !name.is_empty() { Some(name) } else { None })
@@ -645,6 +1277,66 @@ impl Git {
     /// The paths that differ between two tree-ishes, with their status letter (A, M, D, T), renames as add and delete.
     #[track_caller]
     pub fn changes(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+        self.changes_with_backend(from, to, backend())
+    }
+
+    #[track_caller]
+    fn changes_with_backend(&self, from: &str, to: &str, selected: Backend) -> Result<Vec<(String, String)>> {
+        if selected != Backend::Program {
+            if let Some(answer) = self.changes_gix(from, to) {
+                if selected == Backend::Gix { return Ok(answer); }
+                return compare_backend("changes", answer, self.changes_program(from, to));
+            }
+        }
+        self.changes_program(from, to)
+    }
+
+    // Start with flat, ordinary trees addressed by full object IDs. More complex
+    // layouts and change types remain with Git until their ordering is audited.
+    fn changes_gix(&self, from: &str, to: &str) -> Option<Vec<(String, String)>> {
+        if !self.root.join(".git").is_dir()
+            || std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"))
+            || [from, to].iter().any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            // Git interprets an existing path matching a revision as ambiguous.
+            // Treat inaccessible paths as ambiguous too, including dangling symlinks.
+            || [from, to].iter().any(|s| match std::fs::symlink_metadata(self.root.join(s)) {
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                Ok(_) => true,
+            })
+            || self.root.join(".git/objects/info/alternates").exists()
+            || self.root.join(".git/shallow").exists() { return None; }
+        let repo = gix::discover(&self.root).ok()?;
+        if repo.object_hash() != gix::hash::Kind::Sha1 { return None; }
+        if repo.config_snapshot().string("diff.orderFile").is_some() { return None; }
+        if repo.references().ok()?.prefixed("refs/replace/").ok()?.next().is_some() { return None; }
+        let old = repo.find_object(gix::ObjectId::from_hex(from.as_bytes()).ok()?).ok()?.peel_to_tree().ok()?;
+        let new = repo.find_object(gix::ObjectId::from_hex(to.as_bytes()).ok()?).ok()?.peel_to_tree().ok()?;
+        let mut changes = Vec::new();
+        let mut unsupported = false;
+        let mut diff = old.changes().ok()?;
+        diff.options(|opts| { opts.track_path().track_rewrites(None); });
+        diff.for_each_to_obtain_tree(&new, |change| {
+            use gix::object::tree::diff::Change;
+            let (status, path, mode, old_mode) = match change {
+                Change::Addition { location, entry_mode, .. } => ("A", location, entry_mode, None),
+                Change::Deletion { location, entry_mode, .. } => ("D", location, entry_mode, None),
+                Change::Modification { location, entry_mode, previous_entry_mode, .. } => ("M", location, entry_mode, Some(previous_entry_mode)),
+                Change::Rewrite { .. } => { unsupported = true; return Ok(std::ops::ControlFlow::Continue(())); }
+            };
+            let bytes: &[u8] = path.as_ref();
+            if mode.is_tree() || old_mode.is_some_and(|old| old.kind() != mode.kind() && !(old.is_blob() && mode.is_blob())) || bytes.contains(&b'/') || !bytes.is_ascii() {
+                unsupported = true;
+            }
+            changes.push((status.to_owned(), String::from_utf8_lossy(bytes).into_owned()));
+            Ok(std::ops::ControlFlow::Continue(()))
+        }).ok()?;
+        if unsupported { return None; }
+        changes.sort_by(|a, b| a.1.cmp(&b.1));
+        Some(changes)
+    }
+
+    #[track_caller]
+    fn changes_program(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
         let out = self.run(&["diff-tree", "-r", "-z", "--name-status", "--no-renames", "--ignore-submodules=none", from, to])?;
         let mut parts = out.split('\0').filter(|s| !s.is_empty());
         let mut list = Vec::new();
@@ -707,6 +1399,32 @@ impl Git {
     /// The blob id of bytes as they are, without the filters of `git add` (the id a patch is written against).
     #[track_caller]
     pub fn blob_of(&self, bytes: &[u8]) -> Result<String> {
+        self.blob_of_with_backend(bytes, backend())
+    }
+
+    #[track_caller]
+    fn blob_of_with_backend(&self, bytes: &[u8], selected: Backend) -> Result<String> {
+        if selected != Backend::Program {
+            // Avoid claiming equivalence when repository selection or configuration can be
+            // redirected by Git's environment. Discovery failures also retain Git's errors.
+            let redirected = std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"));
+            if !redirected {
+                if let Ok(repo) = gix::discover(&self.root) {
+                    if repo.object_hash() == gix::hash::Kind::Sha1 {
+                        if let Ok(id) = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, bytes) {
+                            let answer = id.to_string();
+                            if selected == Backend::Gix { return Ok(answer); }
+                            return compare_backend("blob_of", answer, self.blob_of_program(bytes));
+                        }
+                    }
+                }
+            }
+        }
+        self.blob_of_program(bytes)
+    }
+
+    #[track_caller]
+    fn blob_of_program(&self, bytes: &[u8]) -> Result<String> {
         Ok(self.run_env(&["hash-object", "--no-filters", "--stdin"], &[], Some(bytes))?.trim().to_string())
     }
 
@@ -764,9 +1482,16 @@ impl Git {
     pub fn export_paths(&self, tree: &str, dir: &Path, scratch: &Path, paths: Option<&[String]>) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
-        let env = [("GIT_INDEX_FILE", index.clone().into_os_string())];
+        // Attribute lookup must use the exported tree's index, not the source worktree.
+        // In the empty export worktree Git falls back to the index for .gitattributes,
+        // even when only a subset of paths is checked out.
+        let worktree = std::fs::canonicalize(dir)?;
+        let env = [("GIT_INDEX_FILE", index.clone().into_os_string()), ("GIT_ATTR_NOSYSTEM", "1".into()), ("GIT_WORK_TREE", worktree.into_os_string())];
         let prefix = format!("--prefix={}/", dir.display().to_string().replace('\\', "/"));
-        let mut checkout = vec!["checkout-index", "-f", &prefix];
+        let (autocrlf, eol) = self.line_endings()?;
+        let autocrlf_arg = format!("core.autocrlf={autocrlf}");
+        let eol_arg = format!("core.eol={eol}");
+        let mut checkout = vec!["-c", autocrlf_arg.as_str(), "-c", eol_arg.as_str(), "-c", "core.attributesFile=/dev/null", "checkout-index", "-f", &prefix];
         match paths {
             Some(paths) => {
                 if paths.is_empty() { return Ok(()); }
@@ -792,7 +1517,7 @@ impl Git {
             "-c", "commit.gpgsign=false",
             "commit-tree", tree, "-m", "Flow verification snapshot",
         ])?;
-        snapshot.run(&["reset", "--hard", "--quiet", "--no-recurse-submodules", head.trim()])?;
+        snapshot.run_env(&["reset", "--hard", "--quiet", "--no-recurse-submodules", head.trim()], &[("GIT_ATTR_NOSYSTEM", "1".into())], None)?;
         Ok(())
     }
 
@@ -802,14 +1527,43 @@ impl Git {
         let objects = self.run(&["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
         let snapshot = Git::new(dir);
         snapshot.run(&["init", "--quiet", "--template=", "--object-format", format.trim()])?;
+        let (autocrlf, eol) = self.line_endings()?;
+        snapshot.run(&["config", "--local", "core.autocrlf", &autocrlf])?;
+        snapshot.run(&["config", "--local", "core.eol", &eol])?;
+        snapshot.run(&["config", "--local", "core.attributesFile", "/dev/null"])?;
         std::fs::write(dir.join(".git/objects/info/alternates"), objects)?;
         self.copy_fork_marker(&snapshot)?;
         Ok(snapshot)
     }
 
+    // `native` is Git's default when core.eol is unset. Set it explicitly to
+    // mask a global value, including in snapshots initialized by Git itself.
+    fn line_endings(&self) -> Result<(String, String)> {
+        let read = |key: &str, default: &str, boolean: bool| -> Result<String> {
+            let mut args = vec!["config", "--local", "--includes"];
+            if boolean { args.push("--bool"); }
+            args.extend(["--get", key]);
+            let out = self.output(&args, &[], None)?;
+            match out.status.code() {
+                Some(0) => Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_owned()),
+                Some(1) => Ok(default.to_owned()),
+                _ => fail(format!("cannot read local Git configuration {key}: {}", String::from_utf8_lossy(&out.stderr))),
+            }
+        };
+        let raw = read("core.autocrlf", "false", false)?;
+        let autocrlf = if raw.eq_ignore_ascii_case("input") { "input".to_owned() } else { read("core.autocrlf", "false", true)? };
+        Ok((autocrlf, read("core.eol", "native", false)?))
+    }
+
     #[doc(hidden)]
     #[track_caller]
     pub fn is_fork(&self) -> Result<bool> {
+        self.is_fork_with_backend(backend())
+    }
+
+    fn is_fork_with_backend(&self, _selected: Backend) -> Result<bool> {
+        // Git also reads legacy remotes and untrusted configuration. Until the
+        // complete remote-name semantics can be reproduced, use its answer.
         Ok(self.run(&["remote"])?.lines().any(|name| name == "upstream"))
     }
 

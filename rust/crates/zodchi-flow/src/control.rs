@@ -423,6 +423,47 @@ pub(crate) fn launch_start(journal: &Journal, id: &str) -> Result<Exit> {
     launch(journal, id, None)
 }
 
+/// Start a wave's reconciler as a detached worker. It is never a paid worker: packages start their own.
+pub(crate) fn launch_wave(journal: &Journal, id: &str) -> Result<Exit> {
+    boundary::launch(journal, id, None, |_| false, zodchi_flow_code_package::wave::status)
+}
+
+/// Resume a wave's reconciler in the background unless it has nothing to do (finished, and its target did not
+/// move) or is still live.
+pub(crate) fn resume_wave(id: &str) -> Result<Exit> {
+    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if run["workflow"] != "wave" {
+        return fail(format!("{id} is not a wave"));
+    }
+    if !zodchi_flow_code_package::wave::prepare_resume(id)? {
+        return zodchi_flow_code_package::wave::status(id);
+    }
+    launch_wave(&journal, id)
+}
+
+/// The wave's final review: a branch-review in the reconciler's process.
+fn wave_review(args: &Value) -> Result<Exit> {
+    zodchi_flow_branch_review::start(args, None, crate::registry::require_workflow)
+}
+
+/// The effects a wave reconciler uses: detached package starts and resumes, and the final review.
+pub(crate) const WAVE_HOOKS: zodchi_flow_code_package::wave::Hooks = zodchi_flow_code_package::wave::Hooks {
+    start_package: crate::code_package::start_detached, resume_package: resume_wave_package, review: wave_review,
+};
+
+/// The wave's package resume: detached, so the reconciler never waits for a package.
+pub(crate) fn resume_wave_package(id: &str) -> Result<Exit> {
+    resume(crate::code_package::WORKFLOW, id, None, None, true)
+}
+
+fn wave_worker(journal: &Journal, id: &str) -> Result<Exit> {
+    let exit = zodchi_flow_code_package::wave::reconcile_locked(id, WAVE_HOOKS).unwrap_or_else(|error| Exit {
+        result: json!({ "runId": id, "status": "stopped", "stoppedAt": "worker", "infra": error.0 }), code: 2,
+    });
+    journal.write_value("worker-result.json", &exit.result)?;
+    Ok(exit)
+}
+
 fn launch(journal: &Journal, id: &str, rerun: Option<&str>) -> Result<Exit> {
     boundary::launch(
         journal,
@@ -497,7 +538,11 @@ pub fn resume(workflow: &str, id: &str, given: Option<&Value>, rerun: Option<&st
 }
 
 pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
+    zodchi_core::job::mark_flow_worker();
     let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if run["workflow"] == "wave" && rerun.is_none() {
+        return wave_worker(&journal, id);
+    }
     if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
         return Ok(exit);
     }

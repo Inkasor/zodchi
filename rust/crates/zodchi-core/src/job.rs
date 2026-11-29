@@ -464,9 +464,21 @@ pub fn spawn_detached(args: &[std::ffi::OsString], keep_api_key: bool) -> Result
     start_detached(args, keep_api_key, true)
 }
 
-/// A Flow worker promises to stay alive when the requesting shell ends.
+/// Set once in a detached Flow worker: the workers it starts itself (a wave's packages) may stay in its job object.
+static IN_FLOW_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks this process as a detached Flow worker. Its own breakaway already left the caller's job object as far as
+/// Windows allowed; a job further out that forbids breakaway (a hosted CI runner nests one around the step's job)
+/// still holds it, and refuses a second breakaway with ERROR_ACCESS_DENIED. A worker it starts then stays in that
+/// job, which lives at least as long as this worker does.
+pub fn mark_flow_worker() {
+    IN_FLOW_WORKER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A Flow worker promises to stay alive when the requesting shell ends. Started by a shell, it must leave the
+/// shell's job object or fail; started by another detached Flow worker, it may stay in that worker's job object.
 pub fn spawn_flow_worker(args: &[std::ffi::OsString], keep_api_key: bool) -> Result<std::process::Child> {
-    start_detached(args, keep_api_key, false)
+    start_detached(args, keep_api_key, IN_FLOW_WORKER.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn start_detached(args: &[std::ffi::OsString], keep_api_key: bool, allow_job_fallback: bool) -> Result<std::process::Child> {

@@ -58,7 +58,17 @@ lines.on("line", (line) => {
           send({ method: "turn/completed", params: { threadId: p.threadId, turn: { id: "turn-1", status: "failed", error: { message: `fake codex: no scripted answer for step "${step}"` } } } });
           return;
         }
-        const result = JSON.parse(fs.readFileSync(answer, "utf8"));
+        let result = JSON.parse(fs.readFileSync(answer, "utf8"));
+        // Packages that run at the same time share CODEX_HOME: {"flowByPrompt": {"<marker>": answer}} answers with
+        // the first answer whose marker the prompt contains (a marker in each package's brief).
+        if (result.flowByPrompt) {
+          const marker = Object.keys(result.flowByPrompt).find((key) => prompt.includes(key));
+          if (marker === undefined) {
+            send({ method: "turn/completed", params: { threadId: p.threadId, turn: { id: "turn-1", status: "failed", error: { message: `fake codex: no scripted answer for step "${step}" matches the prompt` } } } });
+            return;
+          }
+          result = result.flowByPrompt[marker];
+        }
         if (result.flowError) {
           send({ method: "turn/completed", params: { threadId: p.threadId, turn: {
             id: "turn-1", status: "failed", error: result.flowError

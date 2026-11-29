@@ -19,6 +19,7 @@ serde_json.workspace = true
 rand.workspace = true
 regex = "1"
 sha2.workspace = true
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "revision", "blob-diff"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

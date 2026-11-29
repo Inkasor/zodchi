@@ -1,0 +1,1524 @@
+//! Projection of package journals for the wave reconciler.
+//!
+//! A stopped or ambiguous package must not be treated as an interruption that
+//! can safely be resumed. The caller decides how to journal an escalation.
+//!
+//! W3: approved nodes are integrated one at a time onto the wave's private ref
+//! (`integrate.rs`), dependents start from the integration tip through an
+//! explicit `args.base`, a red integration starts a charged rework attempt, and
+//! a complete wave runs a full verification and an independent branch-review of
+//! the tip before it is finished. `land` fast-forwards the target to that tip.
+
+use std::{collections::HashMap, path::Path};
+use serde_json::{json, Value};
+use zodchi_core::util::{GatewayError, Result};
+use zodchi_core::config::Config;
+use zodchi_flow_engine::boundary::{cut, Exit};
+use zodchi_flow_engine::{claims, git::Git, journal::{self, Journal}};
+use super::{plan::{Node, Plan}, state::{self, Attempt, NodeFacts, NodeState, Outcome, WaveState, WORK_BUDGET}};
+
+/// The facade's effects. Package start and resume are detached and never wait
+/// for a package; `review` runs a branch-review in this process.
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    pub start_package: fn(&Value) -> Result<Exit>,
+    pub resume_package: fn(&str) -> Result<Exit>,
+    pub review: fn(&Value) -> Result<Exit>,
+}
+
+/// Validate and pin a wave before starting its reconciler. The facade supplies
+/// the same worker launcher it uses for detached package runs.
+pub fn start(path: &str, detach: bool, launch: zodchi_flow_engine::boundary::Launch, hooks: Hooks) -> Result<Exit> {
+    let path = Path::new(path);
+    let plan = super::plan::load(path).map_err(GatewayError)?;
+    let frozen = super::journal::freeze(path, &plan)?;
+    let home = Config::new(None)?.home;
+    let id = journal::new_run_id();
+    let journal = super::journal::create(&home, &id, frozen)?;
+    if detach {
+        launch(&journal, &id)
+    } else {
+        reconcile_locked(&id, hooks)
+    }
+}
+
+/// One integration generation: the first is based on the frozen base; a
+/// resume after the target moved starts another on a new ref from the new
+/// target, and re-integrates every node there before a new final review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Generation { pub number: u64, pub base: String, pub reference: String }
+
+pub(crate) fn integration_ref(wave: &str, number: u64) -> String {
+    if number == 1 { format!("refs/zodchi/integration/{wave}") } else { format!("refs/zodchi/integration/{wave}-g{number}") }
+}
+
+pub(crate) fn generation(wave: &str, frozen: &Value, events: &[Value]) -> Result<Generation> {
+    let mut current = Generation {
+        number: 1, reference: integration_ref(wave, 1),
+        base: frozen["baseCommit"].as_str().ok_or_else(|| GatewayError("Invalid frozen base commit".into()))?.to_owned(),
+    };
+    for event in events.iter().filter(|event| event["kind"] == "wave-retarget") {
+        let base = event["base"].as_str().filter(|base| !base.is_empty());
+        if event["generation"].as_u64() != Some(current.number + 1) || base.is_none() {
+            return Err(GatewayError("Invalid wave retarget record".into()));
+        }
+        current = Generation { number: current.number + 1, base: base.unwrap().to_owned(), reference: integration_ref(wave, current.number + 1) };
+    }
+    Ok(current)
+}
+
+fn in_generation(event: &Value, kind: &str, generation: u64) -> bool {
+    event["kind"] == kind && event["generation"] == generation
+}
+
+/// The final verification and review of one integration tip.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FinalFacts {
+    pub verify: Option<Value>,
+    pub review: Option<Value>,
+    pub review_unknown: Option<Value>,
+}
+
+/// A projection is rebuilt from journal records on every tick. An intent with
+/// no run link occupies a slot until recovery resolves it; it is never ready
+/// for another launch merely because its package journal was not found.
+pub(crate) struct Projection {
+    pub facts: HashMap<String, NodeFacts>,
+    pub details: HashMap<String, PackageFact>,
+    pub state: WaveState,
+    pub generation: Generation,
+    /// The last green integration of this generation, or its base.
+    pub tip: String,
+    /// Per integrated node: the run and commit of its green integration.
+    pub integrated: HashMap<String, (String, String)>,
+    pub final_facts: FinalFacts,
+}
+
+/// Decide which effects a tick may perform from one projection. Waiting nodes
+/// do not occupy a worker slot, while an unlinked launch intent does.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Tick {
+    pub recover: Vec<(String, u32)>,
+    pub resume: Vec<(String, String)>,
+    pub launch: Vec<(String, u32)>,
+    pub integrate: Option<String>,
+}
+
+impl Tick {
+    fn idle(&self) -> bool { self.resume.is_empty() && self.launch.is_empty() && self.integrate.is_none() }
+}
+
+pub(crate) fn plan_tick(plan: &Plan, projection: &Projection) -> Tick {
+    let mut recover = Vec::new();
+    let mut resume = Vec::new();
+    let mut occupied = 0usize;
+    for node in &plan.packages {
+        // An ambiguous launch remains probeable even after it has become an
+        // escalation. A late journal may settle it, but never launch again.
+        if let Some(attempt) = projection.facts[&node.id].attempts.last() {
+            // After an owner retry the superseded attempt is settled by the owner.
+            if attempt.run_id.is_empty() && attempt.outcome == Outcome::Unknown && !projection.facts[&node.id].rework {
+                recover.push((node.id.clone(), projection.facts[&node.id].attempts.len() as u32));
+                // The worker may still appear on a later lookup. Keep its slot
+                // reserved while reporting the unknown outcome as an escalation.
+                occupied += 1;
+            }
+        }
+        if projection.state.nodes[&node.id] != NodeState::Running { continue; }
+        occupied += 1;
+        let facts = &projection.facts[&node.id];
+        if let Some(attempt) = facts.attempts.last() {
+            if attempt.run_id.is_empty() {
+                recover.push((node.id.clone(), facts.attempts.len() as u32));
+            } else if projection.details.get(&node.id).is_some_and(|detail| detail.interrupted) {
+                resume.push((node.id.clone(), attempt.run_id.clone()));
+            }
+        }
+    }
+    let launch = plan.packages.iter()
+        .filter(|node| matches!(projection.state.nodes[&node.id], NodeState::Ready | NodeState::Rework))
+        .take(plan.max_parallel.saturating_sub(occupied))
+        .map(|node| (node.id.clone(), projection.facts[&node.id].attempts.len() as u32 + 1))
+        .collect();
+    // One integration at a time, in an order consistent with the graph: an
+    // interrupted integration first, then approved nodes whose dependencies are
+    // integrated, in approval order.
+    let integrating = plan.packages.iter().find(|node| projection.state.nodes[&node.id] == NodeState::Integrating);
+    let integrate = integrating.or_else(|| {
+        let mut approved: Vec<_> = plan.packages.iter().enumerate()
+            .filter(|(_, node)| projection.state.nodes[&node.id] == NodeState::Approved
+                && node.after.iter().all(|dep| projection.state.nodes[dep] == NodeState::Integrated))
+            .collect();
+        approved.sort_by_key(|(index, node)| (projection.details.get(&node.id).and_then(|d| d.approved_at.clone()), *index));
+        approved.first().map(|(_, node)| *node)
+    }).map(|node| node.id.clone());
+    Tick { recover, resume, launch, integrate }
+}
+
+/// Resolve only already-recorded intents. A missing match is deliberately
+/// left unresolved; it is never permission to start another package.
+/// The caller holds the wave lock and must re-project after this returns.
+pub(crate) fn recover_launches(home: &Path, wave: &str, journal: &mut Journal, tick: &Tick) -> Result<()> {
+    for (node, attempt) in &tick.recover {
+        let cause = match super::journal::reconcile_launch(home, journal, wave, node, *attempt) {
+            Ok(Some(_)) => continue,
+            Ok(None) => "launch intent has no matching package run; outcome is unknown".to_owned(),
+            Err(error) => format!("cannot reconcile launch: {}", error.0),
+        };
+        if !journal.events().iter().any(|event| event["kind"] == "wave-launch-unknown"
+                && event["wave"] == wave && event["node"] == *node && event["attempt"] == *attempt)
+        {
+            journal.append(json!({"kind": "wave-launch-unknown", "wave": wave,
+                "node": node, "attempt": attempt,
+                "cause": cause}))?;
+        }
+    }
+    Ok(())
+}
+
+/// Execute the reconciler with the wave lock held by the caller. A cut after an
+/// intent is deliberately recoverable only by looking up the recorded label.
+/// The reconciler stops with result `escalated` once no node can change without
+/// the owner; `wave resume` continues after the owner acted.
+pub(crate) fn reconcile(
+    home: &Path, wave: &str, journal: &mut Journal, frozen: &Value, plan: &Plan, hooks: Hooks,
+) -> Result<Exit> {
+    let mut delay = 2u64;
+    loop {
+        let projection = project_wave(home, wave, frozen, plan, journal.events())?;
+        if projection.state.complete() {
+            return match final_stage(home, wave, journal, frozen, plan, &projection, hooks)? {
+                Some(exit) => Ok(exit),
+                None => escalate(home, wave, journal, frozen, plan),
+            };
+        }
+        let tick = plan_tick(plan, &projection);
+        recover_launches(home, wave, journal, &tick)?;
+        // Recovery can change both the available slots and the graph's
+        // failure propagation. Schedule only from a fresh snapshot.
+        let projection = project_wave(home, wave, frozen, plan, journal.events())?;
+        let tick = plan_tick(plan, &projection);
+        if tick.idle() && projection.state.quiescent() {
+            return escalate(home, wave, journal, frozen, plan);
+        }
+        let mut changed = !tick.idle();
+        for (node, id) in &tick.resume {
+            let pending = pending_resume(journal.events(), wave, node, id);
+            let seq = if let Some(intent) = pending {
+                intent["seq"].as_u64().ok_or_else(|| GatewayError("Invalid resume intent sequence".into()))?
+            } else {
+                journal.append(json!({"kind": "wave-resume-intent", "wave": wave, "node": node,
+                    "runId": id, "dispatchMarker": true}))?;
+                journal.events().last().and_then(|event| event["seq"].as_u64())
+                    .ok_or_else(|| GatewayError("Missing resume intent sequence".into()))?
+            };
+            cut("wave resume intent");
+            let (package, _) = Journal::open(home, id)?;
+            package.write_value(&resume_marker(wave, seq), &json!({"wave": wave, "node": node, "seq": seq}))?;
+            cut("wave resume dispatch marker");
+            match (hooks.resume_package)(id) {
+                Ok(exit) => journal.append(json!({"kind": "wave-resume-result", "wave": wave, "node": node,
+                    "runId": id, "code": exit.code, "result": exit.result}))?,
+                Err(error) => journal.append(json!({"kind": "wave-resume-result", "wave": wave, "node": node,
+                    "runId": id, "code": 2, "error": error.0}))?,
+            };
+        }
+        if let Some(node) = &tick.integrate {
+            integrate_node(home, wave, journal, plan, &projection, node)?;
+            // The tip moved or a rework is due: schedule launches from a fresh projection.
+            delay = 2;
+            continue;
+        }
+        for (node, attempt) in &tick.launch {
+            if !launch_node(home, wave, journal, frozen, plan, &projection, node, *attempt, hooks)? {
+                changed = false;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(delay));
+        delay = next_delay(delay, changed);
+    }
+}
+
+/// Reconciler backoff: 2, 4, 8, then at most 10 seconds; any change restarts it.
+pub(crate) fn next_delay(delay: u64, changed: bool) -> u64 {
+    if changed { 2 } else { (delay * 2).min(10) }
+}
+
+fn escalate(home: &Path, wave: &str, journal: &mut Journal, frozen: &Value, plan: &Plan) -> Result<Exit> {
+    let projection = project_wave(home, wave, frozen, plan, journal.events())?;
+    let mut result = report(wave, plan, &projection);
+    journal.append(json!({"kind": "wave-escalated", "escalations": result["escalations"]}))?;
+    result["runId"] = json!(wave);
+    result["result"] = json!("escalated");
+    result["next"] = json!(format!("No node can change without the owner. Act on the escalations, then run zodchi flow wave resume {wave} --detach."));
+    Ok(Exit { code: 2, result })
+}
+
+/// The dependencies a launch builds on: each dependency's integrated run and commit.
+fn dependency_record(node: &Node, projection: &Projection) -> Value {
+    node.after.iter().map(|dep| {
+        let (run, commit) = projection.integrated.get(dep).cloned().unwrap_or_default();
+        (dep.clone(), json!({"runId": run, "commit": commit}))
+    }).collect::<serde_json::Map<_, _>>().into()
+}
+
+/// The ref is moved only by the integration step. Refuse to build on a tip that
+/// differs from the recorded one or lacks a dependency.
+fn verified_tip(home: &Path, plan: &Plan, node: &Node, projection: &Projection) -> Result<String> {
+    let repo = Path::new(&plan.repo);
+    let recorded = crate::integrate::recorded_tip(home, repo, &projection.generation.reference)?;
+    let tip = &projection.tip;
+    if recorded.as_deref().unwrap_or(projection.generation.base.as_str()) != tip {
+        return Err(GatewayError(format!("{} is not at its recorded tip {tip}", projection.generation.reference)));
+    }
+    let git = Git::new(repo);
+    for dep in &node.after {
+        let (_, commit) = projection.integrated.get(dep)
+            .ok_or_else(|| GatewayError(format!("Dependency {dep} of {} is not integrated", node.id)))?;
+        if git.run(&["merge-base", "--is-ancestor", commit, tip]).is_err() {
+            return Err(GatewayError(format!("The integration tip {tip} lacks dependency {dep} ({commit})")));
+        }
+    }
+    Ok(tip.clone())
+}
+
+/// What a rework attempt's writer needs to know: the failing integration check
+/// output, a dependency that changed, or the owner's retry reason.
+fn rework_note(events: &[Value], node: &str, previous: u32) -> Option<String> {
+    let retry = events.iter().rev().find(|e| e["kind"] == "wave-retry" && e["node"] == node && e["attempt"] == previous);
+    if let Some(retry) = retry {
+        return Some(format!("## Retry by the owner (attempt {})\n\nAttempt {previous} of this package did not finish. Start again from the current integration tip. The owner's reason: {}\n",
+            previous + 1, retry["reason"].as_str().unwrap_or("")));
+    }
+    let done = events.iter().rev().find(|e| e["kind"] == "wave-integrate-done" && e["node"] == node && e["attempt"] == previous)?;
+    let mut note = format!("## Rework after a red integration (attempt {})\n\nThe approved candidate of attempt {previous} did not integrate onto the wave's integration tip. Its changes are not in the tip: make the change again on the current tip so that the integration check passes.\n",
+        previous + 1);
+    if done["outcome"] == "stale" {
+        note.push_str(&format!("\n{}\n", done["reason"].as_str().unwrap_or("A dependency changed.")));
+    }
+    for check in done["checks"].as_array().into_iter().flatten() {
+        note.push_str(&format!("\nIntegration check failed: `{}` exited with {}.\n\n```text\n{}\n```\n",
+            check["command"].as_str().unwrap_or(""), check["exitCode"], check["output"].as_str().unwrap_or("").trim_end()));
+    }
+    Some(note)
+}
+
+/// Launch one attempt. Returns false when the launch could not be confirmed.
+#[allow(clippy::too_many_arguments)]
+fn launch_node(
+    home: &Path, wave: &str, journal: &mut Journal, frozen: &Value, plan: &Plan,
+    projection: &Projection, node_id: &str, attempt: u32, hooks: Hooks,
+) -> Result<bool> {
+    let node = plan.packages.iter().find(|node| node.id == node_id)
+        .ok_or_else(|| GatewayError(format!("Unknown node {node_id}")))?;
+    let base = verified_tip(home, plan, node, projection)?;
+    let deps = dependency_record(node, projection);
+    let note = if attempt > 1 { rework_note(journal.events(), node_id, attempt - 1) } else { None };
+    let (label, fresh) = super::journal::launch_intent(journal, wave, node_id, attempt, &base, &deps)?;
+    if !fresh { return Ok(true); }
+    cut("wave launch intent");
+    let exit = super::journal::launch_args(journal, frozen, node_id, &label, &base, attempt, note.as_deref())
+        .and_then(|args| (hooks.start_package)(&args));
+    cut("wave launch run");
+    if let Some(id) = exit.as_ref().ok().and_then(|exit| exit.result["runId"].as_str()).filter(|id| journal::is_run_id(id)) {
+        journal.append(json!({"kind": "wave-launch-run", "wave": wave, "node": node_id,
+            "attempt": attempt, "runId": id}))?;
+        return Ok(true);
+    }
+    // Probe once before escalating: the launcher may have created a package
+    // even when its response was lost.
+    let lookup = super::journal::reconcile_launch(home, journal, wave, node_id, attempt);
+    if !matches!(&lookup, Ok(Some(_))) {
+        let mut cause = match exit {
+            Ok(exit) => format!("package launch returned no run id (exit {}){}", exit.code,
+                exit.result["refused"].as_str().map(|why| format!(": {why}")).unwrap_or_default()),
+            Err(error) => format!("package launch failed: {}", error.0),
+        };
+        if let Err(error) = lookup {
+            cause.push_str(&format!("; launch lookup failed: {}", error.0));
+        }
+        journal.append(json!({"kind": "wave-launch-unknown", "wave": wave,
+            "node": node_id, "attempt": attempt, "cause": cause}))?;
+    }
+    Ok(false)
+}
+
+/// Integrate the last attempt of one approved node, journaled as an intent and a
+/// result. `integrate.rs` resumes its own pending state, so repeating the call
+/// after a cut settles the same candidate; it never moves the ref twice.
+fn integrate_node(home: &Path, wave: &str, journal: &mut Journal, plan: &Plan, projection: &Projection, node_id: &str) -> Result<()> {
+    let node = plan.packages.iter().find(|node| node.id == node_id)
+        .ok_or_else(|| GatewayError(format!("Unknown node {node_id}")))?;
+    let facts = &projection.facts[node_id];
+    let attempt = facts.attempts.len() as u32;
+    let run = facts.attempts.last().map(|a| a.run_id.clone()).filter(|id| !id.is_empty())
+        .ok_or_else(|| GatewayError(format!("Node {node_id} has no package run to integrate")))?;
+    let g = &projection.generation;
+    let base = |kind: &str| json!({"kind": kind, "wave": wave, "generation": g.number, "node": node_id,
+        "attempt": attempt, "runId": run, "reference": g.reference});
+    // A dependent built on a dependency that was since replaced must be redone.
+    let intent = journal.events().iter().find(|e| e["kind"] == "wave-launch-intent" && e["node"] == node_id && e["attempt"] == attempt).cloned().unwrap_or_default();
+    for dep in &node.after {
+        let current = projection.integrated.get(dep).map(|(run, _)| run.as_str());
+        if intent["deps"][dep]["runId"].as_str() != current {
+            let mut done = base("wave-integrate-done");
+            done["outcome"] = json!("stale");
+            done["reason"] = json!(format!("Dependency {dep} was integrated from another attempt since this attempt started."));
+            journal.append(done)?;
+            return Ok(());
+        }
+    }
+    if !journal.events().iter().any(|e| in_generation(e, "wave-integrate-intent", g.number) && e["node"] == node_id && e["attempt"] == attempt) {
+        let mut event = base("wave-integrate-intent");
+        event["tip"] = json!(projection.tip);
+        journal.append(event)?;
+    }
+    cut("wave integrate intent");
+    let repo = Path::new(&plan.repo);
+    let mut done = base("wave-integrate-done");
+    match crate::integrate::integrate_run(home, repo, &run, &g.reference, &g.base, &plan.check) {
+        Ok(state) => {
+            let record = if state["candidateOutcome"] == "green" { Some(state["result"].clone()) }
+                else if state["status"] == "green" { state["integrated"].as_array().and_then(|items| items.last()).cloned() }
+                else { None };
+            if let Some(record) = record.filter(|record| record["runId"] == run.as_str()) {
+                let tip = Git::new(repo).rev(&g.reference)?;
+                // Integrated means a green receipt on exactly the committed tree, now at the tip.
+                if record["receipt"]["ok"] == true && record["receipt"]["tree"] == record["tree"]
+                    && record["commit"].as_str() == Some(tip.as_str()) && record["tree"].is_string() {
+                    done["outcome"] = json!("green");
+                    done["commit"] = record["commit"].clone();
+                    done["tree"] = record["tree"].clone();
+                    done["receipt"] = json!({"ok": true, "tree": record["receipt"]["tree"]});
+                } else {
+                    done["outcome"] = json!("blocked");
+                    done["reason"] = json!("The integration record has no green receipt on its exact tree at the ref tip.");
+                }
+            } else if state["status"] == "red" && state["lastRed"]["runId"] == run.as_str() {
+                done["outcome"] = json!("red");
+                done["tree"] = state["lastRed"]["tree"].clone();
+                done["checks"] = json!(state["lastRed"]["receipt"]["evidence"].as_array().into_iter().flatten()
+                    .filter(|item| item["exitCode"] != 0)
+                    .map(|item| json!({"command": item["command"], "exitCode": item["exitCode"],
+                        "output": item["log"].as_str().map(|log| zodchi_flow_engine::checks::tail(log, 4000)).unwrap_or_default()}))
+                    .collect::<Vec<_>>());
+            } else {
+                done["outcome"] = json!("blocked");
+                done["reason"] = json!(format!("Unexpected integration state: {}", state["reason"].as_str().unwrap_or("no result for this run")));
+            }
+        }
+        Err(error) => {
+            done["outcome"] = json!("blocked");
+            done["reason"] = json!(error.0);
+        }
+    }
+    journal.append(done)?;
+    Ok(())
+}
+
+fn find_run(home: &Path, workflow: &str, label: &str) -> Result<Option<String>> {
+    let dir = journal::flows_dir(home);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut found = None;
+    for entry in entries {
+        let entry = entry?;
+        let Ok(id) = entry.file_name().into_string() else { continue };
+        if !journal::is_run_id(&id) || !entry.file_type()?.is_dir() { continue; }
+        let Ok((_, run)) = Journal::open(home, &id) else { continue };
+        if run["workflow"] == workflow && run["label"] == label {
+            if found.is_some() { return Err(GatewayError(format!("Multiple {workflow} runs have label {label}"))); }
+            found = Some(id);
+        }
+    }
+    Ok(found)
+}
+
+fn review_done(generation: u64, tip: &str, id: Option<&str>, result: &Value) -> Value {
+    json!({"kind": "wave-review-done", "generation": generation, "tip": tip,
+        "runId": id.or_else(|| result["runId"].as_str()), "approved": result["approved"] == true,
+        "verdict": result["verdict"], "cause": result["refused"].as_str().or_else(|| result["stoppedAt"].as_str())})
+}
+
+/// The final stage of a complete wave: a full verification of the tip, then an
+/// independent branch-review of the tip against the generation's base. Returns
+/// None when the owner must act.
+fn final_stage(
+    home: &Path, wave: &str, journal: &mut Journal, frozen: &Value, plan: &Plan,
+    projection: &Projection, hooks: Hooks,
+) -> Result<Option<Exit>> {
+    let g = &projection.generation;
+    let tip = projection.tip.clone();
+    let repo = Path::new(&plan.repo);
+    let mut result = report(wave, plan, projection);
+    if tip != g.base {
+        if crate::integrate::recorded_tip(home, repo, &g.reference)?.as_deref() != Some(tip.as_str()) {
+            return Err(GatewayError(format!("{} is not at its recorded tip {tip}", g.reference)));
+        }
+        let at_tip = |event: &Value, kind: &str| in_generation(event, kind, g.number) && event["tip"] == tip.as_str();
+        let verify = match projection.final_facts.verify.clone() {
+            Some(done) => done,
+            None => {
+                if !journal.events().iter().any(|e| at_tip(e, "wave-verify-intent")) {
+                    journal.append(json!({"kind": "wave-verify-intent", "generation": g.number, "tip": tip}))?;
+                }
+                cut("wave verify intent");
+                // A verification only runs checks on an exported tree; a repeat
+                // after a cut has no other effect.
+                let linked = journal.events().iter().rev().find(|e| at_tip(e, "wave-verify-run"))
+                    .and_then(|e| e["runId"].as_str().map(str::to_owned));
+                let id = match linked {
+                    Some(id) => Ok(id),
+                    None => zodchi_flow_engine::verify::prepare(&tip, Some(repo), &json!({}), zodchi_flow_engine::verify::Selection::All)
+                        .map(|(id, _)| id),
+                };
+                let mut done = json!({"kind": "wave-verify-done", "generation": g.number, "tip": tip});
+                match id {
+                    Ok(id) => {
+                        if !journal.events().iter().any(|e| at_tip(e, "wave-verify-run")) {
+                            journal.append(json!({"kind": "wave-verify-run", "generation": g.number, "tip": tip, "runId": id}))?;
+                        }
+                        done["runId"] = json!(id);
+                        match zodchi_flow_engine::verify::resume(&id, None, None) {
+                            Ok(exit) => { done["verdict"] = exit.result["verdict"].clone(); done["cause"] = exit.result["stoppedAt"].clone(); }
+                            Err(error) => { done["verdict"] = json!("failed"); done["cause"] = json!(error.0); }
+                        }
+                    }
+                    Err(error) => { done["verdict"] = json!("failed"); done["cause"] = json!(error.0); }
+                }
+                journal.append(done.clone())?;
+                done
+            }
+        };
+        if verify["verdict"] != "passed" { return Ok(None); }
+        let review = match projection.final_facts.review.clone() {
+            Some(done) => done,
+            None => {
+                let label = super::journal::short_label(wave, "final", &format!("g{}", g.number), &json!([wave, "final", g.number, tip]));
+                if let Some(intent) = journal.events().iter().find(|e| at_tip(e, "wave-review-intent")).cloned() {
+                    // A reconciler stopped during the review. Settle it from the
+                    // review's own journal; never start a second paid review.
+                    let label = intent["label"].as_str().unwrap_or(&label).to_owned();
+                    let settled = find_run(home, "branch-review", &label).ok().flatten().and_then(|id| {
+                        let (review, _) = Journal::open(home, &id).ok()?;
+                        let events = review.snapshot().ok()?;
+                        let stored = review.read_value("result.json")?;
+                        journal::finished_event(&events, Some(&stored))?;
+                        Some(review_done(g.number, &tip, Some(&id), &stored))
+                    });
+                    let Some(done) = settled else {
+                        if projection.final_facts.review_unknown.is_none() {
+                            journal.append(json!({"kind": "wave-review-unknown", "generation": g.number, "tip": tip, "label": label,
+                                "cause": "the final review was interrupted; its outcome is unknown"}))?;
+                        }
+                        return Ok(None);
+                    };
+                    journal.append(done.clone())?;
+                    done
+                } else {
+                    let args = review_args(home, journal, frozen, plan, projection, &label, verify["runId"].as_str())?;
+                    journal.append(json!({"kind": "wave-review-intent", "generation": g.number, "tip": tip, "label": label}))?;
+                    cut("wave review intent");
+                    let done = match (hooks.review)(&args) {
+                        Ok(exit) => review_done(g.number, &tip, None, &exit.result),
+                        Err(error) => json!({"kind": "wave-review-done", "generation": g.number, "tip": tip,
+                            "runId": null, "approved": false, "verdict": null, "cause": error.0}),
+                    };
+                    journal.append(done.clone())?;
+                    done
+                }
+            }
+        };
+        if review["approved"] != true { return Ok(None); }
+        result["final"] = json!({"verify": final_view(&verify), "review": final_view(&review)});
+    }
+    result["runId"] = json!(wave);
+    result["verdict"] = json!("approved");
+    result["tip"] = json!(tip);
+    result["base"] = json!(g.base);
+    result["reference"] = json!(g.reference);
+    result["generation"] = json!(g.number);
+    result["targetBranch"] = frozen["targetBranch"].clone();
+    if tip != g.base {
+        result["next"] = json!(format!("zodchi flow wave land {wave}"));
+    }
+    journal.append(json!({"kind": "finished", "verdict": "approved", "generation": g.number, "tip": tip}))?;
+    journal.write_value("result.json", &result)?;
+    Ok(Some(Exit { code: 0, result }))
+}
+
+fn final_view(done: &Value) -> Value {
+    json!({"runId": done["runId"], "verdict": done["verdict"], "approved": done.get("approved"), "cause": done["cause"]})
+}
+
+/// The final review compares the tip with the generation's base. Its authors are
+/// the writers of every integrated attempt, so the reviewer differs from them.
+fn review_args(
+    home: &Path, journal: &Journal, frozen: &Value, plan: &Plan, projection: &Projection,
+    label: &str, verification: Option<&str>,
+) -> Result<Value> {
+    let repo = Path::new(&plan.repo);
+    let mut authors: Vec<String> = Vec::new();
+    let mut brief = format!("# Wave {}: final review\n\nThe integration tip combines these packages. Review the whole change against the base.\n", plan.label);
+    for node in &plan.packages {
+        let Some((run, _)) = projection.integrated.get(&node.id) else { continue };
+        for writer in zodchi_flow_engine::package_source::Source::load(home, repo, run)?.writers()? {
+            if !authors.contains(&writer) { authors.push(writer); }
+        }
+        let text = frozen["packages"].as_array().into_iter().flatten().find(|p| p["id"] == node.id.as_str())
+            .and_then(|p| p["brief"].as_str()).unwrap_or("");
+        brief.push_str(&format!("\n## Package {}\n\n{}\n", node.id, text.trim_end()));
+    }
+    let name = format!("wave-final-brief-g{}.md", projection.generation.number);
+    let path = std::path::absolute(journal.write_text(&name, &brief)?)?;
+    let mut args = json!({"repo": std::path::absolute(repo)?, "base": projection.generation.base, "head": projection.tip,
+        "label": label, "author": authors, "brief": path});
+    if let Some(id) = verification { args["verificationRun"] = json!(id); }
+    Ok(args)
+}
+
+/// A finished wave: the stored result, written after its last finished event and
+/// after any later retarget.
+pub(crate) fn finished_result(journal: &Journal, events: &[Value]) -> Option<Value> {
+    let result = journal.read_value("result.json")?;
+    journal::finished_event(events, Some(&result))?;
+    let finished = events.iter().rposition(|e| e["kind"] == "finished")?;
+    let retarget = events.iter().rposition(|e| e["kind"] == "wave-retarget");
+    (retarget.is_none_or(|r| r < finished)).then_some(result)
+}
+
+fn landed(events: &[Value], result: &Value) -> bool {
+    events.iter().any(|e| e["kind"] == "wave-landed" && e["generation"] == result["generation"] && e["commit"] == result["tip"])
+}
+
+/// Run a previously frozen wave in the current process. A detached facade
+/// worker can call the same entry point; taking the lock before loading the
+/// events prevents two reconcilers from making scheduling decisions at once.
+pub fn reconcile_locked(id: &str, hooks: Hooks) -> Result<Exit> {
+    let home = Config::new(None)?.home;
+    let (mut journal, run) = Journal::open(&home, id)?;
+    if run["workflow"] != "wave" {
+        return Err(GatewayError(format!("{id} is not a wave")));
+    }
+    let _lock = journal.lock()?;
+    journal.load()?;
+    let frozen = &run["inputs"];
+    if let Some(result) = finished_result(&journal, journal.events()) {
+        if !retarget(id, &mut journal, frozen, &result)? {
+            return Ok(Exit { code: 0, result });
+        }
+    } else if journal.events().iter().any(|e| e["kind"] == "wave-retarget") {
+        // A cut between the retarget record and the removal of the old result.
+        let _ = std::fs::remove_file(journal.file("result.json"));
+    }
+    let plan = super::journal::restore(frozen)?;
+    reconcile(&home, id, &mut journal, frozen, &plan, hooks)
+}
+
+/// The target moved past a finished, unlanded wave: start a new integration
+/// generation on the new target. Returns false when nothing is to be done.
+fn retarget(wave: &str, journal: &mut Journal, frozen: &Value, result: &Value) -> Result<bool> {
+    let (Some(tip), Some(base)) = (result["tip"].as_str(), result["base"].as_str()) else { return Ok(false) };
+    if tip == base || landed(journal.events(), result) { return Ok(false); }
+    let repo = frozen["repo"].as_str().ok_or_else(|| GatewayError("Invalid frozen repository".into()))?;
+    let branch = frozen["targetBranch"].as_str().ok_or_else(|| GatewayError("Invalid frozen target branch".into()))?;
+    let git = Git::new(Path::new(repo));
+    let target = git.rev(&format!("refs/heads/{branch}"))?;
+    if target == base || git.run(&["merge-base", "--is-ancestor", tip, &target]).is_ok() { return Ok(false); }
+    let number = generation(wave, frozen, journal.events())?.number + 1;
+    journal.append(json!({"kind": "wave-retarget", "generation": number, "base": target,
+        "reference": integration_ref(wave, number), "previousTip": tip}))?;
+    cut("wave retarget");
+    std::fs::remove_file(journal.file("result.json"))?;
+    Ok(true)
+}
+
+/// Prepare a detached `wave resume`: under the wave lock, start a new integration
+/// generation when the target moved past a finished, unlanded wave. Returns
+/// whether a reconciler has work. A live reconciler holds the lock; the launch
+/// then reports it.
+pub fn prepare_resume(id: &str) -> Result<bool> {
+    let home = Config::new(None)?.home;
+    let (mut journal, run) = Journal::open(&home, id)?;
+    if run["workflow"] != "wave" { return Err(GatewayError(format!("{id} is not a wave"))); }
+    let Ok(_lock) = journal.lock() else { return Ok(true) };
+    journal.load()?;
+    match finished_result(&journal, journal.events()) {
+        None => Ok(true),
+        Some(result) => retarget(id, &mut journal, &run["inputs"], &result),
+    }
+}
+
+pub(crate) fn project_wave(home: &Path, wave: &str, frozen: &Value, plan: &Plan, events: &[Value]) -> Result<Projection> {
+    let mut facts = HashMap::new();
+    let mut details = HashMap::new();
+    let generation = generation(wave, frozen, events)?;
+    for event in events.iter().filter(|event| event["kind"] == "wave-launch-intent" || event["kind"] == "wave-launch-run") {
+        let node = event["node"].as_str().unwrap_or("");
+        let attempt = event["attempt"].as_u64().unwrap_or(0);
+        if event["wave"] != wave || !plan.packages.iter().any(|item| item.id == node) || attempt == 0 {
+            return Err(GatewayError("Invalid wave launch record".into()));
+        }
+        if event["kind"] == "wave-launch-run" && !events.iter().any(|intent| intent["kind"] == "wave-launch-intent"
+            && intent["wave"] == wave && intent["node"] == node && intent["attempt"] == attempt) {
+            return Err(GatewayError(format!("Launch link without intent for {node} attempt {attempt}")));
+        }
+    }
+    // The tip is the commit of the last green integration of this generation.
+    let mut tip = generation.base.clone();
+    let mut integrated = HashMap::new();
+    for event in events.iter().filter(|e| in_generation(e, "wave-integrate-done", generation.number) && e["outcome"] == "green") {
+        let (Some(node), Some(run), Some(commit)) = (event["node"].as_str(), event["runId"].as_str(), event["commit"].as_str()) else {
+            return Err(GatewayError("Invalid wave integration record".into()));
+        };
+        // Only a green receipt on the exact committed tree counts.
+        if event["receipt"]["ok"] != true || event["receipt"]["tree"] != event["tree"] || !event["tree"].is_string() {
+            return Err(GatewayError(format!("Integration record of {node} has no green receipt on its tree")));
+        }
+        tip = commit.to_owned();
+        integrated.insert(node.to_owned(), (run.to_owned(), commit.to_owned()));
+    }
+    for node in &plan.packages {
+        let mut node_facts = NodeFacts::default();
+        let intents: Vec<_> = events.iter().filter(|event| event["kind"] == "wave-launch-intent"
+            && event["node"] == node.id).collect();
+        for (index, intent) in intents.iter().enumerate() {
+            let attempt = (index + 1) as u64;
+            if intent["wave"] != wave || intent["attempt"].as_u64() != Some(attempt) {
+                return Err(GatewayError(format!("Invalid launch history for {}", node.id)));
+            }
+            let links: Vec<_> = events.iter().filter(|event| event["kind"] == "wave-launch-run"
+                && event["wave"] == wave && event["node"] == node.id && event["attempt"] == attempt).collect();
+            if links.len() > 1 {
+                return Err(GatewayError(format!("Multiple launch links for {} attempt {attempt}", node.id)));
+            }
+            if let Some(link) = links.first() {
+                let id = link["runId"].as_str().filter(|id| journal::is_run_id(id))
+                    .ok_or_else(|| GatewayError(format!("Invalid launch link for {}", node.id)))?;
+                // A linked journal may have disappeared or become unreadable.
+                // Its outcome is unknown, but that must not stop supervision
+                // of independent packages or permit another launch.
+                let mut fact = package_fact(home, id).unwrap_or_else(|error| PackageFact {
+                    outcome: Outcome::Unknown, interrupted: false,
+                    cause: Some(format!("cannot observe package {id}: {}", error.0)),
+                    question: None, reply: None, approved_at: None,
+                });
+                // A lost or rejected resume response is ambiguous. Do not
+                // spend another resume until the owner resolves it.
+                let mut undispatched = false;
+                if fact.interrupted {
+                    if let Some(intent) = pending_resume(events, wave, &node.id, id) {
+                        undispatched = resume_not_dispatched(home, id, wave, intent);
+                        if !undispatched {
+                            fact.interrupted = false;
+                            fact.outcome = Outcome::Unknown;
+                            fact.cause = Some("package resume outcome is unknown or failed".into());
+                            fact.question = Some("Inspect the package worker and journal before deciding whether to resume or close it.".into());
+                            fact.reply = Some(format!("zodchi flow code-package --resume {id} --detach or zodchi flow close {id} --reason <text>"));
+                        }
+                    } else if events.iter().rev().find(|event| event["kind"] == "wave-resume-result"
+                        && event["wave"] == wave && event["node"] == node.id && event["runId"] == id)
+                        .is_some_and(|event| event["code"] != 0) {
+                        fact.interrupted = false;
+                        fact.outcome = Outcome::Unknown;
+                        fact.cause = Some("package resume outcome is unknown or failed".into());
+                        fact.question = Some("Inspect the package worker and journal before deciding whether to resume or close it.".into());
+                        fact.reply = Some(format!("zodchi flow code-package --resume {id} --detach or zodchi flow close {id} --reason <text>"));
+                    }
+                }
+                if undispatched { node_facts.infrastructure_used = 1; }
+                node_facts.attempts.push(Attempt { run_id: id.to_owned(), outcome: fact.outcome.clone() });
+                details.insert(node.id.clone(), fact);
+            } else {
+                let unknown = events.iter().find(|event| event["kind"] == "wave-launch-unknown"
+                    && event["wave"] == wave && event["node"] == node.id && event["attempt"] == attempt);
+                let outcome = if unknown.is_some() { Outcome::Unknown } else { Outcome::Running };
+                node_facts.attempts.push(Attempt { run_id: String::new(), outcome: outcome.clone() });
+                details.insert(node.id.clone(), PackageFact { outcome, interrupted: false,
+                    cause: Some(unknown.and_then(|event| event["cause"].as_str()).unwrap_or(
+                        "launch intent has no linked run; recovery is required").into()),
+                    question: unknown.map(|_| format!("Inspect launch intent ({wave}, {}, {attempt}), expected label {}. No automatic retry will be made.",
+                        node.id, intent["label"].as_str().unwrap_or("<missing>"))),
+                    reply: None, approved_at: None });
+            }
+        }
+        let pending_credit = node_facts.infrastructure_used;
+        node_facts.infrastructure_used = (events.iter().filter(|event| event["kind"] == "wave-resume-intent"
+            && event["wave"] == wave && event["node"] == node.id).count() as u32).saturating_sub(pending_credit);
+        // Exhaustion matters only after the resumed worker is lost again. A
+        // live worker or a successful result must not be marked broken just
+        // because it consumed the last available resume.
+        if let Some(detail) = details.get_mut(&node.id) {
+            apply_resume_budget(&mut node_facts, detail);
+        }
+        // Integration and owner decisions about the last attempt.
+        let last = node_facts.attempts.len() as u64;
+        node_facts.integrated = integrated.contains_key(&node.id);
+        node_facts.skipped = events.iter().any(|e| e["kind"] == "wave-skip" && e["node"] == node.id);
+        if last > 0 {
+            let of_last = |e: &&Value, kind: &str| in_generation(e, kind, generation.number) && e["node"] == node.id && e["attempt"] == last;
+            let done = events.iter().rev().find(|e| of_last(e, "wave-integrate-done"));
+            let approved = node_facts.attempts.last().is_some_and(|a| a.outcome == Outcome::Approved);
+            if approved && !node_facts.integrated {
+                match done.and_then(|d| d["outcome"].as_str()) {
+                    Some("red" | "stale") => node_facts.rework = true,
+                    Some("blocked") => {
+                        node_facts.attempts.last_mut().unwrap().outcome = Outcome::Failed;
+                        if let Some(detail) = details.get_mut(&node.id) {
+                            detail.outcome = Outcome::Failed;
+                            detail.cause = Some(format!("integration blocked: {}", done.unwrap()["reason"].as_str().unwrap_or("unknown")));
+                        }
+                    }
+                    Some(_) => {}
+                    None => node_facts.integrating = events.iter().any(|e| of_last(&e, "wave-integrate-intent")),
+                }
+            }
+            if events.iter().any(|e| e["kind"] == "wave-retry" && e["node"] == node.id && e["attempt"] == last) {
+                node_facts.rework = true;
+            }
+        }
+        // Every attempt after the first is charged; the count cannot be reset.
+        node_facts.work_used = node_facts.attempts.len().saturating_sub(1) as u32;
+        node_facts.budget_exhausted = node_facts.rework && node_facts.work_used >= WORK_BUDGET;
+        facts.insert(node.id.clone(), node_facts);
+    }
+    // Only probe nodes that are otherwise ready. A waiting or running package
+    // owns its own claim and must not be reported as held by itself.
+    let initial = state::derive(plan, &facts);
+    for node in &plan.packages {
+        if !matches!(initial.nodes[&node.id], NodeState::Ready | NodeState::Rework) { continue; }
+        let attempt = facts[&node.id].attempts.len() as u32 + 1;
+        let label = super::journal::launch_label(wave, &node.id, attempt);
+        facts.get_mut(&node.id).unwrap().held_by = claim_holder(&plan.repo, node, &label)?;
+    }
+    let state = state::derive(plan, &facts);
+    let mut final_facts = FinalFacts::default();
+    let at_tip = |e: &&Value, kind: &str| in_generation(e, kind, generation.number) && e["tip"] == tip.as_str();
+    final_facts.verify = events.iter().rev().find(|e| at_tip(e, "wave-verify-done")).cloned();
+    final_facts.review = events.iter().rev().find(|e| at_tip(e, "wave-review-done")).cloned();
+    final_facts.review_unknown = events.iter().rev().find(|e| at_tip(e, "wave-review-unknown")).cloned();
+    Ok(Projection { facts, details, state, generation, tip, integrated, final_facts })
+}
+
+fn pending_resume<'a>(events: &'a [Value], wave: &str, node: &str, id: &str) -> Option<&'a Value> {
+    let (index, intent) = events.iter().enumerate().rev().find(|(_, event)|
+        event["kind"] == "wave-resume-intent" && event["wave"] == wave
+            && event["node"] == node && event["runId"] == id)?;
+    if events[index + 1..].iter().any(|event| event["kind"] == "wave-resume-result"
+        && event["wave"] == wave && event["node"] == node && event["runId"] == id) { None } else { Some(intent) }
+}
+
+fn resume_marker(wave: &str, seq: u64) -> String {
+    format!("wave-resume-{wave}-{seq}.json")
+}
+
+fn resume_not_dispatched(home: &Path, id: &str, wave: &str, intent: &Value) -> bool {
+    if intent["dispatchMarker"] != true || !journal::is_run_id(wave) { return false; }
+    let Some(seq) = intent["seq"].as_u64() else { return false };
+    let Ok((package, _)) = Journal::open(home, id) else { return false };
+    matches!(std::fs::metadata(package.file(&resume_marker(wave, seq))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn apply_resume_budget(facts: &mut NodeFacts, detail: &mut PackageFact) {
+    if facts.infrastructure_used >= 2 && detail.interrupted {
+        detail.interrupted = false;
+        detail.outcome = Outcome::Unknown;
+        detail.cause = Some("infrastructure resume budget exhausted".into());
+        if let Some(attempt) = facts.attempts.last_mut() {
+            attempt.outcome = Outcome::Unknown;
+        }
+    }
+}
+
+fn node_commands(wave: &str, node: &str) -> String {
+    format!("zodchi flow wave retry {wave} {node} --reason <text> or zodchi flow wave skip {wave} {node} --reason <text>")
+}
+
+/// Render the graph from the same snapshot used for scheduling. Escalations
+/// are keyed by root node: blocked descendants do not create duplicates.
+pub(crate) fn report(wave: &str, plan: &Plan, projection: &Projection) -> Value {
+    let mut nodes = Vec::new();
+    let mut escalations = Vec::new();
+    for node in &plan.packages {
+        let state = &projection.state.nodes[&node.id];
+        let facts = &projection.facts[&node.id];
+        let detail = projection.details.get(&node.id);
+        let rework_cause = || if facts.budget_exhausted { "work budget exhausted".to_owned() } else { "rework after a red integration or an owner retry".to_owned() };
+        let (name, cause) = match state {
+            NodeState::Pending => ("pending", None), NodeState::Ready => ("ready", None),
+            NodeState::Running => ("running", detail.and_then(|d| d.cause.clone())),
+            NodeState::Waiting(kind) => ("waiting", Some(kind.clone())),
+            NodeState::Held(holder) => ("held", Some(holder.clone())),
+            NodeState::Approved => ("approved", None), NodeState::Integrating => ("integrating", None),
+            NodeState::Integrated => ("integrated", None),
+            NodeState::Rework => ("rework", Some(rework_cause())),
+            NodeState::Failed => ("failed", detail.and_then(|d| d.cause.clone())),
+            NodeState::BlockedBy(root) => ("blocked-by", Some(root.clone())),
+            NodeState::Broken => ("broken", Some(if facts.budget_exhausted { rework_cause() } else { "inconsistent facts or budget exhausted".into() })),
+            NodeState::Skipped => ("skipped", None),
+        };
+        let run_id = facts.attempts.last().map(|a| a.run_id.as_str()).filter(|id| !id.is_empty());
+        if matches!(state, NodeState::Waiting(_) | NodeState::Failed | NodeState::Broken) {
+            let kind = match state { NodeState::Waiting(kind) => kind.as_str(),
+                _ if detail.is_some_and(|d| d.outcome == Outcome::Unknown) => "unknown", _ => name };
+            let reply = match state {
+                NodeState::Waiting(_) => detail.and_then(|d| d.reply.clone()),
+                NodeState::Broken => Some(format!("zodchi flow wave skip {wave} {} --reason <text>", node.id)),
+                _ => detail.and_then(|d| d.reply.clone()).or_else(|| Some(node_commands(wave, &node.id))),
+            };
+            escalations.push(json!({"node": node.id, "kind": kind, "cause": cause,
+                "runId": run_id, "question": detail.and_then(|d| d.question.as_deref()),
+                "reply": reply}));
+        }
+        nodes.push(json!({"id": node.id, "state": name, "cause": cause,
+            "attempts": facts.attempts.len(), "infrastructureUsed": facts.infrastructure_used,
+            "workUsed": facts.work_used, "runId": run_id}));
+    }
+    let f = &projection.final_facts;
+    if projection.state.complete() {
+        if let Some(verify) = f.verify.as_ref().filter(|v| v["verdict"] != "passed") {
+            escalations.push(json!({"node": null, "kind": "verify", "cause": verify["cause"].as_str().map(str::to_owned).or_else(|| verify["verdict"].as_str().map(|v| format!("final verification {v}"))),
+                "runId": verify["runId"], "question": "The full verification of the integration tip did not pass.", "reply": verify["runId"].as_str().map(|id| format!("zodchi flow status {id}"))}));
+        } else if let Some(review) = f.review.as_ref().filter(|r| r["approved"] != true) {
+            escalations.push(json!({"node": null, "kind": "review", "cause": review["cause"].as_str().map(str::to_owned).or_else(|| review["verdict"].as_str().map(|v| format!("final review {v}"))),
+                "runId": review["runId"], "question": "The final branch-review of the integration tip did not approve it.", "reply": review["runId"].as_str().map(|id| format!("zodchi flow status {id} --handoff"))}));
+        } else if let Some(unknown) = f.review.is_none().then_some(()).and(f.review_unknown.as_ref()) {
+            escalations.push(json!({"node": null, "kind": "unknown", "cause": unknown["cause"],
+                "runId": null, "question": format!("Inspect the final review with label {}. No automatic retry will be made.", unknown["label"].as_str().unwrap_or("")), "reply": null}));
+        }
+    }
+    json!({"nodes": nodes, "frontier": projection.state.frontier,
+        "escalations": escalations,
+        "integration": {"reference": projection.generation.reference, "base": projection.generation.base,
+            "tip": projection.tip, "generation": projection.generation.number},
+        "final": {"verify": f.verify.as_ref().map(final_view), "review": f.review.as_ref().map(final_view)}})
+}
+
+/// Observe without taking the run lock or changing the journal.
+pub fn status(id: &str) -> Result<Exit> {
+    let home = Config::new(None)?.home;
+    let (journal, run) = Journal::open(&home, id)?;
+    if run["workflow"] != "wave" {
+        return Err(GatewayError(format!("{id} is not a wave")));
+    }
+    let active = journal.active();
+    let events = journal.snapshot()?;
+    let finished = finished_result(&journal, &events);
+    let plan = super::journal::restore(&run["inputs"])?;
+    let projection = project_wave(&home, id, &run["inputs"], &plan, &events)?;
+    let mut result = report(id, &plan, &projection);
+    result["runId"] = json!(id);
+    result["landed"] = json!(finished.as_ref().is_some_and(|result| landed(&events, result)));
+    let escalated = events.last().is_some_and(|e| e["kind"] == "wave-escalated");
+    result["reconciler"] = json!(if finished.is_some() { "finished" } else if active { "live" } else if escalated { "escalated" } else { "dead" });
+    Ok(Exit { result, code: 0 })
+}
+
+/// A replaceable observer: no lock and no journal writes.
+pub fn wait(id: &str, timeout_min: Option<f64>) -> Result<Exit> {
+    let timeout = timeout_min.unwrap_or(60.0);
+    if !timeout.is_finite() || timeout < 0.0 || timeout > (u64::MAX / 120) as f64 {
+        return Err(GatewayError("Invalid wave wait timeout".into()));
+    }
+    let started = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs_f64(timeout * 60.0);
+    loop {
+        let mut observed = status(id)?;
+        if observed.result["escalations"].as_array().is_some_and(|items| !items.is_empty())
+            || observed.result["reconciler"] == "escalated" {
+            observed.code = 2;
+            return Ok(observed);
+        }
+        if observed.result["reconciler"] == "finished" { return Ok(observed); }
+        let Some(remaining) = limit.checked_sub(started.elapsed()) else {
+            observed.code = 3;
+            return Ok(observed);
+        };
+        std::thread::sleep(remaining.min(std::time::Duration::from_secs(2)));
+    }
+}
+
+/// Take the wave lock for an owner decision. A live reconciler keeps the lock:
+/// the owner decides after it stopped as escalated.
+fn owner_journal(home: &Path, id: &str) -> Result<(Journal, Value, zodchi_flow_engine::journal::RunLock)> {
+    let (mut journal, run) = Journal::open(home, id)?;
+    if run["workflow"] != "wave" {
+        return Err(GatewayError(format!("{id} is not a wave")));
+    }
+    let lock = journal.lock().map_err(|error| GatewayError(format!("{} Wait until the wave reconciler stops (zodchi flow wave wait {id}).", error.0)))?;
+    journal.load()?;
+    Ok((journal, run, lock))
+}
+
+fn refused(id: &str, reason: String) -> Exit {
+    Exit { code: 2, result: json!({"runId": id, "status": "refused", "reason": reason}) }
+}
+
+/// `wave retry <wave> <node> --reason`: a new attempt of a failed node after the
+/// owner checked it. It charges the node's work budget and never resets it.
+pub fn retry(id: &str, node: &str, reason: &str) -> Result<Exit> {
+    decide(id, node, reason, true)
+}
+
+/// `wave skip <wave> <node> --reason`: abandon a node; its dependents become blocked.
+pub fn skip(id: &str, node: &str, reason: &str) -> Result<Exit> {
+    decide(id, node, reason, false)
+}
+
+fn decide(id: &str, node: &str, reason: &str, retry: bool) -> Result<Exit> {
+    if reason.trim().is_empty() { return Err(GatewayError("--reason needs a text.".into())); }
+    let home = Config::new(None)?.home;
+    let (mut journal, run, _lock) = owner_journal(&home, id)?;
+    if finished_result(&journal, journal.events()).is_some() {
+        return Ok(refused(id, "The wave has finished.".into()));
+    }
+    let frozen = &run["inputs"];
+    let plan = super::journal::restore(frozen)?;
+    if !plan.packages.iter().any(|n| n.id == node) {
+        return Ok(refused(id, format!("The wave has no node {node}.")));
+    }
+    let projection = project_wave(&home, id, frozen, &plan, journal.events())?;
+    let state = &projection.state.nodes[node];
+    let facts = &projection.facts[node];
+    let open = facts.attempts.iter().any(|a| matches!(a.outcome, Outcome::Running | Outcome::Waiting(_)));
+    if retry {
+        if *state != NodeState::Failed {
+            return Ok(refused(id, format!("Only a failed node can be retried; {node} is {}.", report(id, &plan, &projection)["nodes"]
+                .as_array().and_then(|n| n.iter().find(|n| n["id"] == node)).and_then(|n| n["state"].as_str()).unwrap_or("?"))));
+        }
+        if facts.work_used >= WORK_BUDGET {
+            return Ok(refused(id, format!("The work budget of {node} is exhausted ({} of {WORK_BUDGET} charged attempts). Skip the node instead.", facts.work_used)));
+        }
+        journal.append(json!({"kind": "wave-retry", "node": node, "attempt": facts.attempts.len(), "reason": reason}))?;
+    } else {
+        if matches!(state, NodeState::Integrated | NodeState::Integrating | NodeState::Skipped) || open {
+            let why = if open { "it has an open package; close it first with zodchi flow close <run-id> --reason <text>".to_owned() } else { format!("it is {state:?}").to_lowercase() };
+            return Ok(refused(id, format!("{node} cannot be skipped: {why}.")));
+        }
+        journal.append(json!({"kind": "wave-skip", "node": node, "reason": reason}))?;
+    }
+    let projection = project_wave(&home, id, frozen, &plan, journal.events())?;
+    let mut result = report(id, &plan, &projection);
+    result["runId"] = json!(id);
+    result["status"] = json!(if retry { "retry recorded" } else { "skip recorded" });
+    result["next"] = json!(format!("zodchi flow wave resume {id} --detach"));
+    Ok(Exit { code: 0, result })
+}
+
+/// `wave land <wave>`: fast-forward the target branch to the finally reviewed
+/// tip. Refuses when the target moved; `wave resume` then integrates onto the
+/// new target first.
+pub fn land(id: &str) -> Result<Exit> {
+    let home = Config::new(None)?.home;
+    let (mut journal, run, _lock) = owner_journal(&home, id)?;
+    let Some(result) = finished_result(&journal, journal.events()) else {
+        return Ok(refused(id, format!("The wave has not finished. See zodchi flow wave status {id}.")));
+    };
+    let frozen = &run["inputs"];
+    let (Some(tip), Some(base), Some(reference)) = (result["tip"].as_str(), result["base"].as_str(), result["reference"].as_str()) else {
+        return Ok(refused(id, "The wave result names no integration tip.".into()));
+    };
+    let landed_result = |journal: &Journal| json!({"runId": id, "status": "landed", "branch": frozen["targetBranch"], "commit": tip,
+        "reference": reference, "journal": journal.dir});
+    if landed(journal.events(), &result) { return Ok(Exit { code: 0, result: landed_result(&journal) }); }
+    if tip == base { return Ok(refused(id, "The wave integrated no change; there is nothing to land.".into())); }
+    let repo = Path::new(frozen["repo"].as_str().ok_or_else(|| GatewayError("Invalid frozen repository".into()))?);
+    let branch = frozen["targetBranch"].as_str().ok_or_else(|| GatewayError("Invalid frozen target branch".into()))?;
+    let git = Git::new(repo);
+    // The engine names the checked-out branch by its full ref.
+    if git.branch()?.as_deref() != Some(format!("refs/heads/{branch}").as_str()) {
+        return Ok(refused(id, format!("Check out {branch}, the wave's target branch, to land it.")));
+    }
+    let head = git.rev(&format!("refs/heads/{branch}"))?;
+    if head != tip {
+        if head != base {
+            return Ok(refused(id, format!("The target branch {branch} moved from {base} to {head}. Run zodchi flow wave resume {id} --detach to integrate onto the new target, then land again.")));
+        }
+        journal.append(json!({"kind": "wave-land-intent", "generation": result["generation"], "commit": tip}))?;
+        if let Err(error) = crate::integrate::land_run(&home, repo, reference, base, tip) {
+            return Ok(refused(id, error.0));
+        }
+    }
+    journal.append(json!({"kind": "wave-landed", "generation": result["generation"], "commit": tip, "branch": branch}))?;
+    Ok(Exit { code: 0, result: landed_result(&journal) })
+}
+
+/// Probe using the same claim keys as code-package. This is advisory: the
+/// package takes the claim atomically at launch, so a racing claim still needs
+/// to be handled from the resulting package journal.
+pub(crate) fn claim_holder(repo: &str, node: &Node, label: &str) -> Result<Option<String>> {
+    let repo = claims::norm(repo)?;
+    let dir = claims::claims_dir(&repo);
+    let keys: Vec<_> = node.files.iter().map(|file| file.to_lowercase()).collect();
+    let conflicts = claims::preview_conflicts(&dir, label, "", &keys);
+    Ok(if conflicts.is_empty() { None } else { Some(conflicts.join("; ")) })
+}
+
+#[derive(Debug)]
+pub(crate) struct PackageFact {
+    pub outcome: Outcome,
+    pub interrupted: bool,
+    pub cause: Option<String>,
+    pub question: Option<String>,
+    pub reply: Option<String>,
+    /// When the package finished approved: the integration order among independent nodes.
+    pub approved_at: Option<String>,
+}
+
+/// Project a single consistent event snapshot, sampling liveness before the
+/// completion receipt just as the engine's status reader does.
+pub(crate) fn package_fact(home: &Path, id: &str) -> Result<PackageFact> {
+    let (journal, run) = Journal::open(home, id)?;
+    if run["workflow"] != "code-package" {
+        return Err(GatewayError(format!("Wave attempt {id} is not a code-package run")));
+    }
+    let active = journal.active();
+    let receipt = journal.read_value("worker-result.json");
+    let events = journal.snapshot()?;
+    let result = journal.read_value("result.json");
+    Ok(project_package(id, &events, result.as_ref(), active, receipt.as_ref()))
+}
+
+fn project_package(id: &str, events: &[Value], result: Option<&Value>, active: bool, receipt: Option<&Value>) -> PackageFact {
+    let finished = journal::finished_event(events, result);
+    let last = journal::last_state_event(events).unwrap_or(&Value::Null);
+    let status = journal::status_outcome(last, finished.is_some(), active, receipt.is_some());
+    let mut fact = PackageFact { outcome: Outcome::Unknown, interrupted: false, cause: None, question: None, reply: None, approved_at: None };
+    match status {
+        "running" | "ready" => fact.outcome = Outcome::Running,
+        "waiting" => {
+            fact.question = last["question"].as_str().map(str::to_owned);
+            if last["scope"].is_array() {
+                // A scope decision is answered with the allowed files.
+                fact.outcome = Outcome::Waiting("scope".into());
+                fact.reply = Some(format!("zodchi flow reply {id} --allow-files <file.json>"));
+            } else {
+                let kind = last["reason"].as_str().or_else(|| last["step"].as_str()).unwrap_or("answer");
+                fact.outcome = Outcome::Waiting(kind.to_owned());
+                fact.reply = Some(format!("zodchi flow reply {id} --file <text>"));
+            }
+        }
+        "closed" => { fact.outcome = Outcome::Closed; fact.cause = Some("package closed".into()); }
+        "finished" => {
+            let result = result.unwrap_or(&Value::Null);
+            if result["verdict"] == "approved" {
+                fact.outcome = Outcome::Approved;
+                fact.approved_at = finished.and_then(|event| event["at"].as_str()).map(str::to_owned);
+            } else {
+                fact.outcome = Outcome::Failed;
+                fact.cause = Some(format!("package verdict: {}", result["verdict"].as_str().unwrap_or("unknown")));
+            }
+        }
+        "interrupted" => {
+            // An unresolved external effect cannot be replayed automatically.
+            // Model calls have a dedicated engine helper; other outstanding
+            // intents are also conservatively treated as unknown.
+            let unknown = journal::unknown_model_step(events).is_some() || has_open_intent(events);
+            if unknown || journal::safety_block(events).is_some() {
+                fact.cause = Some("package has an unresolved effect or safety block".into());
+            } else {
+                fact.outcome = Outcome::Running;
+                fact.interrupted = true;
+            }
+        }
+        _ => {
+            // A worker that stopped before its machine journaled a stop (it could not start, or failed outside a
+            // step) says why only in its receipt.
+            let receipt = receipt.unwrap_or(&Value::Null);
+            fact.cause = Some(match (last["stoppedAt"].as_str(), receipt["stoppedAt"].as_str()) {
+                (Some(at), _) => at.to_owned(),
+                (None, Some(at)) => match receipt["infra"].as_str() {
+                    Some(why) => format!("package stopped at {at}: {why}"),
+                    None => format!("package stopped at {at}"),
+                },
+                (None, None) => "package stopped with an unknown outcome".to_owned(),
+            });
+        }
+    }
+    fact
+}
+
+fn has_open_intent(events: &[Value]) -> bool {
+    events.iter().enumerate().any(|(i, event)| {
+        if event["kind"] != "intent" { return false; }
+        let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64()) else { return true };
+        !events[i + 1..].iter().any(|later| later["step"] == step && later["attempt"] == json!(attempt)
+            && matches!(later["kind"].as_str(), Some("done" | "safety blocked" | "stop")))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, after: Vec<String>) -> Node {
+        Node { id: id.into(), args: Default::default(), after, files: vec![], isolated_args: json!({}) }
+    }
+    fn plan_of(nodes: Vec<Node>, layers: Vec<Vec<&str>>, max_parallel: usize) -> Plan {
+        Plan { label: "wave".into(), repo: "repo".into(), max_parallel, check: vec![], derived: vec![],
+            layers: layers.into_iter().map(|l| l.into_iter().map(String::from).collect()).collect(), packages: nodes }
+    }
+    fn frozen() -> Value { json!({"baseCommit": "base"}) }
+    fn projection(plan: &Plan, facts: HashMap<String, NodeFacts>) -> Projection {
+        let state = state::derive(plan, &facts);
+        Projection { facts, details: HashMap::new(), state, tip: "base".into(), integrated: HashMap::new(),
+            generation: Generation { number: 1, base: "base".into(), reference: integration_ref("wave-id", 1) },
+            final_facts: FinalFacts::default() }
+    }
+    fn detail(outcome: Outcome, approved_at: Option<&str>) -> PackageFact {
+        PackageFact { outcome, interrupted: false, cause: None, question: None, reply: None, approved_at: approved_at.map(String::from) }
+    }
+    fn approved(id: &str) -> Attempt { Attempt { run_id: id.into(), outcome: Outcome::Approved } }
+
+    #[test]
+    fn resume_intent_requires_absent_dispatch_marker_to_continue() {
+        let home = std::env::temp_dir().join(format!("wave-resume-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let wave = "20261128-181615-000020";
+        let id = "20261128-181615-000021";
+        let package = Journal::create(&home, id, &json!({"workflow": "code-package"})).unwrap();
+        let intent = json!({"kind": "wave-resume-intent", "wave": wave, "node": "a",
+            "runId": id, "seq": 7, "dispatchMarker": true});
+        assert!(resume_not_dispatched(&home, id, wave, &intent));
+        assert!(pending_resume(&[intent.clone()], wave, "a", id).is_some());
+        assert!(!resume_not_dispatched(&home, id, wave, &json!({"seq": 7})));
+        package.write_value(&resume_marker(wave, 7), &json!({"seq": 7})).unwrap();
+        assert!(!resume_not_dispatched(&home, id, wave, &intent));
+        let result = json!({"kind": "wave-resume-result", "wave": wave, "node": "a", "runId": id, "code": 0});
+        assert!(pending_resume(&[intent, result], wave, "a", id).is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn tick_respects_slots_and_integrates_before_dependents() {
+        let plan = plan_of(vec![node("a", vec![]), node("b", vec![]), node("c", vec!["a".into(), "b".into()])],
+            vec![vec!["a", "b"], vec!["c"]], 2);
+        let mut facts = HashMap::new();
+        facts.insert("a".into(), NodeFacts { attempts: vec![Attempt { run_id: String::new(), outcome: Outcome::Running }], ..Default::default() });
+        facts.insert("b".into(), NodeFacts::default());
+        facts.insert("c".into(), NodeFacts::default());
+        let p = projection(&plan, facts);
+        let tick = plan_tick(&plan, &p);
+        assert_eq!(tick.recover, vec![("a".into(), 1)]);
+        assert_eq!(tick.launch, vec![("b".into(), 1)]);
+        assert_eq!(tick.integrate, None);
+
+        // Both roots approved: one integration per tick, the earlier approval first; the dependent waits.
+        let mut facts = p.facts;
+        for id in ["a", "b"] { facts.get_mut(id).unwrap().attempts = vec![approved(id)]; }
+        let mut p = projection(&plan, facts);
+        p.details.insert("a".into(), detail(Outcome::Approved, Some("2026-11-28T10:00:02Z")));
+        p.details.insert("b".into(), detail(Outcome::Approved, Some("2026-11-28T10:00:01Z")));
+        let tick = plan_tick(&plan, &p);
+        assert_eq!((tick.integrate.as_deref(), tick.launch.len()), (Some("b"), 0));
+        assert!(!p.state.complete() && !p.state.quiescent());
+
+        // An interrupted integration is settled before any other candidate.
+        let mut facts = p.facts.clone();
+        facts.get_mut("a").unwrap().integrating = true;
+        let mut q = projection(&plan, facts);
+        q.details = std::mem::take(&mut p.details);
+        assert_eq!(plan_tick(&plan, &q).integrate.as_deref(), Some("a"));
+
+        // With both integrated, the dependent launches as attempt 1.
+        let mut facts = q.facts.clone();
+        for id in ["a", "b"] { facts.get_mut(id).unwrap().integrated = true; }
+        let tick = plan_tick(&plan, &projection(&plan, facts));
+        assert_eq!((tick.launch, tick.integrate), (vec![("c".into(), 1)], None));
+    }
+
+    #[test]
+    fn an_approved_dependent_waits_for_its_dependency_to_integrate() {
+        let plan = plan_of(vec![node("a", vec![]), node("b", vec!["a".into()])], vec![vec!["a"], vec!["b"]], 2);
+        let mut facts = HashMap::new();
+        facts.insert("a".into(), NodeFacts { attempts: vec![approved("a1"), approved("a2")], rework: true, work_used: 1, ..Default::default() });
+        facts.insert("b".into(), NodeFacts { attempts: vec![approved("b1")], ..Default::default() });
+        let tick = plan_tick(&plan, &projection(&plan, facts));
+        assert_eq!(tick.integrate, None, "b's dependency is not integrated in this generation");
+        assert_eq!(tick.launch, vec![("a".into(), 3)], "a's rework is the next attempt");
+    }
+
+    #[test]
+    fn reconciler_backoff_is_capped_at_ten_seconds() {
+        let mut delay = 2;
+        let mut seen = vec![delay];
+        for _ in 0..4 { delay = next_delay(delay, false); seen.push(delay); }
+        assert_eq!(seen, [2, 4, 8, 10, 10]);
+        assert_eq!(next_delay(10, true), 2);
+    }
+
+    #[test]
+    fn resume_budget_only_escalates_a_further_interruption() {
+        let mut facts = NodeFacts { infrastructure_used: 2, attempts: vec![Attempt {
+            run_id: "run".into(), outcome: Outcome::Running,
+        }], ..Default::default() };
+        let mut detail = detail(Outcome::Running, None);
+        apply_resume_budget(&mut facts, &mut detail);
+        assert_eq!(facts.attempts[0].outcome, Outcome::Running);
+        detail.interrupted = true;
+        apply_resume_budget(&mut facts, &mut detail);
+        assert_eq!(facts.attempts[0].outcome, Outcome::Unknown);
+        assert!(!detail.interrupted);
+        assert_eq!(detail.cause.as_deref(), Some("infrastructure resume budget exhausted"));
+    }
+
+    fn intent(node: &str, attempt: u32) -> Value {
+        json!({"kind":"wave-launch-intent", "wave":"wave-id", "node":node, "attempt":attempt, "label":format!("key-{node}-{attempt}")})
+    }
+
+    #[test]
+    fn unresolved_launch_occupies_a_slot_and_invalid_history_is_refused() {
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 2);
+        let projected = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &[intent("a", 1)]).unwrap();
+        assert_eq!(projected.state.nodes["a"], NodeState::Running);
+        assert!(projected.state.frontier.is_empty());
+        assert!(projected.details["a"].cause.is_some());
+        assert!(project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &[intent("a", 1), intent("a", 1)]).is_err());
+    }
+
+    #[test]
+    fn failed_launch_is_escalated_without_another_attempt() {
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 2);
+        let events = vec![intent("a", 1),
+            json!({"kind":"wave-launch-unknown", "wave":"wave-id", "node":"a", "attempt":1, "cause":"launch failed"})];
+        let projection = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &events).unwrap();
+        assert_eq!(projection.state.nodes["a"], NodeState::Failed);
+        assert!(plan_tick(&plan, &projection).launch.is_empty());
+        assert_eq!(report("wave-id", &plan, &projection)["escalations"][0]["cause"], "launch failed");
+        assert_eq!(plan_tick(&plan, &projection).recover, vec![("a".into(), 1)]);
+        assert!(projection.state.quiescent(), "an unknown launch waits for the owner");
+    }
+
+    #[test]
+    fn unknown_unlinked_launch_reserves_slot_while_escalated() {
+        let plan = plan_of(vec![node("a", vec![]), node("b", vec![])], vec![vec!["a", "b"]], 1);
+        let mut facts = HashMap::new();
+        facts.insert("a".into(), NodeFacts { attempts: vec![Attempt { run_id: String::new(),
+            outcome: Outcome::Unknown }], ..Default::default() });
+        facts.insert("b".into(), NodeFacts::default());
+        let projection = projection(&plan, facts);
+        let tick = plan_tick(&plan, &projection);
+        assert!(tick.launch.is_empty());
+        assert_eq!(tick.recover, vec![("a".into(), 1)]);
+        assert_eq!(report("wave-id", &plan, &projection)["escalations"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unknown_launch_suggests_node_level_owner_commands() {
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 1);
+        let events = vec![
+            json!({"kind":"wave-launch-intent", "wave":"wave-id", "node":"a", "attempt":1, "label":"recorded-label"}),
+            json!({"kind":"wave-launch-unknown", "wave":"wave-id", "node":"a", "attempt":1, "cause":"not found"}),
+        ];
+        let projection = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &events).unwrap();
+        let result = report("wave-id", &plan, &projection);
+        let escalation = &result["escalations"][0];
+        assert_eq!(escalation["kind"], "unknown");
+        assert!(escalation["question"].as_str().unwrap().contains("(wave-id, a, 1)"));
+        assert!(escalation["question"].as_str().unwrap().contains("recorded-label"));
+        assert_eq!(escalation["reply"], "zodchi flow wave retry wave-id a --reason <text> or zodchi flow wave skip wave-id a --reason <text>");
+        assert!(plan_tick(&plan, &projection).launch.is_empty());
+        // The owner's retry makes a second attempt launchable and charges the budget.
+        let mut retried = events.clone();
+        retried.push(json!({"kind":"wave-retry", "node":"a", "attempt":1, "reason":"checked: never started"}));
+        let projection = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &retried).unwrap();
+        assert_eq!(projection.state.nodes["a"], NodeState::Rework);
+        assert_eq!(plan_tick(&plan, &projection).launch, vec![("a".into(), 2)]);
+        assert!(rework_note(&retried, "a", 1).unwrap().contains("checked: never started"));
+        retried.push(intent("a", 2));
+        let projection = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &retried).unwrap();
+        assert_eq!((projection.state.nodes["a"].clone(), projection.facts["a"].work_used), (NodeState::Running, 1));
+        assert!(plan_tick(&plan, &projection).recover.contains(&("a".into(), 2)), "only the last attempt is probed");
+    }
+
+    #[test]
+    fn integration_records_drive_integrated_rework_failed_and_budget() {
+        let plan = plan_of(vec![node("a", vec![]), node("b", vec!["a".into()])], vec![vec!["a"], vec!["b"]], 2);
+        let home = std::env::temp_dir().join(format!("wave-integration-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let runs = ["20261128-181615-000031", "20261128-181615-000032", "20261128-181615-000033"];
+        for id in runs {
+            let journal = Journal::create(&home, id, &json!({"workflow": "code-package"})).unwrap();
+            let mut journal = journal;
+            journal.append(json!({"kind": "finished", "verdict": "approved"})).unwrap();
+            journal.write_value("result.json", &json!({"verdict": "approved", "approved": true})).unwrap();
+        }
+        let link = |attempt: u32| json!({"kind":"wave-launch-run", "wave":"wave-id", "node":"a", "attempt":attempt, "runId":runs[attempt as usize - 1]});
+        let done = |attempt: u32, outcome: &str| json!({"kind":"wave-integrate-done", "generation":1, "node":"a", "attempt":attempt,
+            "runId":runs[attempt as usize - 1], "outcome":outcome, "commit":"c1", "tree":"t1", "receipt":{"ok":true,"tree":"t1"},
+            "checks":[{"command":"node test.mjs","exitCode":1,"output":"clamp is wrong"}], "reason":"overlap"});
+        let project = |events: &[Value]| project_wave(&home, "wave-id", &frozen(), &plan, events).unwrap();
+        let mut events = vec![intent("a", 1), link(1),
+            json!({"kind":"wave-integrate-intent", "generation":1, "node":"a", "attempt":1})];
+        assert_eq!(project(&events).state.nodes["a"], NodeState::Integrating);
+        events.push(done(1, "red"));
+        let p = project(&events);
+        assert_eq!((p.state.nodes["a"].clone(), p.state.nodes["b"].clone(), p.tip.as_str()), (NodeState::Rework, NodeState::Pending, "base"),
+            "a red integration leaves the tip and asks for a rework");
+        let note = rework_note(&events, "a", 1).unwrap();
+        assert!(note.contains("node test.mjs") && note.contains("clamp is wrong"), "the rework brief carries the failing output");
+        events.extend([intent("a", 2), link(2), done(2, "blocked")]);
+        let p = project(&events);
+        assert_eq!(p.state.nodes["a"], NodeState::Failed);
+        assert!(report("wave-id", &plan, &p)["escalations"][0]["cause"].as_str().unwrap().contains("integration blocked: overlap"));
+        events.extend([json!({"kind":"wave-retry", "node":"a", "attempt":2, "reason":"r"}), intent("a", 3), link(3), done(3, "red")]);
+        let p = project(&events);
+        assert_eq!((p.state.nodes["a"].clone(), p.facts["a"].work_used), (NodeState::Broken, WORK_BUDGET), "no budget is left for another rework");
+        assert_eq!(p.state.nodes["b"], NodeState::BlockedBy("a".into()));
+        // A green record without a receipt on its exact tree is refused outright.
+        let mut forged = done(3, "green");
+        forged["receipt"]["tree"] = json!("other");
+        let mut bad = events.clone(); bad.pop(); bad.push(forged);
+        assert!(project_wave(&home, "wave-id", &frozen(), &plan, &bad).is_err());
+        let mut good = events.clone(); good.pop(); good.push(done(3, "green"));
+        let p = project(&good);
+        assert_eq!((p.state.nodes["a"].clone(), p.state.nodes["b"].clone(), p.tip.as_str()), (NodeState::Integrated, NodeState::Ready, "c1"));
+        assert_eq!(p.integrated["a"], (runs[2].to_owned(), "c1".to_owned()));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn generations_follow_retarget_records() {
+        let events = vec![json!({"kind":"wave-retarget", "generation":2, "base":"moved"})];
+        let g = generation("wave-id", &frozen(), &events).unwrap();
+        assert_eq!(g, Generation { number: 2, base: "moved".into(), reference: "refs/zodchi/integration/wave-id-g2".into() });
+        assert_eq!(generation("wave-id", &frozen(), &[]).unwrap().reference, "refs/zodchi/integration/wave-id");
+        assert!(generation("wave-id", &frozen(), &[json!({"kind":"wave-retarget", "generation":3, "base":"x"})]).is_err());
+        // Integration records of an earlier generation do not count in a later one.
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 1);
+        let old = json!({"kind":"wave-integrate-done", "generation":1, "node":"a", "attempt":1, "runId":"r", "outcome":"green",
+            "commit":"c1", "tree":"t1", "receipt":{"ok":true,"tree":"t1"}});
+        let p = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &[old.clone(), events[0].clone()]).unwrap();
+        assert_eq!((p.tip.as_str(), p.integrated.len()), ("moved", 0));
+        let p = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &[old]).unwrap();
+        assert_eq!(p.tip, "c1");
+    }
+
+    #[test]
+    fn missing_linked_package_escalates_without_stopping_independent_work() {
+        let plan = plan_of(vec![node("a", vec![]), node("b", vec![])], vec![vec!["a", "b"]], 2);
+        let events = vec![intent("a", 1),
+            json!({"kind":"wave-launch-run", "wave":"wave-id", "node":"a", "attempt":1, "runId":"20261128-181615-000021"})];
+        let projection = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &events).unwrap();
+        assert_eq!(projection.state.nodes["a"], NodeState::Failed);
+        assert_eq!(plan_tick(&plan, &projection).launch, vec![("b".into(), 1)]);
+        assert!(report("wave-id", &plan, &projection)["escalations"][0]["cause"].as_str().unwrap().contains("cannot observe package"));
+    }
+
+    #[test]
+    fn missing_launch_is_escalated_and_late_run_is_linked() {
+        let home = std::env::temp_dir().join(format!("wave-recovery-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let wave = "20261128-181615-000020";
+        let id = "20261128-181615-000021";
+        let mut journal = Journal::create(&home, wave, &json!({"workflow":"wave"})).unwrap();
+        let (label, _) = super::super::journal::launch_intent(&mut journal, wave, "a", 1, "base", &json!({})).unwrap();
+        let tick = Tick { recover: vec![("a".into(), 1)], resume: vec![], launch: vec![], integrate: None };
+        recover_launches(&home, wave, &mut journal, &tick).unwrap();
+        recover_launches(&home, wave, &mut journal, &tick).unwrap();
+        assert_eq!(journal.events().iter().filter(|e| e["kind"] == "wave-launch-unknown").count(), 1);
+        Journal::create(&home, id, &json!({"workflow":"code-package", "inputs":{"args":{"label":label}}})).unwrap();
+        recover_launches(&home, wave, &mut journal, &tick).unwrap();
+        assert!(journal.events().iter().any(|e| e["kind"] == "wave-launch-run" && e["runId"] == id));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn unreadable_launch_lookup_escalates_without_stopping_reconciliation() {
+        let home = std::env::temp_dir().join(format!("wave-lookup-error-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let wave = "20261128-181615-000020";
+        let mut journal = Journal::create(&home, wave, &json!({"workflow":"wave"})).unwrap();
+        super::super::journal::launch_intent(&mut journal, wave, "a", 1, "base", &json!({})).unwrap();
+        std::fs::create_dir_all(journal::flows_dir(&home).join("20261128-181615-000021")).unwrap();
+        let tick = Tick { recover: vec![("a".into(), 1)], resume: vec![], launch: vec![], integrate: None };
+        recover_launches(&home, wave, &mut journal, &tick).unwrap();
+        let event = journal.events().iter().find(|event| event["kind"] == "wave-launch-unknown").unwrap();
+        assert!(event["cause"].as_str().unwrap().contains("cannot reconcile launch"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn package_projection_does_not_resume_unknown_effects() {
+        let safe = project_package("run", &[], None, false, None);
+        assert!(safe.interrupted);
+        let events = vec![json!({"kind":"intent", "step":"write", "attempt":1, "effect":"gateway job"})];
+        let unknown = project_package("run", &events, None, false, None);
+        assert!(!unknown.interrupted);
+        assert_eq!(unknown.outcome, Outcome::Unknown);
+        let stopped = project_package("run", &[json!({"kind":"stop", "stoppedAt":"infrastructure at write"})], None, false, None);
+        assert!(!stopped.interrupted);
+        assert_eq!(stopped.outcome, Outcome::Unknown);
+        // A worker that never started says why only in its receipt.
+        let receipt = json!({"status":"stopped", "stoppedAt":"start worker", "infra":"breakaway refused"});
+        let unstarted = project_package("run", &[], None, false, Some(&receipt));
+        assert_eq!(unstarted.outcome, Outcome::Unknown);
+        assert_eq!(unstarted.cause.as_deref(), Some("package stopped at start worker: breakaway refused"));
+    }
+
+    #[test]
+    fn package_projection_keeps_owner_question_and_scope_reply() {
+        let events = vec![json!({"kind":"waiting", "step":"review", "question":"Continue?"})];
+        let fact = project_package("run", &events, None, false, None);
+        assert_eq!(fact.outcome, Outcome::Waiting("review".into()));
+        assert_eq!(fact.question.as_deref(), Some("Continue?"));
+        assert_eq!(fact.reply.as_deref(), Some("zodchi flow reply run --file <text>"));
+        let events = vec![json!({"kind":"waiting", "step":"apply write", "question":"Allow?", "scope":["smoke.mjs"]})];
+        let fact = project_package("run", &events, None, false, None);
+        assert_eq!(fact.outcome, Outcome::Waiting("scope".into()));
+        assert_eq!(fact.reply.as_deref(), Some("zodchi flow reply run --allow-files <file.json>"));
+        let finished = vec![json!({"kind":"finished", "verdict":"approved", "at":"2026-11-28T10:00:00Z"})];
+        let fact = project_package("run", &finished, Some(&json!({"verdict":"approved"})), false, None);
+        assert_eq!((fact.outcome, fact.approved_at.as_deref()), (Outcome::Approved, Some("2026-11-28T10:00:00Z")));
+    }
+
+    #[test]
+    fn report_escalates_root_once_and_keeps_blocked_descendant() {
+        let plan = plan_of(vec![node("a", vec![]), node("b", vec!["a".into()])], vec![vec!["a"], vec!["b"]], 2);
+        let mut facts = HashMap::new();
+        facts.insert("a".into(), NodeFacts { attempts: vec![Attempt { run_id: "run".into(), outcome: Outcome::Failed }], ..Default::default() });
+        facts.insert("b".into(), NodeFacts::default());
+        let result = report("wave-id", &plan, &projection(&plan, facts));
+        assert_eq!(result["escalations"].as_array().unwrap().len(), 1);
+        assert_eq!(result["escalations"][0]["reply"], "zodchi flow wave retry wave-id a --reason <text> or zodchi flow wave skip wave-id a --reason <text>");
+        assert_eq!(result["nodes"][1]["state"], "blocked-by");
+        assert_eq!(result["nodes"][1]["cause"], "a");
+    }
+
+    #[test]
+    fn report_preserves_waiting_kind_and_reply() {
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 2);
+        let mut facts = HashMap::new();
+        facts.insert("a".into(), NodeFacts { attempts: vec![Attempt { run_id: "run".into(),
+            outcome: Outcome::Waiting("scope".into()) }], ..Default::default() });
+        let mut p = projection(&plan, facts);
+        p.details.insert("a".into(), PackageFact { outcome: Outcome::Waiting("scope".into()),
+            interrupted: false, cause: None, question: Some("Allow?".into()),
+            reply: Some("zodchi flow reply run --allow-files <file.json>".into()), approved_at: None });
+        let result = report("wave-id", &plan, &p);
+        assert_eq!(result["escalations"][0]["kind"], "scope");
+        assert_eq!(result["escalations"][0]["question"], "Allow?");
+        assert_eq!(result["escalations"][0]["reply"], "zodchi flow reply run --allow-files <file.json>");
+    }
+
+    #[test]
+    fn report_escalates_a_failed_final_verification() {
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 1);
+        let mut facts = HashMap::new();
+        facts.insert("a".into(), NodeFacts { attempts: vec![approved("r")], integrated: true, ..Default::default() });
+        let mut p = projection(&plan, facts);
+        p.final_facts.verify = Some(json!({"runId": "v", "verdict": "failed", "cause": null}));
+        let result = report("wave-id", &plan, &p);
+        assert_eq!(result["escalations"].as_array().unwrap().len(), 1);
+        assert_eq!((result["escalations"][0]["kind"].as_str(), result["escalations"][0]["runId"].as_str()), (Some("verify"), Some("v")));
+        p.final_facts.verify = Some(json!({"runId": "v", "verdict": "passed"}));
+        p.final_facts.review = Some(json!({"runId": "r", "approved": false, "verdict": "changes_requested"}));
+        assert_eq!(report("wave-id", &plan, &p)["escalations"][0]["kind"], "review");
+        p.final_facts.review = Some(json!({"runId": "r", "approved": true, "verdict": "approved"}));
+        assert!(report("wave-id", &plan, &p)["escalations"].as_array().unwrap().is_empty());
+    }
+}

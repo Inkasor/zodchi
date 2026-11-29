@@ -265,6 +265,15 @@ pub fn live_pid(owner: &Value) -> Option<u32> {
     {
         return None;
     }
+    // Elsewhere on Unix (macOS) there is no /proc: `ps` reports the zombie state. A wave's reconciler starts its packages
+    // and does not wait for them, so a finished package stays a zombie until the reconciler exits.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'))
+    {
+        return None;
+    }
     if owner["start"].as_str().is_some_and(|expected| process_start(pid).is_some_and(|actual| expected != actual)) {
         return None;
     }

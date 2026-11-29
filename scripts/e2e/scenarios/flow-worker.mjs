@@ -24,19 +24,21 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     });
     const empty = await caller(["runs"]);
     t.eq([empty.code, empty.json], [0, []], "a home without a flows directory has no runs");
+    const emptyAttention = await caller(["attention", "--json"]);
+    t.eq([emptyAttention.code, emptyAttention.json], [0, []], "attention is empty in a new home");
     t.ok(!fs.existsSync(path.join(home, "flows")), "runs does not create a flows directory");
 
     const newest = Math.floor(Date.now() / 1000) - 30;
     const old = newest - 7200;
     const leapDay = Date.parse("2020-02-29T12:34:56.500Z") / 1000;
-    const seed = (id, event, { workflow = "code-package", label, runAt, eventsAt, result, resultAt, ownerFile, ownerPid, tail = "" }) => {
+    const seed = (id, event, { workflow = "code-package", label, runAt, eventsAt, result, resultAt, ownerFile, ownerPid, tail = "", isolated = false }) => {
       const put = (name, contents, at) => {
         const file = path.join(home, "flows", id, name);
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, contents);
         if (at !== undefined) fs.utimesSync(file, at, at);
       };
-      put("run.json", JSON.stringify({ runId: id, workflow, label }), runAt);
+      put("run.json", JSON.stringify({ runId: id, workflow, label, inputs: { args: { isolated } } }), runAt);
       put("events.jsonl", (typeof event === "string" ? event : JSON.stringify(event)) + "\n" + tail, eventsAt);
       if (result !== undefined) put("result.json", JSON.stringify(result), resultAt);
       if (ownerFile) put(ownerFile, JSON.stringify({ pid: ownerPid }));
@@ -50,6 +52,11 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       kind: "waiting", step: "review 1", decisions: ["Pick a boundary"], question: "Which boundary?",
       next: "Reply and resume this run.",
     }, { runAt: newest - 10, eventsAt: newest });
+    const noLive = await caller(["wait", "--all"]);
+    t.eq(noLive.code, 1, "wait --all keeps its error exit when no workers are live");
+    t.ok(noLive.err.includes("No live runs to wait for.")
+      && noLive.err.includes("1 runs need attention: zodchi flow attention"),
+    "wait --all hints about attention even when no workers are live");
     seed("fresh", { kind: "intent", step: "write" }, {
       label: "live fixture", runAt: newest - 60, eventsAt: newest - 70,
       ownerFile: "lock/owner.json", ownerPid: process.pid, tail: '{"kind":',
@@ -62,6 +69,22 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     seed("dead", { kind: "intent", step: "write" }, {
       runAt: leapDay - 10, eventsAt: leapDay, ownerFile: "worker.json", ownerPid: 2147483647,
     });
+    seed("candidate", { kind: "finished", step: "result" }, {
+      isolated: true, result: { approved: true }, runAt: newest - 5, eventsAt: newest - 5, resultAt: newest - 5,
+    });
+    seed("applied", [{ kind: "finished", step: "result" }, { kind: "application finished", result: { status: "applied" } }]
+      .map(JSON.stringify).join("\n"), { isolated: true, result: { approved: true }, runAt: newest - 5, eventsAt: newest - 5, resultAt: newest - 5 });
+    const attention = await caller(["attention", "--json"]);
+    t.eq([attention.code, attention.json.map(row => [row.runId, row.kind])],
+      [2, [["dead", "interrupted"], ["stale", "stale"], ["candidate", "candidate"], ["awaiting", "waiting"]]],
+      "attention orders actionable and stale runs oldest first and excludes applied candidates");
+    t.eq(["awaiting", "dead", "candidate"].map(id => attention.json.find(row => row.runId === id).commands), [
+      ["zodchi flow reply awaiting --file <text>", "zodchi flow code-package --resume awaiting", "zodchi flow close awaiting --reason <text>"],
+      ["zodchi flow code-package --resume dead", "zodchi flow close dead --reason <text>"],
+      ["zodchi flow apply candidate"],
+    ], "attention gives exact reply, resume, close and apply commands");
+    fs.rmSync(path.join(home, "flows", "candidate"), { recursive: true });
+    fs.rmSync(path.join(home, "flows", "applied"), { recursive: true });
 
     const snapshot = () => [homeState(home), homeState(f.w.home)];
     const before = snapshot();
@@ -92,6 +115,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     const active = await caller(["runs", "--active"]);
     t.eq([active.code, active.json.map(fields)], [0, [0, 2, 4].map((i) => fields(listed.json[i]))],
       "runs --active includes live and waiting runs in the same order");
+    t.ok(active.err.includes("1 runs need attention: zodchi flow attention"), "runs --active hints about the omitted interrupted run");
     t.eq(snapshot(), before, "runs leaves all file hashes and mtimes in the fixture homes unchanged");
 
     const done = await caller(["wait", "fresh", "done"]);
@@ -103,6 +127,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       runId: "awaiting", workflow: "code-package", label: null, status: "waiting", step: "review 1", waiting: "decision",
       question: "Which boundary?", next: "Reply and resume this run.",
     }], "wait immediately reports the owner decision and the recorded next action");
+    t.ok(waiting.err.includes("2 runs need attention: zodchi flow attention"), "wait hints about other attention items");
     const dead = await caller(["wait", "dead"]);
     t.eq([dead.code, dead.json?.status], [2, "interrupted"], "a dead worker is an immediate unapproved end");
     const started = performance.now();
