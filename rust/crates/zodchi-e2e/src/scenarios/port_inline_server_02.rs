@@ -1,5 +1,5 @@
 use super::{observe, record_flow, Observations};
-use crate::harness::{real_path, World};
+use crate::harness::{real_path, selected_codex_fixture, World};
 use serde_json::{json, Value};
 use std::{
     env,
@@ -53,7 +53,7 @@ fn run(
         }
         let cwd = env::current_dir()?;
         let data = w.dir.join("data");
-        let fake = w.checkout()?.join("scripts/e2e/fake-codex.mjs");
+        let fake = selected_codex_fixture(false)?;
         let mut fixture = Fixture {
             w,
             observations,

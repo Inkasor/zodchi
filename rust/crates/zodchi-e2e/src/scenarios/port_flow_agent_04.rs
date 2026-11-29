@@ -1,7 +1,7 @@
 use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{copy_flow_files, FlowWorld, FIXED, STUB},
-    harness::{real_path, World},
+    harness::{real_path, selected_codex_fixture, World},
 };
 use serde_json::{json, Value};
 use std::{fs, io, path::Path};
@@ -607,7 +607,7 @@ fn check_sign_in(w: &mut World, exe: &Path, observations: &mut Observations) -> 
         "keptThreadRole",
         serde_json::from_slice(&fs::read(&role)?)?,
     );
-    let fake = w.checkout()?.join("scripts/e2e/fake-codex.mjs");
+    let fake = selected_codex_fixture(false)?;
     let agent_fake = [AGENT[0], ("ZODCHI_CODEX_BIN", path_arg(&fake)?)];
     let role = path_arg(&role)?;
     let key = "held-codex";

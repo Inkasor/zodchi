@@ -1,7 +1,7 @@
 use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{fixture_commit, git, FlowWorld, FIXED, STUB},
-    harness::{real_path, World},
+    harness::{real_path, selected_codex_fixture, World},
 };
 use serde_json::{json, Value};
 use std::{
@@ -862,10 +862,7 @@ fn start_cli(
         .env("USERPROFILE", &w.home)
         .env("ZODCHI_HOME", &w.zhome)
         .env("CODEX_HOME", &w.codex)
-        .env(
-            "ZODCHI_CODEX_BIN",
-            checkout.join("scripts/e2e/fake-codex-flow.mjs"),
-        )
+        .env("ZODCHI_CODEX_BIN", selected_codex_fixture(true)?)
         .env("ZODCHI_ROLES", checkout.join("roles"))
         .env_remove("OPENAI_API_KEY")
         .env_remove("ZODCHI_DENYLIST")

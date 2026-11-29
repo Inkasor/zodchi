@@ -1,5 +1,5 @@
 use super::{observe, Observations};
-use crate::harness::World;
+use crate::harness::{selected_codex_fixture, World};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -442,7 +442,7 @@ fn record(
                 releases: Vec::new(),
                 observations: Vec::new(),
             };
-            let result = c.prepare(bin, id).and_then(|()| run(&mut c));
+            let result = c.prepare(bin).and_then(|()| run(&mut c));
             let cleanup = c.cleanup();
             observations = c.observations;
             (
@@ -525,7 +525,7 @@ struct Case {
 }
 
 impl Case {
-    fn prepare(&mut self, bin: &Path, scenario: &str) -> io::Result<()> {
+    fn prepare(&mut self, bin: &Path) -> io::Result<()> {
         self.cwd = env::current_dir()?;
         let bin = self.cwd.join(bin);
         let name = if cfg!(windows) {
@@ -542,18 +542,7 @@ impl Case {
             fs::copy(&self.exe, &copy)?;
             self.exe = copy;
         }
-        let native = bin.join(if cfg!(windows) {
-            "zodchi-e2e-fake-codex.exe"
-        } else {
-            "zodchi-e2e-fake-codex"
-        });
-        // The native fake covers held turns. Login start, cancel and logout still use the shared
-        // protocol fixture, also available in installations that ship only the harness and product binaries.
-        self.fake = if scenario == "server-threads" && native.is_file() {
-            native
-        } else {
-            self.w.checkout()?.join("scripts/e2e/fake-codex.mjs")
-        };
+        self.fake = selected_codex_fixture(false)?;
         Ok(())
     }
 

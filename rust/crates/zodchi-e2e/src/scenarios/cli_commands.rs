@@ -1,4 +1,4 @@
-use crate::harness::World;
+use crate::harness::{World, selected_codex_fixture};
 use serde_json::{Map, Value, json};
 use std::{
     fs, io,
@@ -155,11 +155,7 @@ fn command(
     cwd: &Path,
     roles: &Path,
 ) -> io::Result<(i32, String)> {
-    let fake = w
-        .checkout()?
-        .join("scripts")
-        .join("e2e")
-        .join("fake-codex.mjs");
+    let fake = selected_codex_fixture(false)?;
     let slot = w.dir.join("check-slot");
     let paths: [(&str, &Path); 7] = [
         ("HOME", &w.home),
