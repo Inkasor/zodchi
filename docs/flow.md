@@ -353,6 +353,18 @@ absolute `brief` supplies the intended behavior. Use `context` to attach committ
 comparison, review material, and workflow version before the first review. Starting a worker and resuming the run
 use the same flags as code-package. Review inputs come from those pinned files on each continuation.
 
+Run `zodchi flow branch-review --args <file.json> --dry-run` to validate the inputs and assemble the screened
+review material before starting. The JSON preview reports the resolved base, head and candidate tree, the input
+source, approved files, diff and blob-only paths, context files, screening coverage, verification binding and
+the next command. Pin the reported base and head in the args before starting if the original refs can move.
+For a `sourceRun` review, pin `head` and let the source package supply the base.
+
+The preview measures the assembled UTF-8 material and the initial prompt for each requested review role. It
+reports the start gate's reserve and the gateway byte limit. Local verification will add a receipt after the
+commands pass. The preview reads local inputs and committed Git objects. Model selection and account checks,
+verification commands, and journal creation happen at start. Exit 0 means the prepared inputs fit the review
+gate. Exit 2 reports a refusal. An oversized preview still reports the complete coverage and byte counts.
+
 For a fork with a remote named `upstream`, the review uses `.zodchi/allowed-words.txt` from the base commit for terminology in the diff and verification evidence. Set `"publicRepo": true` to apply public screening for a public review. Credential screening applies in both modes. Recognized environment variable lookups and HTTP header names in regular source can remain visible. The result and handoff report the number of affected diff lines in `screening.diffLinesWithheld` and list their file, diff line, reason and scope in `screening.withheld`. The reviewer can report missing evidence in `notVerified` and independently decides its verdict.
 
 Set `exclude` to changed Git paths whose diff contents are too large to include, for example
@@ -364,8 +376,10 @@ largest contributions and the byte limit. A local review checks the gateway's Gi
 For repeat review, give `sourceRun` and an explicit `head` in place of `base`. The source package supplies its
 base, brief, claimed paths, writers and its previous verdict and findings. `author` can name additional authors
 of the correction. Review refuses a candidate that contains paths outside the original package. An optional
-`verificationRun` attaches recorded passing commands only if their checked tree matches `head`. The workflow
-submits independent review jobs and records its verdict.
+`verificationRun` attaches recorded passing commands only if their checked tree matches `head`. A refusal
+reports the run's journal status, its recorded tree and the target tree. Wait for a matching active run or
+use the reported `zodchi flow verify` command to check the pinned head and supply the new passing run ID.
+The workflow submits independent review jobs and records its verdict.
 
 To follow up on a finished `branch-review`, keep the same repository, base and `sourceRun` if used, and set
 `previousReview` to the most recent review's run ID. The reviewer receives earlier findings and open evidence gaps

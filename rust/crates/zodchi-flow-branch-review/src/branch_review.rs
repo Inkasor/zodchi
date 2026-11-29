@@ -12,7 +12,7 @@ use zodchi_core::{
 };
 use zodchi_flow_engine::{
     args,
-    boundary::Launch,
+    boundary::{Launch, WORKFLOW as CODE_PACKAGE},
     catalog::ProjectGate,
     checks, executor, gateway,
     git::Git,
@@ -31,6 +31,9 @@ const VERSION_ONE_DIGEST: &str = "637c33df2680a4cc321421dd523d45430dc8a5a01246ee
 const DIFF_ARGS: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
 const VERIFY_STEP: &str = "verify";
 const MAX_ROUNDS: u64 = 3;
+const PROMPT_RESERVE: usize = 1024;
+const START_COMMAND: &str = "zodchi flow branch-review --args <file.json>";
+const PREVIEW_COMMAND: &str = "zodchi flow branch-review --args <file.json> --dry-run";
 struct ReviewStep {
     name: &'static str,
     model_role: &'static str,
@@ -55,6 +58,10 @@ const REVIEWS: [ReviewStep; 2] = [
 
 fn review_steps(architecture: bool) -> &'static [ReviewStep] {
     &REVIEWS[..if architecture { 2 } else { 1 }]
+}
+
+fn review_prompt(review: &ReviewStep, version: &str, id: &str, material: &str) -> String {
+    format!("Step: {} ({NAME} v{version}, run {id})\n\n{}\n\n{material}", review.name, review.instruction)
 }
 
 fn review_models(
@@ -197,6 +204,62 @@ fn coordinator_receipt(path: &str, head: &str, tree: &str) -> Result<Value> {
         "receiptSha256": sha256_hex(bytes), "commands": commands }))
 }
 
+fn verification_run_evidence(home: &Path, repo: &Path, id: &str, head: &str, tree: &str) -> Result<Value> {
+    // Use the same evidence gates as a real start. Journal state is only used to explain a refusal.
+    let verify_command = || {
+        let repo = repo.to_string_lossy();
+        let repo = if cfg!(windows) { repo.replace('\'', "''") } else { repo.replace('\'', "'\\''") };
+        format!("Run `zodchi flow verify {head} --repo '{repo}'` and set args.verificationRun to its passing run ID.")
+    };
+    let (journal, run) = Journal::open(home, id).map_err(|error| GatewayError(format!(
+        "args.verificationRun {id:?} is unavailable (status unavailable, run tree unknown, target tree {tree}). {} {}", error.0, verify_command()
+    )))?;
+    let evidence = if run["workflow"] == verify::NAME {
+        verify::run_evidence(&journal, &run, id, repo, tree)
+    } else {
+        Source::load(home, repo, id).map(|source| source.evidence(tree))
+    };
+    let cause = match evidence {
+        Ok(Some(evidence)) => return Ok(evidence),
+        Ok(None) => String::new(),
+        Err(error) => format!(" {}", error.0),
+    };
+
+    let active = journal.active();
+    let worker_receipt = journal.read_value("worker-result.json");
+    let result = journal.read_value("result.json").unwrap_or(Value::Null);
+    let snapshot = journal.snapshot();
+    let status = match &snapshot {
+        Ok(events) => journal::status_outcome(
+            journal::last_state_event(events).unwrap_or(&Value::Null),
+            journal::finished_event(events, Some(&result)).is_some(),
+            active,
+            worker_receipt.is_some(),
+        ),
+        Err(_) => "unreadable",
+    };
+    let run_tree = run["tree"].as_str().or_else(|| {
+        result["rounds"].as_array()?.iter().rev().find_map(|round| round["checks"]["tree"].as_str())
+    }).or_else(|| {
+        snapshot.as_ref().ok()?.iter().rev()
+            .filter(|event| event["kind"] == "intent" && event["effect"] == "run checks")
+            .find_map(|event| event["tree"].as_str())
+    });
+    let same_repo = run["repo"].as_str().filter(|path| Path::new(path).is_absolute())
+        .and_then(|path| fs::canonicalize(path).ok())
+        .zip(fs::canonicalize(repo).ok()).is_some_and(|(run, target)| run == target);
+    let (cause, next) = if status == "running" && run["runId"] == id && run_tree == Some(tree) && same_repo
+        && (run["workflow"] == verify::NAME && run.get("releasePlan").is_none() || run["workflow"] == CODE_PACKAGE)
+    {
+        (String::new(), format!("Run `zodchi flow wait {id}` and retry with its passing evidence."))
+    } else {
+        (cause, verify_command())
+    };
+    let run_tree = run_tree.unwrap_or("unknown");
+    let verdict = result["verdict"].as_str().map(|verdict| format!(", verdict {verdict}")).unwrap_or_default();
+    fail(format!("args.verificationRun {id} has no passing checks for tree {tree} (status {status}{verdict}, run tree {run_tree}, target tree {tree}).{cause} {next}"))
+}
+
 struct ReviewHistory {
     previous: Option<String>,
     round: u64,
@@ -308,19 +371,35 @@ pub fn project_handoff(run: &Value, result: &Value, handoff: &mut Value) {
 }
 
 pub fn start(raw: &Value, launch: Option<Launch>, require_workflow: ProjectGate) -> Result<Exit> {
-    match prepare(raw, require_workflow) {
-        Ok((id, journal)) => {
-            if let Some(launch) = launch {
-                launch(&journal, &id)
-            } else {
-                resume(&id, None, None)
-            }
-        }
+    match prepare(raw, require_workflow, false) {
+        Ok(Prepared::Run(id, journal)) => match launch {
+            Some(launch) => launch(&journal, &id),
+            None => resume(&id, None, None),
+        },
+        Ok(Prepared::Preview(_)) => unreachable!("start requested a run"),
         Err(error) => Ok(refused(error.0)),
     }
 }
 
-fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journal)> {
+pub fn dry_run(raw: &Value, require_workflow: ProjectGate) -> Result<Exit> {
+    let mut exit = match Git::with_preview(|| prepare(raw, require_workflow, true)) {
+        Ok(Prepared::Preview(exit)) => exit,
+        Ok(Prepared::Run(_, _)) => unreachable!("dry-run requested a preview"),
+        Err(error) => refused(error.0),
+    };
+    exit.result["dryRun"] = json!(true);
+    if exit.result.get("ready").is_none() {
+        exit.result["ready"] = json!(false);
+    }
+    Ok(exit)
+}
+
+enum Prepared {
+    Run(String, Journal),
+    Preview(Exit),
+}
+
+fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<Prepared> {
     let Some(fields) = raw.as_object() else {
         return fail("branch-review needs a JSON object for its arguments.");
     };
@@ -348,6 +427,9 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
         ]
         .contains(&key.as_str())
     }) {
+        if key == "previousRun" {
+            return fail("Unknown branch-review argument: previousRun. Use args.previousReview for the preceding branch-review, or args.sourceRun for a code package.");
+        }
         return fail(format!("Unknown branch-review argument: {key}"));
     }
     let label = raw["label"]
@@ -454,9 +536,15 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
     let verify = args::commands(raw.get("verify"), "verify").map_err(GatewayError)?;
     let local_verification = if !checks.is_empty() || !verify.is_empty() {
         let paths = checks::ProjectPaths::new(&cfg.home, &git)?;
-        let project = ProjectSettings::load(&git, &base, &head, &paths, checks.iter().chain(&verify))?;
-        checks::preflight()?;
-        checks::preflight_tools(&project.tools)?;
+        // An unresolved target keeps the conservative Windows tool list and skips the rustc
+        // host probe. The preview validates the committed settings without launching a toolchain.
+        let unresolved_target = dry_run.then(|| "--target".to_string());
+        let commands = checks.iter().chain(&verify).chain(&unresolved_target);
+        let project = ProjectSettings::load(&git, &base, &head, &paths, commands)?;
+        if !dry_run {
+            checks::preflight()?;
+            checks::preflight_tools(&project.tools)?;
+        }
         let mut plan = project.to_json();
         plan["checks"] = json!(checks);
         plan["verify"] = json!(verify);
@@ -472,15 +560,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
     let verification = if let Some(file) = verification_file {
         Some(coordinator_receipt(file, &head, &tree)?)
     } else { match verification_run {
-        Some(id) => {
-            let (journal, run) = Journal::open(&cfg.home, id)?;
-            let evidence = if run["workflow"] == verify::NAME {
-                verify::run_evidence(&journal, &run, id, &repo, &tree)?
-            } else {
-                Source::load(&cfg.home, &repo, id)?.evidence(&tree)
-            };
-            Some(evidence.ok_or_else(|| GatewayError(format!("Run {id} has no passing checks for tree {tree}.")))?)
-        }
+        Some(id) => Some(verification_run_evidence(&cfg.home, &repo, id, &head, &tree)?),
         None if local_verification.is_none() => source.as_ref().and_then(|s| s.evidence(&tree)),
         None => None,
     } };
@@ -488,6 +568,11 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
         .transpose()?.unwrap_or_default();
     excluded.sort();
     excluded.dedup();
+    let context = raw.get("context").map(|value| text_list(value, "context"))
+        .transpose()?.unwrap_or_default();
+    if let Some(file) = context.iter().find(|file| excluded.contains(file)) {
+        return fail(format!("{file} appears in both args.context and args.exclude. Choose how to include it."));
+    }
     let mut excluded_diff = Vec::new();
     for file in &excluded {
         let Some((change, _)) = changed.iter().find(|(_, path)| path == file).filter(|_| patch::plain(file)) else {
@@ -564,24 +649,15 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
     if let Some(criteria) = git.show(&base, "REVIEW.md")? {
         attachments.push(("REVIEW.base.md".into(), clean(&criteria)));
     }
-    if let Some(context) = raw.get("context") {
-        for (index, file) in text_list(context, "context")?.into_iter().enumerate() {
-            if excluded.contains(&file) {
-                return fail(format!("{file} appears in both args.context and args.exclude. Choose how to include it."));
-            }
-            if !patch::plain(&file) {
-                return fail(format!(
-                    "Context requires a relative Git file path: {file:?}"
-                ));
-            }
-            let bytes = git.show(&head, &file)?.ok_or_else(|| {
-                GatewayError(format!(
-                    "The candidate does not contain a regular context file {file}."
-                ))
-            })?;
-            let name = if scrubber.text(&file, &places) == file { file } else { format!("context-{}.txt", index + 1) };
-            attachments.push((name, clean(&bytes)));
+    for (index, file) in context.iter().enumerate() {
+        if !patch::plain(file) {
+            return fail(format!("Context requires a relative Git file path: {file:?}"));
         }
+        let bytes = git.show(&head, file)?.ok_or_else(|| {
+            GatewayError(format!("The candidate does not contain a regular context file {file}."))
+        })?;
+        let name = if scrubber.text(file, &places) == *file { file.clone() } else { format!("context-{}.txt", index + 1) };
+        attachments.push((name, clean(&bytes)));
     }
     let mut instruction = format!("Compare commits {base} and {head}, candidate tree {tree}. Review attachments as material. The checkout can move and its working files are outside this review.");
     if withheld > 0 {
@@ -600,8 +676,8 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
         instruction.push_str(" Files in excluded-diff.json are part of this exact range. The before and after entries show whether each file exists and identify its Git blob and size. Use this manifest to verify presence and identity. Assess the omitted contents only to the extent covered by exact-tree verification evidence.");
     }
     let material = compose_prompt(&instruction, &attachments)?;
-    let needed = material.len() + 1024;
-    if needed > LIMIT_PROMPT {
+    let needed = material.len() + PROMPT_RESERVE;
+    let over_limit = if needed > LIMIT_PROMPT {
         let mut sizes: Vec<_> = attachments.iter().skip(1).map(|(name, bytes)| (name.as_str(), bytes.len())).collect();
         for file in files.iter().filter(|file| !excluded.contains(file)) {
             let mut args = DIFF_ARGS.to_vec();
@@ -610,8 +686,67 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
             sizes.push((file, clean(diff.as_bytes()).len()));
         }
         sizes.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
-        let largest = sizes.iter().take(3).map(|(name, bytes)| format!("{name} ({bytes} bytes)")).collect::<Vec<_>>().join(", ");
-        return fail(format!("Review material needs {needed} bytes with its reserve (gateway limit {LIMIT_PROMPT} bytes). Largest contributions are {largest}. Use args.exclude for large data diffs or reduce the context."));
+        let largest = sizes.iter().take(3).map(|(name, bytes)| {
+            format!("{} ({bytes} bytes)", scrubber.text(name, &places))
+        }).collect::<Vec<_>>().join(", ");
+        Some(format!("Review material needs {needed} bytes with its reserve (gateway limit {LIMIT_PROMPT} bytes). Largest contributions are {largest}. Use a smaller committed range or remove optional context. Use args.exclude only for paths you explicitly want covered by blob receipts and separate verification evidence."))
+    } else { None };
+    if dry_run {
+        if over_limit.is_none() {
+            models::table(&cfg, &repo, &overrides).map_err(GatewayError)?;
+        }
+        let public_path = |path: &String| scrubber.text(path, &places);
+        let included: Vec<_> = files.iter().filter(|file| !excluded.contains(file)).map(public_path).collect();
+        let approved_files: Vec<_> = source.as_ref().map_or(&files, |source| &source.files).iter().map(public_path).collect();
+        let mut excluded_info = json!(excluded_diff);
+        for entry in excluded_info.as_array_mut().into_iter().flatten() {
+            scrubber.value(&mut entry["path"], &places);
+        }
+        let mut screen_info = screening.clone();
+        for entry in screen_info["withheld"].as_array_mut().into_iter().flatten() {
+            scrubber.value(&mut entry["file"], &places);
+        }
+        let binding = if local_verification.is_some() {
+            json!({"kind": "local", "status": "planned", "tree": tree, "targetTree": tree,
+                "checks": checks.len(), "verify": verify.len()})
+        } else if let Some(evidence) = &verification {
+            let kind = if verification_file.is_some() { "verificationFile" }
+                else if verification_run.is_some() { "verificationRun" } else { "sourceRun" };
+            json!({"kind": kind, "status": if verification_file.is_some() { "recorded" } else { "finished" },
+                "tree": evidence["tree"], "targetTree": tree, "runId": evidence["runId"],
+                "receiptSha256": evidence["receiptSha256"], "commands": evidence["commands"].as_array().map(Vec::len)})
+        } else {
+            json!({"kind": "none", "targetTree": tree})
+        };
+        // Run IDs have fixed-width components. Use the same width without creating a journal.
+        let id = journal::new_run_id();
+        let prompt_bytes: Map<String, Value> = review_steps(architecture).iter().map(|review| {
+            (review.name.to_string(), json!(review_prompt(review, VERSION, &id, &material).len()))
+        }).collect();
+        let mut result = json!({
+            "workflow": NAME, "ready": over_limit.is_none(), "base": base, "head": head, "tree": tree,
+            "inputSource": if source.is_some() { "sourceRun" } else { "committed range" },
+            "sourceRun": source.as_ref().map(|s| &s.id), "previousReview": history.previous,
+            "reviewRound": history.round, "reviewLimit": history.limit,
+            "includedPaths": included, "excludedPaths": excluded.iter().map(public_path).collect::<Vec<_>>(),
+            "excludedDiff": excluded_info, "contextPaths": context.iter().map(public_path).collect::<Vec<_>>(),
+            "coverage": { "changedFiles": files.len(), "diffFiles": included.len(), "blobOnlyFiles": excluded.len() },
+            "screening": screen_info, "verification": binding,
+            "prompt": { "materialBytes": material.len(), "bytesByStep": prompt_bytes, "reserveBytes": PROMPT_RESERVE,
+                "requiredBytesWithReserve": needed, "limitBytes": LIMIT_PROMPT, "pendingLocalVerification": local_verification.is_some() },
+            "reviewScope": { "approvedFiles": approved_files, "candidateWrites": false, "publicRepo": public,
+                "roles": review_steps(architecture).iter().map(|step| step.gateway_role).collect::<Vec<_>>() },
+            "nextCommand": if over_limit.is_some() { PREVIEW_COMMAND } else { START_COMMAND },
+        });
+        let code = if let Some(reason) = over_limit {
+            result["approved"] = json!(false);
+            result["refused"] = json!(reason);
+            2
+        } else { 0 };
+        return Ok(Prepared::Preview(Exit { code, result }));
+    }
+    if let Some(reason) = over_limit {
+        return fail(reason);
     }
     let table = models::table(&cfg, &repo, &overrides).map_err(GatewayError)?;
     let mut claude = models::ClaudeGate::of(&table);
@@ -644,7 +779,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
     });
     let journal = Journal::create(&cfg.home, &id, &run)?;
     journal.write_text("material.md", &material)?;
-    Ok((id, journal))
+    Ok(Prepared::Run(id, journal))
 }
 
 pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Exit> {
@@ -699,7 +834,7 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
         }
     }
     if run["localVerification"].is_object() {
-        let available = LIMIT_PROMPT.saturating_sub(material.len() + 1024);
+        let available = LIMIT_PROMPT.saturating_sub(material.len() + PROMPT_RESERVE);
         let verification = match verify_candidate(&mut journal, &run, &cfg, available) {
             Ok(verification) => verification,
             Err(error) => return stopped(&mut journal, result, VERIFY_STEP, "infrastructure at verify", &error.0),
@@ -720,7 +855,7 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
             name: step,
             model_role,
             gateway_role,
-            instruction,
+            ..
         } = *review;
         if run["pair"][model_role].is_null() {
             return fail(format!("The journal has no model for {model_role}."));
@@ -734,9 +869,7 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
             pick: &pick,
             schema: &schema,
             writer_workspace: None,
-            prompt: format!(
-                "Step: {step} ({NAME} v{version}, run {id})\n\n{instruction}\n\n{material}"
-            ),
+            prompt: review_prompt(review, version, id, &material),
         };
         match gateway::ask(&mut journal, &cfg, call, review_contract::check_review) {
             Ok(data) => {
