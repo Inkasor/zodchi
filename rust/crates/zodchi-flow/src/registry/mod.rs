@@ -33,6 +33,8 @@ mod ops_script_entry;
 mod player_acceptance_entry;
 #[path = "release_acceptance.rs"]
 mod release_acceptance_entry;
+#[path = "repo_audit.rs"]
+mod repo_audit_entry;
 #[path = "research.rs"]
 mod research_entry;
 #[path = "rubric_probe.rs"]
@@ -132,6 +134,7 @@ impl Entry {
 
 static ENTRIES: &[&Entry] = &[
     &research_entry::ENTRY,
+    &repo_audit_entry::ENTRY,
     &code_package_entry::ENTRY,
     &incident_triage_entry::ENTRY,
     &design_brief_entry::ENTRY,

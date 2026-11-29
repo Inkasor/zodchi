@@ -2,6 +2,7 @@
 
 #![allow(clippy::result_large_err)]
 
+pub mod repo_audit;
 mod research;
 mod research_lists;
 mod research_material;

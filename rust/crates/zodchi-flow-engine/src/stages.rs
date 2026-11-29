@@ -65,6 +65,10 @@ const STAGES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "repo-audit",
+        &[("compare", "comparison"), ("report", "report")],
+    ),
+    (
         "design-brief",
         &[
             ("plan", "facts"),
