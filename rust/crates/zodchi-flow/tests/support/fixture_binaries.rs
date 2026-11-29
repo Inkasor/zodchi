@@ -11,10 +11,19 @@ pub(super) fn binaries() -> &'static FixtureBinaries {
     BINARIES.get_or_init(|| {
         // These binaries belong to sibling packages. Cargo reports their paths in the build output.
         const FAKE: &str = "zodchi-e2e-fake-codex-flow";
+        let test = std::env::current_exe().unwrap();
+        let directory = test.parent().and_then(|deps| deps.parent()).and_then(|p| p.file_name());
+        let profile = match directory.and_then(|name| name.to_str()) {
+            Some("flow-check") => "flow-check",
+            Some("release") => "release",
+            _ => "dev",
+        };
         let output = Command::new(env!("CARGO"))
             .current_dir(super::checkout().join("rust"))
             .args([
                 "build",
+                "--profile",
+                profile,
                 "--offline",
                 "--locked",
                 "-p",
