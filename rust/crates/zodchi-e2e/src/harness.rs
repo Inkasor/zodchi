@@ -39,6 +39,7 @@ pub struct Piped {
 
 pub struct World {
     checkout: PathBuf,
+    command_fixture: Option<(PathBuf, PathBuf)>,
     pub root: PathBuf,
     pub repo: PathBuf,
     pub home: PathBuf,
@@ -113,6 +114,7 @@ impl World {
         fs::create_dir_all(&out)?;
         let mut worker = Self {
             checkout: self.checkout.clone(),
+            command_fixture: self.command_fixture.clone(),
             root: self.root.clone(),
             repo: self.repo.clone(),
             home: self.home.clone(),
@@ -229,6 +231,7 @@ impl World {
         }
         Ok(Self {
             checkout,
+            command_fixture: None,
             root,
             repo: dir.join("repo"),
             home,
@@ -242,22 +245,41 @@ impl World {
             flow: false,
         })
     }
+
+    // The fixture trial supplies an absolute path for the CLI in its own world.
+    // Git and independent worlds still use the ordinary fixture environment.
+    pub fn set_command_fixture(&mut self, program: &Path, fixture: PathBuf) -> io::Result<()> {
+        if !fixture.is_absolute() || !fixture.is_file() {
+            return Err(io::Error::other(format!(
+                "expected an absolute fixture file: {}",
+                fixture.display()
+            )));
+        }
+        self.command_fixture = Some((program.to_owned(), fixture));
+        Ok(())
+    }
+
     // The environment of every child, as Node's world() gives it.
     fn configure(&self, mut command: Command) -> Command {
+        let fixture = self
+            .command_fixture
+            .as_ref()
+            .filter(|(program, _)| program == Path::new(command.get_program()))
+            .map(|(_, fixture)| fixture.clone())
+            .unwrap_or_else(|| {
+                self.checkout.join(if self.flow {
+                    "scripts/e2e/fake-codex-flow.mjs"
+                } else {
+                    "scripts/e2e/fake-codex.mjs"
+                })
+            });
         command
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("ZODCHI_HOME", &self.zhome)
             .env("CODEX_HOME", &self.codex)
             .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
-            .env(
-                "ZODCHI_CODEX_BIN",
-                self.checkout.join(if self.flow {
-                    "scripts/e2e/fake-codex-flow.mjs"
-                } else {
-                    "scripts/e2e/fake-codex.mjs"
-                }),
-            )
+            .env("ZODCHI_CODEX_BIN", fixture)
             .env(
                 "ZODCHI_ROLES",
                 if self.flow {
