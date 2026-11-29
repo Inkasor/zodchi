@@ -213,6 +213,21 @@ async function main() {
       }
       pair.verdict = 'pass';
     }
+    const scratchDirs = [source, setup];
+    for (let i = 1; i <= iterations; i++) {
+      const pairDir = path.join(root, `pair-${i}`);
+      for (const name of ['node', 'rust', 'node-home', 'rust-home']) {
+        scratchDirs.push(path.join(pairDir, name));
+      }
+    }
+    for (const dir of scratchDirs) {
+      if (!fs.existsSync(dir)) continue;
+      const relative = path.relative(root, fs.realpathSync(dir));
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+        throw new Error('Scratch directory is outside the current benchmark run');
+      }
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
     report.verdict = 'pass';
   } catch (error) {
     report.error = error.message;
