@@ -8,17 +8,7 @@ use zodchi_flow::journal::Journal;
 use zodchi_flow::patch::Plan;
 
 fn temp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("zodchi-flow-test-{tag}-{:08x}", rand_suffix()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn rand_suffix() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos()
-        ^ std::process::id()
+    zodchi_flow::checks::temp_dir("test", tag).unwrap()
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {

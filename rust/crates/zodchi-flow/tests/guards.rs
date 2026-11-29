@@ -10,14 +10,7 @@ use zodchi_flow::git::Git;
 use zodchi_flow::patch::Plan;
 
 fn temp(tag: &str) -> PathBuf {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos()
-        ^ std::process::id();
-    let dir = std::env::temp_dir().join(format!("zodchi-flow-guards-{tag}-{n:08x}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    checks::temp_dir("guards", tag).unwrap()
 }
 
 #[test]
