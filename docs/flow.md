@@ -5,6 +5,31 @@ The same Rust engine and local journal serve Codex, Claude Code and any terminal
 In `code-package`, models propose changes and review them. The engine owns the claim, edits, process checks and commit.
 Model steps can use Codex, a [Zodchi server](flow-server.md), or [Claude as an enabled executor](flow-claude.md).
 
+## Find the right command for a repository
+
+```sh
+zodchi flow guide --repo <directory>
+zodchi flow guide --repo <directory> --json
+```
+
+The guide works before the first run, without sign-in or a model call. It creates no journal and leaves the
+repository and Zodchi home unchanged. It identifies the running build and the Git worktree selected by
+`--repo`, shows workflows enabled by the committed domain configuration, and points to their runnable help.
+An empty Git worktree shows no commit or committed settings, with all installed domains available by default.
+Use workflow help and the code-package preview to evaluate the inputs of a specific run. Model candidates come
+from the configured role table. The run handoff records which picks were selected and which models answered
+when that evidence is available.
+
+Text is the default. The JSON object has `schemaVersion: 1` and the same six sections, `target`, `routes`,
+`project`, `supervise`, `recover`, and `work`. Command templates are argument arrays. The guide gives
+commands for preview, detached start, stage waits with a cursor, and recording an answer before resuming the
+same run ID. See [Watch the stages of Flow runs](watching.md) for the cursor and exit codes.
+
+The work section summarizes current runs and items needing attention for the selected repository. It reads
+`runs --repo` and `attention --repo` and shows run IDs, workflows, and states. An available reader with no
+matching items returns an empty list. A build without a scoped reader reports it as unsupported. A read that
+fails reports it as unavailable. Use a displayed run ID with `status` for journal details.
+
 ## Three ways to start it
 
 The same `zodchi flow code-package --args <file>` run starts three ways, and all three reach the same engine, journal

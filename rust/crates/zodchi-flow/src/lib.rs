@@ -5,6 +5,7 @@
 
 mod child_package;
 mod control;
+mod guide;
 mod input;
 mod registry;
 mod runs;
@@ -220,6 +221,8 @@ fn documented_commands<'a>(usage: &'a str, prefix: &str) -> BTreeMap<&'a str, Us
 /// Command and workflow options from this installation's catalog and parser.
 pub fn usage() -> Value {
     let mut commands = documented_commands(USAGE, "zodchi flow ");
+    commands.extend(documented_commands(guide::USAGE, "zodchi flow "));
+    commands.entry("guide").or_default().flags.extend(HELP_FLAGS.map(|name| (name, "boolean")));
     for entry in registry::catalog_entries() {
         let name = entry["name"].as_str().expect("workflow name");
         let command = commands.entry(name).or_default();
@@ -286,7 +289,7 @@ pub fn starts_run(args: &[String]) -> bool {
     if !name.starts_with(|c: char| c.is_ascii_lowercase())
         || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || matches!(name.as_str(),
-            "cleanup" | "runs" | "attention" | "wait" | "cancel" | "close" | "list" | "status"
+            "cleanup" | "guide" | "runs" | "attention" | "wait" | "cancel" | "close" | "list" | "status"
                 | "apply" | "integrate" | "land" | "wave" | "budget" | "remark" | "reply")
     {
         return false;
@@ -370,6 +373,9 @@ pub fn terminal_cli(args: &[String]) -> Result<(Exit, Option<String>)> {
 
 fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
     let Some(name) = args.first() else { return fail(USAGE) };
+    if name == "guide" {
+        return guide::cli(&args[1..], text);
+    }
     let entry = registry::get(name);
     let preview = entry.and_then(|entry| entry.dry_run);
     if preview.is_none() && requests_dry_run(args) {
