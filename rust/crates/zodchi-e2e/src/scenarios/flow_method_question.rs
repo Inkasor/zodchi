@@ -1,9 +1,11 @@
+use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{fixture_commit, git, FlowWorld},
-    harness::World,
+    harness::{real_path, World},
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -12,6 +14,68 @@ const STEPS: [&str; 3] = ["real 1", "games 1", "fold"];
 const PRIVATE_WORD: &str = "INTERNAL-LABEL-174";
 const STRUCTURE_CLAIM: &str = "Two supports carry the shelf.";
 const CLEARANCE_GAP: &str = "The clearance above the shelf is open.";
+
+fn observe_file(
+    w: &World,
+    observations: &mut Observations,
+    name: &str,
+    path: &Path,
+) -> io::Result<()> {
+    observe(w, observations, name, json!(fs::read(path)?));
+    Ok(())
+}
+
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn valid_run_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 22
+        && bytes[8] == b'-'
+        && bytes[15] == b'-'
+        && bytes[..8]
+            .iter()
+            .chain(&bytes[9..15])
+            .all(u8::is_ascii_digit)
+        && bytes[16..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+fn validation_run(
+    flows: &Path,
+    seen: &mut BTreeSet<String>,
+    receipt: Option<&Value>,
+) -> io::Result<Vec<String>> {
+    let mut current = BTreeSet::new();
+    if entry_exists(flows)? {
+        for entry in fs::read_dir(flows)? {
+            current.insert(entry?.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let added: Vec<_> = current.difference(seen).cloned().collect();
+    let matches = match (receipt, added.as_slice()) {
+        (None, []) => true,
+        (Some(receipt), [id]) => {
+            receipt["runId"] == id.as_str()
+                && valid_run_id(id)
+                && fs::symlink_metadata(flows.join(id))?.is_dir()
+        }
+        _ => false,
+    };
+    if !matches || !seen.is_subset(&current) {
+        return Err(io::Error::other(
+            "method-question validation observed an unexpected run directory",
+        ));
+    }
+    *seen = current;
+    Ok(added)
+}
 
 fn answer(claim: &str, page: &str) -> Value {
     json!({
@@ -76,58 +140,30 @@ fn flow(w: &mut World, exe: &Path, args: &[&str], cut: Option<&str>) -> io::Resu
     Ok((code, serde_json::from_str(&stdout).unwrap_or(Value::Null)))
 }
 
-fn run_scenario(
-    bin: &Path,
-    out: &Path,
-    scratch: Option<&Path>,
-    id: &str,
-    scenario: impl FnOnce(&mut World, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let trace = out.join(format!("{id}.json"));
-    let mut w = match World::for_scenario(out, scratch, id) {
-        Ok(world) => world,
-        Err(error) => {
-            fs::create_dir_all(out)?;
-            let receipt = json!({
-                "scenario": id, "root": null, "commands": [], "assertions": [],
-                "verdict": "fail", "error": error.to_string(),
-            });
-            fs::write(trace, serde_json::to_vec_pretty(&receipt)?)?;
-            return Err(error);
-        }
-    };
-    let exe = bin.join(if cfg!(windows) {
-        "zodchi.exe"
-    } else {
-        "zodchi"
-    });
-    let result = scenario(&mut w, &exe);
-    let verdict = match &result {
-        Ok(()) => "pass",
-        Err(e) if e.to_string().contains("STATUS_DLL_INIT_FAILED") => "blocked",
-        Err(_) => "fail",
-    };
-    let receipt = json!({
-        "scenario": id, "root": w.root, "commands": w.commands,
-        "assertions": w.assertions, "verdict": verdict,
-    });
-    fs::write(trace, serde_json::to_vec_pretty(&receipt)?)?;
-    result
-}
-
 pub fn flow_method_question_resume(
     bin: &Path,
     out: &Path,
     scratch: Option<&Path>,
 ) -> io::Result<()> {
-    run_scenario(
+    record_flow(
         bin,
         out,
         scratch,
         "flow-method-question-resume",
-        |w, exe| {
+        "flow-method-question-resume",
+        |w, exe, observations| {
             let (f, file, input, _) = fixture(w)?;
             let file_arg = file.to_string_lossy();
+            let flows = w.zhome.join("flows");
+            let output = w.dir.join("method output");
+            let fresh = !entry_exists(&flows)? && !entry_exists(&output)?;
+            observe(w, observations, "fresh", json!(fresh));
+            if !fresh {
+                return Err(io::Error::other(
+                    "method-question scratch already contains run artifacts",
+                ));
+            }
+            observe_file(w, observations, "initialArgs", &file)?;
             let (code, _) = flow(
                 w,
                 exe,
@@ -139,14 +175,35 @@ pub fn flow_method_question_resume(
                 code == 75,
             )?;
 
-            let flows = w.zhome.join("flows");
             let entries = fs::read_dir(&flows)?
                 .map(|entry| entry.map(|entry| entry.file_name()))
                 .collect::<io::Result<Vec<_>>>()?;
-            let id = entries.into_iter().min().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no visible method-question run")
-            })?;
-            let run_id: &str = &id.to_string_lossy();
+            let run_ids = entries
+                .iter()
+                .map(|id| id.to_string_lossy())
+                .collect::<Vec<_>>();
+            observe(w, observations, "startRunIds", json!(run_ids));
+            let [run_id] = run_ids.as_slice() else {
+                return Err(io::Error::other("expected one visible method-question run"));
+            };
+            let run_id = run_id.as_ref();
+            let journal = flows.join(run_id);
+            let run_file = journal.join("run.json");
+            if !valid_run_id(run_id)
+                || !fs::symlink_metadata(&journal)?.is_dir()
+                || !fs::symlink_metadata(&run_file)?.is_file()
+                || real_path(&run_file)? != run_file
+            {
+                return Err(io::Error::other(
+                    "the start cut did not create the expected run journal",
+                ));
+            }
+            let started_journal = fs::read(&run_file)?;
+            if serde_json::from_slice::<Value>(&started_journal)?["runId"] != run_id {
+                return Err(io::Error::other(
+                    "the start cut journal has a different run id",
+                ));
+            }
             let (code, _) = flow(
                 w,
                 exe,
@@ -157,7 +214,17 @@ pub fn flow_method_question_resume(
                 "the next process continued and cut after the second submission".into(),
                 code == 75,
             )?;
-            let journal = fs::read(flows.join(&id).join("run.json"))?;
+            if !fs::symlink_metadata(&run_file)?.is_file() || real_path(&run_file)? != run_file {
+                return Err(io::Error::other(
+                    "the submission cut replaced the pinned run journal",
+                ));
+            }
+            let journal = fs::read(&run_file)?;
+            if journal != started_journal {
+                return Err(io::Error::other("the submission cut changed the run pin"));
+            }
+            observe(w, observations, "journalPath", json!(run_file));
+            observe(w, observations, "journal", json!(journal));
             w.assertion(
                 "the journal holds scrubbed input".into(),
                 !String::from_utf8_lossy(&journal).contains(PRIVATE_WORD),
@@ -177,6 +244,20 @@ pub fn flow_method_question_resume(
                     .collect(),
             );
             fs::write(&file, serde_json::to_vec(&reversed)?)?;
+            observe_file(w, observations, "reorderedArgs", &file)?;
+            let draft_file = output.join(format!("method-{run_id}")).join("options.md");
+            let exists = entry_exists(&draft_file)?;
+            observe(
+                w,
+                observations,
+                "draftBeforeResume",
+                json!({"path": draft_file, "exists": exists}),
+            );
+            if exists {
+                return Err(io::Error::other(
+                    "the options sheet already exists before synthesis",
+                ));
+            }
             let (code, done) = flow(
                 w,
                 exe,
@@ -187,7 +268,9 @@ pub fn flow_method_question_resume(
                 "the next CLI continues the same run".into(),
                 code == 0 && done["runId"] == run_id && done["outcome"] == "drafted",
             )?;
-            w.assertion("each step ran once".into(), f.steps()? == STEPS)?;
+            let steps = f.steps()?;
+            observe(w, observations, "completedSteps", json!(steps));
+            w.assertion("each step ran once".into(), steps == STEPS)?;
             let two_answers = match &done["answers"] {
                 Value::Array(items) => items.len() == 2,
                 Value::String(text) => text.encode_utf16().count() == 2,
@@ -207,7 +290,25 @@ pub fn flow_method_question_resume(
                     "the draft receipt has no file path",
                 )
             })?;
-            let sheet = fs::read(sheet_file)?;
+            if !fs::symlink_metadata(&draft_file)?.is_file()
+                || real_path(&draft_file)? != draft_file
+            {
+                return Err(io::Error::other(
+                    "the completed run did not publish its own options sheet",
+                ));
+            }
+            let canonical_draft = fs::canonicalize(&draft_file)?;
+            let receipt_path = Path::new(sheet_file);
+            if receipt_path.as_os_str() != draft_file.as_os_str()
+                && receipt_path.as_os_str() != canonical_draft.as_os_str()
+            {
+                return Err(io::Error::other(
+                    "the draft receipt points to a different file",
+                ));
+            }
+            let sheet = fs::read(receipt_path)?;
+            observe(w, observations, "draftPath", json!(sheet_file));
+            observe(w, observations, "draft", json!(sheet));
             let sheet = String::from_utf8_lossy(&sheet);
             w.assertion(
                 "the sheet labels evidence and inference".into(),
@@ -235,6 +336,7 @@ pub fn flow_method_question_resume(
             )?;
             let (code, replay) = flow(w, exe, &["method-question", "--resume", run_id], None)?;
             let steps = f.steps()?;
+            observe(w, observations, "replayedSteps", json!(steps));
             w.assertion(
                 "completed run is read without new calls".into(),
                 code == 0 && replay["sha256"] == done["sha256"] && steps == STEPS,
@@ -248,12 +350,13 @@ pub fn flow_method_question_validation(
     out: &Path,
     scratch: Option<&Path>,
 ) -> io::Result<()> {
-    run_scenario(
+    record_flow(
         bin,
         out,
         scratch,
         "flow-method-question-validation",
-        |w, exe| {
+        "flow-method-question-validation",
+        |w, exe, observations| {
             let (f, file, _, mut sheet) = fixture(w)?;
             let file_arg = file.to_string_lossy();
             let args = ["method-question", "--args", &file_arg];
@@ -266,8 +369,19 @@ pub fn flow_method_question_validation(
                 Ok(())
             };
             select(&[])?;
+            let flows = w.zhome.join("flows");
+            if entry_exists(&flows)? {
+                return Err(io::Error::other(
+                    "method-question scratch already contains runs",
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            let mut validation_runs = Vec::new();
+            observe_file(w, observations, "initialArgs", &file)?;
             let (code, _) = flow(w, exe, &args, None)?;
+            validation_runs.push(validation_run(&flows, &mut seen, None)?);
             let steps = f.steps()?;
+            observe(w, observations, "disabledSteps", json!(steps));
             w.assertion(
                 "a disabled domain spends no turns".into(),
                 code == 2 && steps.is_empty(),
@@ -281,7 +395,9 @@ pub fn flow_method_question_validation(
             });
             f.answer("real 1", &loose_claim)?;
             let (code, invalid_source) = flow(w, exe, &args, None)?;
+            validation_runs.push(validation_run(&flows, &mut seen, Some(&invalid_source))?);
             let steps = f.steps()?;
+            observe(w, observations, "invalidSourceSteps", json!(steps));
             w.assertion(
                 "the run stops before synthesis when a citation is untraceable".into(),
                 code == 2
@@ -295,7 +411,9 @@ pub fn flow_method_question_validation(
                 &json!({"realFacts": [], "constructions": [], "follows": [], "unsettled": []}),
             )?;
             let (code, empty) = flow(w, exe, &args, None)?;
+            validation_runs.push(validation_run(&flows, &mut seen, Some(&empty))?);
             let steps = f.steps()?;
+            observe(w, observations, "emptySheetSteps", json!(steps));
             let expected = [&["real 1"][..], &STEPS].concat();
             w.assertion(
                 "an empty answer cannot publish a sheet".into(),
@@ -305,23 +423,31 @@ pub fn flow_method_question_validation(
             sheet["realFacts"] = json!([{"text": "Unsupported claim", "kind": "documented", "findings": ["missing.1"]}]);
             f.answer("fold", &sheet)?;
             let (code, blocked) = flow(w, exe, &args, None)?;
+            validation_runs.push(validation_run(&flows, &mut seen, Some(&blocked))?);
+            observe(w, observations, "validationRuns", json!(validation_runs));
             let steps = f.steps()?;
+            observe(w, observations, "unsupportedCitationSteps", json!(steps));
             let expected = [&["real 1"][..], &STEPS, &STEPS].concat();
             w.assertion(
                 "an invented citation blocks publication".into(),
                 code == 2 && blocked["stoppedAt"] == "invalid answer at fold" && steps == expected,
             )?;
 
-            let run_id = match blocked.get("runId") {
-                Some(Value::String(id)) => id.clone(),
-                Some(value) => value.to_string(),
-                None => "undefined".to_owned(),
-            };
+            let run_id = blocked["runId"]
+                .as_str()
+                .filter(|id| valid_run_id(id))
+                .ok_or_else(|| io::Error::other("the rejected draft receipt has no run id"))?;
             let draft = w
                 .dir
                 .join("method output")
                 .join(format!("method-{run_id}"))
                 .join("options.md");
+            observe(
+                w,
+                observations,
+                "unsupportedDraft",
+                json!({"path": draft, "exists": entry_exists(&draft)?}),
+            );
             w.assertion(
                 "the unsupported draft stays out of the output".into(),
                 !draft.exists(),
