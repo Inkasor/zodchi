@@ -1,5 +1,3 @@
-#[cfg(windows)]
-use super::port_flow_ops_script_01::ops_script_windows;
 use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{fixture_commit, git, FlowWorld},
@@ -57,16 +55,26 @@ fn record_ops(
     fixture: &str,
     run: fn(&mut World, &Path, &mut Observations) -> io::Result<()>,
 ) -> io::Result<()> {
-    #[cfg(windows)]
-    ops_script_windows::relaunch_if_elevated(bin, out, scratch, id)?;
-
     let unsupported = format!("{id}-unsupported");
     let fixture = if cfg!(target_os = "macos") {
         &unsupported
     } else {
         fixture
     };
+    let mut skipped = false;
     record_flow(bin, out, scratch, id, fixture, |w, exe, observations| {
+        if elevated_windows(&w.root)? {
+            skipped = true;
+            observe(
+                w,
+                observations,
+                "skipReason",
+                json!(
+                    "Windows test process is elevated; the dry run requires an unprivileged token"
+                ),
+            );
+            return Ok(());
+        }
         if cfg!(target_os = "macos") {
             let tmp = w.dir.join("snapshots");
             let script = w.dir.join("script.sh");
@@ -93,7 +101,35 @@ fn record_ops(
             );
         }
         run(w, exe, observations)
-    })
+    })?;
+    if skipped {
+        let file = out.join(format!("{id}.json"));
+        let mut record = read_json(&file)?;
+        record["verdict"] = json!("skip");
+        fs::write(file, serde_json::to_vec_pretty(&record)?)?;
+    }
+    Ok(())
+}
+
+fn elevated_windows(root: &Path) -> io::Result<bool> {
+    if !cfg!(windows) {
+        return Ok(false);
+    }
+    let output = probe(root, "powershell.exe", &[
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        "$p = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()); $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    ])?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match (output.status.success(), stdout.trim()) {
+        (true, "True") => Ok(true),
+        (true, "False") => Ok(false),
+        _ => Err(io::Error::other(format!(
+            "Cannot detect Windows elevation ({}): {} {}",
+            output.status,
+            stdout.trim(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ))),
+    }
 }
 
 fn probe(root: &Path, program: &str, argv: &[&str]) -> io::Result<Output> {

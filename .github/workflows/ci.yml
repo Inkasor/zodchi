@@ -173,6 +173,7 @@ jobs:
           CI_E2E_SHARD: ${{ matrix.shard }}
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
+          CI_E2E_WINDOWS_STANDARD_USER: '1'
         run: node scripts/ci-select.mjs run (Join-Path $env:RUNNER_TEMP 'e2e-traces')
       - name: Keep the traces of the end-to-end suite
         if: always()

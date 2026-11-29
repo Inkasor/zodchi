@@ -534,6 +534,11 @@ function publishRustDiagnostics(name, raw, out, result, receiptError) {
   console.error(`Rust ${name}: ${reason}. Diagnostics: ${displayPath(diagnostic)}`);
 }
 
+const standardUserCases = new Set([
+  "flow-ops-script", "flow-ops-script-resume", "flow-ops-script-scoped-repair",
+  "flow-ops-script-no-repair-on-tools", "flow-ops-script-recovery",
+]);
+
 async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot, hostOwnsFlowWorkers }) {
   const raw = path.join(scratch, name, "out");
   const world = scratchRoot || path.join(scratch, name, "world");
@@ -556,8 +561,16 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
       if (process.platform === "win32" && hostOwnsFlowWorkers) {
         env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS = "1";
       }
-      result = await runChild(rust, ["--bin-dir", binDir, "--out", raw, "--scratch-root", world, name],
-        env, ["inherit", stdout, stderr]);
+      const handles = ["inherit", stdout, stderr];
+      if (process.platform === "win32" && hostOwnsFlowWorkers &&
+          env.CI_E2E_WINDOWS_STANDARD_USER === "1" && standardUserCases.has(name)) {
+        result = await runChild(["pwsh"], ["-NoProfile", "-NonInteractive", "-File",
+          path.join(root, "scripts/ci-windows-ops.ps1"), "-Harness", rust[0], "-Bin", binDir,
+          "-Trace", raw, "-Scratch", world, "-Scenario", name], env, handles);
+      } else {
+        result = await runChild(rust, ["--bin-dir", binDir, "--out", raw, "--scratch-root", world, name],
+          env, handles);
+      }
     } finally {
       fs.closeSync(stderr);
     }
