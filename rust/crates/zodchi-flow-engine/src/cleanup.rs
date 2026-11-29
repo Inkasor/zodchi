@@ -2073,7 +2073,9 @@ impl ClaimLock {
         match owner.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                return Ok(ClaimLockAttempt::Busy("the claim lock is busy".into()))
+                return Ok(ClaimLockAttempt::Busy(
+                    "the claim lock is busy (archive receipt is locked)".into(),
+                ))
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -2099,7 +2101,9 @@ impl ClaimLock {
                     .elapsed()
                     .is_ok_and(|age| age.as_secs() > 600)
                 {
-                    return Ok(ClaimLockAttempt::Busy("the claim lock is busy".into()));
+                    return Ok(ClaimLockAttempt::Busy(
+                        "the claim lock is busy (existing directory has an active lease)".into(),
+                    ));
                 }
                 if !checked(&dir)?
                     .is_some_and(|meta| meta.is_dir() && claim_lock_identity(&meta) == identity)
@@ -2183,6 +2187,10 @@ impl Drop for ClaimLock {
         {
             let _ = self.owner.set_len(0);
         }
+        // A concurrent fork may briefly hold a copy of this descriptor after
+        // we close it. Release the lease as soon as its owner finishes.
+        #[cfg(unix)]
+        let _ = self.owner.unlock();
     }
 }
 

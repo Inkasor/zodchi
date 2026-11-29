@@ -166,11 +166,14 @@ jobs:
         if: runner.os != 'Windows'
         run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e rust/target/debug/zodchi-e2e-fake-codex rust/target/debug/zodchi-e2e-fake-codex-flow
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
+        shell: pwsh
         env:
           CI_E2E_BIN_DIR: rust/target/debug
           CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
           CI_E2E_SHARD: ${{ matrix.shard }}
-        run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: node scripts/ci-select.mjs run (Join-Path $env:RUNNER_TEMP 'e2e-traces')
       - name: Keep the traces of the end-to-end suite
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
