@@ -534,7 +534,7 @@ function publishRustDiagnostics(name, raw, out, result, receiptError) {
   console.error(`Rust ${name}: ${reason}. Diagnostics: ${displayPath(diagnostic)}`);
 }
 
-async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot }) {
+async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot, hostOwnsFlowWorkers }) {
   const raw = path.join(scratch, name, "out");
   const world = scratchRoot || path.join(scratch, name, "world");
   const trace = path.join(out, `${name}.json`);
@@ -552,9 +552,12 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
   try {
     const stderr = fs.openSync(path.join(raw, "runner.stderr"), "w");
     try {
-      result = await runChild(rust, ["--bin-dir", binDir, "--out", raw, "--scratch-root", world, name], {
-        ...process.env, ZODCHI_E2E_ROOT: root,
-      }, ["inherit", stdout, stderr]);
+      const env = { ...process.env, ZODCHI_E2E_ROOT: root };
+      if (process.platform === "win32" && hostOwnsFlowWorkers) {
+        env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS = "1";
+      }
+      result = await runChild(rust, ["--bin-dir", binDir, "--out", raw, "--scratch-root", world, name],
+        env, ["inherit", stdout, stderr]);
     } finally {
       fs.closeSync(stderr);
     }
@@ -581,7 +584,7 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
   return code === 0 && receiptError !== null ? 1 : code;
 }
 
-async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoot }) {
+async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers }) {
   if (!names.length) return 0;
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-rust-"));
   let status = 1;
@@ -598,7 +601,7 @@ async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoo
     }
     const results = [];
     for (const name of names) {
-      const result = await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot });
+      const result = await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot, hostOwnsFlowWorkers });
       results.push(result);
       if (result === 0 && !keep) removeScratchCopy(path.join(scratch, name));
     }
@@ -634,6 +637,7 @@ export async function runE2e(plan, out, {
   node = [process.execPath, runner],
   rust = [path.join(binDir, exe("zodchi-e2e"))],
   coverageManifest,
+  hostOwnsFlowWorkers = false,
   keep = false, record, scratchRoot,
 } = {}) {
   if (plan.mode === "skip") return 0;
@@ -661,7 +665,7 @@ export async function runE2e(plan, out, {
   const count = shardCount(env.CI_E2E_SHARDS, os.availableParallelism?.() ?? os.cpus().length);
   const seconds = loadDurations();
   const duration = durationLookup(seconds);
-  const runners = { node, rust, binDir, keep, record, scratchRoot };
+  const runners = { node, rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers };
   const traces = path.resolve(out);
   const index = env.CI_E2E_SHARD;
   if (index !== undefined) {
@@ -694,7 +698,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === script) {
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `mode=${plan.mode}\nplan=${JSON.stringify(plan)}\n`);
   } else if (command === "run" && out) {
     const plan = JSON.parse(process.env.CI_E2E_PLAN);
-    process.exitCode = await runE2e(plan, out);
+    // The CI step waits for every Rust scenario while the runner's Windows job stays open.
+    process.exitCode = await runE2e(plan, out, { hostOwnsFlowWorkers: true });
   } else {
     throw new Error("Expected select or run <trace-directory>");
   }

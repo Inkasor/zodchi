@@ -179,6 +179,11 @@ start receipt is a submission, and the journal reports the verdict when the work
 If the Windows job hosting the caller prevents breakaway, the start receipt explains the refusal and keeps the
 run ID for a foreground resume or for another terminal.
 
+The Windows CI E2E selector sets `ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS=1` for the Rust scenarios. This opts Flow
+into asynchronous workers launched without requesting breakaway. The host must provide a job that its children
+inherit and keep that job open until the scenarios finish. Closing a job configured to kill its processes also
+ends those workers.
+
 Use `zodchi flow remark <run-id> --file <text>` to record input for the next newly prepared model step. Flow
 filters configured private words and recognizable credential patterns before writing the remark. A blocked
 writer can leave a question and an open claim. Record the owner's answer with `zodchi flow reply <run-id> --file <text>`

@@ -581,7 +581,7 @@ mod windows {
 
     // The shell owns the last job handle and submits from inside the job. Its child
     // uses inherited file streams so a surviving worker cannot keep the shell open.
-    const JOB_OBJECT_SCRIPT: &str = r#"param([string]$Zodchi, [string]$Repo, [string]$Prompt, [string]$Key, [int]$Breakaway, [string]$Wait = '')
+    const JOB_OBJECT_SCRIPT: &str = r#"param([string]$Zodchi, [string]$Repo, [string]$Prompt, [string]$Key, [int]$Breakaway, [string]$Wait = '', [string]$FlowArgs = '')
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @"
 using System; using System.Runtime.InteropServices;
@@ -591,6 +591,8 @@ public static class ZJob {
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool QueryInformationJobObject(IntPtr j, int c, byte[] i, uint l, IntPtr r);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool IsProcessInJob(IntPtr p, IntPtr j, out bool r);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
   [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
 }
 "@
@@ -614,6 +616,44 @@ if ($Breakaway -eq 1) { $flags = $flags -bor 0x800 }
 [BitConverter]::GetBytes([uint32]$flags).CopyTo($info, 16)
 if (-not [ZJob]::SetInformationJobObject($job, 9, $info, 144)) { throw 'SetInformationJobObject failed' }
 if (-not [ZJob]::AssignProcessToJobObject($job, $self)) { throw 'AssignProcessToJobObject failed' }
+if ($FlowArgs) {
+  $verify = @('flow', 'verify', 'HEAD', '--repo', $Repo, '--args', $FlowArgs, '--only', 'checks', '--detach')
+  Remove-Item Env:ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS -ErrorAction SilentlyContinue
+  $defaultOutput = & $Zodchi @verify
+  $defaultCode = $LASTEXITCODE
+  "FLOW_DEFAULT $defaultCode"
+  $defaultReceipt = ($defaultOutput -join [Environment]::NewLine) | ConvertFrom-Json
+  $env:ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS = '1'
+  $hostOutput = & $Zodchi @verify
+  $hostCode = $LASTEXITCODE
+  "FLOW_HOST $hostCode"
+  if ($hostCode -ne 0) { throw ($hostOutput -join [Environment]::NewLine) }
+  $hostReceipt = ($hostOutput -join [Environment]::NewLine) | ConvertFrom-Json
+  $worker = [ZJob]::OpenProcess(0x400, $false, $hostReceipt.pid) # PROCESS_QUERY_INFORMATION
+  if ($worker -eq [IntPtr]::Zero) { throw 'Could not open the submitted Flow worker' }
+  $inHostJob = $false
+  try {
+    if (-not [ZJob]::IsProcessInJob($worker, $job, [ref]$inHostJob)) { throw 'IsProcessInJob failed' }
+  } finally {
+    [void][ZJob]::CloseHandle($worker)
+  }
+  # The verification command waits for this gate, so submission and the job check precede completion.
+  [IO.File]::WriteAllText($Wait, '')
+  $doneOutput = & $Zodchi flow wait $hostReceipt.runId --timeout-min 0.5
+  $doneCode = $LASTEXITCODE
+  "FLOW_WAIT $doneCode"
+  $doneReceipt = ($doneOutput -join [Environment]::NewLine) | ConvertFrom-Json
+  [ordered]@{
+    defaultCode = $defaultCode
+    defaultReceipt = $defaultReceipt
+    hostCode = $hostCode
+    hostReceipt = $hostReceipt
+    inHostJob = $inHostJob
+    doneCode = $doneCode
+    doneStatus = $doneReceipt.status
+  } | ConvertTo-Json -Depth 8 -Compress
+  exit 0
+}
 # Started without a pipe of this shell: a worker inherits the handles of its submitter on Windows, and a pipe it holds
 # would keep this shell waiting until the job ends. Its output goes where this shell's goes (a file of the suite).
 $start = New-Object System.Diagnostics.ProcessStartInfo
@@ -829,7 +869,94 @@ if ($Wait) {
                 return ended.map(|_| None);
             }
         }
-        result.and_then(|outcome| close.and(ended).and(release).map(|()| outcome))
+        result.and_then(|outcome| close.and(ended).and(release).map(|()| outcome))?;
+        flow_host_lifetime(w, cmds, observations, &ps1)?;
+        Ok(None)
+    }
+
+    fn flow_host_lifetime(
+        w: &mut World,
+        cmds: &FixtureCommands,
+        observations: &mut Observations,
+        ps1: &Path,
+    ) -> io::Result<()> {
+        let repo = w.repo.clone();
+        let (code, _, _) = cmds.run(
+            w,
+            Path::new("git"),
+            &args(&[
+                "-c",
+                "user.name=E2E",
+                "-c",
+                "user.email=fixture",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "verify fixture",
+            ]),
+            &repo,
+        )?;
+        w.assertion("the Flow probe has a commit to verify".into(), code == 0)?;
+        let gate = w.dir.join("release-host-owned-flow");
+        let input = w.dir.join("host-verify.json");
+        fs::write(
+            &input,
+            serde_json::to_vec(&json!({
+                "checks": [concat!(
+                    "node -e \"const fs = require('node:fs'); ",
+                    "const timer = setInterval(() => { ",
+                    "if (fs.existsSync(process.env.FLOW_HOST_GATE)) clearInterval(timer); ",
+                    "}, 25);\""
+                )],
+                "tools": ["node"],
+                "env": { "FLOW_HOST_GATE": gate },
+            }))?,
+        )?;
+        let parameters = args(&[
+            &repo.to_string_lossy(),
+            "unused",
+            "unused",
+            "0",
+            &gate.to_string_lossy(),
+            &input.to_string_lossy(),
+        ]);
+        let mut shell = Some(start_job_shell(w, cmds, ps1, parameters)?);
+        let ended = finish_shell(w, &mut shell)?.expect("shell was started");
+        let receipt = ended
+            .stdout
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok())
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "Flow job-object probe did not return a receipt (exit {}): {}\n{}",
+                    ended.code, ended.stdout, ended.stderr,
+                ))
+            })?;
+        let refused = &receipt["defaultReceipt"];
+        let started = &receipt["hostReceipt"];
+        observe(w, observations, "flowHostLifetime", receipt.clone());
+        w.assertion(
+            "Flow without an opt-in refuses to detach from a non-breakaway shell job".into(),
+            receipt["defaultCode"] == 2
+                && refused["status"] == "stopped"
+                && refused["stoppedAt"] == "start worker"
+                && refused["infra"].as_str().is_some_and(|message| {
+                    message.contains(
+                        "Windows did not allow the Flow worker to leave the caller's job object",
+                    )
+                }),
+        )?;
+        w.assertion(
+            "opted-in Flow submits an asynchronous worker inside the host job".into(),
+            receipt["hostCode"] == 0
+                && started["status"] == "submitted"
+                && receipt["inHostJob"] == true,
+        )?;
+        w.assertion(
+            "the host-owned Flow worker completes while its job is open".into(),
+            ended.code == 0 && receipt["doneCode"] == 0 && receipt["doneStatus"] == "finished",
+        )
     }
 
     fn pid_label(pid: Option<u32>) -> String {
@@ -850,6 +977,24 @@ if ($Wait) {
         key: &str,
         gate: Option<&Path>,
     ) -> io::Result<LiveCommand> {
+        let mut parameters = args(&[
+            &w.repo.to_string_lossy(),
+            &prompt.to_string_lossy(),
+            key,
+            if gate.is_some() { "0" } else { "1" },
+        ]);
+        if let Some(gate) = gate {
+            parameters.push(gate.to_string_lossy().into_owned());
+        }
+        start_job_shell(w, cmds, ps1, parameters)
+    }
+
+    fn start_job_shell(
+        w: &mut World,
+        cmds: &FixtureCommands,
+        ps1: &Path,
+        parameters: Vec<String>,
+    ) -> io::Result<LiveCommand> {
         let mut argv = args(&[
             "-NoProfile",
             "-NonInteractive",
@@ -858,14 +1003,8 @@ if ($Wait) {
             "-File",
             &ps1.to_string_lossy(),
             &cmds.exe.to_string_lossy(),
-            &w.repo.to_string_lossy(),
-            &prompt.to_string_lossy(),
-            key,
-            if gate.is_some() { "0" } else { "1" },
         ]);
-        if let Some(gate) = gate {
-            argv.push(gate.to_string_lossy().into_owned());
-        }
+        argv.extend(parameters);
         let mut env = cmds.env.clone();
         let local = w.home.join("AppData/Local");
         let roaming = w.home.join("AppData/Roaming");
@@ -897,10 +1036,13 @@ if ($Wait) {
         if let Ok(Some(ended)) = &result {
             if let Some(code) = ended.stdout.lines().find_map(|line| {
                 line.strip_prefix("SUBMITTED ")
+                    .or_else(|| line.strip_prefix("FLOW_DEFAULT "))
+                    .or_else(|| line.strip_prefix("FLOW_HOST "))
+                    .or_else(|| line.strip_prefix("FLOW_WAIT "))
                     .filter(|code| matches!(*code, "-1073741502" | "3221225794"))
             }) {
                 return Err(io::Error::other(format!(
-                    "zodchi submit STATUS_DLL_INIT_FAILED (exit {code})"
+                    "zodchi child STATUS_DLL_INIT_FAILED (exit {code})"
                 )));
             }
         }

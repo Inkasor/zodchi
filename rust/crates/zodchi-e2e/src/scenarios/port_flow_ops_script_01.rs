@@ -10,11 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+#[path = "ops_script_windows.rs"]
+pub(super) mod ops_script_windows;
+
 const READY: &str = "flow-ops-script";
 const REFUSAL: &str = "flow-ops-script-refusal";
 const RESUME: &str = "flow-ops-script-resume";
-const SKIP_ELEVATED: &str =
-    "Windows test process is elevated; the dry run requires an unprivileged token";
 
 pub fn flow_ops_script(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     run_case(bin, out, scratch, READY, check_snapshots)
@@ -35,22 +37,9 @@ fn run_case(
     id: &str,
     run: impl FnOnce(&mut World, &Path, &mut Observations, &Fixture) -> io::Result<()>,
 ) -> io::Result<()> {
-    let elevation = if id == REFUSAL {
-        Ok(false)
-    } else {
-        elevated_windows()
-    };
-    if matches!(&elevation, Ok(true)) {
-        let root = scratch.map(crate::harness::real_path).transpose()?;
-        fs::create_dir_all(out)?;
-        return write_json(
-            &out.join(format!("{id}.json")),
-            &json!({
-                "scenario": id, "root": root,
-                "commands": [], "assertions": [], "observations": [],
-                "verdict": "skip", "skip": SKIP_ELEVATED,
-            }),
-        );
+    #[cfg(windows)]
+    if id != REFUSAL {
+        ops_script_windows::relaunch_if_elevated(bin, out, scratch, id)?;
     }
     let fixture_name = if cfg!(target_os = "macos") {
         format!("{id}-unsupported")
@@ -64,7 +53,6 @@ fn run_case(
         id,
         &fixture_name,
         |w, exe, observations| {
-            elevation?;
             if cfg!(target_os = "macos") {
                 return check_macos(w, exe, observations);
             }
@@ -244,29 +232,6 @@ fn fake_bash(root: &Path) -> io::Result<PathBuf> {
         fs::set_permissions(sha, fs::Permissions::from_mode(0o755))?;
     }
     Ok(bash)
-}
-
-fn elevated_windows() -> io::Result<bool> {
-    if !cfg!(windows) {
-        return Ok(false);
-    }
-    let output = helper_command("powershell.exe").args([
-        "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-        "$p = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()); $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
-    ]).output()?;
-    check_startup("powershell.exe", &output)?;
-    match (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).trim(),
-    ) {
-        (true, "True") => Ok(true),
-        (true, "False") => Ok(false),
-        (_, stdout) => Err(io::Error::other(format!(
-            "Cannot detect Windows elevation ({}): {stdout} {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ))),
-    }
 }
 
 struct Reply {

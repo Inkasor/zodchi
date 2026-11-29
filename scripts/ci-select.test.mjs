@@ -332,7 +332,8 @@ function stubRunners(t) {
     const names = kind === "rust" ? args.slice(6) : args.slice(7);
     if (!names.length || (kind === "rust" && names.length !== 1) ||
         names.some(id => !settings[kind].includes(id))) throw new Error("unfiltered or invalid invocation");
-    fs.appendFileSync(log, JSON.stringify({ kind, names, out }) + "\\n");
+    const hostOwnsFlowWorkers = process.env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS;
+    fs.appendFileSync(log, JSON.stringify({ kind, names, out, hostOwnsFlowWorkers }) + "\\n");
     fs.mkdirSync(out, { recursive: true });
     const codes = names.map(id => settings.codes?.[id] ?? 0);
     for (const [index, id] of names.entries()) {
@@ -438,6 +439,21 @@ test("selected routing uses only the requested names and never invokes an empty 
   assert.deepEqual(stubs.calls().map(({ kind, names }) => [kind, names.sort()]), [
     ["node", [migrating, addition]], ["rust", [retired]], ["rust", [retired]], ["node", [migrating]], ["rust", [retired]],
   ]);
+});
+
+test("the host lifetime opt-in reaches only Windows Rust scenario invocations", async t => {
+  const stubs = stubRunners(t);
+  const plan = selected(retired, addition);
+  const inherited = process.env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS;
+  assert.equal(await stubs.run(plan), 0);
+  assert.equal(await stubs.run(plan, {}, { hostOwnsFlowWorkers: true }), 0);
+  assert.deepEqual(stubs.calls().map(({ kind, hostOwnsFlowWorkers }) => [kind, hostOwnsFlowWorkers]), [
+    ["node", inherited],
+    ["rust", inherited],
+    ["node", inherited],
+    ["rust", process.platform === "win32" ? "1" : inherited],
+  ]);
+  assert.equal(process.env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS, inherited);
 });
 
 test("one scenario stays selectable as it verifies and then retires from Node", async t => {

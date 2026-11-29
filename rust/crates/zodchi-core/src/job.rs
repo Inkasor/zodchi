@@ -834,7 +834,13 @@ pub fn spawn_detached(
     args: &[std::ffi::OsString],
     keep_api_key: bool,
 ) -> Result<std::process::Child> {
-    start_detached(args, keep_api_key, true)
+    start_detached(args, keep_api_key, WorkerLifetime::AllowJobFallback)
+}
+
+enum WorkerLifetime {
+    CallerIndependent,
+    AllowJobFallback,
+    HostOwned,
 }
 
 /// Set once in a detached Flow worker: the workers it starts itself (a wave's packages) may stay in its job object.
@@ -850,21 +856,28 @@ pub fn mark_flow_worker() {
 
 /// A Flow worker promises to stay alive when the requesting shell ends. Started by a shell, it must leave the
 /// shell's job object or fail; started by another detached Flow worker, it may stay in that worker's job object.
+/// An opted-in Windows host owns the worker lifetime and keeps its job open for the run.
 pub fn spawn_flow_worker(
     args: &[std::ffi::OsString],
     keep_api_key: bool,
 ) -> Result<std::process::Child> {
-    start_detached(
-        args,
-        keep_api_key,
-        IN_FLOW_WORKER.load(std::sync::atomic::Ordering::Relaxed),
-    )
+    let lifetime = if cfg!(windows)
+        && std::env::var_os("ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        WorkerLifetime::HostOwned
+    } else if IN_FLOW_WORKER.load(std::sync::atomic::Ordering::Relaxed) {
+        WorkerLifetime::AllowJobFallback
+    } else {
+        WorkerLifetime::CallerIndependent
+    };
+    start_detached(args, keep_api_key, lifetime)
 }
 
 fn start_detached(
     args: &[std::ffi::OsString],
     keep_api_key: bool,
-    allow_job_fallback: bool,
+    lifetime: WorkerLifetime,
 ) -> Result<std::process::Child> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
@@ -883,10 +896,17 @@ fn start_detached(
         // Best effort: a handle that stays inheritable only delays the end of the caller's output; the job is already
         // stored, so the worker must start anyway.
         let _ = clear_redirected_handle_inheritance();
+        if matches!(lifetime, WorkerLifetime::HostOwned) {
+            command.creation_flags(WORKER_FLAGS & !WORKER_BREAKAWAY);
+            return Ok(command.spawn()?);
+        }
         command.creation_flags(WORKER_FLAGS);
         match command.spawn() {
             // The job object of the caller forbids breakaway: the worker then starts inside it, as before.
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) && allow_job_fallback => {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+                    && matches!(lifetime, WorkerLifetime::AllowJobFallback) =>
+            {
                 command.creation_flags(WORKER_FLAGS & !WORKER_BREAKAWAY);
                 Ok(command.spawn()?)
             }
@@ -898,7 +918,7 @@ fn start_detached(
     }
     #[cfg(unix)]
     {
-        let _ = allow_job_fallback;
+        let _ = lifetime;
         use std::os::unix::process::CommandExt;
         extern "C" {
             fn setsid() -> i32;
