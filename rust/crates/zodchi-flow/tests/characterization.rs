@@ -179,6 +179,14 @@ impl World {
     }
 
     fn flow_env(&self, args: &[&str], extra: &[(&str, &str)]) -> Reply {
+        Reply::new(args, self.flow_output(args, extra), true)
+    }
+
+    fn flow_text(&self, args: &[&str]) -> Reply {
+        Reply::new(args, self.flow_output(args, &[]), false)
+    }
+
+    fn flow_output(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
         let key = new_run_id();
         let stdout = self.dir.join(format!("{key}.out"));
         let stderr = self.dir.join(format!("{key}.err"));
@@ -207,14 +215,11 @@ impl World {
             }
             thread::sleep(Duration::from_millis(15));
         };
-        Reply::new(
-            args,
-            Output {
-                status,
-                stdout: fs::read(stdout).unwrap(),
-                stderr: fs::read(stderr).unwrap(),
-            },
-        )
+        Output {
+            status,
+            stdout: fs::read(stdout).unwrap(),
+            stderr: fs::read(stderr).unwrap(),
+        }
     }
 
     fn start(&self, workflow: &str, args: &Value, cut: Option<&str>) -> Reply {
@@ -296,7 +301,7 @@ struct Reply {
 }
 
 impl Reply {
-    fn new(args: &[&str], output: Output) -> Self {
+    fn new(args: &[&str], output: Output, expect_json: bool) -> Self {
         let out = String::from_utf8(output.stdout).unwrap();
         let err = String::from_utf8_lossy(&output.stderr).into_owned();
         let code = output.status.code().unwrap_or(-1);
@@ -304,7 +309,7 @@ impl Reply {
             code as u32, 0xc0000142,
             "flow {args:?}: STATUS_DLL_INIT_FAILED ({code})"
         );
-        let result = if out.trim().is_empty() {
+        let result = if !expect_json || out.trim().is_empty() {
             Value::Null
         } else {
             serde_json::from_str(&out).unwrap()
@@ -423,6 +428,28 @@ fn controls(w: &World) {
         jsonl(&j.file("events.jsonl")).last().unwrap()["ownerAnswer"],
         "Keep the existing wording."
     );
+    j.write_value(
+        "worker-result.json",
+        &json!({"status": "stopped", "stoppedAt": "verify full", "next": "old stop",
+            "fullVerification": {"status": "failed", "tree": "old-tree"}}),
+    )
+    .unwrap();
+    assert_eq!(w.flow(&["status", id]).code(0).result["status"], "ready");
+    let snapshot = w.flow(&["status", id, "--short", "--json"]);
+    let run = &snapshot.code(0).result["run"];
+    assert_eq!(run["state"], "ready");
+    assert_eq!(run["stage"], "writer");
+    assert!(run.get("stop").is_none());
+    let short = w.flow_text(&["status", id, "--short"]);
+    let text = &short.code(0).out;
+    assert!(text.contains("ready  writer"), "{text}");
+    assert!(!text.contains("old stop") && !text.contains("Keep the existing wording."), "{text}");
+    let handoff = w.flow_text(&["status", id, "--handoff", "--text"]);
+    let text = &handoff.code(0).out;
+    assert!(text.contains("ready  writer"), "{text}");
+    assert!(!text.contains("old-tree") && !text.contains("stoppedAt:"), "{text}");
+    let watch = w.flow(&["wait", id, "--on", "stage", "--timeout-min", "0", "--json"]);
+    assert_eq!(watch.code(3).result["events"], json!([]));
     w.flow(&["_worker", missing]).wrong("No run");
     w.flow(&["_worker", missing, "write"]).wrong("No run");
 }
@@ -450,7 +477,7 @@ fn workflow_help_matches_observed_stage_labels() {
             journal.append(json!({"kind": "intent", "step": step})).unwrap();
         }
         let observed = w.flow(&[
-            "wait", &id, "--on", "stage", "--after", "start", "--timeout-min", "0",
+            "wait", &id, "--on", "stage", "--after", "start", "--timeout-min", "0", "--json",
         ]);
         let events = observed.code(0).result["events"].as_array().unwrap();
         let labels: Vec<_> = events.iter().map(|event| &event["stage"]).collect();
@@ -466,6 +493,28 @@ fn workflow_help_matches_observed_stage_labels() {
             assert_eq!(json!(labels), stages["labels"], "{workflow}");
             assert!(events.iter().all(|event| event.get("stageCoverage").is_none()));
         }
+        let replay = w.flow_text(&[
+            "wait", &id, "--on", "stage", "--after", "start", "--timeout-min", "0",
+        ]);
+        let mut lines = replay.code(0).out.lines();
+        for event in events {
+            let seq = event["seq"].as_u64().unwrap();
+            let stage = event["stage"].as_str().unwrap();
+            let line = lines.next().unwrap();
+            assert!(line.starts_with(&format!("{id}  {workflow}  running  ")), "{line}");
+            assert!(line.contains(stage) && line.ends_with(&format!("#{seq}")), "{line}");
+        }
+        let cursor = observed.result["cursor"].as_str().unwrap();
+        let cursor_line = format!("cursor: {cursor}");
+        assert_eq!(lines.next(), Some(cursor_line.as_str()));
+        assert_eq!(lines.next(), None);
+
+        let continued = w.flow(&[
+            "wait", &id, "--on", "stage", "--after", cursor, "--timeout-min", "0", "--json",
+        ]);
+        assert_eq!(continued.code(3).result, json!({
+            "schemaVersion": 1, "status": "timeout", "events": [], "cursor": cursor,
+        }));
     }
 }
 

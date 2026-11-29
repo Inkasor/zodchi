@@ -92,23 +92,80 @@ fn candidate_commit(result: &Value) -> Option<&str> {
         .or_else(|| result["commit"].as_str())
 }
 
+fn in_place_commit<'a>(run: &Value, records: &'a [Value], result: &'a Value) -> Option<&'a str> {
+    if run["workflow"] != "code-package" || crate::runs::package_isolated(run) {
+        return None;
+    }
+    latest_round(result)["commit"]["commit"].as_str()
+        .or_else(|| result["commit"].as_str())
+        .or_else(|| records.iter().rev().find_map(|event| {
+            if event["kind"] == "done" && event["step"].as_str().is_some_and(|step| step.starts_with("commit ")) {
+                event["result"]["commit"].as_str()
+            } else {
+                None
+            }
+        }))
+}
+
 fn application(run: &Value, records: &[Value], result: &Value) -> (Option<bool>, Value) {
     let receipt = zodchi_flow_engine::journal::application_status(records)
         .unwrap_or_else(|| result["application"].clone());
-    let applied = if receipt["status"] == "applied" {
-        Some(true)
-    } else if receipt["status"] == "pending_reconciliation" {
-        None
-    } else if run["workflow"] == "code-package" && run["isolated"] == false
-        && latest_round(result)["commit"]["commit"].is_string()
+    match receipt["status"].as_str() {
+        Some("applied") => (Some(true), receipt),
+        Some("pending_reconciliation") => (None, receipt),
+        _ => {
+            if let Some(commit) = in_place_commit(run, records, result) {
+                return (Some(true), json!({ "status": "applied", "commit": commit }));
+            }
+            let applied = (run["workflow"] == "code-package" || receipt["status"] == "pending").then_some(false);
+            (applied, receipt)
+        }
+    }
+}
+
+fn command_started(command: &Value, evidence: &[Value], events: &[&Value]) -> Option<bool> {
+    if command["exitCode"].is_number() {
+        return Some(true);
+    }
+    let index = usize::try_from(command["index"].as_u64()?).ok()?.checked_sub(1)?;
+    let (offset, item) = evidence.iter().enumerate()
+        .filter(|(_, item)| item["source"] == command["source"]).nth(index)?;
+    let command_index = offset as u64 + 1;
+    // A per-command end receipt has a PID only if the check shell started.
+    for event in events.iter().rev().filter(|event| event["kind"] == "check ended") {
+        let result = &event["result"];
+        let matches = match event["commandIndex"].as_u64() {
+            Some(index) => index == command_index && result["source"] == item["source"],
+            None => result == item,
+        };
+        if matches {
+            match event.get("pid") {
+                Some(Value::Null) => return Some(false),
+                Some(pid) if pid.as_u64().is_some_and(|pid| pid > 0) => return Some(true),
+                _ => {}
+            }
+        }
+    }
+    // Legacy aggregate receipts keep the execution outcome in the note.
+    // Inspect only the runner's fixed phrases, without exposing the note.
+    let note = item["note"].as_str().unwrap_or_default();
+    if note.starts_with("stopped at its time limit") || note.starts_with("waiting for it failed:") {
+        return Some(true);
+    }
+    if note.starts_with("bash could not start (")
+        || matches!(note, "the log could not be created" | "the log could not be opened twice")
     {
-        Some(true)
-    } else if run["workflow"] == "code-package" || receipt["status"] == "pending" {
-        Some(false)
-    } else {
-        None
-    };
-    (applied, receipt)
+        return Some(false);
+    }
+    let started = events.iter().filter(|event| check_started(event));
+    (started.clone().any(|event| event["commandIndex"].as_u64() == Some(command_index))
+        // Legacy setup has no command indices. A matching start for every result is sufficient.
+        || (started.clone().all(|event| event.get("commandIndex").is_none())
+            && started.count() == evidence.len())).then_some(true)
+}
+
+fn check_started(event: &Value) -> bool {
+    event["kind"] == "check started" && event["pid"].as_u64().is_some_and(|pid| pid > 0)
 }
 
 fn stopped_details(row: &Value, records: &[Value], event: &Value, receipt: &Value) -> Value {
@@ -116,18 +173,20 @@ fn stopped_details(row: &Value, records: &[Value], event: &Value, receipt: &Valu
         .or_else(|| (event["kind"] == "stop").then(|| event["stoppedAt"].as_str()).flatten())
         .or_else(|| receipt["stoppedAt"].as_str())
         .or_else(|| event["step"].as_str());
-    let check_step = match at {
-        Some("verify full") => Some("verify full"),
-        Some(at) if at.starts_with("checks (") => records.iter().rev().find_map(|record| {
-            record["step"].as_str().filter(|step| {
-                step.starts_with("checks ")
-                    && matches!(record["kind"].as_str(), Some("check ended" | "check started" | "done"))
-            })
-        }),
-        _ => None,
-    };
     let event_step = event["checkStep"].as_str().or_else(|| event["step"].as_str());
-    let step = check_step.or(event_step);
+    let step = match at {
+        Some("verify full") => Some("verify full"),
+        Some(at) if at.starts_with("checks (") => event_step.filter(|step| step.starts_with("checks "))
+            .or_else(|| records.iter().rev().find_map(|record| {
+                record["step"].as_str().filter(|step| {
+                    step.starts_with("checks ")
+                        && matches!(record["kind"].as_str(), Some("check ended" | "check started" | "done"))
+                })
+            })),
+        _ => receipt["setupFailure"]["step"].as_str()
+            .or_else(|| at.and_then(verification_step))
+            .or(event_step.filter(|step| event["kind"] == "stop" || at == Some(*step))),
+    };
     let retained = if at == Some("verify full") {
         &receipt["fullVerification"]["evidence"]
     } else if at.is_some_and(|at| at.starts_with("checks")) {
@@ -135,7 +194,6 @@ fn stopped_details(row: &Value, records: &[Value], event: &Value, receipt: &Valu
     } else {
         &receipt["setupFailure"]["evidence"]
     };
-    let mut command = retained.as_array().and_then(|evidence| zodchi_flow_engine::journal::failed_check(evidence));
     let attempt = step.map(|step| {
         let stopped_attempt = event["attempt"].as_u64().filter(|_| event_step == Some(step));
         stopped_attempt.unwrap_or_else(|| {
@@ -144,20 +202,28 @@ fn stopped_details(row: &Value, records: &[Value], event: &Value, receipt: &Valu
         })
     });
     let check_events: Vec<_> = records.iter().filter(|event| {
-        step.is_some_and(|step| event["step"] == step) && event["attempt"].as_u64() == attempt
+        step.is_some_and(|step| event["step"] == step)
+            && Some(event["attempt"].as_u64().unwrap_or(1)) == attempt
     }).collect();
-    if command.is_none() {
-        command = check_events.iter().rev()
-            .find_map(|event| event["result"]["evidence"].as_array()
-                .and_then(|evidence| zodchi_flow_engine::journal::failed_check(evidence)));
-        if command.is_none() {
+    let failed = |evidence: &[Value]| {
+        let mut command = zodchi_flow_engine::journal::failed_check(evidence)?;
+        let started = command_started(&command, evidence, &check_events);
+        command["log"] = json!(command["log"].as_str()
+            .and_then(|log| log.rsplit(['/', '\\']).next()).filter(|name| !name.is_empty()));
+        Some((command, started))
+    };
+    let (command, started) = retained.as_array().and_then(|evidence| failed(evidence))
+        .or_else(|| check_events.iter().rev().find_map(|event|
+            event["result"]["evidence"].as_array().and_then(|evidence| failed(evidence))))
+        .or_else(|| {
             let evidence: Vec<_> = check_events.iter().filter(|event| event["kind"] == "check ended")
                 .filter_map(|event| event.get("result").cloned()).collect();
-            command = zodchi_flow_engine::journal::failed_check(&evidence);
-        }
-    }
-    let started = command.as_ref().is_some_and(|command| command["exitCode"].is_number())
-        || check_events.iter().any(|event| event["kind"] == "check started");
+            failed(&evidence)
+        })
+        .map_or_else(|| {
+            let started = check_events.iter().any(|event| check_started(event));
+            (None, started.then_some(true))
+        }, |(command, started)| (Some(command), started));
     json!({ "stoppedAt": at, "command": command, "commandStarted": started, "next": receipt["next"] })
 }
 
@@ -179,7 +245,8 @@ pub(crate) fn describe_run(row: &mut Value, run: &Value, records: &[Value], resu
             });
             row["finish"] = json!({
                 "verdict": verdict, "openFindings": receipt["openFindings"].as_array().map(Vec::len),
-                "candidateCommit": candidate_commit(receipt), "applied": applied,
+                "candidateCommit": candidate_commit(receipt).or_else(|| in_place_commit(run, records, receipt)),
+                "applied": applied,
                 "applicationStatus": application["status"],
             });
             if row["stoppedAt"].is_string() || receipt["stoppedAt"].is_string() {
@@ -284,12 +351,12 @@ fn render_stop(text: &mut String, stop: &Value) {
             text.push_str(" · no exit code recorded");
         }
         if let Some(log) = command["log"].as_str() {
-            let _ = write!(text, "\n  log: {log}");
+            let _ = write!(text, "\n  log: {}", single_line(log));
         }
     } else if stop["commandStarted"] == true {
-        text.push_str("\n  command started · failed command receipt unavailable");
+        text.push_str("\n  command start recorded");
     }
-    if stop["commandStarted"] != true {
+    if stop["commandStarted"] == false {
         text.push_str("\n  no command started for this stop");
     }
     if let Some(next) = stop["next"].as_str() {
@@ -458,14 +525,7 @@ fn handoff_verification<'a>(records: &'a [Value], result: &'a Value) -> (&'a str
 
 pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&Value>) -> Value {
     let result = result.unwrap_or(&Value::Null);
-    let in_place_commit = (run["workflow"] == "code-package" && run["isolated"] == false)
-        .then(|| records.iter().rev().find_map(|event| {
-            if event["kind"] == "done" && event["step"].as_str().is_some_and(|step| step.starts_with("commit ")) {
-                event["result"]["commit"].as_str()
-            } else {
-                None
-            }
-        })).flatten();
+    let in_place_commit = in_place_commit(run, records, result);
     let candidate = candidate_commit(result).or(in_place_commit)
         .or_else(|| run["head"].as_str()).or_else(|| run["commit"].as_str());
     let (applied, application) = application(run, records, result);
@@ -492,7 +552,6 @@ pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&V
         "candidateCommit": candidate, "appliedCommit": application["commit"].as_str()
             .or(in_place_commit),
         "applicationStatus": application["status"].as_str().unwrap_or(match applied {
-            _ if in_place_commit.is_some() => "applied",
             Some(true) => "applied",
             Some(false) => "not applied",
             None => "unrecorded",
@@ -566,22 +625,100 @@ mod rendering_tests {
     }
 
     #[test]
-    fn stopped_checks_show_the_source_index_and_log_path() {
+    fn stopped_checks_show_the_source_index_and_log_name() {
         let evidence = json!([
             { "source": "checks", "exitCode": 0 },
             { "source": "args.verify", "exitCode": 0 },
-            { "source": "args.verify", "exitCode": 7, "log": "verify-2.log", "output": "log contents" },
+            { "source": "args.verify", "exitCode": 7, "log": r"fixture-private\logs\verify-2.log",
+                "command": "fixture command", "output": "log contents" },
         ]);
         let row = json!({ "state": "stopped" });
         let event = json!({ "kind": "stop", "step": "checks 1", "stoppedAt": "checks (args.verify exit 7)" });
         let receipt = json!({ "verification": { "evidence": evidence }, "next": "Fix the failing command." });
         let stop = stopped_details(&row, &[], &event, &receipt);
+        assert_eq!(stop["command"], json!({
+            "source": "args.verify", "index": 2, "exitCode": 7, "log": "verify-2.log",
+        }));
         let mut text = String::new();
         render_stop(&mut text, &stop);
         assert_eq!(text, "\n  stoppedAt: checks (args.verify exit 7)\n  args.verify 2 · exit 7\n  log: verify-2.log\n  next: Fix the failing command.");
         let mut text = String::new();
         render_stop(&mut text, &stopped_details(&row, &[], &event, &Value::Null));
+        assert_eq!(text, "\n  stoppedAt: checks (args.verify exit 7)");
+
+        let mut receipt = receipt;
+        receipt["verification"]["evidence"][2]["exitCode"] = Value::Null;
+        let event = json!({ "kind": "stop", "step": "checks 1", "stoppedAt": "checks (args.verify exit none)" });
+        let mut records = vec![
+            json!({ "kind": "check started", "step": "checks 1", "attempt": 1, "commandIndex": 2, "pid": 41 }),
+            json!({ "kind": "check ended", "step": "checks 1", "attempt": 1, "commandIndex": 3,
+                "pid": 42, "result": receipt["verification"]["evidence"][2] }),
+        ];
+        // The retained evidence can include an output excerpt absent from the end record.
+        records[1]["result"].as_object_mut().unwrap().remove("output");
+        let stop = stopped_details(&row, &records, &event, &receipt);
+        assert_eq!(stop["commandStarted"], true);
+        let mut text = String::new();
+        render_stop(&mut text, &stop);
+        assert!(text.contains("args.verify 2 · no exit code recorded"));
+        assert!(!text.contains("no command started"));
+
+        records[1]["pid"] = Value::Null;
+        let stop = stopped_details(&row, &records, &event, &receipt);
+        assert_eq!(stop["commandStarted"], false);
+        let mut text = String::new();
+        render_stop(&mut text, &stop);
         assert!(text.contains("no command started for this stop"));
+        assert!(stopped_details(&row, &records[..1], &event, &receipt)["commandStarted"].is_null());
+        records[0]["commandIndex"] = json!(3);
+        assert_eq!(stopped_details(&row, &records[..1], &event, &receipt)["commandStarted"], true);
+
+        let worker = json!({ "stoppedAt": "start worker" });
+        let stop = stopped_details(&row, &records[..1], &records[0], &worker);
+        assert_eq!(stop["stoppedAt"], "start worker");
+        assert!(stop["commandStarted"].is_null());
+
+        receipt["verification"]["evidence"][2]["note"] = json!("stopped at its time limit of 30 s");
+        assert_eq!(stopped_details(&row, &[], &event, &receipt)["commandStarted"], true);
+        receipt["verification"]["evidence"][2]["note"] = json!("bash could not start (private path): private error");
+        let stop = stopped_details(&row, &[], &event, &receipt);
+        assert_eq!(stop["commandStarted"], false);
+        let mut text = String::new();
+        render_stop(&mut text, &stop);
+        assert!(text.contains("no command started for this stop"));
+        assert!(!text.contains("private"));
+    }
+
+    #[test]
+    fn finish_and_handoff_use_the_persisted_package_mode_and_commit() {
+        let result = json!({ "verdict": "approved", "rounds": [{ "commit": { "commit": "committed" } }] });
+        for (input, isolated) in [
+            (json!({ "inputs": { "args": { "isolated": false } }, "isolated": true }), false),
+            (json!({ "inputs": { "args": { "isolated": true } }, "isolated": false }), true),
+            (json!({ "inputs": { "args": {} }, "isolated": true }), true),
+            (json!({ "inputs": { "args": null }, "isolated": true }), true),
+            (json!({ "isolated": true }), true),
+            (json!({ "isolated": false }), false),
+            (json!({ "inputs": { "args": {} } }), false),
+        ] {
+            let mut run = input;
+            run["workflow"] = json!("code-package");
+            let mut row = json!({ "state": "finished" });
+            describe_run(&mut row, &run, &[], Some(&result), None);
+            assert_eq!(row["finish"]["applied"], !isolated);
+            assert!(render_run(&row).contains(if isolated { "applied: no" } else { "applied: yes" }));
+            let handoff = describe_handoff(&run, &[], Some(&result));
+            assert_eq!(handoff["candidateCommit"], "committed");
+            assert_eq!(handoff["appliedCommit"], json!((!isolated).then_some("committed")));
+            assert_eq!(handoff["applicationStatus"], if isolated { "not applied" } else { "applied" });
+            assert_eq!(row["finish"]["applicationStatus"], json!((!isolated).then_some("applied")));
+        }
+
+        let run = json!({ "workflow": "code-package", "inputs": { "args": { "isolated": false } } });
+        let records = [json!({ "kind": "done", "step": "commit 1", "result": { "commit": "journal-commit" } })];
+        let handoff = describe_handoff(&run, &records, None);
+        assert_eq!(handoff["applicationStatus"], "applied");
+        assert_eq!(handoff["appliedCommit"], "journal-commit");
     }
 
     #[test]

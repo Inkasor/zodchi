@@ -173,6 +173,14 @@ fn wave_owners(home: &Path, ids: &[String]) -> (HashMap<String, String>, HashMap
     (runs, labels)
 }
 
+pub(crate) fn package_isolated(run: &Value) -> bool {
+    // Older journals may have only the top-level flag. The default is in-place.
+    run["inputs"]["args"]["isolated"]
+        .as_bool()
+        .or_else(|| run["isolated"].as_bool())
+        .unwrap_or(false)
+}
+
 fn attention_rows(home: &Path) -> Result<Vec<Value>> {
     let flows = journal::flows_dir(home);
     let now = SystemTime::now();
@@ -192,7 +200,7 @@ fn attention_rows(home: &Path) -> Result<Vec<Value>> {
         let age = modified.map(|time| now.duration_since(time).unwrap_or_default().as_secs());
         let status = row["status"].as_str().unwrap_or("");
         let candidate = status == "finished" && approved && row["workflow"] == "code-package"
-            && run["inputs"]["args"]["isolated"] == true
+            && package_isolated(&run)
             && !events.iter().any(|event| event["kind"] == "application finished");
         let kind = match status {
             "waiting" => "waiting",
@@ -409,7 +417,7 @@ impl<'a> WaitOptions<'a> {
     }
 }
 
-pub(crate) fn wait(args: &[String], text: &mut Option<String>) -> Result<Exit> {
+pub(crate) fn wait(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
     let options = WaitOptions::parse(args)?;
     let started = Instant::now();
     if options.on_stage {
@@ -578,6 +586,7 @@ struct StageBatch {
 enum StageView {
     #[default]
     Events,
+    DetailedEvents,
     Text,
     Snapshot,
 }
@@ -781,20 +790,24 @@ fn stage_batch(
         };
         let mut point = stage.map(StageVisit::point).unwrap_or_default();
         // Keep the legacy JSON queue field restricted to the transition into the queue.
-        if view == StageView::Text || (reported == "stage" && kind == "waiting for the check slot") {
+        if view != StageView::Events || (reported == "stage" && kind == "waiting for the check slot") {
             point.queued_behind = queued_behind;
         }
         let mut row = public_record(id, run, state, seq, outcome, point,
             event["at"].as_str().and_then(parse_iso_ms));
-        row["at"] = event["at"].clone();
-        row["kind"] = json!(reported);
+        if view != StageView::Text {
+            row["at"] = event["at"].clone();
+            row["kind"] = json!(reported);
+        }
         match reported {
             "stage" => {
                 row["previousStage"] = json!(previous.map(|visit| visit.definition.name));
             }
             "question" => {
                 batch.needs_attention = true;
-                row["question"] = event["question"].clone();
+                if view != StageView::Text {
+                    row["question"] = event["question"].clone();
+                }
             }
             "stopped" => {
                 batch.needs_attention = true;
@@ -821,14 +834,16 @@ fn stage_batch(
     let seq = last["seq"].as_u64().unwrap_or(0);
     if view == StageView::Snapshot {
         let state = match status_outcome(last, finish.is_some(), live, worker.is_some()) {
-            "finished" | "closed" => "finished",
-            "waiting" => "waiting",
-            "running" | "processing" => "running",
-            _ => "stopped",
+            "closed" => "finished",
+            "processing" => "running",
+            state => state,
         };
         let visit = match state {
             "finished" => finish_stage,
             "waiting" | "stopped" => attention_stage.or(current),
+            "ready" => last["step"].as_str()
+                .and_then(|step| stage_visit(workflow, run, last, step, current, &attempts))
+                .or(current),
             _ => current,
         };
         let mut point = visit.map(StageVisit::point).unwrap_or_default();
@@ -849,13 +864,15 @@ fn stage_batch(
             && status_outcome(last, finish_seq.is_some(), live, true) == "stopped"
     }) {
         let mut point = current.map(StageVisit::point).unwrap_or_default();
-        if view == StageView::Text {
+        if view != StageView::Events {
             point.queued_behind = queued_behind;
         }
         let mut row = public_record(id, run, "stopped", seq, None, point,
             last["at"].as_str().and_then(parse_iso_ms));
-        row["at"] = last["at"].clone();
-        row["kind"] = json!("stopped");
+        if view != StageView::Text {
+            row["at"] = last["at"].clone();
+            row["kind"] = json!("stopped");
+        }
         row["stoppedAt"] = json!(receipt["stoppedAt"]
             .as_str()
             .or_else(|| last["stoppedAt"].as_str())
@@ -871,10 +888,7 @@ fn stage_batch(
 
 impl StageBatch {
     fn push(&mut self, mut row: Value, run: &Value, records: &[Value], result: Option<&Value>, worker: Option<&Value>, view: StageView) {
-        if view == StageView::Text {
-            control::describe_run(&mut row, run, records, result, worker);
-            self.text.push(control::render_run(&row));
-        } else {
+        if view == StageView::Events {
             // Preserve the wire field order as well as the fields of the existing watcher.
             let mut event = json!({
                 "runId": row["runId"], "seq": row["seq"], "at": row["at"],
@@ -889,6 +903,12 @@ impl StageBatch {
                 }
             }
             row = event;
+        } else {
+            control::describe_run(&mut row, run, records, result, worker);
+            if view == StageView::Text {
+                self.text.push(control::render_run(&row));
+                return;
+            }
         }
         self.events.push(row);
     }
@@ -907,21 +927,26 @@ pub(crate) fn short_status(id: &str, handoff: bool) -> Result<Exit> {
     Ok(Exit {
         code: 0,
         result: if handoff {
+            // A reply or resume supersedes an earlier worker receipt.
+            let receipt = match current["state"].as_str() {
+                Some("finished") => result.as_ref(),
+                Some("waiting" | "stopped") => worker.as_ref(),
+                _ => None,
+            };
             json!({ "schemaVersion": 1, "run": current,
-                "handoff": control::describe_handoff(&run, &records,
-                    finish_source(&records, result.as_ref(), worker.as_ref(), live)) })
+                "handoff": control::describe_handoff(&run, &records, receipt) })
         } else {
             json!({ "schemaVersion": 1, "run": current })
         },
     })
 }
 
-fn finish_source<'a>(records: &[Value], result: Option<&'a Value>, worker: Option<&'a Value>, live: bool) -> Option<&'a Value> {
-    result.filter(|_| finished_event(records, result).is_some())
-        .or_else(|| worker.filter(|_| !live))
-}
-
-fn wait_stages(options: WaitOptions<'_>, started: Instant, text: &mut Option<String>) -> Result<Exit> {
+fn wait_stages(options: WaitOptions<'_>, started: Instant, text: Option<&mut Option<String>>) -> Result<Exit> {
+    let (view, text) = match (options.json, text) {
+        (true, _) => (StageView::Events, None),
+        (false, Some(text)) => (StageView::Text, Some(text)),
+        (false, None) => (StageView::DetailedEvents, None),
+    };
     let replay = options.after == Some("start");
     let mut positions = match options.after {
         Some(cursor) if !replay => decode_stage_cursor(cursor)?,
@@ -968,7 +993,7 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant, text: &mut Option<Str
                 result: result.as_ref(),
                 worker: worker.as_ref(),
                 live,
-                view: if options.json { StageView::Events } else { StageView::Text },
+                view,
             };
             let after = position.or_else(|| replay.then(StagePosition::default));
             let batch = stage_batch(id, &run, snapshot, after)?;
@@ -978,9 +1003,9 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant, text: &mut Option<Str
             events.extend(batch.events);
             lines.extend(batch.text);
         }
-        if !events.is_empty() {
+        if !events.is_empty() || !lines.is_empty() {
             let cursor = encode_stage_cursor(&positions);
-            if !options.json {
+            if let Some(text) = text {
                 lines.push(format!("cursor: {cursor}"));
                 *text = Some(lines.join("\n"));
             }
@@ -998,7 +1023,7 @@ fn wait_stages(options: WaitOptions<'_>, started: Instant, text: &mut Option<Str
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 let cursor = encode_stage_cursor(&positions);
-                if !options.json {
+                if let Some(text) = text {
                     *text = Some(format!("timeout\ncursor: {cursor}"));
                 }
                 return Ok(Exit {
@@ -1157,6 +1182,17 @@ mod stage_wait_tests {
         assert_eq!(new_run.position.seq, 6);
         let waiting = scan("other", &run, &records[..8], None, None).unwrap();
         assert_eq!(kinds(&waiting), [("question", Some("fact-check"), 7)]);
+        let text_view = StageSnapshot {
+            records: &records[..8],
+            view: StageView::Text,
+            ..StageSnapshot::default()
+        };
+        let text = stage_batch("other", &run, text_view, None).unwrap();
+        assert_eq!(text.position, waiting.position);
+        assert_eq!(text.needs_attention, waiting.needs_attention);
+        assert!(text.events.is_empty());
+        assert_eq!(text.text.len(), 1);
+        assert!(text.text[0].contains("What should we keep?"));
         let stopped = scan("other", &run, &records[..9], None, None).unwrap();
         assert_eq!(kinds(&stopped), [("stopped", Some("fact-check"), 9)]);
         let pending = scan("other", &run, &records, None, None).unwrap();
@@ -1199,6 +1235,24 @@ mod stage_wait_tests {
             let next = stage_batch("run", &run, inactive, Some(stopped.position)).unwrap();
             assert!(next.events.is_empty());
             assert_eq!(next.position, stopped.position);
+
+            let text_view = StageSnapshot { view: StageView::Text, ..inactive };
+            let text = stage_batch("run", &run, text_view, after).unwrap();
+            assert_eq!(text.position, stopped.position);
+            assert_eq!(text.needs_attention, stopped.needs_attention);
+            assert_eq!(text.text.len(), 1);
+            assert!(text.text[0].contains("stoppedAt: worker"));
+            assert!(text.events.is_empty());
+            let next = stage_batch("run", &run, text_view, Some(text.position)).unwrap();
+            assert!(next.text.is_empty());
+            assert_eq!(next.position, text.position);
+
+            let detail_view = StageSnapshot { view: StageView::DetailedEvents, ..inactive };
+            let detail = stage_batch("run", &run, detail_view, after).unwrap();
+            assert_eq!(detail.position, stopped.position);
+            assert_eq!(detail.events[0]["state"], "stopped");
+            assert_eq!(detail.events[0]["stop"]["stoppedAt"], "worker");
+            assert!(detail.text.is_empty());
         }
     }
 
