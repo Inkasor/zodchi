@@ -10,6 +10,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "transport.rs"]
+mod transport;
+
 const TURN_DELAY: Duration = Duration::from_millis(10);
 
 pub enum Error {
@@ -28,6 +31,7 @@ struct Flow<W> {
     stdout: W,
     thread_request: Value,
     pending: VecDeque<Turn>,
+    transport: transport::Transport,
 }
 
 struct Turn {
@@ -44,6 +48,10 @@ enum Input {
 
 pub fn run() -> Result<(), Error> {
     let home = fixture_home()?;
+    if env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--fixture-check-gate")) {
+        return Ok(transport::check_gate(&home)?);
+    }
+    let transport = transport::Transport::load(&home)?;
     let (send, input) = mpsc::channel();
     thread::spawn(move || {
         if let Err(error) = read_input(io::stdin().lock(), &send) {
@@ -55,10 +63,27 @@ pub fn run() -> Result<(), Error> {
         stdout: io::stdout().lock(),
         thread_request: Value::Null,
         pending: VecDeque::new(),
+        transport,
     };
+    let mut release_poll = Instant::now();
     loop {
-        let received = match flow.pending.front() {
-            Some(turn) => input.recv_timeout(turn.due.saturating_duration_since(Instant::now())),
+        // Poll fixture markers alongside stdin and the normal turn timer so a held
+        // completion does not block requests or keep the process alive after EOF.
+        if flow.transport.needs_poll() && Instant::now() >= release_poll {
+            for message in flow.transport.poll()? {
+                flow.send(message)?;
+            }
+            release_poll = Instant::now() + transport::POLL;
+        }
+        let due = flow
+            .pending
+            .front()
+            .map(|turn| turn.due)
+            .into_iter()
+            .chain(flow.transport.needs_poll().then_some(release_poll))
+            .min();
+        let received = match due {
+            Some(due) => input.recv_timeout(due.saturating_duration_since(Instant::now())),
             None => input.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match received {
@@ -79,8 +104,14 @@ pub fn run() -> Result<(), Error> {
                 return Err(io::Error::other("stdin reader disconnected before EOF").into());
             }
             Err(RecvTimeoutError::Timeout) => {
-                let turn = flow.pending.pop_front().expect("timer deadline");
-                flow.finish(turn)?;
+                if flow
+                    .pending
+                    .front()
+                    .is_some_and(|turn| turn.due <= Instant::now())
+                {
+                    let turn = flow.pending.pop_front().expect("turn deadline");
+                    flow.finish(turn)?;
+                }
             }
         }
     }
@@ -267,6 +298,7 @@ impl<W: Write> Flow<W> {
             .append(true)
             .open(path)?
             .write_all(&row)?;
+        self.transport.turn_started(&step);
         self.pending.push_back(Turn {
             thread_id: params.get("threadId").cloned(),
             prompt,
@@ -307,18 +339,20 @@ impl<W: Write> Flow<W> {
     }
 
     fn finish(&mut self, turn: Turn) -> Result<(), Error> {
+        let step = &turn.step;
         let mut params = json!({});
         if let Some(id) = turn.thread_id {
             params["threadId"] = id;
         }
-        let Some(mut result) = self.answer(&turn.step)? else {
-            return self.fail(params, json!({"message": no_answer(&turn.step)}));
+        let Some(mut result) = self.answer(step)? else {
+            return self.fail(step, params, json!({"message": no_answer(step)}));
         };
         if truthy(&result["flowByPrompt"]) {
             let Some(answer) = matching_answer(&result["flowByPrompt"], &turn.prompt) else {
                 return self.fail(
+                    step,
                     params,
-                    json!({"message": format!("{} matches the prompt", no_answer(&turn.step))}),
+                    json!({"message": format!("{} matches the prompt", no_answer(step))}),
                 );
             };
             result = answer;
@@ -327,7 +361,7 @@ impl<W: Write> Flow<W> {
             return Err(io::Error::other("expected a non-null scripted answer").into());
         }
         if truthy(&result["flowError"]) {
-            return self.fail(params, result["flowError"].take());
+            return self.fail(step, params, result["flowError"].take());
         }
         if truthy(&result["flowWrites"]) || truthy(&result["flowNodeTest"]) {
             let workspace = self.writable_workspace()?;
@@ -356,12 +390,20 @@ impl<W: Write> Flow<W> {
         item["item"] = json!({"id": "msg-1", "type": "agentMessage", "text": text});
         self.send(json!({"method": "item/completed", "params": item}))?;
         params["turn"] = json!({"id": "turn-1", "status": "completed", "durationMs": 5});
-        self.send(json!({"method": "turn/completed", "params": params}))
+        self.complete(step, params)
     }
 
-    fn fail(&mut self, mut params: Value, error: Value) -> Result<(), Error> {
+    fn fail(&mut self, step: &str, mut params: Value, error: Value) -> Result<(), Error> {
         params["turn"] = json!({"id": "turn-1", "status": "failed", "error": error});
-        self.send(json!({"method": "turn/completed", "params": params}))
+        self.complete(step, params)
+    }
+
+    fn complete(&mut self, step: &str, params: Value) -> Result<(), Error> {
+        let message = json!({"method": "turn/completed", "params": params});
+        if let Some(message) = self.transport.completion(step, message)? {
+            self.send(message)?;
+        }
+        Ok(())
     }
 
     fn writable_workspace(&self) -> Result<PathBuf, Error> {

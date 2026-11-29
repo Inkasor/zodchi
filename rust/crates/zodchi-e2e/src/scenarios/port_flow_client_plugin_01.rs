@@ -147,39 +147,21 @@ pub fn flow_research_drain_failed_peer(
         "research-drain",
         |w, exe, observations| {
             let f = ResearchFixture::create(w, 3)?;
-            let release = w.dir.join("release");
-            let wrapper = w.dir.join("disconnect.mjs");
+            let release = f.flow.codex.join("release");
             let result = (|| -> io::Result<()> {
                 f.flow.answer("ask q1", &json!({"flowHang": true}))?;
-                let fake = w.checkout()?.join("scripts/e2e/fake-codex-flow.mjs");
-                // The flow fake is the app-server fixture. This wrapper only controls when
-                // each connection closes and delegates all actual protocol messages to it.
-                fs::write(
-                    &wrapper,
-                    format!(
-                        r#"import fs from "node:fs";
-import {{ pathToFileURL }} from "node:url";
-if (process.cwd().endsWith("-ask-q2")) process.exit(1);
-if (process.cwd().endsWith("-ask-q1")) {{
-  setInterval(() => {{ if (fs.existsSync({release})) process.exit(1); }}, 25).unref();
-}}
-await import(pathToFileURL({fake}).href);
-"#,
-                        release = serde_json::to_string(&release)?,
-                        fake = serde_json::to_string(&fake)?,
-                    ),
+                write_json(
+                    &f.flow.codex.join("fake-flow-transport.json"),
+                    &json!({
+                        "beforeInitializeCwdSuffix": "-ask-q2",
+                        "disconnectOnRelease": {"cwdSuffix": "-ask-q1", "marker": "release"},
+                    }),
                 )?;
-                let env = [(
-                    "ZODCHI_CODEX_BIN",
-                    wrapper
-                        .to_str()
-                        .ok_or_else(|| invalid("fixture path is not UTF-8"))?,
-                )];
                 let (code, _) = f.start(
                     w,
                     exe,
                     observations,
-                    &[env[0], ("ZODCHI_FLOW_CUT", "submit ask q2")],
+                    &[("ZODCHI_FLOW_CUT", "submit ask q2")],
                 )?;
                 assert(w, "both experts were submitted", code == 75)?;
 
@@ -228,7 +210,7 @@ await import(pathToFileURL({fake}).href);
                     "firstFinalAfterRelease",
                     json!(first_file.try_exists()?),
                 );
-                let (code, output) = f.call(w, exe, &["research", "--resume", &id], &env)?;
+                let (code, output) = f.call(w, exe, &["research", "--resume", &id], &[])?;
                 assert(
                     w,
                     "the unknown key stops the round",

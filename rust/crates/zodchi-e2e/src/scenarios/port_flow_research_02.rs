@@ -19,7 +19,6 @@ struct Research {
     args: PathBuf,
     decisions: PathBuf,
     private_words: PathBuf,
-    executor: Option<PathBuf>,
 }
 
 impl Research {
@@ -65,7 +64,6 @@ impl Research {
             args,
             decisions,
             private_words,
-            executor: None,
         })
     }
 
@@ -77,13 +75,7 @@ impl Research {
         extra: &[(&str, &str)],
     ) -> io::Result<(i32, Option<Value>)> {
         let argv: Vec<_> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-        let mut overrides = Vec::new();
-        let executor = self.executor.as_ref().map(|path| path.to_string_lossy());
-        if let Some(executor) = &executor {
-            overrides.push(("ZODCHI_CODEX_BIN", executor.as_ref()));
-        }
-        overrides.extend_from_slice(extra);
-        self.flow.command(w, exe, &argv, &overrides)
+        self.flow.command(w, exe, &argv, extra)
     }
 
     fn start(
@@ -244,7 +236,7 @@ fn cut_with_final(
     observations: &mut Observations,
     disconnect: Disconnect,
 ) -> io::Result<CutResearch> {
-    let mut fixture = Research::create(w)?;
+    let fixture = Research::create(w)?;
     let mut args = read_json(&fixture.args)?;
     args["models"] = json!({"researchExpert": {"candidates": [
         {"provider": "codex", "model": EXPERT_MODEL, "effort": EXPERT_EFFORT}
@@ -259,32 +251,16 @@ fn cut_with_final(
         ]);
     write_json(&fixture.args, &args)?;
 
-    // The adapter changes only the first expert's transport. The existing Flow
-    // protocol fixture still handles account probes, peers and retry attempts.
-    let release = w.dir.join("disconnect");
-    let executor = w.dir.join("disconnect-expert.mjs");
-    let protocol = w.checkout()?.join("scripts/e2e/fake-codex-flow.mjs");
+    // Match the original gateway job's cwd so that the -r2 attempt runs normally.
+    let release = fixture.flow.codex.join("disconnect");
     let before_initialize = disconnect == Disconnect::BeforeInitialize;
-    fs::write(
-        &executor,
-        format!(
-            r#"import fs from "node:fs";
-import path from "node:path";
-import {{ pathToFileURL }} from "node:url";
-if (path.basename(process.cwd()).endsWith("-ask-q1")) {{
-  if ({before_initialize}) process.exit(1);
-  setInterval(() => {{ if (fs.existsSync({release_arg})) process.exit(1); }}, 25).unref();
-}}
-await import(pathToFileURL({protocol_arg}).href);
-"#,
-            release_arg = serde_json::to_string(&release)?,
-            protocol_arg = serde_json::to_string(&protocol)?,
-        ),
-    )?;
-    fixture.executor = Some(executor);
-    if disconnect == Disconnect::HeldTurn {
+    let transport = if before_initialize {
+        json!({"beforeInitializeCwdSuffix": "-ask-q1"})
+    } else {
         fixture.flow.answer("ask q1", &json!({"flowHang": true}))?;
-    }
+        json!({"disconnectOnRelease": {"cwdSuffix": "-ask-q1", "marker": "disconnect"}})
+    };
+    write_json(&fixture.flow.codex.join("fake-flow-transport.json"), &transport)?;
     fixture.flow.answer("ask q2", &proposal("Add a bracket."))?;
 
     let mut released = false;

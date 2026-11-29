@@ -1,7 +1,7 @@
 use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{git, FlowWorld, FIXED, STUB},
-    harness::World,
+    harness::{selected_codex_fixture, World},
 };
 use serde_json::{json, Value};
 use std::{
@@ -94,10 +94,7 @@ impl TimedCall {
                 .env("ZODCHI_HOME", &w.zhome)
                 .env("CODEX_HOME", &w.codex)
                 .env("ZODCHI_CHECK_SLOT_DIR", w.dir.join("check-slot"))
-                .env(
-                    "ZODCHI_CODEX_BIN",
-                    checkout.join("scripts/e2e/fake-codex-flow.mjs"),
-                )
+                .env("ZODCHI_CODEX_BIN", selected_codex_fixture(true)?)
                 .env("ZODCHI_ROLES", checkout.join("roles"))
                 .env_remove("OPENAI_API_KEY")
                 .env_remove("ZODCHI_DENYLIST")
@@ -1669,31 +1666,24 @@ fn finished_state(f: &FlowWorld, dir: &Path) -> io::Result<(TreeState, Value, Ve
 fn detached(w: &mut World, f: &FlowWorld, exe: &Path, obs: &mut Observations) -> io::Result<()> {
     patch(f, STUB, FIXED)?;
     f.answer("review 1", &FlowWorld::review("approved", vec![]))?;
-    let gate = w.dir.join("worker-gate.mjs");
-    let ready = w.dir.join("worker-ready");
-    let mut release = ReleaseFile::new(w.dir.join("worker-release"));
-    let ready_path = serde_json::to_string(&ready)?;
-    let release_path = serde_json::to_string(&release.path)?;
-    fs::write(
-        &gate,
-        format!(
-            r#"import fs from "node:fs";
-import {{ setTimeout as pause }} from "node:timers/promises";
-const deadline = Date.now() + 30000;
-fs.writeFileSync({ready_path}, "");
-while (!fs.existsSync({release_path})) {{
-  if (Date.now() >= deadline) throw new Error("Worker fixture was not released");
-  await pause(25);
-}}"#
-        ),
-    )?;
-    let gate_arg = path_text(&gate)?.replace('\\', "/").replace('\'', "'\\''");
+    let ready = f.codex.join("worker-ready");
+    let mut release = ReleaseFile::new(f.codex.join("worker-release"));
+    fs::write(f.codex.join("fake-worker-check-gate"), "")?;
+    let shell_path = |path: &Path| -> io::Result<String> {
+        let escaped = path_text(path)?.replace('\\', "/").replace('\'', "'\\''");
+        Ok(format!("'{escaped}'"))
+    };
+    let gate = format!(
+        "CODEX_HOME={} {} app-server --fixture-check-gate",
+        shell_path(&f.codex)?,
+        shell_path(&selected_codex_fixture(true)?)?,
+    );
     let started = start(
         w,
         f,
         exe,
         "args-detach.json",
-        json!({"verify":["node smoke.mjs", format!("node '{gate_arg}'")]}),
+        json!({"verify":["node smoke.mjs", gate]}),
         true,
         &[],
     )?;
@@ -2020,58 +2010,13 @@ while (!fs.existsSync({release_path})) {{
     )
 }
 
-fn fake_import(w: &World) -> io::Result<String> {
-    let fake = w.checkout()?.join("scripts/e2e/fake-codex-flow.mjs");
-    Ok(format!(
-        "await import(pathToFileURL({}).href);\n",
-        serde_json::to_string(&fake)?
-    ))
-}
-
-// The held review app-server can still exit if the test fails before cancel.
-fn hold_review(w: &World, release: &ReleaseFile) -> io::Result<PathBuf> {
-    let wrapper = w.dir.join("hold-review.mjs");
-    let release = serde_json::to_string(&release.path)?;
-    let import = fake_import(w)?;
-    fs::write(
-        &wrapper,
-        format!(
-            r#"import fs from "node:fs";
-import {{ pathToFileURL }} from "node:url";
-setInterval(() => {{ if (fs.existsSync({release})) process.exit(1); }}, 25).unref();
-{import}"#
-        ),
+fn hold_writer(f: &FlowWorld) -> io::Result<ReleaseFile> {
+    let marker = "release-held-writer";
+    put_json(
+        &f.codex.join("fake-flow-transport.json"),
+        &json!({"holdCompletion": {"step": "write", "marker": marker}}),
     )?;
-    Ok(wrapper)
-}
-
-fn hold_writer(w: &World, release: &ReleaseFile) -> io::Result<PathBuf> {
-    let wrapper = w.dir.join("hold-writer.mjs");
-    let release = serde_json::to_string(&release.path)?;
-    let import = fake_import(w)?;
-    fs::write(
-        &wrapper,
-        format!(
-            r#"import fs from "node:fs";
-import {{ pathToFileURL }} from "node:url";
-const release = {release};
-const write = process.stdout.write.bind(process.stdout);
-process.stdout.write = (line, ...args) => {{
-  if (!String(line).includes('"method":"turn/completed"') || fs.existsSync(release)) {{
-    return write(line, ...args);
-  }}
-  const poll = setInterval(() => {{
-    if (fs.existsSync(release)) {{
-      clearInterval(poll);
-      write(line, ...args);
-    }}
-  }}, 25);
-  return true;
-}};
-{import}"#
-        ),
-    )?;
-    Ok(wrapper)
+    Ok(ReleaseFile::new(f.codex.join(marker)))
 }
 
 fn complete_events(dir: &Path) -> io::Result<Vec<Value>> {
@@ -2150,9 +2095,13 @@ fn cancel_review(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resul
     git(&f.repo, &["config", "core.autocrlf", "false"])?;
     patch(&f, STUB, FIXED)?;
     f.answer("review 1", &json!({"flowHang":true}))?;
-    let release = ReleaseFile::new(w.dir.join("release-held-review"));
-    let wrapper = hold_review(w, &release)?;
-    let env = [("ZODCHI_CODEX_BIN", path_text(&wrapper)?)];
+    // Dropping the marker guard also lets the held review exit on an early error.
+    let marker = "release-held-review";
+    let _release = ReleaseFile::new(f.codex.join(marker));
+    put_json(
+        &f.codex.join("fake-flow-transport.json"),
+        &json!({"disconnectOnRelease": {"step": "review 1", "marker": marker}}),
+    )?;
     let started = start(
         w,
         &f,
@@ -2160,7 +2109,7 @@ fn cancel_review(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resul
         "args-isolated.json",
         json!({"isolated":true}),
         true,
-        &env,
+        &[],
     )?;
     eq(
         w,
@@ -2205,7 +2154,7 @@ fn cancel_review(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resul
         exe,
         &cwd,
         &cancel_args,
-        &[env[0], ("ZODCHI_FLOW_CUT", "flow cancel request")],
+        &[("ZODCHI_FLOW_CUT", "flow cancel request")],
         SHORT,
     )?;
     let request = read_json(&dir.join("shutdown-request.json"))?;
@@ -2223,7 +2172,7 @@ fn cancel_review(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resul
         pending,
         json!([75, "cancel requested", started.value["pid"], reason, "open"]),
     )?;
-    let live = timed(w, exe, &cwd, &["status", id], &env, SHORT)?;
+    let live = timed(w, exe, &cwd, &["status", id], &[], SHORT)?;
     eq(
         w,
         "a cut before signalling leaves the worker live",
@@ -2231,7 +2180,7 @@ fn cancel_review(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resul
         json!("running"),
     )?;
     let cancel_started = Instant::now();
-    let cancelled = timed(w, exe, &cwd, &cancel_args, &env, Duration::from_secs(65))?;
+    let cancelled = timed(w, exe, &cwd, &cancel_args, &[], Duration::from_secs(65))?;
     let timely = cancel_started.elapsed() < Duration::from_secs(60);
     eq(
         w,
@@ -2302,7 +2251,7 @@ fn cancel_review(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resul
         exe,
         &cwd,
         &["code-package", "--resume", id, "--detach"],
-        &env,
+        &[],
         SHORT,
     )?;
     let steps = f.steps()?;
@@ -2318,7 +2267,7 @@ fn cancel_review(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resul
         exe,
         &cwd,
         &["code-package", "--resume", id, "--rerun", "review 1"],
-        &env,
+        &[],
         SHORT,
     )?;
     let steps = f.steps()?;
@@ -2329,7 +2278,7 @@ fn cancel_review(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resul
         json!([retry.code, steps]),
         json!([1, ["write", "review 1"]]),
     )?;
-    let applied = timed(w, exe, &cwd, &["apply", id], &env, SHORT)?;
+    let applied = timed(w, exe, &cwd, &["apply", id], &[], SHORT)?;
     let retained = json!([git(&f.repo, &["rev-parse", &candidate_ref])?, f.commits()?]);
     observe(w, obs, "candidateAfterBlockedApply", retained.clone());
     eq(
@@ -2380,9 +2329,7 @@ fn remark_during_write(
         ),
     )?;
     f.answer("review 2", &FlowWorld::review("approved", vec![]))?;
-    let mut release = ReleaseFile::new(w.dir.join("release-held-writer"));
-    let wrapper = hold_writer(w, &release)?;
-    let env = [("ZODCHI_CODEX_BIN", path_text(&wrapper)?)];
+    let mut release = hold_writer(&f)?;
     let started = start(
         w,
         &f,
@@ -2390,7 +2337,7 @@ fn remark_during_write(
         "args-two-rounds.json",
         json!({"rounds":2}),
         true,
-        &env,
+        &[],
     )?;
     eq(
         w,
@@ -2408,7 +2355,7 @@ fn remark_during_write(
     let message = "Check the upper bound before approving.";
     let file = w.dir.join("remark.txt");
     fs::write(&file, message)?;
-    let owner = |w: &mut World, args: &[&str]| call(w, exe, &f.repo, args, &env);
+    let owner = |w: &mut World, args: &[&str]| call(w, exe, &f.repo, args, &[]);
     let remark = owner(w, &["remark", id, "--file", path_text(&file)?])?;
     eq(
         w,
@@ -3047,15 +2994,13 @@ fn resume_waiting_worker_in_foreground(
         "write",
         &json!({"flowError":{"message":"Foreground writer failed."}}),
     )?;
-    let mut release = ReleaseFile::new(w.dir.join("release-held-writer"));
-    let wrapper = hold_writer(w, &release)?;
-    let env = [("ZODCHI_CODEX_BIN", path_text(&wrapper)?)];
+    let mut release = hold_writer(&f)?;
     let foreground = TimedCall::start(
         w,
         exe,
         &f.repo,
         &["code-package", "--resume", id],
-        &env,
+        &[],
         Duration::from_secs(120),
     )?;
     let checked_while_held = (|| {
@@ -3072,7 +3017,7 @@ fn resume_waiting_worker_in_foreground(
             "the earlier waiting receipt is still on disk while the foreground writer is live",
             read_json(&receipt)? == waiting_advice,
         )?;
-        let live = call(w, exe, &f.repo, &["status", id], &env)?;
+        let live = call(w, exe, &f.repo, &["status", id], &[])?;
         eq(
             w,
             "plain status reports the live foreground resume as running",
@@ -3104,7 +3049,7 @@ fn resume_waiting_worker_in_foreground(
     )?;
 
     let before = tree(&dir)?;
-    let short = call(w, exe, &f.repo, &["status", id, "--short", "--json"], &env)?;
+    let short = call(w, exe, &f.repo, &["status", id, "--short", "--json"], &[])?;
     let run = &short.value["run"];
     eq(
         w,
@@ -3117,7 +3062,7 @@ fn resume_waiting_worker_in_foreground(
         ]),
         json!([0, "stopped", failure.value["stoppedAt"], null]),
     )?;
-    let plain = call(w, exe, &f.repo, &["status", id], &env)?;
+    let plain = call(w, exe, &f.repo, &["status", id], &[])?;
     check(
         w,
         "plain status also omits the old worker result",
@@ -3125,7 +3070,7 @@ fn resume_waiting_worker_in_foreground(
             && plain.value["event"] == "stop"
             && plain.value.get("lastResult").is_none(),
     )?;
-    let attention = call(w, exe, &f.repo, &["attention"], &env)?;
+    let attention = call(w, exe, &f.repo, &["attention"], &[])?;
     let current = row(&attention.value, id)?;
     check(
         w,
