@@ -158,7 +158,13 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     const code = JSON.parse(call(["code-package", "--help"]).stdout);
     const text = value => typeof value === "string" && value.trim().length > 0;
     const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
-    for (const entry of [code, branch]) {
+    const detailed = [
+      code, branch,
+      ...["research", "design-brief", "verify", "workspace-audit", "incident-triage", "ops-script",
+        "candidate-acceptance", "release-acceptance", "player-acceptance"]
+        .map(name => catalog.workflows.find(entry => entry.name === name)),
+    ];
+    for (const entry of detailed) {
       for (const field of ["useWhen", "avoidWhen", "result"]) {
         t.ok(text(entry[field]), `${entry.name} has ${field} guidance`);
       }
@@ -172,7 +178,22 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
       t.ok(Array.isArray(entry.answerForms), `${entry.name} declares its answer forms`);
       t.ok(object(entry.commands) && ["start", "resume", "inspect"].every(key => text(entry.commands[key])),
         `${entry.name} gives commands to start, resume and inspect`);
+      t.ok(entry.answerForms.every(form => object(form) && text(form.kind) && text(form.command) && text(form.file)),
+        `${entry.name} gives a command and file format for each reply`);
+      const { coverage, labels, description } = entry.stages;
+      if (["code-package", "branch-review", "research", "design-brief"].includes(entry.name)) {
+        t.eq(coverage, "declared", `${entry.name} exposes the engine's stage mapping`);
+        t.ok(labels.length > 0 && labels.every(text) && new Set(labels).size === labels.length,
+          `${entry.name} has unique declared stage labels`);
+      } else {
+        t.eq(coverage, "generic", `${entry.name} derives stage labels from recorded steps`);
+        t.ok(labels === undefined && text(description), `${entry.name} describes dynamic stages`);
+      }
     }
+    const verify = detailed.find(entry => entry.name === "verify");
+    t.ok(verify.commands.start.startsWith("zodchi flow verify <commit-or-ref>"), "verify starts with a positional commit");
+    t.ok(text(verify.positionals["commit-or-ref"]) && verify.inputs["commit-or-ref"] === undefined,
+      "verify distinguishes its positional commit from JSON overrides");
     t.ok(text(code.inputs.allowCheckChanges), "package help covers protected check changes");
     t.ok(text(branch.inputs.previousReview), "branch review help names the previous review input");
     t.ok(code.answerForms.length > 0 &&
@@ -337,7 +358,12 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     const stableNotes = JSON.parse(call(["release", "notes"]));
     t.eq([stableNotes.channel, stableNotes.version], ["stable", version], "selected stable child identifies itself");
     t.eq(call(["--version"]).trim(), "zodchi " + version, "the launcher starts the verified native binary");
-    t.eq(JSON.parse(call(["flow", "list"])), JSON.parse(fs.readFileSync(path.join(ROOT, "workflows/catalog.json"), "utf8")), "the installed CLI uses the packaged catalog");
+    const installedCatalog = JSON.parse(call(["flow", "list"]));
+    t.eq({
+      ...installedCatalog,
+      workflows: installedCatalog.workflows.map(({ stages, ...entry }) => entry),
+    }, JSON.parse(fs.readFileSync(path.join(ROOT, "workflows/catalog.json"), "utf8")),
+    "the installed CLI preserves the packaged catalog fields");
     t.ok(call(["roles"]).includes("code-review"), "installed roles travel with the executable");
 
     // Give the installed fixture distinct bytes to verify that skill export reads the selected release.

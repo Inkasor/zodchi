@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 use zodchi_core::util::sha256_hex;
-use zodchi_flow::{journal::new_run_id, CUT_EXIT};
+use zodchi_flow::{
+    journal::{new_run_id, Journal},
+    CUT_EXIT,
+};
 
 const STUB: &str = "export const clamp = (x, lo, hi) => x;\n";
 const FIXED: &str = "export const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));\n";
@@ -425,6 +428,85 @@ fn controls(w: &World) {
 }
 
 #[test]
+fn workflow_help_matches_observed_stage_labels() {
+    let w = World::new();
+    for (workflow, recorded_steps) in [
+        ("code-package", &["write", "checks 1", "review 1", "close 1"][..]),
+        ("branch-review", &["verify", "architecture", "review"][..]),
+        ("research", &["constraints", "ask q2", "check f1"][..]),
+        ("design-brief", &["facts 2", "draft", "review"][..]),
+        ("ops-script", &["snapshot 1", "static 1", "dry 1.2"][..]),
+    ] {
+        let help = w.flow(&[workflow, "--help"]);
+        let stages = &help.code(0).result["stages"];
+        let id = new_run_id();
+        let mut journal = Journal::create(
+            &w.home,
+            &id,
+            &json!({"runId": id, "workflow": workflow}),
+        )
+        .unwrap();
+        for step in recorded_steps {
+            journal.append(json!({"kind": "intent", "step": step})).unwrap();
+        }
+        let observed = w.flow(&[
+            "wait", &id, "--on", "stage", "--after", "start", "--timeout-min", "0",
+        ]);
+        let events = observed.code(0).result["events"].as_array().unwrap();
+        let labels: Vec<_> = events.iter().map(|event| &event["stage"]).collect();
+        if workflow == "ops-script" {
+            assert_eq!(stages["coverage"], "generic");
+            assert!(stages.get("labels").is_none());
+            assert_eq!(json!(labels), json!(["snapshot", "static", "dry"]));
+            assert!(events.iter().all(|event| event["stageCoverage"] == stages["coverage"]));
+            assert_eq!(events[2]["round"], 1);
+            assert_eq!(events[2]["attempt"], 2);
+        } else {
+            assert_eq!(stages["coverage"], "declared");
+            assert_eq!(json!(labels), stages["labels"], "{workflow}");
+            assert!(events.iter().all(|event| event.get("stageCoverage").is_none()));
+        }
+    }
+}
+
+#[test]
+fn workspace_audit_help_archive_reply_matches_dispatch() {
+    let w = World::new();
+    let help = w.flow(&["workspace-audit", "--help"]);
+    let entry = &help.code(0).result;
+    assert_eq!(
+        entry["answerForms"][0]["command"],
+        "zodchi flow reply <id> --file <decision.json>"
+    );
+    assert_eq!(
+        entry["commands"]["resume"],
+        "zodchi flow workspace-audit --resume <id>"
+    );
+    w.put("workspace/note.txt", "Keep this note.");
+    let args = w.write(
+        "audit.json",
+        &json!({"root": w.dir.join("workspace"), "archive": w.dir.join("archive")}),
+    );
+    let args = args.to_str().unwrap();
+    let started = w.flow(&["workspace-audit", "--args", args]);
+    let waiting = &started.code(2).result;
+    assert_eq!(waiting["status"], "waiting");
+    let id = waiting["runId"].as_str().unwrap();
+    let answer = w.write(
+        "decision.json",
+        &json!({"inventorySha256": waiting["inventorySha256"], "copy": ["note.txt"]}),
+    );
+    w.flow(&["reply", id, "--file", answer.to_str().unwrap()])
+        .code(0);
+    let resumed = w.flow(&["workspace-audit", "--resume", id]);
+    assert_eq!(resumed.code(0).result["approved"], true);
+    assert_eq!(
+        fs::read_to_string(w.dir.join("archive/note.txt")).unwrap(),
+        "Keep this note."
+    );
+}
+
+#[test]
 fn cli_catalog_controls_and_invalid_calls() {
     let w = World::new();
     let list = w.flow(&["list"]);
@@ -479,6 +561,27 @@ fn cli_catalog_controls_and_invalid_calls() {
     assert_eq!(help["usage"], usage.as_str());
     let mut prior_catalog = list.clone();
     let prior_entries = prior_catalog["workflows"].as_array_mut().unwrap();
+    for entry in prior_entries.iter_mut() {
+        if entry.get("commands").is_some() {
+            let entry = entry.as_object_mut().unwrap();
+            for field in [
+                "useWhen",
+                "avoidWhen",
+                "inputs",
+                "rules",
+                "refusals",
+                "answerForms",
+                "commands",
+                "result",
+                "briefTemplate",
+                "positionals",
+                "flags",
+                "stages",
+            ] {
+                entry.remove(field);
+            }
+        }
+    }
     let verify = prior_entries.iter().position(|entry| entry["name"] == "verify").unwrap();
     assert_eq!(prior_entries.remove(verify), json!({
         "name": "verify",
@@ -495,24 +598,6 @@ fn cli_catalog_controls_and_invalid_calls() {
     let limits = package["limits"].as_str().unwrap()
         .strip_suffix(" Set kind to analysis to select hardWriter (the default is code).").unwrap();
     package["limits"] = json!(limits);
-    for entry in prior_entries.iter_mut() {
-        if matches!(entry["name"].as_str(), Some("code-package" | "branch-review")) {
-            let entry = entry.as_object_mut().unwrap();
-            for field in [
-                "useWhen",
-                "avoidWhen",
-                "inputs",
-                "rules",
-                "refusals",
-                "answerForms",
-                "commands",
-                "result",
-                "briefTemplate",
-            ] {
-                entry.remove(field);
-            }
-        }
-    }
     assert_eq!(
         sha256_hex(prior_catalog.to_string()),
         recorded["catalogSha256"].as_str().unwrap()
@@ -559,6 +644,13 @@ fn cli_catalog_controls_and_invalid_calls() {
         .retain(|row| row["domain"] == "core" || row["domain"] == "video");
     assert_ne!(expected, *list);
     assert_eq!(w.flow(&["list", "--repo", repo]).code(0).result, expected);
+    w.flow(&["verify", "HEAD", "--repo", repo, "--only", "other"])
+        .wrong("--only accepts checks or verify.");
+    let overrides = w.write("verify-overrides.json", &json!({"commit-or-ref": "HEAD"}));
+    w.flow(&[
+        "verify", "HEAD", "--repo", repo, "--args", overrides.to_str().unwrap(),
+    ])
+    .wrong("Unknown verification argument: commit-or-ref");
     let cleanup = w.flow(&["cleanup", "--help"]);
     assert!(cleanup.code(0).result["usage"]
         .as_str()
