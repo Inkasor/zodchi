@@ -495,6 +495,24 @@ fn cli_catalog_controls_and_invalid_calls() {
     let limits = package["limits"].as_str().unwrap()
         .strip_suffix(" Set kind to analysis to select hardWriter (the default is code).").unwrap();
     package["limits"] = json!(limits);
+    for entry in prior_entries.iter_mut() {
+        if matches!(entry["name"].as_str(), Some("code-package" | "branch-review")) {
+            let entry = entry.as_object_mut().unwrap();
+            for field in [
+                "useWhen",
+                "avoidWhen",
+                "inputs",
+                "rules",
+                "refusals",
+                "answerForms",
+                "commands",
+                "result",
+                "briefTemplate",
+            ] {
+                entry.remove(field);
+            }
+        }
+    }
     assert_eq!(
         sha256_hex(prior_catalog.to_string()),
         recorded["catalogSha256"].as_str().unwrap()

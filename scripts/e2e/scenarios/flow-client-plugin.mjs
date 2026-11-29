@@ -155,6 +155,35 @@ export default function register({ scenario, scratch, ROOT, ZODCHI, flowWorld, r
     t.eq(branch.required, ["repo", "label"], "branch review requires only common fields unconditionally");
     t.eq(branch.anyOf, [["base", "author"], ["sourceRun", "head"]], "branch review help describes initial and repeat forms");
     t.ok(branch.limits.includes("author may name additional authors"), "repeat review help makes additional authors optional");
+    const code = JSON.parse(call(["code-package", "--help"]).stdout);
+    const text = value => typeof value === "string" && value.trim().length > 0;
+    const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    for (const entry of [code, branch]) {
+      for (const field of ["useWhen", "avoidWhen", "result"]) {
+        t.ok(text(entry[field]), `${entry.name} has ${field} guidance`);
+      }
+      t.ok(object(entry.inputs) && Object.keys(entry.inputs).length > 0 && Object.values(entry.inputs).every(text),
+        `${entry.name} describes each input`);
+      t.ok(Array.isArray(entry.rules) && entry.rules.length > 0 && entry.rules.every(text),
+        `${entry.name} describes launch rules`);
+      t.ok(Array.isArray(entry.refusals) && entry.refusals.length > 0 &&
+        entry.refusals.every(refusal => object(refusal) && text(refusal.reason) && text(refusal.fix)),
+        `${entry.name} gives a reason and fix for each refusal`);
+      t.ok(Array.isArray(entry.answerForms), `${entry.name} declares its answer forms`);
+      t.ok(object(entry.commands) && ["start", "resume", "inspect"].every(key => text(entry.commands[key])),
+        `${entry.name} gives commands to start, resume and inspect`);
+    }
+    t.ok(text(code.inputs.allowCheckChanges), "package help covers protected check changes");
+    t.ok(text(branch.inputs.previousReview), "branch review help names the previous review input");
+    t.ok(code.answerForms.length > 0 &&
+      code.answerForms.every(form => object(form) && text(form.kind) && text(form.command) && text(form.file)),
+      "package help describes the command and answer file for waiting runs");
+    t.eq(branch.answerForms, [], "branch review has no waiting questions");
+    t.ok(text(code.commands.dryRun) && text(code.commands.apply), "package help gives preview and apply commands");
+    t.ok(Array.isArray(code.briefTemplate) && code.briefTemplate.every(text), "package help gives a template as lines");
+    t.eq(code.briefTemplate.filter(line => line.startsWith("#")), [
+      "# Brief: <package name>", "## Goal", "## Files", "## Done", "## Checks", "## Verify", "## Review boundary",
+    ], "package brief template has all seven headings");
     t.eq(call(["not-a-workflow", "--help"]).status, 1, "unknown workflow is rejected");
     t.ok(!fs.existsSync(env.ZODCHI_HOME), "help does not create a journal or check an account");
     const repo = path.join(scratch, "help-domain-repo");
