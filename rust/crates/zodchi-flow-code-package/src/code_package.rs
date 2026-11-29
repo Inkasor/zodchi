@@ -2744,7 +2744,7 @@ impl Run {
         let next = if claim.is_some() {
             format!("Wait for the other package to release the claim, then run {resume}.")
         } else if reason == "stale patch" {
-            format!("Restore the expected checkout state and run {resume} to retry the saved patch. To change the patch, close this run and start a new package.")
+            format!("Resolve the stale patch by restoring the expected checkout state, then run {resume} to retry the saved patch. To change the patch, close this run and start a new package.")
         } else {
             "To change the patch, close this run and start a new package.".to_string()
         };
