@@ -1,7 +1,7 @@
 use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{copy_flow_files, FlowWorld},
-    harness::{real_path, World},
+    harness::{real_path, selected_codex_fixture, World},
 };
 use serde_json::{json, Value};
 use std::{
@@ -95,17 +95,6 @@ fn exercise_fixture(
     }
     fs::write(&adapter_file, serde_json::to_vec(&adapter)?)?;
 
-    // The flow fake serves per-step answers. The native gateway fake has no such mode.
-    let fake = w.dir.join("incident-fake-codex.mjs");
-    let source = fs::read_to_string(checkout.join("scripts/e2e/fake-codex-flow.mjs"))?;
-    fs::write(
-        &fake,
-        source.replacen(
-            "(?:code-package|branch-review|design-brief)",
-            "(?:code-package|branch-review|design-brief|incident-triage)",
-            1,
-        ),
-    )?;
     if !no_revision {
         flow.answer("classify", &read_json(&case.join("classification.json"))?)?;
     }
@@ -141,9 +130,8 @@ fn exercise_fixture(
         input.to_string_lossy().into_owned(),
     ];
     let cwd = w.dir.clone();
-    let fake_path = fake.to_string_lossy();
-    let (code, stdout, _) =
-        w.command_with_env(exe, &argv, &cwd, &[("ZODCHI_CODEX_BIN", &fake_path)])?;
+    w.set_command_fixture(exe, selected_codex_fixture(true)?)?;
+    let (code, stdout, _) = w.command(exe, &argv, &cwd)?;
     if no_revision {
         w.assertion("invalid fixture adapter is refused".into(), code == 2)?;
         let incident_exists = tmp.try_exists()?;
