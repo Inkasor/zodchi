@@ -3,7 +3,7 @@
 use crate::{agent, boundary::{REVIEWER_GATEWAY_ROLE, WRITER_GATEWAY_ROLE}, budget::Budget, checks, executor::{self, Executor}, input_common, journal::Journal, models::Pick, verify::WriterSettings, writer_guard};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use zodchi_core::{appserver::{SAFETY_BLOCKED, SAFETY_MESSAGE}, config::Config, job::LIMIT_PROMPT, util::{sha256_hex, GatewayError, Result}};
+use zodchi_core::{appserver::{SAFETY_BLOCKED, SAFETY_MESSAGE}, config::Config, job::LIMIT_PROMPT, util::{is_key, sha256_hex, GatewayError, Result}};
 
 pub fn pin_browser(variable: &str, path: &Path) -> std::result::Result<Value, String> {
     if !checks::valid_browser_variable(variable) || !path.is_absolute() {
@@ -369,6 +369,9 @@ fn run_call(
         return Ok(Step::Done(done["result"].clone()));
     }
     let stop = |at: &str, reason| CallError::Stop { at: format!("{at} at {step}"), reason };
+    let unknown = |reason: String| {
+        stop("unknown outcome", format!("{reason}. An explicit rerun starts a new attempt and may spend again."))
+    };
     if journal.last("safety blocked", step, attempt).is_some() {
         return Err(stop("provider safety", SAFETY_MESSAGE.into()));
     }
@@ -403,20 +406,24 @@ fn run_call(
     let intents = journal.all("intent", step, attempt);
     if let Some(LocalMode::Drain(expected) | LocalMode::Retry(expected)) = local {
         if intents.last().and_then(|row| row["key"].as_str()) != Some(expected) {
-            return Err(stop("unknown outcome", format!("the active intent does not match job {expected}")));
+            return Err(unknown("the active intent does not match the scheduled job".into()));
         }
     }
     let mut retries = intents.len().saturating_sub(1) as u32;
     let file = format!("requests/{}.json", slug(&base));
     let (mut key, stored, guard, mut fresh) = if let Some(last) = intents.last() {
-        let key = last["key"].as_str().unwrap_or("");
-        let name = last["request"].as_str().unwrap_or("");
-        let stored = journal.read_value(name).filter(|request| last["digest"] == sha256_hex(request.to_string()));
+        let Some(key) = last["key"].as_str().filter(|key| is_key(key)) else {
+            return Err(unknown("the intent has no valid gateway key, so lookup could not start".into()));
+        };
+        let stored = last["request"].as_str()
+            .filter(|name| name.strip_prefix("requests/").and_then(|leaf| leaf.strip_suffix(".json")).is_some_and(is_key))
+            .and_then(|name| journal.read_value(name))
+            .filter(|request| last["digest"] == sha256_hex(request.to_string()));
         let Some(stored) = stored else {
-            return Err(stop("unknown outcome", format!("the stored request {name} of key {key} is missing or does not match its intent")));
+            return Err(unknown(format!("lookup for job {key} could not start because its pinned request is missing or changed")));
         };
         if last["executor"] != exec.name() {
-            return Err(stop("infrastructure", format!("job {key} uses {}; restore that executor to inspect its outcome", last["executor"])));
+            return Err(stop("infrastructure", format!("lookup for job {key} could not start; restore the executor pinned by its intent")));
         }
         (key.to_string(), stored, last["writerBuildGuard"].clone(), false)
     } else {
@@ -509,17 +516,22 @@ fn run_call(
             journal.append(json!({ "kind": "submitted", "step": step, "attempt": attempt, "key": key, "created": created })).map_err(infra)?;
         } else if !exec.exists(&key) {
             let submitted = journal.events().iter().any(|e| e["kind"] == "submitted" && e["key"] == key);
-            let reason = if submitted {
-                format!("the job {key} was submitted and its folder is gone")
-            } else {
-                format!("the job {key} has an intent but neither a submitted record nor a job folder")
-            };
-            return Err(stop("unknown outcome", reason));
+            let receipt = if submitted { "submission recorded" } else { "only the intent was recorded" };
+            return Err(unknown(format!("{} lookup did not find job {key} ({receipt})", exec.name())));
         }
         if matches!(local, Some(LocalMode::Schedule)) || (fresh && matches!(local, Some(LocalMode::Retry(_)))) {
             return Ok(Step::Pending(key));
         }
-        let fin = exec.wait_final(&key).map_err(infra)?;
+        let fin = exec.wait_final(&key).map_err(|error| {
+            if exec.name() == "local-gateway" && error.0.starts_with(&format!("No job {key} in ")) {
+                unknown(format!("the local gateway could not read a surviving receipt for job {key}"))
+            } else {
+                stop("infrastructure", format!("{} lookup for job {key} could not complete: {}", exec.name(), error.0))
+            }
+        })?;
+        if fin["key"] != key {
+            return Err(unknown(format!("{} lookup found a receipt with a different key for job {key}", exec.name())));
+        }
         if guard["mode"] == "native" {
             crate::boundary::cut(&format!("writer guard completed {step}"));
             writer_guard::collect(journal).map_err(guard_error)?;
@@ -598,10 +610,12 @@ fn run_call(
             fresh = true;
             continue;
         } else {
-            let kind = if status == "unknown" { "unknown outcome".to_string() } else { format!("gateway {status}") };
-            return Err(stop(&kind, format!("job {key}: {}", fin["error"].as_str().unwrap_or(status))));
+            if status == "unknown" {
+                return Err(unknown(format!("{} found job {key} with an unknown final outcome", exec.name())));
+            }
+            return Err(stop(&format!("gateway {status}"), format!("job {key}: {}", fin["error"].as_str().unwrap_or(status))));
         };
-        let mut done = json!({ "kind": "done", "step": step, "round": round, "attempt": attempt, "result": data });
+        let mut done = json!({ "kind": "done", "step": step, "round": round, "attempt": attempt, "key": key, "result": data });
         if let Some(credits) = credits {
             done["credits"] = credits;
         }

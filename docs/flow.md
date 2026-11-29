@@ -525,9 +525,8 @@ is pointed at:
 (whatever folder it is started from), with the saved brief and base REVIEW.md (a run that had one stops without
 it). Each step comes back from the journal when it has a `done`; otherwise:
 
-- a model call with an `intent` is never submitted again: the job of its stored key is looked up and waited for, so
-  a cut after a submission never asks the model twice. A key without its job folder is an unknown outcome: a
-  cleaned or swept folder looks the same as a job never submitted. A job that failed before its model turn started
+- a local model call with an `intent` is looked up and waited for under its stored key, including after a cut before
+  the submission receipt was saved. An absent or unreadable job leaves an unknown outcome. A job that failed before its model turn started
   is asked again under the next key (`-r2`, `-r3`, at most two); any other end of a job is not asked again by
   itself. A writer turn with an `intent` or a `done` is replayed before any claimed file is read.
 - an apply with an `intent` reads its saved plan (missing, damaged or not matching the intent's digest: an unknown
@@ -556,8 +555,23 @@ run with `stoppedAt: "unknown outcome at <step>"`, keeps the claim open and is n
 infrastructure failure (the gateway refused, a job failed after its turn started, an answer outside the schema)
 stops with `infrastructure at <step>`, `gateway <status> at <step>` or `invalid answer at <step>`, the claim open.
 After looking, `--resume <run-id> --rerun "<step>"` runs that step again under a new key (`-a2`, ...); `--rerun`
-must name the step the run stopped at. A finished run resumed returns its result and runs nothing. `--args` with
+must name the step the run stopped at. It can spend again. Use `zodchi flow status <run-id>` to inspect the stopped
+step and the gateway lookup diagnostic, then use `zodchi flow code-package --resume <run-id> --rerun "<step>"`
+if you choose a new attempt. A finished run resumed returns its result and runs nothing. `--args` with
 `--resume` must be the args the run started with.
+
+The local gateway sweeps terminal jobs after seven days on new submissions to the same job store. If the matching
+Flow intent is still awaiting a durable disposition, the sweep keeps the original response. The next sweep can
+reclaim it after Flow records the answer or a known failure, or the owner reruns the step or explicitly closes the
+run. The sweep keeps a response if the matching journal is damaged, unreadable, or exceeds the 16 MiB event-file
+read limit. Flow cleanup keeps run-owned evidence while a local gateway
+outcome is unresolved. Use the run's original `ZODCHI_HOME` for recovery and sweeping. New Flow jobs record the
+owning home's fingerprint. For older jobs, protection depends on the journal being in the home used for the sweep.
+
+The server retains jobs under its own policy. Local Flow journals are unavailable to it, including while the client
+is disconnected. Restore the pinned server and account to look up the original key. If the server has already
+expired that key, local Flow cannot recover its answer. The server executor's existing replay window applies only
+when it can check the pinned origin and account and the journal has no submission receipt.
 
 `ZODCHI_FLOW_CUT=<step>` (for example `submit write`, `commit 1`, or `result` between the saved result and the
 closing of the claim) ends the process with exit code 75 right after that effect and before its receipt is
@@ -608,8 +622,6 @@ command and a REVIEW.md):
 - One expert writer turn per step. Required context over 512 KB stops
   with `context too large at <step>` before anything is submitted.
 - Blob ids in a patch are those of the bytes in the work tree (`git hash-object --no-filters`).
-- A finished gateway job is kept seven days; a run resumed after that cannot poll a job it submitted and stops
-  with an unknown outcome instead of asking again.
 - What a fixing writer sees of a failed check is cleaned of the known private folders and of lines with credential
   words, not of every possible secret: a check that prints a private value without such a word passes it on.
 

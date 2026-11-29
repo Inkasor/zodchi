@@ -10,7 +10,9 @@ use crate::process::{alive, command_without_window, gone, process_start, stop_pr
 use crate::role::check_role;
 use crate::util::{fail, iso, merge, now_ms, parse_iso_ms, pause, pretty, publish, read_stored, sha256_hex, write_json_atomic, GatewayError, Result};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -199,15 +201,183 @@ fn all_job_dirs(cfg: &Config) -> Vec<PathBuf> {
     entries.filter_map(|e| e.ok()).filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).map(|e| e.path()).collect()
 }
 
-/// Disk stays bounded: a finished job lives seven days. Only folders that hold a finished job are removed.
-fn sweep(cfg: &Config) {
-    for dir in all_job_dirs(cfg) {
-        if let Some(found) = read_job(&dir) {
-            let finished = found.get("finishedAt").and_then(Value::as_str).and_then(parse_iso_ms);
-            if is_terminal(status_of(&found)) && finished.is_some_and(|f| now_ms() - f > RETENTION_MS) {
-                let _ = fs::remove_dir_all(&dir);
+type PendingResponses = BTreeMap<(String, u64), String>;
+
+// Flow has already synced each intent before dispatching its key. A later receipt
+// resolves that attempt. A retry intent resolves the prior, pre-turn failure.
+fn observe_flow_event(pending: &mut PendingResponses, event: &Value) -> Option<()> {
+    if !event.is_object() {
+        return None;
+    }
+    let kind = event["kind"].as_str()?;
+    if kind == "closed" {
+        pending.clear();
+    } else if kind == "rerun" {
+        let step = event["step"].as_str()?;
+        pending.retain(|(name, _), _| name != step);
+    } else if kind == "intent" && (event["executor"] == "local-gateway"
+        || (event["executor"].is_null() && matches!(event["effect"].as_str(), Some("expert job" | "acceptor"))))
+    {
+        let step = event["step"].as_str()?;
+        let attempt = event["attempt"].as_u64()?;
+        let key = event["key"].as_str().filter(|key| crate::util::is_key(key))?;
+        let call = (step.to_owned(), attempt);
+        if pending.get(&call).is_some_and(|previous| {
+            previous != key && event["after"]["key"] != previous.as_str()
+        }) {
+            return None;
+        }
+        pending.insert(call, key.to_owned());
+    } else if matches!(kind, "done" | "safety blocked" | "stop") {
+        let observed = kind != "stop" || event["stoppedAt"].as_str().is_some_and(|at| {
+            (at.starts_with("gateway ") && !at.starts_with("gateway unknown"))
+                || at.starts_with("invalid answer at ")
+        });
+        if observed {
+            if let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64()) {
+                let call = (step.to_owned(), attempt);
+                if event["key"].is_null()
+                    || pending.get(&call).is_some_and(|key| event["key"] == key.as_str())
+                {
+                    pending.remove(&call);
+                }
             }
         }
+    }
+    Some(())
+}
+
+/// Flow cleanup uses the same receipt rules before removing run-owned evidence.
+pub fn has_unobserved_flow_responses(events: &[Value]) -> bool {
+    let mut pending = PendingResponses::new();
+    events.iter().any(|event| observe_flow_event(&mut pending, event).is_none()) || !pending.is_empty()
+}
+
+fn ordinary_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    };
+    #[cfg(not(windows))]
+    let linked = meta.file_type().is_symlink();
+    if linked {
+        return Err(io::Error::other("linked gateway or Flow state"));
+    }
+    Ok(meta)
+}
+
+const MAX_SWEEP_JOURNAL: u64 = 16 * 1024 * 1024;
+
+fn pending_flow_keys(flows: &Path, id: &str) -> Option<BTreeSet<String>> {
+    let dir = flows.join(id);
+    for path in [flows, dir.as_path()] {
+        match ordinary_metadata(path) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+            _ => return None,
+        }
+    }
+    let path = dir.join("events.jsonl");
+    let meta = ordinary_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SWEEP_JOURNAL {
+        return None;
+    }
+    let file = fs::OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let mut reader = BufReader::new((&file).take(MAX_SWEEP_JOURNAL + 1));
+    let mut remaining = MAX_SWEEP_JOURNAL;
+    let mut pending = PendingResponses::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let size = reader.read_until(b'\n', &mut line).ok()?;
+        if size == 0 {
+            break;
+        }
+        remaining = remaining.checked_sub(size as u64)?;
+        if line.last() != Some(&b'\n') {
+            return None; // A concurrent append or a cut record decides nothing.
+        }
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            observe_flow_event(&mut pending, &serde_json::from_slice(&line).ok()?)?;
+        }
+    }
+    // A complete line can be visible before the writer's sync_all(). Make the
+    // observed prefix durable before letting a concurrent submit reclaim a job.
+    file.sync_all().ok()?;
+    Some(pending.into_values().collect())
+}
+
+struct FlowRetention {
+    flows: PathBuf,
+    home_hash: String,
+    runs: HashMap<String, Option<BTreeSet<String>>>,
+}
+
+impl FlowRetention {
+    fn local(cfg: &Config) -> Option<Self> {
+        // A server tenant has no local repository/context and never consults
+        // operator journals on behalf of a caller-supplied key.
+        cfg.root.as_ref()?;
+        let home = fs::canonicalize(&cfg.home).unwrap_or_else(|_| cfg.home.clone());
+        Some(Self {
+            flows: home.join("flows"),
+            home_hash: sha256_hex(home.as_os_str().as_encoded_bytes()),
+            runs: HashMap::new(),
+        })
+    }
+
+    fn protects(&mut self, key: &str) -> bool {
+        let Some(suffix) = key.strip_prefix("flow-") else { return false };
+        // Run ids and step slugs can both contain hyphens. Probe only possible
+        // owning directories, and require the exact job key in a readable journal.
+        suffix.match_indices('-')
+            .filter(|&(end, _)| end <= 64 && end > 0 && end + 1 < suffix.len())
+            .any(|(end, _)| {
+                let id = &suffix[..end];
+                if !id.as_bytes()[0].is_ascii_alphanumeric() {
+                    return false;
+                }
+                self.runs.entry(id.to_owned())
+                    .or_insert_with(|| pending_flow_keys(&self.flows, id))
+                    .as_ref().is_none_or(|keys| keys.contains(key))
+            })
+    }
+}
+
+/// Reclaim terminal jobs past the ordinary retention window. Flow's exact
+/// outstanding keys stay readable until the journal records their disposition.
+#[doc(hidden)]
+pub fn sweep_at(cfg: &Config, now: i128) {
+    let mut flow = FlowRetention::local(cfg);
+    let cutoff = now.saturating_sub(RETENTION_MS);
+    for dir in all_job_dirs(cfg) {
+        let Some(key) = dir.file_name().and_then(|name| name.to_str()).filter(|key| crate::util::is_key(key)) else { continue };
+        if !ordinary_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let final_path = dir.join("final.json");
+        let found = match ordinary_metadata(&final_path) {
+            Ok(meta) if meta.is_file() => read_stored(&final_path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let path = dir.join("job.json");
+                ordinary_metadata(&path).ok().filter(|meta| meta.is_file()).and_then(|_| read_stored(&path))
+            }
+            _ => None,
+        };
+        let Some(found) = found else { continue };
+        let finished = found["finishedAt"].as_str().and_then(parse_iso_ms);
+        if found["key"] != key || !is_terminal(status_of(&found)) || finished.is_none_or(|at| at >= cutoff) {
+            continue;
+        }
+        if flow.as_mut().is_some_and(|flow| {
+            found["flowJournalHome"].as_str().is_some_and(|home| home != flow.home_hash.as_str())
+                || flow.protects(key)
+        }) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -391,6 +561,13 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             "keepThread": keep, "threadId": null, "resumedFrom": resumed.get("key").cloned().unwrap_or(Value::Null), "servers": null,
             "createdAt": iso(), "startedAt": null, "turnRequestedAt": null, "turnStartedAt": null, "finishedAt": null,
         });
+        if req.key.starts_with("flow-") {
+            if let Some(mut flow) = FlowRetention::local(cfg) {
+                if flow.protects(&req.key) {
+                    job["flowJournalHome"] = json!(flow.home_hash);
+                }
+            }
+        }
         if provider == "claude" {
             job["provider"] = json!(provider);
         }
@@ -403,7 +580,7 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             return Err(error);
         }
     };
-    sweep(cfg);
+    sweep_at(cfg, now_ms());
     if spawn_worker {
         spawn_detached_worker(cfg, &req.key, &kind)?;
     }

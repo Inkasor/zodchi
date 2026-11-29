@@ -17,6 +17,7 @@ use std::{
 };
 use zodchi_core::{
     config::{is_source_commit, user_home},
+    job::has_unobserved_flow_responses,
     util::{fail, iso, now_ms, parse_iso_ms, sha256_hex, GatewayError, Result},
 };
 
@@ -715,6 +716,7 @@ fn workers(dir: &Path, ignore_pid: Option<u32>, inspect_build: bool) -> Result<W
 
 struct Run {
     finished: bool,
+    unobserved_gateway: bool,
     finished_at: Option<i128>,
     approved: Option<bool>,
     applied: bool,
@@ -773,6 +775,7 @@ fn run_state(
     }
     Ok(Run {
         finished: end.is_some(),
+        unobserved_gateway: has_unobserved_flow_responses(&events),
         finished_at: end.and_then(|event| parse_iso_ms(event["at"].as_str()?)),
         approved,
         applied,
@@ -879,6 +882,9 @@ fn run_decision(
     };
     if run.workers.active {
         return Keep(LIVE);
+    }
+    if run.unobserved_gateway {
+        return Keep("local gateway outcome has not been recorded");
     }
     if !run.finished {
         return Keep("run has not finished");
@@ -2101,7 +2107,7 @@ fn clean_finished(home: &Path, temp: &Path, id: &str) -> Result<()> {
     // A detached worker owns its worker receipt until it exits. Its workflow has already returned.
     let me = Some(std::process::id());
     if let Some(run) = report.scanned(run_state(&journal, &record, me, false).map(Some)) {
-        if !run.finished || run.workers.active {
+        if !run.finished || run.workers.active || run.unobserved_gateway {
             return Ok(());
         }
         clean_scratch(home, temp, id, &journal, &run, &mut report);
@@ -2831,6 +2837,33 @@ mod tests {
         ] {
             assert!(path.is_file(), "{}", path.display());
         }
+    }
+
+    #[test]
+    fn cleanup_keeps_local_gateway_evidence_until_the_attempt_is_observed() {
+        let f = Fixture::new();
+        let id = "pending-answer";
+        f.expired(id);
+        let (mut journal, _) = Journal::open(&f.home, id).unwrap();
+        journal.load().unwrap();
+        let key = "flow-pending-answer-write";
+        journal.append(json!({
+            "kind": "intent", "step": "write", "attempt": 1, "key": key,
+            "effect": "gateway job", "executor": "local-gateway",
+        })).unwrap();
+        let writer = f.file("flow-writers/pending-answer/writer/payload", b"writer");
+        let cleanup = || Options { journals: true, apply: true, ..Options::default() };
+        clean_finished(&f.home, &f.temp, id).unwrap();
+        let report = f.report(cleanup());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(writer.is_file() && journal.dir.is_dir());
+
+        journal.append(json!({
+            "kind": "done", "step": "write", "attempt": 1, "key": key, "result": {},
+        })).unwrap();
+        let report = f.report(cleanup());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!writer.exists() && !journal.dir.exists());
     }
 
     #[test]
