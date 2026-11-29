@@ -5,9 +5,36 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
+
+// A harness process runs one scenario against the build selected by its runner.
+static BIN_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_bin_dir(bin: PathBuf) {
+    BIN_DIR.set(bin).expect("binary directory selected once");
+}
+
+fn native_fixture(bin: &Path, flow: bool) -> io::Result<PathBuf> {
+    let name = if flow {
+        "zodchi-e2e-fake-codex-flow"
+    } else {
+        "zodchi-e2e-fake-codex"
+    };
+    let path = bin.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "missing native Fake Codex executable in --bin-dir: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(path)
+}
 
 // The real path as Node's fs.realpathSync gives it. On Windows fs::canonicalize returns the verbatim
 // form (a drive path behind the \\?\ prefix), which the product would then receive in argv, prompts and CODEX_HOME while the
@@ -60,19 +87,14 @@ fn fixture_checkout() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."));
     let checkout = env::current_dir()?.join(checkout);
-    for file in [
-        "scripts/e2e/fake-codex.mjs",
-        "scripts/e2e/fake-codex-flow.mjs",
-    ] {
-        if !checkout.join(file).is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "missing fixture {} (set ZODCHI_E2E_ROOT to the checkout)",
-                    checkout.join(file).display()
-                ),
-            ));
-        }
+    if !checkout.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "missing checkout {} (set ZODCHI_E2E_ROOT to the checkout)",
+                checkout.display()
+            ),
+        ));
     }
     Ok(checkout)
 }
@@ -272,22 +294,25 @@ impl World {
                     Path::new(command.get_program()).display()
                 )));
             }
-            fixture.clone()
+            Some(fixture.clone())
+        } else if command.get_program() == "git"
+            || overrides.iter().any(|(key, _)| *key == "ZODCHI_CODEX_BIN")
+        {
+            None
         } else {
-            self.checkout.join(if self.flow {
-                "scripts/e2e/fake-codex-flow.mjs"
-            } else {
-                "scripts/e2e/fake-codex.mjs"
-            })
+            BIN_DIR
+                .get()
+                .map(|bin| native_fixture(bin, self.flow))
+                .transpose()?
         };
-        // The environment of every child, as Node's world() gives it.
+        // Give each child the isolated World environment.
         command
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("ZODCHI_HOME", &self.zhome)
             .env("CODEX_HOME", &self.codex)
             .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
-            .env("ZODCHI_CODEX_BIN", &fixture)
+            .env_remove("ZODCHI_CODEX_BIN")
             .env(
                 "ZODCHI_ROLES",
                 if self.flow {
@@ -301,10 +326,13 @@ impl World {
         if self.flow {
             command.env_remove("ZODCHI_FLOW_CUT");
         }
-        command.envs(overrides.iter().copied());
-        if self.command_fixture.is_none() {
-            return command.spawn();
+        if let Some(fixture) = &fixture {
+            command.env("ZODCHI_CODEX_BIN", fixture);
         }
+        command.envs(overrides.iter().copied());
+        let Some(fixture) = fixture else {
+            return command.spawn();
+        };
 
         // Read the configured value after all overrides, at the spawn boundary.
         let actual = command
@@ -319,7 +347,7 @@ impl World {
         }
         let actual = actual
             .and_then(std::ffi::OsStr::to_str)
-            .ok_or_else(|| io::Error::other("trial fixture path cannot be recorded as UTF-8"))?
+            .ok_or_else(|| io::Error::other("fixture path cannot be recorded as UTF-8"))?
             .to_owned();
         let child = command.spawn()?;
         entry["codexBin"] = json!(actual);
@@ -629,6 +657,32 @@ mod tests {
         assert!(first.assertions.is_empty());
         assert!(second.codex.join("fake-auth.json").is_file());
         cleanup(second, out);
+    }
+
+    #[test]
+    fn native_fixture_requires_the_lane_executable_in_the_selected_build() {
+        let (w, out) = world("native-fixture-paths");
+        let bin = w.dir.join("selected build");
+        fs::create_dir(&bin).unwrap();
+        let gateway = bin.join(format!("zodchi-e2e-fake-codex{}", env::consts::EXE_SUFFIX));
+        let flow = bin.join(format!(
+            "zodchi-e2e-fake-codex-flow{}",
+            env::consts::EXE_SUFFIX
+        ));
+
+        fs::write(&gateway, "").unwrap();
+        assert_eq!(native_fixture(&bin, false).unwrap(), gateway);
+        let error = native_fixture(&bin, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&flow.display().to_string()));
+
+        fs::remove_file(&gateway).unwrap();
+        fs::write(&flow, "").unwrap();
+        assert_eq!(native_fixture(&bin, true).unwrap(), flow);
+        let error = native_fixture(&bin, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&gateway.display().to_string()));
+        cleanup(w, out);
     }
 
     #[test]

@@ -819,6 +819,7 @@ fn main() {
     } else {
         env::current_dir().expect("current directory").join(bin)
     };
+    harness::set_bin_dir(bin.clone());
     let result = match handler {
         Handler::Plain(run) => run(&bin, &out, scratch.as_deref()),
         Handler::Mutable(run) => run(&bin, &out, mutation.as_deref(), scratch.as_deref()),

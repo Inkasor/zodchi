@@ -55,6 +55,8 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
         "zodchi"
     });
     let fixture = std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_FIXTURE");
+    let trial_delivery = fixture.is_some()
+        || std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_DELIVERY").is_some();
     let result = (|| {
         fs::create_dir_all(&w.repo)?;
         let repo = w.repo.clone();
@@ -72,7 +74,7 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
         )?;
         w.assertion("git init repo".into(), code == 0)?;
         fs::write(repo.join(".gitignore"), ".agent-tmp/\n")?;
-        // The Git setup uses the ordinary environment. All following children are CLI calls.
+        // Apply the explicit trial fixture to the CLI calls after Git setup.
         if let Some(path) = &fixture {
             w.set_command_fixture(&exe, path.as_os_str().into())?;
         }
@@ -91,7 +93,7 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
         }))?,
     )?;
     result?;
-    if fixture.is_some() {
+    if trial_delivery {
         record_trial_delivery(&mut w, &exe)?;
     }
     Ok(())

@@ -284,7 +284,7 @@ function inspect(record, delivery, started, finished) {
   return effects;
 }
 
-function lane(name, fixture) {
+function lane(name, fixture, override) {
   const scratch = path.join(root, name);
   const out = path.join(root, name + '-out');
   fs.mkdirSync(scratch);
@@ -294,7 +294,9 @@ function lane(name, fixture) {
     cwd: scratch,
     env: {
       ...processEnv, ...profile(path.join(root, name + '-profile')),
-      ZODCHI_E2E_ROOT: checkout, ZODCHI_E2E_GATEWAY_BATCH_FIXTURE: fixture,
+      ZODCHI_E2E_ROOT: checkout,
+      ...(override ? { ZODCHI_E2E_GATEWAY_BATCH_FIXTURE: fixture }
+        : { ZODCHI_E2E_GATEWAY_BATCH_DELIVERY: '1' }),
     },
   });
   fs.writeFileSync(path.join(out, 'harness.stdout'), run.stdout ?? '');
@@ -340,7 +342,7 @@ try {
   const comparator = path.join(checkout, 'scripts/e2e-pair.mjs');
   proof.comparatorSha256 = sha(fs.readFileSync(comparator));
   const { compare } = await import(pathToFileURL(comparator).href);
-  const original = lane('original', script);
+  const original = lane('original', script, true);
   assert.deepEqual(hashes(), proof.hashes, 'input bytes after original lane');
   const candidate = lane('native', native);
   assert.deepEqual(hashes(), proof.hashes, 'input bytes after native lane');
