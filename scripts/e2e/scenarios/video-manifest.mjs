@@ -27,29 +27,64 @@ function snapshot(dir) {
   return entries;
 }
 
-export default function register({ scenario, ROOT }) {
+// In scripts/e2e.mjs, admit the five video-manifest scenario IDs to --record
+// independently of recordFlow. Pass videoRecording: { record, checkStartup }
+// in the registration helpers only for that mode. The normal verdict/write
+// block writes this record. In scripts/e2e-pair.mjs import
+// ./e2e/pairs/video-manifest.mjs and dispatch its compare before
+// bindFlowFixture. Add its scenarios to the selectable IDs and pin an oracle
+// revision containing the recording hook for each ID in e2e/oracle/manifest.json.
+export default function register({ scenario, ROOT, videoRecording }) {
   const helper = path.join(ROOT, "scripts/e2e/fixtures/video-manifest-v1.mjs");
+  const record = videoRecording?.record;
+  if (record) record.observations = [];
 
   function fixture(t) {
-    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "video-manifest-"));
+    const parent = record?.root ?? fs.realpathSync(os.tmpdir());
+    const root = fs.mkdtempSync(path.join(parent, "video-manifest-"));
     t.cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     const dir = path.join(root, "video");
     fs.mkdirSync(dir);
     const file = path.join(dir, "manifest.json");
     const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
     const write = value => fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
+    function observe(name, entries) {
+      record?.observations.push({
+        name, afterCommands: record.commands.length,
+        value: { root, entries: entries.map(([name, kind, data]) =>
+          typeof kind === "number" ? [name, "file", data] :
+            kind === "link" ? [name, kind, data] : [name, kind]) },
+      });
+    }
     function call(command, fields = {}, { code = 0, ok = true, fail = "", b64 = false, raw } = {}) {
       const before = snapshot(root);
+      observe("snapshot-before", before);
       const json = JSON.stringify({ api: 1, dir, ...fields });
       const spec = raw ?? (b64 ? "b64:" + Buffer.from(json).toString("base64") : json);
       const args = command ? [helper, command, spec] : [helper];
-      const result = spawnSync(process.execPath, args, { encoding: "utf8", windowsHide: true,
+      const result = spawnSync(process.execPath, args, { encoding: record ? "buffer" : "utf8", windowsHide: true,
         env: { ...process.env, ZODCHI_VIDEO_FAIL: fail } });
+      let entry;
+      if (record) {
+        const stdoutBytes = [...(result.stdout ?? [])];
+        const stderrBytes = [...(result.stderr ?? [])];
+        result.stdout = Buffer.from(stdoutBytes).toString("utf8");
+        result.stderr = Buffer.from(stderrBytes).toString("utf8");
+        entry = { program: process.execPath, argv: args, cwd: process.cwd(), code: result.status,
+          stdout: result.stdout, stderr: result.stderr, stdoutBytes, stderrBytes,
+          timedOut: false, env: { ZODCHI_VIDEO_FAIL: fail } };
+        if (result.error) entry.error = String(result.error);
+        record.commands.push(entry);
+        videoRecording.checkStartup(result.status, process.execPath);
+      }
       if (result.error) throw result.error;
       t.log(`${command || "(missing command)"} exit ${result.status}\n${result.stdout}`);
+      const recordedAfter = record ? snapshot(root) : undefined;
+      if (record) observe("snapshot-after", recordedAfter);
       assert.equal(result.status, code, result.stderr || result.stdout);
       assert.match(result.stdout, /^\{[^\r\n]*\}\r?\n$/u);
       const answer = JSON.parse(result.stdout);
+      if (entry) entry.json = answer;
       assert.equal(answer.api, 1);
       assert.ok(!Object.hasOwn(answer, "plugin"));
       if (code === 0) {
@@ -60,7 +95,18 @@ export default function register({ scenario, ROOT }) {
       assert.equal(answer.ok, ok, result.stdout);
       if (!ok) assert.ok(typeof answer.error === "string" && answer.error.length);
       if (Object.hasOwn(answer, "manifestSha256")) assert.equal(answer.manifestSha256, sha(fs.readFileSync(file)));
-      if (!ok || command === "video-check") assert.deepEqual(snapshot(root), before);
+      if (!ok || command === "video-check") assert.deepEqual(recordedAfter ?? snapshot(root), before);
+      if (record) {
+        if (ok && command === "video-render-new") {
+          assert.equal(answer.path, `renders/${answer.render}/${answer.render}.${fields.ext}`);
+          assert.match(answer.render, /^r[1-9]\d*$/u);
+          assert.equal(answer.absolutePath, path.join(dir, answer.path));
+          const parent = path.dirname(answer.absolutePath);
+          assert.equal(fs.realpathSync(parent), parent);
+          assert.equal(fs.lstatSync(answer.absolutePath, { throwIfNoEntry: false }), undefined);
+        }
+        t.ok(true, "video helper exit, reply and fixture checks passed");
+      }
       return answer;
     }
     const refuse = (command, fields, options) => call(command, fields, { ...options, ok: false });
@@ -85,7 +131,12 @@ export default function register({ scenario, ROOT }) {
     return { root, dir, read, write, edit, call, refuse, addEditorial, finish };
   }
 
-  scenario("video-manifest-init", "create once, distinguish refusals from usage, roll back a failed init", t => {
+  const registerScenario = (name, description, run) => scenario(name, description, t => {
+    run(t);
+    if (record) t.ok(true, "video scenario assertions passed");
+  });
+
+  registerScenario("video-manifest-init", "create once, distinguish refusals from usage, roll back a failed init", t => {
     const w = fixture(t);
     for (const fields of [{ ...init, id: "bad id" }, { ...init, format: "square" }]) w.refuse("video-init", fields);
     w.refuse("video-init", { format: "long" }, { code: 2 });
@@ -106,7 +157,7 @@ export default function register({ scenario, ROOT }) {
     fresh.call("video-init", init);
   });
 
-  scenario("video-manifest-check", "validate structure, readiness and warnings independently without writing", t => {
+  registerScenario("video-manifest-check", "validate structure, readiness and warnings independently without writing", t => {
     const w = fixture(t);
     w.refuse("video-check");
     fs.writeFileSync(path.join(w.dir, "manifest.json"), "{");
@@ -163,7 +214,7 @@ export default function register({ scenario, ROOT }) {
     assert.deepEqual(w.call("video-check").renders.map(row => row.id), ["r2"]);
   });
 
-  scenario("video-manifest-renders", "reserve distinct paths, record final bytes and undo failed allocations", t => {
+  registerScenario("video-manifest-renders", "reserve distinct paths, record final bytes and undo failed allocations", t => {
     const w = fixture(t);
     w.call("video-init", init);
     const first = w.call("video-render-new", build);
@@ -198,7 +249,7 @@ export default function register({ scenario, ROOT }) {
     w.refuse("video-render-done", { render: second.render, ok: false });
   });
 
-  scenario("video-manifest-status", "relay owner decisions for the exact bytes and cuts the owner approved", t => {
+  registerScenario("video-manifest-status", "relay owner decisions for the exact bytes and cuts the owner approved", t => {
     const w = fixture(t);
     w.call("video-init", init);
     w.addEditorial();
@@ -270,7 +321,7 @@ export default function register({ scenario, ROOT }) {
     assert.deepEqual(w.call("video-check", { verifyFiles: true }).errors, []);
   });
 
-  scenario("video-manifest-paths", "confine helper files, refuse linked media, only stat source paths", t => {
+  registerScenario("video-manifest-paths", "confine helper files, refuse linked media, only stat source paths", t => {
     const w = fixture(t);
     for (const dir of ["relative", w.dir + "/../video", w.dir + "\\..\\video", path.join(w.dir, "missing")]) {
       w.refuse("video-init", { ...init, dir });

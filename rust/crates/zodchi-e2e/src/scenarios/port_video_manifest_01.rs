@@ -1,4 +1,4 @@
-use super::{observe, record_flow, Observations};
+use super::{record_flow, Observations};
 use crate::harness::{real_path, World};
 use serde_json::{json, Map, Value};
 use std::{
@@ -324,10 +324,11 @@ impl Fixture<'_> {
 
     fn call(&mut self, command: &str, fields: Value, options: Call<'_>) -> io::Result<Value> {
         let before = snapshot(&self.root)?;
-        observe(
+        observe_snapshot(
             self.world,
             self.observations,
             "snapshot-before",
+            &self.root,
             snapshot_value(&before),
         );
         let mut argv = vec![self.helper.to_string_lossy().into_owned()];
@@ -348,10 +349,11 @@ impl Fixture<'_> {
         }
         let (code, stdout, stderr) = self.run_node(&argv, options.fault)?;
         let after = snapshot(&self.root)?;
-        observe(
+        observe_snapshot(
             self.world,
             self.observations,
             "snapshot-after",
+            &self.root,
             snapshot_value(&after),
         );
         let name = if command.is_empty() {
@@ -430,6 +432,22 @@ impl Fixture<'_> {
                 after == before,
             )?;
         }
+        if !options.refused && command == ALLOCATE {
+            let absolute = answer["absolutePath"].as_str().map(Path::new);
+            let relative = answer["path"].as_str().unwrap_or("");
+            let parent = absolute.and_then(Path::parent);
+            self.assert(
+                "allocation is contained by the fixture renders directory",
+                absolute == Some(self.dir.join(relative).as_path())
+                    && parent.and_then(Path::parent) == Some(self.dir.join("renders").as_path())
+                    && parent.is_some_and(|dir| real_path(dir).is_ok_and(|real| real == dir))
+                    && absolute.is_some_and(|file| {
+                        fs::symlink_metadata(file)
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                    }),
+            )?;
+        }
+        self.world.commands.last_mut().expect("helper recorded")["json"] = answer.clone();
         Ok(answer)
     }
 
@@ -663,7 +681,21 @@ fn snapshot_value(entries: &[(PathBuf, Entry)]) -> Value {
     )
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(super) fn observe_snapshot(
+    world: &World,
+    observations: &mut Observations,
+    name: &str,
+    root: &Path,
+    entries: Value,
+) {
+    observations.push(json!({
+        "afterCommands": world.commands.len(),
+        "name": name,
+        "value": {"root": root, "entries": entries},
+    }));
+}
+
+pub(super) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

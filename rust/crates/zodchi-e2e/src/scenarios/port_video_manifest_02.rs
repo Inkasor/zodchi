@@ -1,4 +1,7 @@
-use super::{observe, Observations};
+use super::{
+    port_video_manifest_01::{base64, observe_snapshot},
+    Observations,
+};
 use crate::harness::World;
 use serde_json::{json, Value};
 use std::{
@@ -196,10 +199,11 @@ impl<'a> Fixture<'a> {
 
     fn invoke(&mut self, command: &str, fields: Value, ok: bool, fail: &str) -> io::Result<Value> {
         let before = snapshot(&self.root)?;
-        observe(
+        observe_snapshot(
             self.world,
             self.observations,
-            "before-helper",
+            "snapshot-before",
+            &self.root,
             json!(&before.entries),
         );
         let mut spec = json!({"api": 1, "dir": self.dir});
@@ -216,10 +220,11 @@ impl<'a> Fixture<'a> {
         ];
         let command_result = run_helper(self.world, &self.cwd, &argv, fail);
         let after = snapshot(&self.root)?;
-        observe(
+        observe_snapshot(
             self.world,
             self.observations,
-            "after-helper",
+            "snapshot-after",
+            &self.root,
             json!(&after.entries),
         );
         let (code, stdout, stderr) = command_result?;
@@ -275,6 +280,17 @@ impl<'a> Fixture<'a> {
                 before == after,
             )?;
         }
+        if ok && command == "video-render-new" {
+            let absolute = self.render_path(&answer)?;
+            let relative = answer["path"].as_str().unwrap_or("");
+            self.require(
+                "allocation reports the contained path and leaves media absent",
+                absolute == self.dir.join(relative)
+                    && fs::symlink_metadata(&absolute)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+            )?;
+        }
+        self.world.commands.last_mut().expect("helper recorded")["json"] = answer.clone();
         Ok(answer)
     }
 }
@@ -309,7 +325,7 @@ fn snapshot(root: &Path) -> io::Result<Snapshot> {
             snapshot.modified.push(info.modified()?);
             snapshot
                 .entries
-                .push(json!([name, "file", fs::read(path)?]));
+                .push(json!([name, "file", base64(&fs::read(path)?)]));
         }
         Ok(())
     }
