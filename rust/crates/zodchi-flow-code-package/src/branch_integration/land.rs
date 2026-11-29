@@ -8,7 +8,7 @@ use super::{
 use crate::integrate::field;
 use serde_json::{json, Value};
 use std::{fs, path::Path};
-use zodchi_core::util::{fail, iso, sha256_hex, write_atomic, GatewayError, Result};
+use zodchi_core::util::{fail, iso, sha256_hex, write_atomic, Result};
 use zodchi_flow_engine::{boundary::cut, git::Git};
 
 pub(crate) fn land(

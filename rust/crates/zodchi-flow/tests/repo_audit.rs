@@ -205,6 +205,15 @@ fn result(out: Output, code: i32) -> Value {
 #[test]
 fn preview_and_comparison_use_pinned_blobs() {
     let fixture = Fixture::new();
+    let help = Command::new(&fixture_binaries::binaries().cli)
+        .args(["flow", "repo-audit", "--help"])
+        .current_dir(&fixture.root)
+        .env("ZODCHI_HOME", fixture.root.join("zodchi"))
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{}", String::from_utf8_lossy(&help.stderr));
+    let entry: Value = serde_json::from_slice(&help.stdout).unwrap();
+    assert_eq!(entry["required"], json!(["left", "right", "questions"]));
     let preview = result(fixture.start(&fixture.args, true, None), 0);
     assert_eq!(preview["sides"]["left"]["files"][0]["lineCount"], 2);
     assert_eq!(preview["sides"]["right"]["files"][0]["path"], PATH);
