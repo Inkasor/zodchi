@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const id = 'gateway-wait-keys-first-missing';
-const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs'];
+const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', 'flow-isolated-apply'];
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, 'rust', 'target'));
 
@@ -16,10 +16,27 @@ const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, '
 // path (behind a \\?\ or \\.\ prefix) is a different stimulus to the product, not a value that differs between runs.
 const plainRoot = root => !/^[\\/]{2}[?.][\\/]/.test(root);
 
+// Formatting is diagnostic only; comparison always uses the original values.
+function mismatch(field, expected, actual, roots) {
+  const display = value => {
+    if (field.includes('Bytes') && Array.isArray(value)) value = Buffer.from(value).toString('utf8');
+    else if (field.includes('Bytes') && typeof value === 'string') value = Buffer.from(value, 'latin1').toString('utf8');
+    let text = JSON.stringify(value) ?? String(value);
+    for (const root of roots) {
+      const escaped = JSON.stringify(root).slice(1, -1);
+      const twiceEscaped = JSON.stringify(escaped).slice(1, -1);
+      text = text.split(twiceEscaped).join('<root>');
+      text = text.split(escaped).join('<root>');
+    }
+    return text;
+  };
+  return `${field}: expected ${display(expected)}; actual ${display(actual)}`;
+}
+
 export function compare(a, b, nodeExe, rustExe) {
   if (a.scenario !== id || b.scenario !== id) return compareJobs(a, b, nodeExe, rustExe);
   const fail = message => { throw new Error(message); };
-  const equal = (x, y, field) => { if (!isDeepStrictEqual(x, y)) fail(field); };
+  const equal = (x, y, field) => { if (!isDeepStrictEqual(x, y)) fail(mismatch(field, x, y, [a.root, b.root])); };
   for (const [r, executable] of [[a, nodeExe], [b, rustExe]]) {
     if (r.scenario !== id || r.verdict !== 'pass' || !path.isAbsolute(r.root)) fail('scenario or verdict');
     if (!plainRoot(r.root)) fail('root form');
@@ -122,9 +139,6 @@ function bindToken(field, token, validate) {
 // except the elapsed column of status text lines.
 function bindBytes(bytes, root, fields = []) {
   let text = Buffer.from(bytes).toString('latin1');
-  for (const value of [root, JSON.stringify(root).slice(1, -1)]) {
-    text = text.split(Buffer.from(value).toString('latin1')).join('<root>');
-  }
   if (fields.length) {
     const rewritten = rewriteJson(text, (path, token) => {
       const parent = path.slice(0, -1), field = path.at(-1);
@@ -145,6 +159,63 @@ function bindBytes(bytes, root, fields = []) {
     text = text.replace(/^(\S+ [a-z]+ )(0|[1-9]\d*)(s\r?)$/gm, '$1\u0000seconds\u0000$3');
   }
   return text;
+}
+
+// Wave inputs are captured before each invocation, including missing package files.
+// Only the plan's repo and packages[*].args, and each args file's repo, are paths.
+export function compareWaveInputs(a, b, leftRoot, rightRoot) {
+  const normalize = (inputs, root) => {
+    const dir = path.join(root, 'flow-wave-validate');
+    const repo = path.join(dir, 'repo');
+    const plan = path.join(dir, 'wave.json');
+    if (!inputs || inputs.plan?.path !== plan || !Array.isArray(inputs.packages)) throw new Error('wave input paths');
+    // Every invocation in this scenario writes the plan immediately before the
+    // command. Equal missing plans are not evidence of equivalent stimuli.
+    if (inputs.plan.bytes === null || inputs.plan.bytes === undefined) throw new Error('wave plan missing');
+    const rewrite = (bytes, visitor) => {
+      if (bytes === null) return null;
+      if (!Array.isArray(bytes) || bytes.some(n => !Number.isInteger(n) || n < 0 || n > 255)) throw new Error('wave input bytes');
+      const text = Buffer.from(bytes).toString('utf8');
+      if (!Buffer.from(text, 'utf8').equals(Buffer.from(bytes))) return Buffer.from(bytes).toString('latin1');
+      return rewriteJson(text, visitor) ?? text;
+    };
+    const expected = ['a.json', 'b.json', 'c.json', 'missing.json'].map(file => path.join(dir, file));
+    const pathToken = (token, allowed) => {
+      let value;
+      try { value = JSON.parse(token); } catch { throw new Error('wave input path token'); }
+      if (!allowed.includes(value)) throw new Error('wave input path value');
+      return bound(`wave:${path.basename(value)}`);
+    };
+    const planBytes = rewrite(inputs.plan.bytes, (p, token) => {
+      if (p.length === 1 && p[0] === 'repo') return pathToken(token, [repo]);
+      if (p.length === 3 && p[0] === 'packages' && Number.isInteger(p[1]) && p[2] === 'args') {
+        // The fixture changes only package a to missing.json; b and c retain
+        // their own files. Do not bind an arbitrary package-to-file mapping.
+        const allowed = [[expected[0], expected[3]], [expected[1]], [expected[2]]][p[1]];
+        if (!allowed) throw new Error('wave package index');
+        return pathToken(token, allowed);
+      }
+    });
+    const packages = inputs.packages.map(item => {
+      if (!expected.includes(item.path)) throw new Error('wave package path');
+      if (item.path === expected[3] ? item.bytes !== null : item.bytes == null) throw new Error('wave package presence');
+      return { path: path.basename(item.path), bytes: rewrite(item.bytes, (p, token) => {
+        if (p.length === 1 && p[0] === 'repo') return pathToken(token, [repo]);
+      }) };
+    });
+    if (inputs.plan.bytes !== null) {
+      let parsed;
+      try { parsed = JSON.parse(Buffer.from(inputs.plan.bytes).toString('utf8')); } catch { throw new Error('wave plan JSON'); }
+      if (parsed?.repo !== repo || !Array.isArray(parsed.packages) || parsed.packages.length !== 3 ||
+          parsed.packages.some((item, i) => item?.id !== ['a', 'b', 'c'][i] || typeof item.args !== 'string')) {
+        throw new Error('wave plan structure');
+      }
+      const referenced = Array.isArray(parsed?.packages) ? parsed.packages.filter(item => typeof item?.args === 'string').map(item => path.resolve(repo, item.args)) : [];
+      if (!isDeepStrictEqual(inputs.packages.map(item => item.path), referenced)) throw new Error('wave package references');
+    } else if (inputs.packages.length) throw new Error('wave package references');
+    return { planBytes, packages };
+  };
+  if (!isDeepStrictEqual(normalize(a, leftRoot), normalize(b, rightRoot))) throw new Error('wave inputs');
 }
 
 // The binding locations of a command's stdout, chosen by the command's form, the same for every scenario.
@@ -221,7 +292,7 @@ function collapseProbes(r) {
 
 function compareJobs(a, b, nodeExe, rustExe) {
   const fail = message => { throw new Error(message); };
-  const equal = (x, y, field) => { if (!isDeepStrictEqual(x, y)) fail(field); };
+  const equal = (x, y, field) => { if (!isDeepStrictEqual(x, y)) fail(mismatch(field, x, y, [a.root, b.root])); };
   if (!scenarios.slice(1).includes(a.scenario) || a.scenario !== b.scenario) fail('scenario');
   const observations = [];
   for (const [r, exe] of [[a, nodeExe], [b, rustExe]]) {
@@ -231,11 +302,15 @@ function compareJobs(a, b, nodeExe, rustExe) {
     const repo = path.join(r.root, r.scenario, 'repo');
     equal(r.commands[0].program, 'git', 'git executable');
     equal(r.commands[0].cwd, r.root, 'git cwd');
-    equal(r.commands[0].argv, ['-c', 'init.defaultBranch=main', 'init', '-q', repo], 'git argv');
+    const initRepo = r.scenario.startsWith('flow-') ? path.join(r.root, 'flow-seed', 'repo') : repo;
+    equal(r.commands[0].argv, ['-c', 'init.defaultBranch=main', 'init', '-q', initRepo], 'git argv');
+    let moved = false;
     r.commands.forEach((c, i) => {
       if (i) {
         equal(c.program, exe, `step ${i} executable`);
-        equal(c.cwd, repo, `step ${i} cwd`);
+        const movedRepo = path.join(r.root, 'flow-isolated-apply-moved', 'repo');
+        if (r.scenario === 'flow-isolated-apply' && c.cwd === movedRepo) moved = true;
+        equal(c.cwd, moved ? movedRepo : repo, `step ${i} cwd`);
       }
       equal(c.timedOut, false, `step ${i} timeout`);
       for (const field of ['stdoutBytes', 'stderrBytes', ...(c.inputBytes === undefined ? [] : ['inputBytes'])]) {
@@ -250,17 +325,187 @@ function compareJobs(a, b, nodeExe, rustExe) {
   }
   const ac = collapseProbes(a), bc = collapseProbes(b);
   equal(ac.length, bc.length, 'step count');
-  const bind = (s, root) => s.split(root).join('<root>');
-  equal(a.assertions.map(x => ({...x, name: bind(x.name, a.root)})), b.assertions.map(x => ({...x, name: bind(x.name, b.root)})), 'assertions');
+  const argv = (c, r, index) => c.argv.map((value, position) => {
+    const repo = path.join(r.root, r.scenario, 'repo');
+    const initRepo = r.scenario.startsWith('flow-') ? path.join(r.root, 'flow-seed', 'repo') : repo;
+    if (index === 0 && position === 4 && value === initRepo) return '<init-repo>';
+    if (r.scenario === 'flow-isolated-apply' && c.argv.slice(0, 3).join(' ') === 'flow code-package --args' && position === 3) {
+      const fixture = c.cwd === repo ? r.scenario : 'flow-isolated-apply-moved';
+      const dir = path.join(r.root, fixture);
+      if (path.dirname(value) !== dir || !/^args-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/.test(path.basename(value))) fail('flow args argv');
+      return `<${fixture}-args>`;
+    }
+    if (r.scenario === 'flow-wave-validate' && position === 3 && c.argv.slice(0, 3).join(' ') === 'flow wave validate') {
+      if (value !== path.join(r.root, r.scenario, 'wave.json')) fail('wave plan argv');
+      return '<wave-plan>';
+    }
+    if (r.scenario === 'gateway-batch-submit' && ['submit', 'wait'].includes(c.argv[0]) && position > 0 && c.argv[position - 1] === '--list') {
+      const files = ['batch-list-fields.json', 'submit.json', 'duplicate.json', 'role.json', 'prompt.json', 'out.json', 'mixed.json', 'field.json', 'sibling.json', 'conflict.json'];
+      const file = files.find(file => value === path.join(repo, file));
+      if (!file && c.argv[0] === 'wait' && !path.isAbsolute(value)) return value;
+      if (!file) fail('submit list argv');
+      return `<repo>/${file}`;
+    }
+    if (['gateway-wait-many', 'gateway-batch-submit', 'cli-status', 'cli-submit-pipe', 'cli-parallel-jobs'].includes(r.scenario) && ['run', 'submit'].includes(c.argv[0]) && position > 0 && c.argv[position - 1] === '--prompt') {
+      const files = { 'gateway-wait-many': ['plain.md', 'fail.md', 'original.md', 'changed.md', 'fresh.md'], 'gateway-batch-submit': ['original.md', 'changed.md', 'fresh.md'], 'cli-status': ['done.md', 'live.md'], 'cli-submit-pipe': ['pipe.md'], 'cli-parallel-jobs': ['reader-1', 'reader-2', 'reader-3', 'reader-4', 'm-second', 'a-third', 'default-1', 'default-2', 'default-3', 'default-4', 'default-5', 'writer-1', 'writer-2'] };
+      for (const file of files[r.scenario]) {
+        if (value === path.join(r.root, r.scenario, 'prompts', file)) return `<prompts>/${file}`;
+      }
+      if (!path.isAbsolute(value)) return value;
+      fail('prompt argv');
+    }
+    // Only absolute list arguments used by the wait-many fixture are bound.
+    if (r.scenario === 'gateway-wait-many' && position > 0 && c.argv[position - 1] === '--list') {
+      for (const file of ['same.json', 'siblings.json', 'form.json', 'empty.json', 'repeat.json', 'held-a-b.json', 'held-c-d.json', 'held-e.json', 'subset.json', 'mixed.json', 'unwritable.json', 'submit.json', 'conflict.json', 'prompt.json', 'role.json', 'out.json', 'field.json', 'sibling.json']) {
+        if (value === path.join(repo, file)) return `<repo>/${file}`;
+      }
+      // Some preflight commands deliberately pass a relative path. It is
+      // literal input, not a root binding.
+      if (path.isAbsolute(value)) fail('wait list argv');
+    }
+    return value;
+  });
+  // Only the list paths in these preflight assertion names are generated.
+  const assertions = r => r.assertions.map(assertion => {
+    if (r.scenario.startsWith('flow-') && assertion.name.startsWith('the fixture has its baseline commit ')) {
+      const seed = path.join(r.root, 'flow-seed', 'repo');
+      const result = spawnSync('git', ['-C', seed, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+      const commit = result.stdout?.trim();
+      if (result.status !== 0 || !/^[0-9a-f]{40}$/.test(commit || '') || assertion.name !== `the fixture has its baseline commit ${commit}`) fail('seed baseline assertion');
+      return { ...assertion, name: 'the fixture has its baseline commit <seed>' };
+    }
+    if (r.scenario !== 'gateway-wait-many') return assertion;
+    const repo = path.join(r.root, r.scenario, 'repo');
+    for (const [prefix, file, suffix] of [
+      ['refuse wait --list ', 'form.json', ''],
+      ['refuse wait --all --any --list ', 'form.json', ''],
+      ['refuse wait --all --list ', 'form.json', ' --out wrong.md'],
+      ['refuse wait --all --list ', 'empty.json', ''],
+      ['refuse wait --all --list ', 'repeat.json', ''],
+    ]) {
+      if (assertion.name === prefix + path.join(repo, file) + suffix)
+        return { ...assertion, name: prefix + `<repo>/${file}` + suffix };
+    }
+    return assertion;
+  });
+  equal(assertions(a), assertions(b), 'assertions');
   for (let i = 0; i < ac.length; i++) {
     const x = ac[i], y = bc[i];
-    equal(x.argv.map(s => bind(s, a.root)), y.argv.map(s => bind(s, b.root)), `step ${i} argv`);
+    if (i && a.scenario === 'flow-isolated-apply') {
+      const fixture = (r, c) => path.relative(r.root, c.cwd);
+      equal(fixture(a, x), fixture(b, y), `step ${i} cwd fixture`);
+    }
+    if (a.scenario === 'flow-wave-validate' && x.argv.slice(0, 3).join(' ') === 'flow wave validate') {
+      compareWaveInputs(x.waveInputs, y.waveInputs, a.root, b.root);
+    }
+    equal(argv(x, a, i), argv(y, b, i), `step ${i} argv`);
     equal(x.code, y.code, `step ${i} exit`);
     for (const field of ['stdoutBytes', 'stderrBytes', 'inputBytes']) {
       if (x[field] === undefined || y[field] === undefined) equal(x[field], y[field], `step ${i} ${field}`);
       else {
         const fields = field === 'stdoutBytes' ? outputFields(x) : [];
-        let left = bindBytes(x[field], a.root, fields), right = bindBytes(y[field], b.root, fields);
+        const fixtureBytes = (bytes, r, c) => {
+          const repo = path.join(r.root, r.scenario, 'repo');
+          const list = c.argv[c.argv.indexOf('--list') + 1];
+          const file = path.basename(list || '');
+          let text = Buffer.from(bytes).toString('latin1');
+          const jsonPath = (token, expected, label) => {
+            // JSON strings are decoded from UTF-8 before matching; preserve the other bytes.
+            let value;
+            try { value = JSON.parse(Buffer.from(token, 'latin1').toString('utf8')); } catch { return; }
+            if (value === expected) return JSON.stringify(`\u0000fixture:${label}\u0000`);
+          };
+          if (field === 'stdoutBytes' && r.scenario === 'cli-parallel-jobs' && isDeepStrictEqual(c.argv, ['roles'])) {
+            const roles = ['ask', 'builder', 'judge', 'picture', 'structured'];
+            text = rewriteJson(text, (p, token) => {
+              if (p.length === 2 && Number.isInteger(p[0]) && p[1] === 'source' && roles[p[0]])
+                return jsonPath(token, path.join(r.root, r.scenario, 'roles', `${roles[p[0]]}.json`), `role:${roles[p[0]]}`);
+            }) ?? text;
+          }
+          if (field === 'stdoutBytes' && outputFields(c).some(f => f === 'job' || f === 'jobs')) {
+            let parsed;
+            try { parsed = JSON.parse(Buffer.from(bytes).toString('utf8')); } catch {}
+            text = rewriteJson(text, (p, token) => {
+              const key = c.argv[c.argv.indexOf('--key') + 1];
+              const answerKeys = { 'cli-status': ['done', 'live'], 'cli-submit-pipe': ['pipe'], 'gateway-wait-many': ['a', 'b', 'e'],
+                'cli-parallel-jobs': ['reader-1', 'reader-2', 'reader-3', 'reader-4', 'm-second', 'a-third', 'default-1', 'default-2', 'default-3', 'default-4', 'default-5', 'writer-1', 'writer-2'] };
+              if (['run', 'job', 'wait'].includes(c.argv[0]) && c.argv.includes('--key') && answerKeys[r.scenario]?.includes(key) && parsed?.job?.key === key &&
+                  p.length === 3 && p[0] === 'job' && p[1] === 'result' && p[2] === 'text')
+                return jsonPath(token, `CODEX_HOME=${path.join(r.root, r.scenario, 'codex-home')}`, 'codex-home');
+              const single = p.length === 2 && p[0] === 'job';
+              const multiple = p.length === 3 && p[0] === 'jobs' && Number.isInteger(p[1]);
+              if (!single && !multiple) return;
+              const row = single ? parsed?.job : parsed?.jobs?.[p[1]];
+              const fieldName = p.at(-1);
+              if (fieldName === 'root') return jsonPath(token, repo, 'job-root');
+              if (fieldName === 'dir' && typeof row?.key === 'string' && /^[a-zA-Z0-9_-]+$/.test(row.key))
+                return jsonPath(token, path.join(repo, '.agent-tmp', 'gateway', row.key), `job-dir:${row.key}`);
+            }) ?? text;
+          }
+          if (field === 'inputBytes' && c.argv.includes('--list')) {
+            const promptFiles = r.scenario === 'gateway-wait-many' ? {
+              'held-a-b.json': ['a.md', 'b.md'], 'held-c-d.json': ['c.md', 'd.md'], 'held-e.json': ['e.md'],
+            } : r.scenario === 'gateway-batch-submit' ? {
+              'batch-list-fields.json': ['batch-list-fields-prompt.txt'], 'conflict.json': ['fresh.md', 'changed.md', 'changed.md'],
+            } : {};
+            const names = promptFiles[file];
+            if (names && list === path.join(repo, file)) text = rewriteJson(text, (p, token) => {
+              if (p.length === 3 && p[0] === 'jobs' && Number.isInteger(p[1]) && p[2] === 'prompt' && names[p[1]])
+                return jsonPath(token, path.join(r.root, r.scenario, 'prompts', names[p[1]]), `prompt:${names[p[1]]}`);
+            }) ?? text;
+          }
+          if (field === 'stdoutBytes' && r.scenario === 'gateway-wait-many' && c.argv[0] === 'wait') {
+            const outputs = { 'held-a-b.json': ['a.out', 'b.out'], 'held-c-d.json': ['c.out', 'd.out'], 'subset.json': ['subset/b'], 'mixed.json': ['failed.out', 'mixed.out'] };
+            const names = outputs[file];
+            if (names && list === path.join(repo, file)) text = rewriteJson(text, (p, token) => {
+              if (p.length === 4 && p[0] === 'jobs' && Number.isInteger(p[1]) && p[2] === 'written' && p[3] === 0 && names[p[1]])
+                return jsonPath(token, path.join(repo, names[p[1]]), `written:${names[p[1]]}`);
+            }) ?? text;
+          }
+          if (field === 'stderrBytes' && r.scenario === 'gateway-batch-submit' && c.argv[0] === 'submit') {
+            const diagnostics = { 'batch-list-fields.json': "unknown field 'roel'", 'mixed.json': '--list excludes --key', 'duplicate.json': "repeated job key 'duplicate-0'" };
+            if (diagnostics[file] && list === path.join(repo, file)) {
+              const needle = Buffer.from(`${list}: ${diagnostics[file]}`).toString('latin1');
+              text = text.replace(needle, `<${file}>: ${diagnostics[file]}`);
+            }
+          }
+          if (field === 'stderrBytes' && r.scenario === 'gateway-wait-many' && c.argv[0] === 'wait' && list === path.join(repo, file)) {
+            const diagnostics = {
+              'same.json': [`x and text-job both write ${path.join(repo, 'Output.md')}`, 'x and text-job both write <Output.md>'],
+              'siblings.json': [`x and text-job both write ${path.join(repo, 'img', 'p-2.png')}`, 'x and text-job both write <img/p-2.png>'],
+              'repeat.json': [`${list}: repeated job key 'x'`, "<repeat.json>: repeated job key 'x'"],
+            };
+            if (diagnostics[file]) text = text.replace(Buffer.from(diagnostics[file][0]).toString('latin1'), diagnostics[file][1]);
+          }
+          if (field === 'stderrBytes' && r.scenario === 'cli-status' && c.argv[0] === 'status' && c.argv.includes('missing')) {
+            const diagnostic = `No job missing in ${path.join(repo, '.agent-tmp', 'gateway')}.`;
+            text = text.replace(Buffer.from(diagnostic).toString('latin1'), 'No job missing in <gateway>.');
+          }
+          if (field === 'stderrBytes' && r.scenario === 'gateway-wait-many' && c.argv[0] === 'wait' && c.argv.includes('b,missing-job')) {
+            const diagnostic = `No job missing-job in ${path.join(repo, '.agent-tmp', 'gateway')}.`;
+            text = text.replace(Buffer.from(diagnostic).toString('latin1'), 'No job missing-job in <gateway>.');
+          }
+          if (field === 'stderrBytes' && r.scenario === 'gateway-batch-submit' && c.argv[0] === 'submit' && list === path.join(repo, file)) {
+            const diagnostics = {
+              'role.json': [`role-2: No role missing-role: looked in ${path.join(repo, '.zodchi', 'roles')}, ${path.join(repo, '.codex', 'gateway')}, ${path.join(r.root, r.scenario, 'roles')}.`, 'role-2: No role missing-role: looked in <roles>.'],
+              'out.json': [`out-0 and out-2 both write ${path.join(repo, 'ANSWER.md')}`, 'out-0 and out-2 both write <answer>'],
+              'sibling.json': [`sibling-0 and sibling-2 both write ${path.join(repo, 'img', 'p-12.png')}`, 'sibling-0 and sibling-2 both write <image>'],
+            };
+            if (diagnostics[file]) text = text.replace(Buffer.from(diagnostics[file][0]).toString('latin1'), diagnostics[file][1]);
+          }
+          return text;
+        };
+        let left = bindBytes(Buffer.from(fixtureBytes(x[field], a, x), 'latin1'), a.root, fields), right = bindBytes(Buffer.from(fixtureBytes(y[field], b, y), 'latin1'), b.root, fields);
+        if (a.scenario === 'flow-wave-validate' && field === 'stderrBytes' && i === 4) {
+          const bindMissing = (text, r) => {
+            const bytes = Buffer.from(text, 'latin1');
+            const diagnostic = Buffer.from(`package a args ${path.join(r.root, r.scenario, 'missing.json')}: `, 'utf8');
+            const at = bytes.indexOf(diagnostic);
+            if (at < 0 || bytes.indexOf(diagnostic, at + 1) !== -1) fail('wave missing args diagnostic');
+            return Buffer.concat([bytes.subarray(0, at), Buffer.from('package a args <missing>: '), bytes.subarray(at + diagnostic.length)]).toString('latin1');
+          };
+          left = bindMissing(left, a); right = bindMissing(right, b);
+        }
         if (a.scenario === 'gateway-batch-submit' && x.argv[0] === 'submit' && x.argv.includes('--quiet') && x.argv.includes('--list') && field === 'stdoutBytes') {
           const normalize = s => {
             if (!/^plain (queued|running|succeeded)\r?\nattached (queued|running|succeeded)\r?\nstructured (queued|running|succeeded)\r?\n$/.test(s)) throw new Error('invalid quiet submission');

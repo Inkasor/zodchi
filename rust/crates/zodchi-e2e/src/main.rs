@@ -1,3 +1,4 @@
+mod flow_world;
 mod harness;
 mod scenarios;
 
@@ -14,7 +15,7 @@ fn main() {
         match arg.as_str() {
             "--list" => {
                 println!(
-                    "[\"gateway-wait-keys-first-missing\",\"cli-status\",\"cli-submit-pipe\",\"gateway-batch-submit\",\"gateway-wait-many\",\"cli-parallel-jobs\"]"
+                    "[\"gateway-wait-keys-first-missing\",\"cli-status\",\"cli-submit-pipe\",\"gateway-batch-submit\",\"gateway-wait-many\",\"cli-parallel-jobs\",\"flow-wave-validate\",\"flow-isolated-apply\"]"
                 );
                 return;
             }
@@ -33,6 +34,8 @@ fn main() {
             "gateway-batch-submit",
             "gateway-wait-many",
             "cli-parallel-jobs",
+            "flow-wave-validate",
+            "flow-isolated-apply",
         ]
         .contains(&names[0].as_str())
         || bin.is_none()
@@ -62,6 +65,8 @@ fn main() {
         "gateway-batch-submit" => scenarios::gateway_batch::submit(&bin, &out, scratch.as_deref()),
         "gateway-wait-many" => scenarios::gateway_batch::wait_many(&bin, &out, scratch.as_deref()),
         "cli-parallel-jobs" => scenarios::gateway_jobs::parallel(&bin, &out, scratch.as_deref()),
+        "flow-wave-validate" => scenarios::flow_wave::validate(&bin, &out, scratch.as_deref()),
+        "flow-isolated-apply" => scenarios::flow_isolated::apply(&bin, &out, scratch.as_deref()),
         _ => scenarios::gateway_wait_keys::run(&bin, &out, mutation.as_deref(), scratch.as_deref()),
     };
     if let Err(e) = result {

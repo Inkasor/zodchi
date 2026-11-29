@@ -67,7 +67,7 @@ if (scratchOption && !recordOption) throw new Error("--scratch-root requires --r
 const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
 if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
-if (record && (argv.length !== 1 || !["gateway-wait-keys-first-missing", "cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+if (record && (argv.length !== 1 || !["gateway-wait-keys-first-missing", "cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs", "flow-isolated-apply", "flow-wave-validate"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
 // Windows keeps the executable of a detached worker locked until it exits. Keep candidate test workers off the
 // build artifacts so the next package can rebuild into the same Cargo target directory.
 const runBinDir = WIN && (binOption || profile === "check") ? path.join(scratch, "bin") : binDir;
@@ -153,6 +153,25 @@ function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = 
   return new Promise((resolve, reject) => {
     const listIndex = args.indexOf("--list");
     const inputBytes = record && listIndex >= 0 && args[listIndex + 1] && fs.existsSync(path.resolve(cwd || process.cwd(), args[listIndex + 1])) ? [...fs.readFileSync(path.resolve(cwd || process.cwd(), args[listIndex + 1]))] : undefined;
+    let waveInputs;
+    if (record && args.slice(0, 3).join(' ') === 'flow wave validate' && args[3]) {
+      const snapshot = file => {
+        try { return [...fs.readFileSync(file)]; }
+        catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+      };
+      const plan = path.resolve(cwd || process.cwd(), args[3]);
+      const bytes = snapshot(plan);
+      waveInputs = { plan: { path: plan, bytes }, packages: [] };
+      if (bytes !== null) {
+        let value;
+        try { value = JSON.parse(Buffer.from(bytes)); } catch { /* preserve malformed bytes */ }
+        if (Array.isArray(value?.packages)) for (const item of value.packages) {
+          if (typeof item?.args !== 'string') continue;
+          const file = path.resolve(cwd || process.cwd(), item.args);
+          waveInputs.packages.push({ path: file, bytes: snapshot(file) });
+        }
+      }
+    }
     const base = path.join(scratch, "outputs", String(++outputs));
     fs.mkdirSync(path.dirname(base), { recursive: true });
     const [outFd, errFd] = [fs.openSync(`${base}.out`, "w"), fs.openSync(`${base}.err`, "w")];
@@ -170,7 +189,7 @@ function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = 
       const out = fs.readFileSync(`${base}.out`, "utf8");
       const err = fs.readFileSync(`${base}.err`, "utf8") + spawnError;
       if (record) {
-        record.commands.push({ program, argv: args, cwd: cwd || process.cwd(), code, stdout: out, stderr: err, stdoutBytes: [...fs.readFileSync(`${base}.out`)], stderrBytes: [...fs.readFileSync(`${base}.err`)], inputBytes, timedOut });
+        record.commands.push({ program, argv: args, cwd: cwd || process.cwd(), code, stdout: out, stderr: err, stdoutBytes: [...fs.readFileSync(`${base}.out`)], stderrBytes: [...fs.readFileSync(`${base}.err`)], inputBytes, waveInputs, timedOut });
       }
       let json = null;
       try { json = JSON.parse(out); } catch { /* not JSON */ }

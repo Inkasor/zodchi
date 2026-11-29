@@ -48,6 +48,7 @@ pub struct World {
     pub out: PathBuf,
     pub commands: Vec<Value>,
     pub assertions: Vec<Value>,
+    pub flow: bool,
 }
 
 // A command in flight is needed to observe waits while fake turns are held.
@@ -96,6 +97,7 @@ impl World {
             out,
             commands: vec![Value::Null; self.commands.len()],
             assertions: vec![],
+            flow: self.flow,
         };
         let program = program.to_owned();
         let args = args.to_owned();
@@ -133,6 +135,20 @@ impl World {
                 }
             }
         };
+        Self::at_root(out, root, name)
+    }
+
+    // A scenario can create another independently configured fixture under the
+    // same scratch root. Move the shared receipt vectors into it so command and
+    // assertion order stays identical to the Node recorder.
+    pub fn next_fixture(&mut self, name: &str) -> io::Result<Self> {
+        let mut next = Self::at_root(&self.out, self.root.clone(), name)?;
+        next.commands = std::mem::take(&mut self.commands);
+        next.assertions = std::mem::take(&mut self.assertions);
+        Ok(next)
+    }
+
+    fn at_root(out: &Path, root: PathBuf, name: &str) -> io::Result<Self> {
         let dir = root.join(name);
         let home = dir.join("home");
         let zhome = dir.join("zodchi-home");
@@ -181,6 +197,7 @@ impl World {
             out: out.to_owned(),
             commands: vec![],
             assertions: vec![],
+            flow: false,
         })
     }
     // The environment of every child, as Node's world() gives it.
@@ -193,11 +210,25 @@ impl World {
             .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
             .env(
                 "ZODCHI_CODEX_BIN",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/e2e/fake-codex.mjs"),
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(if self.flow {
+                    "../../../scripts/e2e/fake-codex-flow.mjs"
+                } else {
+                    "../../../scripts/e2e/fake-codex.mjs"
+                }),
             )
-            .env("ZODCHI_ROLES", &self.roles)
+            .env(
+                "ZODCHI_ROLES",
+                if self.flow {
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../roles")
+                } else {
+                    self.roles.clone()
+                },
+            )
             .env_remove("OPENAI_API_KEY")
             .env_remove("ZODCHI_DENYLIST");
+        if self.flow {
+            command.env_remove("ZODCHI_FLOW_CUT");
+        }
         command
     }
 
@@ -346,11 +377,47 @@ impl World {
         args: &[String],
         cwd: &Path,
     ) -> io::Result<(i32, String, String)> {
+        self.command_with_env(program, args, cwd, &[])
+    }
+
+    /// Apply per-invocation overrides after the isolated fixture environment.
+    /// Flow cut points must affect only the command that requests them.
+    #[allow(dead_code)]
+    pub fn command_with_env(
+        &mut self,
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        overrides: &[(&str, &str)],
+    ) -> io::Result<(i32, String, String)> {
         let n = self.commands.len();
         let stdout = self.out.join(format!("{n}.stdout"));
         let stderr = self.out.join(format!("{n}.stderr"));
         let mut entry = json!({"program": program.to_string_lossy(), "argv": args, "cwd": cwd.to_string_lossy(), "code": null, "stdout": null, "stderr": null, "timedOut": false});
         let result = (|| -> io::Result<(i32, String, String)> {
+            if args.len() >= 4 && args[..3] == ["flow", "wave", "validate"] {
+                fn snapshot(path: &Path) -> io::Result<Option<Vec<u8>>> {
+                    match fs::read(path) {
+                        Ok(bytes) => Ok(Some(bytes)),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+                let plan = cwd.join(&args[3]);
+                let bytes = snapshot(&plan)?;
+                let mut packages = Vec::new();
+                if let Some(value) = bytes.as_ref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()) {
+                    if let Some(items) = value["packages"].as_array() {
+                        for item in items {
+                            if let Some(name) = item["args"].as_str() {
+                                let file = cwd.join(name);
+                                packages.push(json!({"path": file, "bytes": snapshot(&file)?}));
+                            }
+                        }
+                    }
+                }
+                entry["waveInputs"] = json!({"plan": {"path": plan, "bytes": bytes}, "packages": packages});
+            }
             if let Some(index) = args.iter().position(|arg| arg == "--list") {
                 if let Some(path) = args.get(index + 1) {
                     if let Ok(bytes) = fs::read(cwd.join(path)) {
@@ -360,6 +427,7 @@ impl World {
             }
             let mut child = self
                 .configure(Command::new(program))
+                .envs(overrides.iter().copied())
                 .args(args)
                 .current_dir(cwd)
                 .stdin(Stdio::null())
@@ -452,6 +520,20 @@ mod tests {
 
     fn node(script: &str) -> (PathBuf, Vec<String>) {
         (PathBuf::from("node"), vec!["-e".into(), script.into()])
+    }
+
+    #[test]
+    fn next_fixture_preserves_receipts_and_isolates_environment() {
+        let (mut first, out) = world("first-fixture");
+        first.assertion("first".into(), true).unwrap();
+        let second = first.next_fixture("second-fixture").unwrap();
+        assert_eq!(second.root, first.root);
+        assert_ne!(second.repo, first.repo);
+        assert_ne!(second.home, first.home);
+        assert_eq!(second.assertions.len(), 1);
+        assert!(first.assertions.is_empty());
+        assert!(second.codex.join("fake-auth.json").is_file());
+        cleanup(second, out);
     }
 
     #[test]

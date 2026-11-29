@@ -4,7 +4,62 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { buildHarness, compare } from './e2e-pair.mjs';
+import { buildHarness, compare, compareWaveInputs } from './e2e-pair.mjs';
+
+{
+  const make = root => {
+    const dir = path.join(root, 'flow-wave-validate');
+    const repo = path.join(dir, 'repo');
+    const args = ['a', 'b', 'c'].map(name => path.join(dir, `${name}.json`));
+    const bytes = value => [...Buffer.from(JSON.stringify(value))];
+    return { plan: { path: path.join(dir, 'wave.json'), bytes: bytes({ repo, packages: args.map((file, i) => ({ id: ['a', 'b', 'c'][i], args: file })) }) },
+      packages: args.map((file, i) => ({ path: file, bytes: bytes({ repo, files: [`src/${['a', 'b', 'c'][i]}`] }) })) };
+  };
+  const leftRoot = path.resolve('wave-left'), rightRoot = path.resolve('wave-right');
+  const left = make(leftRoot), right = make(rightRoot);
+  compareWaveInputs(left, right, leftRoot, rightRoot);
+  const changed = structuredClone(right);
+  changed.packages[0].bytes = [...Buffer.from(JSON.stringify({ repo: path.join(rightRoot, 'flow-wave-validate', 'repo'), files: ['src/b'] }))];
+  assert.throws(() => compareWaveInputs(left, changed, leftRoot, rightRoot), /wave inputs/);
+  const missing = structuredClone(right); missing.packages[0].bytes = null;
+  assert.throws(() => compareWaveInputs(left, missing, leftRoot, rightRoot), /wave package presence/);
+  const leak = structuredClone(right);
+  leak.packages[0].bytes = [...Buffer.from(JSON.stringify({ repo: path.join(rightRoot, 'flow-wave-validate', 'repo'), files: [rightRoot] }))];
+  assert.throws(() => compareWaveInputs(left, leak, leftRoot, rightRoot), /wave inputs/);
+  const wrongPath = structuredClone(right);
+  const wrong = path.join(rightRoot, 'flow-wave-validate', 'b.json');
+  const wrongPlan = JSON.parse(Buffer.from(wrongPath.plan.bytes).toString());
+  wrongPlan.packages[0].args = wrong;
+  wrongPath.plan.bytes = [...Buffer.from(JSON.stringify(wrongPlan))];
+  wrongPath.packages[0].path = wrong;
+  assert.throws(() => compareWaveInputs(left, wrongPath, leftRoot, rightRoot), /wave input path value/);
+  // Rewriting the plan at the same path must still be observable at each call.
+  const changedPlan = structuredClone(right);
+  const planValue = JSON.parse(Buffer.from(changedPlan.plan.bytes).toString());
+  planValue.packages[0].after = ['unexpected'];
+  changedPlan.plan.bytes = [...Buffer.from(JSON.stringify(planValue))];
+  assert.throws(() => compareWaveInputs(left, changedPlan, leftRoot, rightRoot), /wave inputs/);
+  const omittedSnapshot = structuredClone(right);
+  omittedSnapshot.packages = [];
+  assert.throws(() => compareWaveInputs(left, omittedSnapshot, leftRoot, rightRoot), /wave package references/);
+  const missingPlans = [structuredClone(left), structuredClone(right)];
+  for (const input of missingPlans) { input.plan.bytes = null; input.packages = []; }
+  assert.throws(() => compareWaveInputs(...missingPlans, leftRoot, rightRoot), /wave plan missing/);
+  const malformed = [structuredClone(left), structuredClone(right)];
+  for (const input of malformed) { input.plan.bytes = [...Buffer.from('{}')]; input.packages = []; }
+  assert.throws(() => compareWaveInputs(...malformed, leftRoot, rightRoot), /wave plan structure/);
+  const bothMissingLeft = structuredClone(left), bothMissingRight = structuredClone(right);
+  bothMissingLeft.packages[0].bytes = null;
+  bothMissingRight.packages[0].bytes = null;
+  assert.throws(() => compareWaveInputs(bothMissingLeft, bothMissingRight, leftRoot, rightRoot), /wave package presence/);
+  const unexpectedFile = structuredClone(right);
+  const missingPath = path.join(rightRoot, 'flow-wave-validate', 'missing.json');
+  const missingPlan = JSON.parse(Buffer.from(unexpectedFile.plan.bytes).toString());
+  missingPlan.packages[0].args = missingPath;
+  unexpectedFile.plan.bytes = [...Buffer.from(JSON.stringify(missingPlan))];
+  unexpectedFile.packages[0].path = missingPath;
+  assert.throws(() => compareWaveInputs(left, unexpectedFile, leftRoot, rightRoot), /wave package presence/);
+}
 
 const pair = path.join(path.dirname(fileURLToPath(import.meta.url)), 'e2e-pair.mjs');
 const scenario = 'gateway-wait-keys-first-missing';
@@ -23,6 +78,72 @@ function fixture(root, exe) {
 const nodeExe = path.resolve('node-exe'); const rustExe = path.resolve('rust-exe');
 const a = fixture(path.resolve('node-root'), nodeExe); const b = fixture(path.resolve('rust-root'), rustExe);
 compare(a, b, nodeExe, rustExe);
+// The isolated scenario changes checkout exactly once, and arguments must belong
+// to that checkout. A switch at different command positions is not parity.
+{
+  const make = (root, exe) => {
+    const name = 'flow-isolated-apply';
+    const command = fixtureName => ({ program: exe, cwd: path.join(root, fixtureName, 'repo'),
+      argv: ['flow', 'code-package', '--args', path.join(root, fixtureName, 'args-00000000-0000-4000-8000-000000000001.json')],
+      code: 0, stdoutBytes: [], stderrBytes: [], timedOut: false });
+    return { scenario: name, root, verdict: 'pass', assertions: [{ name: 'checked', passed: true }], commands: [
+      { program: 'git', cwd: root, argv: ['-c', 'init.defaultBranch=main', 'init', '-q', path.join(root, 'flow-seed', 'repo')], code: 0, stdoutBytes: [], stderrBytes: [], timedOut: false },
+      command(name), command(`${name}-moved`),
+    ] };
+  };
+  const left = make(path.resolve('node-root'), nodeExe), right = make(path.resolve('rust-root'), rustExe);
+  compare(left, right, nodeExe, rustExe);
+  const wrong = structuredClone(right);
+  wrong.commands[2].argv[3] = right.commands[1].argv[3];
+  assert.throws(() => compare(left, wrong, nodeExe, rustExe), /flow args argv/);
+  const switchBack = structuredClone(right);
+  switchBack.commands.push(structuredClone(right.commands[1]));
+  assert.throws(() => compare(left, switchBack, nodeExe, rustExe), /cwd/);
+}
+// Exercise wave snapshots through the paired comparator, not just the helper.
+{
+  const make = (root, exe) => {
+    const dir = path.join(root, 'flow-wave-validate'), repo = path.join(dir, 'repo');
+    const plan = path.join(dir, 'wave.json'), args = ['a', 'b', 'c'].map(name => path.join(dir, `${name}.json`));
+    const bytes = value => [...Buffer.from(JSON.stringify(value))];
+    return { scenario: 'flow-wave-validate', root, verdict: 'pass', assertions: [{ name: 'checked', passed: true }], commands: [
+      { program: 'git', cwd: root, argv: ['-c', 'init.defaultBranch=main', 'init', '-q', path.join(root, 'flow-seed', 'repo')], code: 0, stdoutBytes: [], stderrBytes: [], timedOut: false },
+      { program: exe, cwd: repo, argv: ['flow', 'wave', 'validate', plan], code: 0, stdoutBytes: [], stderrBytes: [], timedOut: false,
+        waveInputs: { plan: { path: plan, bytes: bytes({ repo, packages: args.map((file, i) => ({ id: ['a', 'b', 'c'][i], args: file })) }) }, packages: args.map((file, i) => ({ path: file, bytes: bytes({ repo, files: [`src/${['a', 'b', 'c'][i]}`] }) })) } },
+    ] };
+  };
+  const left = make(path.resolve('node-root'), nodeExe), right = make(path.resolve('rust-root'), rustExe);
+  compare(left, right, nodeExe, rustExe);
+  const unicodeLeft = make(path.resolve('\u0442\u0435\u0441\u0442-left'), nodeExe), unicodeRight = make(path.resolve('\u0442\u0435\u0441\u0442-right'), rustExe);
+  for (const r of [unicodeLeft, unicodeRight]) {
+    while (r.commands.length < 5) r.commands.push(structuredClone(r.commands[1]));
+    r.commands[4].stderrBytes = [...Buffer.from(`package a args ${path.join(r.root, r.scenario, 'missing.json')}: absent`)];
+  }
+  compare(unicodeLeft, unicodeRight, nodeExe, rustExe);
+  unicodeRight.commands[4].stderrBytes.push(33);
+  assert.throws(() => compare(unicodeLeft, unicodeRight, nodeExe, rustExe), /stderrBytes/);
+  const changed = structuredClone(right);
+  changed.commands[1].waveInputs.packages[0].bytes.push(32);
+  assert.throws(() => compare(left, changed, nodeExe, rustExe), /wave inputs/);
+  const seed = structuredClone(right);
+  seed.commands[0].argv[4] = path.join(seed.root, seed.scenario, 'repo');
+  assert.throws(() => compare(left, seed, nodeExe, rustExe), /git argv/);
+  for (const record of [left, right]) {
+    for (let i = 0; i < 3; i++) record.commands.push(structuredClone(record.commands[1]));
+    record.commands[4].stderrBytes = [...Buffer.from(`package a args ${path.join(record.root, record.scenario, 'missing.json')}: missing\n`)];
+  }
+  compare(left, right, nodeExe, rustExe);
+  for (const record of [left, right]) record.commands[4].stderrBytes.push(...Buffer.from(`unrelated ${record.root}`));
+  assert.throws(() => compare(left, right, nodeExe, rustExe), /stderrBytes/);
+}
+// The list path is bound in its diagnostic, but another occurrence in an unrelated
+// message must remain visible to the comparator.
+{
+  const left = structuredClone(a), right = structuredClone(b);
+  left.commands[1].stderrBytes.push(...Buffer.from(`\nunrelated: ${left.root}`));
+  right.commands[1].stderrBytes.push(...Buffer.from(`\nunrelated: ${right.root}`));
+  assert.throws(() => compare(left, right, nodeExe, rustExe), /stderr/);
+}
 for (const field of ['stdoutBytes', 'stderrBytes', 'inputBytes']) {
   const left = structuredClone(a); const right = structuredClone(b);
   left.commands[1][field].push(0xff);
@@ -42,6 +163,10 @@ for (const name of ['cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'ga
   const left = record(path.resolve('node-root'), nodeExe), right = record(path.resolve('rust-root'), rustExe);
   right.commands[1].stdoutBytes = [...Buffer.from('{"elapsedSeconds":2,"key":"a"}')];
   compare(left, right, nodeExe, rustExe);
+  const assertionLeft = structuredClone(left), assertionRight = structuredClone(right);
+  assertionLeft.assertions[0].name = `unrelated ${left.root}`;
+  assertionRight.assertions[0].name = `unrelated ${right.root}`;
+  assert.throws(() => compare(assertionLeft, assertionRight, nodeExe, rustExe), /assertions/);
   const timestampLeft = structuredClone(left), timestampRight = structuredClone(right);
   timestampLeft.commands[1].stdoutBytes = [...Buffer.from('{"job":{"createdAt":"2026-11-28T18:58:49.123Z","key":"a"}}')];
   timestampRight.commands[1].stdoutBytes = [...Buffer.from('{"job":{"createdAt":"2027-01-02T03:04:05.678Z","key":"a"}}')];
@@ -236,6 +361,78 @@ fails(/stdout/, 'cli-status', ['wait', '--key', 'a'], '{"job":{"key":"a","worker
   compare(left, right, nodeExe, rustExe);
   right.commands[1].stderrBytes = [...Buffer.from('warning\n')];
   assert.throws(() => compare(left, right, nodeExe, rustExe), /step 1 stderrBytes/);
+}
+// Roots in undeclared diagnostic, JSON and argv locations remain observable differences.
+{
+  for (const name of ['cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs']) {
+    for (const field of ['stdoutBytes', 'stderrBytes', 'inputBytes']) {
+      const [left, right] = job(name, ['wait', '--key', 'a'], '{}', '{}');
+      left.commands[1][field] = [...Buffer.from(`unrelated ${left.root}`)];
+      right.commands[1][field] = [...Buffer.from(`unrelated ${right.root}`)];
+      assert.throws(() => compare(left, right, nodeExe, rustExe), /Bytes/);
+    }
+    {
+      const [left, right] = job(name, ['wait', '--key', 'a'], '{}', '{}');
+      left.commands[1].stdoutBytes = [...Buffer.from(JSON.stringify({ unrelated: left.root }))];
+      right.commands[1].stdoutBytes = [...Buffer.from(JSON.stringify({ unrelated: right.root }))];
+      assert.throws(() => compare(left, right, nodeExe, rustExe), /stdoutBytes/);
+    }
+    const [left, right] = job(name, ['wait', '--key', 'a'], '{}', '{}');
+    left.commands[1].argv = [...left.commands[1].argv, `unrelated ${left.root}`];
+    right.commands[1].argv = [...right.commands[1].argv, `unrelated ${right.root}`];
+    assert.throws(() => compare(left, right, nodeExe, rustExe), /argv/);
+  }
+}
+// Only the listed preflight assertion templates bind their exact list paths.
+{
+  const [left, right] = job('gateway-wait-many', ['wait', '--key', 'a'], '{}', '{}');
+  const name = (r, file) => `refuse wait --list ${path.join(r.root, r.scenario, 'repo', file)}`;
+  left.assertions[0].name = name(left, 'form.json');
+  right.assertions[0].name = name(right, 'form.json');
+  compare(left, right, nodeExe, rustExe);
+  left.assertions[0].name = name(left, 'other.json');
+  right.assertions[0].name = name(right, 'other.json');
+  assert.throws(() => compare(left, right, nodeExe, rustExe), /assertions/);
+}
+// A declared prompt path is bound only in the submit --prompt position.
+{
+  const [left, right] = job('gateway-wait-many', ['submit', '--prompt', 'placeholder'], '{}', '{}');
+  right.commands[1].argv = [...right.commands[1].argv];
+  for (const r of [left, right]) r.commands[1].argv[2] = path.join(r.root, r.scenario, 'prompts', 'plain.md');
+  compare(left, right, nodeExe, rustExe);
+  for (const r of [left, right]) r.commands[1].argv[2] = path.join(r.root, r.scenario, 'prompts', 'other.md');
+  assert.throws(() => compare(left, right, nodeExe, rustExe), /argv/);
+  // Identical wrong values must not pass just because the raw strings match.
+  for (const r of [left, right]) r.commands[1].argv[2] = path.resolve('outside', 'plain.md');
+  assert.throws(() => compare(left, right, nodeExe, rustExe), /prompt argv/);
+}
+// Fixture paths are bound only at the declared argument and JSON locations.
+{
+  for (const [name, verb, file] of [['cli-status', 'run', 'done.md'], ['cli-submit-pipe', 'submit', 'pipe.md'], ['cli-parallel-jobs', 'submit', 'reader-1']]) {
+    const [left, right] = job(name, [verb, '--prompt', ''], '{}', '{}');
+    for (const r of [left, right]) { r.commands[1].argv = [...r.commands[1].argv]; r.commands[1].argv[2] = path.join(r.root, name, 'prompts', file); }
+    compare(left, right, nodeExe, rustExe);
+  }
+  for (const [name, file, prompts] of [['gateway-wait-many', 'held-a-b.json', ['a.md', 'b.md']], ['gateway-batch-submit', 'batch-list-fields.json', ['batch-list-fields-prompt.txt']]]) {
+    const [left, right] = job(name, ['submit', '--list', ''], '{}', '{}');
+    for (const r of [left, right]) {
+      r.commands[1].argv = [...r.commands[1].argv];
+      r.commands[1].argv[2] = path.join(r.root, name, 'repo', file);
+      r.commands[1].inputBytes = [...Buffer.from(JSON.stringify({ jobs: prompts.map(p => ({ prompt: path.join(r.root, name, 'prompts', p) })) }))];
+    }
+    compare(left, right, nodeExe, rustExe);
+    right.commands[1].inputBytes = [...Buffer.from(JSON.stringify({ jobs: [{ prompt: path.join(right.root, 'unexpected') }] }))];
+    assert.throws(() => compare(left, right, nodeExe, rustExe), /inputBytes/);
+  }
+  const [left, right] = job('gateway-wait-many', ['submit', '--list', ''], '{}', '{}');
+  for (const r of [left, right]) {
+    r.commands[1].argv = [...r.commands[1].argv];
+    r.commands[1].argv[2] = path.join(r.root, r.scenario, 'repo', 'held-a-b.json');
+    r.commands[1].stdoutBytes = [...Buffer.from(JSON.stringify({ jobs: [{ key: 'a', root: path.join(r.root, r.scenario, 'repo'), dir: path.join(r.root, r.scenario, 'repo', '.agent-tmp', 'gateway', 'a') }] }))];
+  }
+  compare(left, right, nodeExe, rustExe);
+  right.commands[1].stdoutBytes = [...Buffer.from(JSON.stringify({ jobs: [{ key: 'a', root: path.join(right.root, 'unexpected') }] }))];
+  assert.throws(() => compare(left, right, nodeExe, rustExe), error => /stdoutBytes: expected .*actual /.test(error.message) && error.message.includes('<root>') && !error.message.includes(right.root));
 }
 if (process.argv.includes('--unit-only')) process.exit(0);
 const run = (...args) => spawnSync(process.execPath, [pair, ...args, scenario], { encoding: 'utf8' });
