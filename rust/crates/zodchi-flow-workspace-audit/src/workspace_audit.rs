@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -18,6 +18,320 @@ use zodchi_flow_engine::{boundary::Launch, git::Git, input_common, journal::Jour
 pub const NAME: &str = "workspace-audit";
 const VERSION: &str = "1";
 const OWNER_STEP: &str = "owner decisions";
+
+// The loaded terms and exclusion patterns stay in memory, never in the journal.
+struct SearchSpec {
+    terms: Vec<(usize, String)>,
+    exclude: Vec<String>,
+    max_bytes: u64,
+}
+
+impl SearchSpec {
+    fn parse(value: &Value, config: &Config) -> Result<Self> {
+        let fields = value
+            .as_object()
+            .ok_or_else(|| GatewayError("args.search must be an object.".into()))?;
+        if fields
+            .keys()
+            .any(|key| !["terms", "exclude", "maxFileMb"].contains(&key.as_str()))
+        {
+            return fail("args.search contains an unknown field.");
+        }
+        let source = fields.get("terms").and_then(Value::as_str).ok_or_else(|| {
+            GatewayError("args.search.terms must name a terms file or private-words.".into())
+        })?;
+        let source = if source == "private-words" {
+            std::env::var_os("ZODCHI_DENYLIST")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config.home.join("private-words.txt"))
+        } else {
+            absolute(&Value::String(source.to_owned()), "args.search.terms")?
+        };
+        // Do not include OS errors: they can contain private paths.
+        let text = fs::read_to_string(source)
+            .map_err(|_| GatewayError("Cannot read the search terms file as UTF-8.".into()))?;
+        let max_mb = match fields.get("maxFileMb") {
+            None => 8,
+            Some(value) => value.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+                GatewayError("args.search.maxFileMb must be a positive integer.".into())
+            })?,
+        };
+        let max_bytes = max_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| GatewayError("args.search.maxFileMb is too large.".into()))?;
+        let mut patterns = Vec::new();
+        if let Some(excludes) = fields.get("exclude") {
+            for value in excludes
+                .as_array()
+                .ok_or_else(|| GatewayError("args.search.exclude must be an array.".into()))?
+            {
+                let pattern = value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    GatewayError(
+                        "Each search exclusion must be a relative directory or glob.".into(),
+                    )
+                })?;
+                let path = Path::new(pattern);
+                if path.is_absolute()
+                    || path.components().any(|c| {
+                        matches!(
+                            c,
+                            Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                        )
+                    })
+                {
+                    return fail(
+                        "Each search exclusion must be relative without parent components.",
+                    );
+                }
+                patterns.push(pattern.replace('\\', "/"));
+            }
+        }
+        Ok(Self {
+            terms: indexed_terms(&text),
+            exclude: patterns,
+            max_bytes,
+        })
+    }
+
+    fn excluded(&self, relative: &Path) -> bool {
+        let path = relative.to_string_lossy().replace('\\', "/");
+        self.exclude
+            .iter()
+            .any(|pattern| glob_matches(pattern, &path))
+    }
+}
+
+// `*` stays within a component; `**` may cross separators. Called before
+// descent, so a directory match excludes all its descendants as well.
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    fn matches(
+        p: &[char],
+        s: &[char],
+        memo: &mut std::collections::HashMap<(usize, usize), bool>,
+    ) -> bool {
+        let key = (p.len(), s.len());
+        if let Some(value) = memo.get(&key) {
+            return *value;
+        }
+        let result = match p.first() {
+            None => s.is_empty(),
+            Some('*') => {
+                let recursive = p.get(1) == Some(&'*');
+                let rest = &p[if recursive { 2 } else { 1 }..];
+                matches(rest, s, memo)
+                    || (!s.is_empty() && (recursive || s[0] != '/') && matches(p, &s[1..], memo))
+                    || (recursive && rest.first() == Some(&'/') && matches(&rest[1..], s, memo))
+            }
+            Some('?') => !s.is_empty() && s[0] != '/' && matches(&p[1..], &s[1..], memo),
+            Some(ch) => s.first() == Some(ch) && matches(&p[1..], &s[1..], memo),
+        };
+        memo.insert(key, result);
+        result
+    }
+    matches(
+        &pattern.chars().collect::<Vec<_>>(),
+        &path.chars().collect::<Vec<_>>(),
+        &mut Default::default(),
+    )
+}
+
+// Keep the original line index even when a terms file contains empty lines.
+fn indexed_terms(text: &str) -> Vec<(usize, String)> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let term = line.trim();
+            (!term.is_empty()).then(|| (index + 1, term.to_lowercase()))
+        })
+        .collect()
+}
+
+fn match_line(
+    line: &str,
+    terms: &[(usize, String)],
+    counts: &mut [(usize, Vec<usize>)],
+    number: usize,
+) {
+    let folded = line.to_lowercase();
+    for ((_, term), (count, lines)) in terms.iter().zip(counts.iter_mut()) {
+        let occurrences = folded.matches(term).count();
+        if occurrences != 0 {
+            *count += occurrences;
+            lines.push(number);
+        }
+    }
+}
+
+// Match on character boundaries so lowercasing Unicode characters that expand
+// does not turn folded byte offsets into invalid offsets in the original path.
+fn redact_metadata(text: &str, terms: &[(usize, String)]) -> String {
+    let mut output = String::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let tail = &text[offset..];
+        let found = terms.iter().find_map(|(index, term)| {
+            let mut folded = String::new();
+            for (start, ch) in tail.char_indices() {
+                folded.extend(ch.to_lowercase());
+                if folded == *term {
+                    return Some((*index, start + ch.len_utf8()));
+                }
+                if !term.starts_with(&folded) {
+                    break;
+                }
+            }
+            None
+        });
+        if let Some((index, length)) = found {
+            output.push_str(&format!("[term {index}]"));
+            offset += length;
+        } else {
+            let ch = tail.chars().next().expect("nonempty tail");
+            output.push(ch);
+            offset += ch.len_utf8();
+        }
+    }
+    output
+}
+
+// Hash and inspect the same bytes in one bounded streaming pass. A file is
+// considered text only if every line is valid UTF-8 and contains no NUL.
+// Discard any partial matches if a later line turns out to be binary.
+fn search_reader<R: Read>(
+    input: R,
+    terms: &[(usize, String)],
+    max_bytes: u64,
+) -> io::Result<Option<(String, Vec<(usize, Vec<usize>)>)>> {
+    let mut reader = BufReader::new(input.take(max_bytes.saturating_add(1)));
+    let mut digest = Sha256::new();
+    let mut counts = vec![(0, Vec::new()); terms.len()];
+    let mut bytes = 0u64;
+    let mut number = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+        if bytes > max_bytes || line.contains(&0) {
+            return Ok(None);
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
+            return Ok(None);
+        };
+        digest.update(&line);
+        number += 1;
+        match_line(text, terms, &mut counts, number);
+    }
+    Ok(Some((format!("{:x}", digest.finalize()), counts)))
+}
+
+// Collect only aggregate matches; neither file contents nor terms are retained
+// in the report. The caller supplies paths from the inventory traversal.
+struct SearchResults<'a> {
+    spec: &'a SearchSpec,
+    files: Vec<Value>,
+    summary: Vec<(usize, usize)>,
+    uninspected: usize,
+}
+
+impl<'a> SearchResults<'a> {
+    fn new(spec: &'a SearchSpec) -> Self {
+        Self {
+            spec,
+            files: Vec::new(),
+            summary: vec![(0, 0); spec.terms.len()],
+            uninspected: 0,
+        }
+    }
+
+    fn file(&mut self, path: &Path, relative: &Path, meta: &fs::Metadata) {
+        if meta.len() > self.spec.max_bytes {
+            return;
+        }
+        let result = fs::File::open(path)
+            .and_then(|file| search_reader(file, &self.spec.terms, self.spec.max_bytes));
+        let (digest, counts) = match result {
+            Ok(Some(result)) => result,
+            Ok(None) => return,
+            Err(_) => {
+                self.uninspected += 1;
+                return;
+            }
+        };
+        let mut hits = Vec::new();
+        for (i, (count, lines)) in counts.into_iter().enumerate() {
+            if count > 0 {
+                self.summary[i].0 += 1;
+                self.summary[i].1 += count;
+                hits.push(json!({"index": self.spec.terms[i].0, "count": count, "lines": lines}));
+            }
+        }
+        if !hits.is_empty() {
+            let original = relative.to_string_lossy().replace('\\', "/");
+            self.files.push(json!({"path": redact_metadata(&original, &self.spec.terms),
+                "pathSha256": sha256_hex(&original), "bytes": meta.len(), "sha256": digest, "terms": hits}));
+        }
+    }
+
+    fn into_value(self) -> Value {
+        let summary: Vec<Value> = self.spec.terms.iter().zip(self.summary).map(|((index, _), (files, matches))|
+            json!({"index": index, "files": files, "matches": matches})).collect();
+        json!({"files": self.files, "summary": summary, "uninspected": self.uninspected})
+    }
+}
+
+#[cfg(test)]
+mod matcher_tests {
+    use super::{glob_matches, indexed_terms, match_line, redact_metadata, search_reader};
+
+    #[test]
+    fn exclusion_globs_respect_directory_boundaries() {
+        assert!(glob_matches("excluded", "excluded"));
+        assert!(glob_matches("**/cache", "cache"));
+        assert!(glob_matches("**/cache", "one/two/cache"));
+        assert!(glob_matches("dir/?.txt", "dir/я.txt"));
+        assert!(!glob_matches("dir/*", "dir/nested/file"));
+    }
+
+    #[test]
+    fn metadata_redaction_preserves_original_unicode_boundaries() {
+        let terms = indexed_terms("\nİ\nsecret\n");
+        assert_eq!(
+            redact_metadata("İ-SECreT-İ", &terms),
+            "[term 2]-[term 3]-[term 2]"
+        );
+    }
+
+    #[test]
+    fn counts_case_insensitive_unicode_matches_with_original_line_indices() {
+        let terms = indexed_terms("\u{feff}unused\n\nПРИВЕТ\n");
+        let mut counts = vec![(0, Vec::new()); terms.len()];
+        match_line("Привет и привет", &terms, &mut counts, 1);
+        match_line("ПРИВЕТ", &terms, &mut counts, 3);
+        assert_eq!(terms[1].0, 3);
+        assert_eq!(counts[1], (3, vec![1, 3]));
+    }
+
+    #[test]
+    fn streaming_search_rejects_binary_and_oversized_input() {
+        let terms = indexed_terms("secret\n");
+        let (_, counts) = search_reader(&b"Secret secret\nother\nSECRET"[..], &terms, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(counts[0], (3, vec![1, 3]));
+        assert!(search_reader(&b"secret\n\0"[..], &terms, 100)
+            .unwrap()
+            .is_none());
+        assert!(search_reader(&b"secret\n\xff"[..], &terms, 100)
+            .unwrap()
+            .is_none());
+        assert!(search_reader(&b"secret"[..], &terms, 5).unwrap().is_none());
+    }
+}
 
 pub fn start(raw: &Value, launch: Option<Launch>) -> Result<Exit> {
     match (prepare(raw), launch) {
@@ -81,9 +395,9 @@ fn inspect_path(path: &Path) -> Result<()> {
 fn prepare(raw: &Value) -> Result<(String, Journal)> {
     if raw.as_object().is_none_or(|row| {
         row.keys()
-            .any(|key| !["root", "archive"].contains(&key.as_str()))
+            .any(|key| !["root", "archive", "search"].contains(&key.as_str()))
     }) {
-        return fail("workspace-audit accepts root and an optional archive directory.");
+        return fail("workspace-audit accepts root, archive and search.");
     }
     let root = absolute(&raw["root"], "args.root")?;
     inspect_path(&root)?;
@@ -117,6 +431,11 @@ fn prepare(raw: &Value) -> Result<(String, Journal)> {
     if fs::canonicalize(&cfg.home).is_ok_and(|home| home.starts_with(&root)) {
         return fail("The audit root contains the active Zodchi journal.");
     }
+    let search = raw
+        .get("search")
+        .map(|value| SearchSpec::parse(value, &cfg))
+        .transpose()?;
+    let inventory = survey(&root, search.as_ref())?;
     let id = zodchi_flow_engine::journal::new_run_id();
     let run = json!({
         "runId": id, "workflow": NAME, "version": VERSION, "release": env!("CARGO_PKG_VERSION"),
@@ -124,6 +443,7 @@ fn prepare(raw: &Value) -> Result<(String, Journal)> {
         "inputs": { "argsSha256": input_common::args_digest(raw) },
     });
     let journal = Journal::create(&cfg.home, &id, &run)?;
+    journal.write_value("inventory.json", &inventory)?;
     Ok((id, journal))
 }
 
@@ -149,7 +469,12 @@ fn entries(folder: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn snapshot(path: &Path) -> Result<(Value, bool)> {
+fn snapshot(
+    path: &Path,
+    root: &Path,
+    search: &mut Option<SearchResults<'_>>,
+    search_enabled: bool,
+) -> Result<(Value, bool)> {
     let meta = fs::symlink_metadata(path)?;
     let changed = meta
         .modified()
@@ -163,6 +488,11 @@ fn snapshot(path: &Path) -> Result<(Value, bool)> {
         ));
     }
     if meta.is_file() {
+        if search_enabled {
+            if let Some(results) = search.as_mut() {
+                results.file(path, path.strip_prefix(root).expect("under root"), &meta);
+            }
+        }
         return Ok((
             json!({
                 "kind": "file", "bytes": meta.len(), "changedAtMs": changed, "sha256": file_digest(path)?,
@@ -178,6 +508,9 @@ fn snapshot(path: &Path) -> Result<(Value, bool)> {
         ));
     }
     if repo_marker(path) {
+        if search_enabled {
+            search_git(path, root, search);
+        }
         let git = Git::new(path);
         let state = git
             .run(&[
@@ -189,9 +522,13 @@ fn snapshot(path: &Path) -> Result<(Value, bool)> {
                 "--branch",
             ])
             .ok();
-        let status = state
-            .as_ref()
-            .map(|text| text.lines().next().unwrap_or("").to_string());
+        let status = state.as_ref().map(|text| {
+            let line = text.lines().next().unwrap_or("");
+            search.as_ref().map_or_else(
+                || line.to_string(),
+                |results| redact_metadata(line, &results.spec.terms),
+            )
+        });
         let dirty = state.as_ref().map(|text| text.lines().skip(1).count());
         return Ok((
             json!({
@@ -209,7 +546,13 @@ fn snapshot(path: &Path) -> Result<(Value, bool)> {
             complete = false;
             continue;
         };
-        let (seen, safe) = snapshot(&child)?;
+        let enabled = search_enabled
+            && name != ".git"
+            && search.as_ref().is_none_or(|r| {
+                !r.spec
+                    .excluded(child.strip_prefix(root).expect("under root"))
+            });
+        let (seen, safe) = snapshot(&child, root, search, enabled)?;
         complete &= safe;
         bytes = bytes.saturating_add(seen["bytes"].as_u64().unwrap_or(0));
         row.push(json!({ "name": name, "state": seen }));
@@ -223,7 +566,42 @@ fn snapshot(path: &Path) -> Result<(Value, bool)> {
     ))
 }
 
-fn survey(root: &Path) -> Result<Value> {
+fn search_git(path: &Path, root: &Path, search: &mut Option<SearchResults<'_>>) {
+    let Ok(children) = entries(path) else {
+        if let Some(r) = search.as_mut() {
+            r.uninspected += 1;
+        }
+        return;
+    };
+    for child in children {
+        if child.file_name().is_some_and(|n| n == ".git")
+            || search.as_ref().is_some_and(|r| {
+                r.spec
+                    .excluded(child.strip_prefix(root).expect("under root"))
+            })
+        {
+            continue;
+        }
+        match fs::symlink_metadata(&child) {
+            Ok(meta) if linked(&meta) => {}
+            Ok(meta) if meta.is_dir() => search_git(&child, root, search),
+            Ok(meta) if meta.is_file() => {
+                if let Some(r) = search.as_mut() {
+                    r.file(&child, child.strip_prefix(root).expect("under root"), &meta);
+                }
+            }
+            Err(_) => {
+                if let Some(r) = search.as_mut() {
+                    r.uninspected += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn survey(root: &Path, spec: Option<&SearchSpec>) -> Result<Value> {
+    let mut search = spec.map(SearchResults::new);
     let mut inventory = Vec::new();
     let mut uninspected = 0;
     let outside_repo = !root.ancestors().any(repo_marker);
@@ -232,7 +610,8 @@ fn survey(root: &Path) -> Result<Value> {
             uninspected += 1;
             continue;
         };
-        let (state, open) = snapshot(&path)
+        let enabled = name != ".git" && spec.is_none_or(|s| !s.excluded(Path::new(name)));
+        let (state, open) = snapshot(&path, root, &mut search, enabled)
             .unwrap_or_else(|_| (json!({"kind": "unreadable", "verdict": "ASK"}), false));
         let archivable = outside_repo
             && open
@@ -240,9 +619,18 @@ fn survey(root: &Path) -> Result<Value> {
             && patch::plain(name)
             && !name.contains('/')
             && !name.eq_ignore_ascii_case(".zodchi-audit.json");
-        inventory.push(json!({"path": name, "state": state, "archivable": archivable}));
+        let displayed = spec.map_or_else(|| name.to_owned(), |s| redact_metadata(name, &s.terms));
+        let mut item = json!({"path": displayed, "state": state, "archivable": archivable});
+        if spec.is_some() {
+            item["pathSha256"] = json!(sha256_hex(name));
+        }
+        inventory.push(item);
     }
-    Ok(json!({"root": root, "items": inventory, "uninspected": uninspected}))
+    let mut report = json!({"root": root, "items": inventory, "uninspected": uninspected});
+    if let Some(results) = search {
+        report["search"] = results.into_value();
+    }
+    Ok(report)
 }
 
 pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Exit> {
@@ -271,7 +659,7 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
     let inventory = if let Some(value) = journal.read_value("inventory.json") {
         value
     } else {
-        let rows = survey(root)?;
+        let rows = survey(root, None)?;
         journal.write_value("inventory.json", &rows)?;
         rows
     };
@@ -312,14 +700,19 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
                 if !unique.insert(name) {
                     return None;
                 }
-                rows.iter()
-                    .find(|row| row["path"] == name && row["archivable"] == true)
+                rows.iter().find(|row| {
+                    (if inventory.get("search").is_some() {
+                        row["pathSha256"] == name
+                    } else {
+                        row["path"] == name
+                    }) && row["archivable"] == true
+                })
             })
             .collect::<Option<Vec<&Value>>>()
     });
     let Some(selected) = selected else {
         let question = format!(
-            "Approve copies by precise inventory item name. Reply with a JSON object containing inventorySha256 {:?} and copy, an array of names marked archivable. An empty array keeps everything.",
+            "Approve copies by precise inventory item name (or pathSha256 when search is enabled). Reply with a JSON object containing inventorySha256 {:?} and copy, an array of names marked archivable. An empty array keeps everything.",
             inventory_digest
         );
         if journal
@@ -376,17 +769,40 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
             Err(error) => return Err(error.into()),
         }
         for row in selected {
-            let name = row["path"].as_str().expect("inventory name");
+            let display = row["path"].as_str().expect("inventory name");
+            let original = if inventory.get("search").is_some() {
+                entries(root)?
+                    .into_iter()
+                    .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
+                    .find(|n| row["pathSha256"] == sha256_hex(n))
+            } else {
+                Some(display.to_owned())
+            };
+            let Some(name) = original else {
+                receipts.push(json!({"path": display, "status": "skipped", "reason": "The source is unavailable."}));
+                continue;
+            };
             let sha = row["state"]["sha256"]
                 .as_str()
                 .expect("inventory fingerprint");
-            let source = root.join(name);
-            let target = archive.join(name);
+            let source = root.join(&name);
+            let target = archive.join(&name);
             let status = match copy_verified(&source, &target, sha) {
                 Ok(()) => {
-                    json!({"path": name, "copy": target, "sha256": sha, "status": "verified"})
+                    if inventory.get("search").is_some() {
+                        json!({"path": display, "pathSha256": row["pathSha256"], "sha256": sha, "status": "verified"})
+                    } else {
+                        json!({"path": display, "copy": target, "sha256": sha, "status": "verified"})
+                    }
                 }
-                Err(error) => json!({"path": name, "status": "skipped", "reason": error.0}),
+                Err(error) => {
+                    let reason = if inventory.get("search").is_some() {
+                        "Copy verification failed."
+                    } else {
+                        &error.0
+                    };
+                    json!({"path": display, "status": "skipped", "reason": reason})
+                }
             };
             receipts.push(status);
         }

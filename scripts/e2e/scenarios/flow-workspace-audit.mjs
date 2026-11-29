@@ -3,6 +3,42 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 export default function register({ scenario, flowWorld, zodchi }) {
+  scenario("flow-workspace-audit-search", "search without publishing private terms or traversing exclusions and links", async t => {
+    const f = flowWorld(t, "flow-workspace-audit-search");
+    const root = path.join(f.w.dir, "workspace");
+    const term = "QuokkaPrivateFixture";
+    const terms = path.join(f.w.dir, "terms.txt");
+    fs.mkdirSync(path.join(root, "excluded", "nested"), { recursive: true });
+    fs.writeFileSync(terms, `unused\n${term}\n`);
+    const matchName = `match-${term}.txt`;
+    fs.writeFileSync(path.join(root, matchName), `${term} ${term.toLowerCase()}\nother\n${term}\n`);
+    fs.writeFileSync(path.join(root, "excluded", "nested", "hidden.txt"), term);
+    fs.writeFileSync(path.join(root, "binary.bin"), Buffer.concat([Buffer.from([0]), Buffer.from(term)]));
+    fs.writeFileSync(path.join(root, "large.txt"), `${term}${"x".repeat(1024 * 1024)}`);
+    const outside = path.join(f.w.dir, "outside.txt");
+    fs.writeFileSync(outside, term);
+    fs.symlinkSync(outside, path.join(root, "outside-link"), "file");
+    const args = path.join(f.w.dir, "search.json");
+    fs.writeFileSync(args, JSON.stringify({ root, search: { terms, exclude: ["excluded"], maxFileMb: 1 } }));
+    const result = await zodchi(t, f.w, ["flow", "workspace-audit", "--args", args], { cwd: f.r, env: f.w.env });
+    t.eq(result.code, 0, "search completes");
+    const inventory = JSON.parse(fs.readFileSync(result.json.inventory, "utf8"));
+    t.eq(inventory.search.files.map(file => [file.path, file.terms]), [
+      ["match-[term 2].txt", [{ index: 2, count: 3, lines: [1, 3] }]],
+    ], "only the eligible text file matches, with line numbers and term index");
+    t.eq(inventory.search.files[0].pathSha256, crypto.createHash("sha256").update(matchName).digest("hex"), "the redacted path retains a fingerprint of the original");
+    const content = fs.readFileSync(path.join(root, matchName));
+    t.eq([inventory.search.files[0].bytes, inventory.search.files[0].sha256],
+      [content.length, crypto.createHash("sha256").update(content).digest("hex")], "matching file size and digest identify the inspected bytes");
+    t.eq(inventory.search.summary.find(term => term.index === 2), { index: 2, files: 1, matches: 3 }, "summary counts files and matches");
+    const journalText = dir => fs.readdirSync(dir, { withFileTypes: true }).map(entry => {
+      const file = path.join(dir, entry.name);
+      return entry.isDirectory() ? journalText(file) : fs.readFileSync(file, "utf8");
+    }).join("\n");
+    t.ok(!result.out.toLowerCase().includes(term.toLowerCase()), "stdout contains no term");
+    t.ok(!journalText(result.json.journal).toLowerCase().includes(term.toLowerCase()), "journal contains no term");
+  });
+
   scenario("flow-workspace-audit-copies", "approve a pinned inventory and copy only the eligible original bytes", async t => {
     const f = flowWorld(t, "flow-workspace-audit-copies");
     const root = path.join(f.w.dir, "workspace");
