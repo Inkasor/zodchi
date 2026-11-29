@@ -60,10 +60,10 @@ impl Fixture {
             .env("ZODCHI_ROLES", checkout().join("roles"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Flow fixture")
-            .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+            .env("GIT_AUTHOR_EMAIL", "fixture@localhost")
             .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
             .env("GIT_COMMITTER_NAME", "Flow fixture")
-            .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
+            .env("GIT_COMMITTER_EMAIL", "fixture@localhost")
             .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z");
         for key in [
             "GIT_DIR",

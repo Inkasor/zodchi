@@ -143,8 +143,8 @@ fn saved_write_is_inspectable_and_replayed_after_refusal() {
             .env("GIT_CONFIG_GLOBAL", root.join("empty-git-config"))
             .env("GIT_AUTHOR_NAME", "Fixture")
             .env("GIT_COMMITTER_NAME", "Fixture")
-            .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
-            .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
+            .env("GIT_AUTHOR_EMAIL", "fixture@localhost")
+            .env("GIT_COMMITTER_EMAIL", "fixture@localhost")
             .output().unwrap();
         checks::remove(&root);
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
