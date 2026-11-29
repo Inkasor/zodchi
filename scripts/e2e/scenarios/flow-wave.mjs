@@ -135,9 +135,33 @@ function registerRuns({ scenario, flowWorld, gitOut, zodchi, STUB, FIXED }) {
           verdict: j.verdict ?? last.verdict ?? null })}`);
       }
     };
+    // A wait that timed out says nothing about why a node did not move; the trace keeps each unfinished node's own
+    // status, the tail of its package journal, its worker receipt and whether its recorded worker process still runs.
+    const tail = (file, lines) => fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).slice(-lines) : null;
+    const read = (file) => fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : null;
+    const dumpUnfinished = async (id, result) => {
+      const own = await zodchi(t, f.w, ["flow", "status", id], { cwd: f.r, env: f.w.env });
+      t.log(`wave ${id} flow status (exit ${own.code}): ${JSON.stringify(own.json)}`);
+      for (const n of result?.nodes || []) {
+        if (["integrated", "skipped"].includes(n.state) || !n.runId) continue;
+        const dir = path.join(flows, n.runId);
+        const pkg = await zodchi(t, f.w, ["flow", "status", n.runId], { cwd: f.r, env: f.w.env });
+        t.log(`node ${n.id} (${n.state}) package ${n.runId} status (exit ${pkg.code}): ${JSON.stringify(pkg.json)}`);
+        t.log(`node ${n.id} events tail: ${JSON.stringify(tail(path.join(dir, "events.jsonl"), 8))}`);
+        for (const name of ["worker.json", "lock/owner.json", "worker-result.json", "result.json"]) {
+          t.log(`node ${n.id} ${name}: ${read(path.join(dir, name))}`);
+        }
+        const pid = (() => { try { return JSON.parse(read(path.join(dir, "worker.json")) || "{}").pid; } catch { return null; } })();
+        if (pid && process.platform !== "win32") {
+          const ps = (await import("node:child_process")).spawnSync("ps", ["-o", "pid=,ppid=,stat=,lstart=,command=", "-p", String(pid)], { encoding: "utf8" });
+          t.log(`node ${n.id} worker process ${pid}: ${JSON.stringify((ps.stdout || "").trim() || `ps exit ${ps.status}`)}`);
+        }
+      }
+    };
     const waitFor = async (id, minutes = 4) => {
       const waited = await wave(["wait", id, "--timeout-min", String(minutes)], { timeoutMs: minutes * 60000 + 30000 });
       await diagnose(waited.json);
+      if (waited.code === 3) await dumpUnfinished(id, waited.json);
       return waited;
     };
     return { f, base, wave, node, plan, byMarker, write, runs, packages, events, stopReconciler, status, nodeStates, show, start, waitFor };
