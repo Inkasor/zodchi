@@ -190,7 +190,8 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
         result["question"] = last["question"].clone();
         if let Some(reason) = last.get("reason") { result["reason"] = reason.clone(); }
         if last["scope"].is_array() {
-            result["outsideClaim"] = last["scope"].clone();
+            let field = if last["reason"] == "protected change" { "protectedChanged" } else { "outsideClaim" };
+            result[field] = last["scope"].clone();
         }
         if last["decisions"].is_array() {
             result["ownerDecisions"] = last["decisions"].clone();
@@ -237,6 +238,7 @@ pub fn status_outcome(
     } else if last["kind"] == "youtube processing" {
         "processing"
     } else if last["kind"] == "scope allowed"
+        || last["kind"] == "protected dropped"
         || last["kind"] == "budget extended"
         || (last["kind"] == "rerun" && last.get("ownerAnswer").is_some())
     {

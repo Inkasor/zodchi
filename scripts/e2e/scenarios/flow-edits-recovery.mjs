@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export default function register({ scenario, flowWorld, gitOut, blobOf, STUB, FIXED }) {
+export default function register({ scenario, flowWorld, gitOut, blobOf, zodchi, STUB, FIXED }) {
   const other = "export const other = 1;\n";
   const changedOther = "export const other = 2;\n";
   const edits = (f, path, original, replacements) => ({
@@ -45,17 +45,62 @@ export default function register({ scenario, flowWorld, gitOut, blobOf, STUB, FI
       f.answer("write", f.patch([f.modify("src/other.mjs", other, changedOther), edit]));
       const result = await f.flow(["--args", f.args({ files: ["src/math.mjs", "src/other.mjs"] })]);
       t.eq([result.code, f.commits().length, f.steps()], [2, 0, ["write"]], `${item.name}: refused before checks or review`);
+      t.eq([result.json.status, f.claim().status], ["waiting", "open"], `${item.name}: the run retains the patch`);
       t.ok(item.reason.test(result.json.stoppedAt), `${item.name}: the result names the conflict`);
+      const resumed = await f.flow(["--resume", result.json.runId]);
+      t.eq([resumed.json.status, f.steps()], ["waiting", ["write"]], `${item.name}: replay does not call the writer again`);
       t.eq(fs.readFileSync(path.join(f.r, "src/math.mjs"), "utf8"), STUB, "the conflicting file is untouched");
       t.eq(fs.readFileSync(path.join(f.r, "src/other.mjs"), "utf8"), other, "the earlier valid change was not applied");
     }
+    const folder = flowWorld(t, "flow-edits-folder");
+    folder.answer("write", folder.patch([folder.modify("src/math.mjs", STUB, FIXED), folder.modify("src", STUB, FIXED)]));
+    const folderWait = await folder.flow(["--args", folder.args({ extendClaim: true })]);
+    t.eq([folderWait.code, folderWait.json.status, folder.claim().status], [2, "waiting", "open"], "a folder path retains the whole patch");
+    t.ok(folderWait.json.question.includes("folder"), "the folder refusal is explained");
+    t.eq(fs.readFileSync(path.join(folder.r, "src/math.mjs"), "utf8"), STUB, "the valid change is not applied early");
     const f = flowWorld(t, "flow-edits-protected");
     const check = "test/math.test.mjs";
     const original = fs.readFileSync(path.join(f.r, check), "utf8");
     f.answer("write", f.patch([edits(f, check, original, [{ old: "clamp ok", new: "verified clamp" }])]));
     const result = await f.flow(["--args", f.args({ files: [check] })]);
-    t.eq([result.code, result.json.protectedChanged], [2, [check]], "existing protected checks keep their guard");
+    t.eq([result.code, result.json.status, result.json.protectedChanged], [2, "waiting", [check]],
+      "a protected edit waits for the owner's decision");
     t.eq(fs.readFileSync(path.join(f.r, check), "utf8"), original, "the check is untouched");
+    for (const decision of ["allow", "drop"]) {
+      const world = flowWorld(t, `flow-edits-protected-${decision}`);
+      const before = fs.readFileSync(path.join(world.r, check), "utf8");
+      world.answer("write", world.patch([world.modify("src/math.mjs", STUB, FIXED), edits(world, check, before, [{ old: "clamp ok", new: "verified clamp" }])]));
+      world.answer("review 1", world.review("approved"));
+      const waiting = await world.flow(["--args", world.args({ files: ["src/math.mjs", check] })]);
+      t.eq([waiting.code, waiting.json.status], [2, "waiting"], "the expert patch awaits a decision");
+      const answer = path.join(world.w.dir, "protected-decision.txt");
+      fs.writeFileSync(answer, decision === "allow" ? JSON.stringify([check]) : "drop");
+      const reply = await zodchi(t, world.w, ["flow", "reply", waiting.json.runId, decision === "allow" ? "--allow-files" : "--file", answer], { cwd: world.r, env: world.w.env });
+      t.eq(reply.code, 0, "the owner decision is recorded");
+      const resumed = await world.flow(["--resume", waiting.json.runId]);
+      t.eq([resumed.code, resumed.json.approved, world.steps()], [0, true, ["write", "review 1"]], "the saved expert patch is replayed");
+      t.eq(fs.readFileSync(path.join(world.r, check), "utf8"), decision === "allow" ? before.replace("clamp ok", "verified clamp") : before, "the decision controls the check edit");
+    }
+  });
+
+  scenario("flow-apply-claim-retry", "a claim conflict retains the patch and retries after the other claim closes", async (t) => {
+    const f = flowWorld(t, "flow-apply-claim-retry");
+    const normalized = path.resolve(f.r).replaceAll("\\", "/");
+    const folded = process.platform === "win32" ? normalized.toLowerCase() : normalized;
+    const dir = path.join(f.w.home, ".zodchi", "packages", folded.replace(/[^A-Za-z0-9]/g, "-"));
+    fs.mkdirSync(dir, { recursive: true });
+    const otherClaim = path.join(dir, "other.json");
+    fs.writeFileSync(otherClaim, JSON.stringify({ label: "other", status: "open", files: ["src/other.mjs"] }));
+    f.answer("write", f.patch([f.modify("src/math.mjs", STUB, FIXED), f.modify("src/other.mjs", other, changedOther)]));
+    f.answer("review 1", f.review("approved"));
+    const waiting = await f.flow(["--args", f.args({ extendClaim: true })]);
+    t.eq([waiting.code, waiting.json.status, f.claim().status], [2, "waiting", "open"], "the conflict parks the run");
+    t.ok(waiting.json.question.includes("other"), "the conflicting package is named");
+    t.eq(fs.readFileSync(path.join(f.r, "src/math.mjs"), "utf8"), STUB, "nothing was applied");
+    fs.writeFileSync(otherClaim, JSON.stringify({ label: "other", status: "closed", files: ["src/other.mjs"] }));
+    const resumed = await f.flow(["--resume", waiting.json.runId]);
+    t.eq([resumed.code, resumed.json.approved, f.steps()], [0, true, ["write", "review 1"]], "the saved patch applies without another writer call");
+    t.eq(fs.readFileSync(path.join(f.r, "src/other.mjs"), "utf8"), changedOther, "the newly available path is applied");
   });
 
   scenario("flow-index-reconcile-worktree", "resume restores a prepared index before refusing changes to the checked file", async (t) => {

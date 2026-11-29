@@ -369,6 +369,20 @@ pub fn handle_reply(
         journal.append(approval)?;
         return Ok(Exit { result, code: 0 });
     };
+    if let Some(waiting) = wait.as_ref().filter(|event| event["reason"] == "protected change") {
+        if reply.answered.is_some() || reply.no_new_decisions || approval.is_some() {
+            return fail("Reply with drop, or approve the proposed paths with --allow-files.");
+        }
+        let answer = (input.read_input)(file, false)?.trim().to_ascii_lowercase();
+        if answer != "drop" {
+            return fail("Reply with drop, approve the proposed paths with --allow-files, or close the run.");
+        }
+        journal.append(json!({
+            "kind": "protected dropped", "step": waiting["step"], "round": waiting["round"],
+            "paths": waiting["scope"],
+        }))?;
+        return Ok(Exit { result: json!({"runId": id, "status": "ready", "step": waiting["step"]}), code: 0 });
+    }
     if let Some(waiting) = convergence_wait {
         if reply.answered.is_some() || reply.no_new_decisions {
             return fail("--answered and --no-new-decisions apply only to design-brief.");
@@ -1725,9 +1739,19 @@ impl Run {
     }
 
     fn scope_decision<T>(&mut self, step: &str, writer_step: &str, round: u32, paths: &[String]) -> Step<T> {
-        let question = format!("Allow the writer to also change {}?", paths.join(", "));
-        self.out.insert("outsideClaim".into(), json!(paths));
-        self.out.insert("stoppedAt".into(), json!(format!("patch outside the claim at {step}")));
+        let protected = self.out.contains_key("protectedChanged");
+        let question = if protected {
+            format!("Allow the protected changes to {}, reply drop to discard those changes, or close the run?", paths.join(", "))
+        } else {
+            format!("Allow the writer to also change {}?", paths.join(", "))
+        };
+        if protected {
+            self.out.insert("protectedChanged".into(), json!(paths));
+            self.out.insert("stoppedAt".into(), json!(format!("protected change at {step}")));
+        } else {
+            self.out.insert("outsideClaim".into(), json!(paths));
+            self.out.insert("stoppedAt".into(), json!(format!("patch outside the claim at {step}")));
+        }
         self.out.insert("status".into(), json!("waiting"));
         self.out.insert("question".into(), json!(question));
         self.keep_claim = true;
@@ -1737,8 +1761,25 @@ impl Run {
         if !already_waiting {
             let event = self.journal.append(json!({
                 "kind": "waiting", "step": step, "writerStep": writer_step, "round": round, "attempt": attempt,
-                "question": question, "scope": paths,
+                "question": question, "scope": paths, "reason": if protected { "protected change" } else { "scope" },
             }));
+            self.infra(step, event)?;
+        }
+        Err(Halt)
+    }
+
+    /// A refusal is not an apply receipt: retain the writer result and retry planning on resume.
+    fn wait_apply_refusal<T>(&mut self, step: &str, round: u32, reason: &str, detail: &str) -> Step<T> {
+        let question = format!("{detail} Nothing of this patch was applied. Resolve the cause and resume, or close the run.");
+        self.out.insert("status".into(), json!("waiting"));
+        self.out.insert("stoppedAt".into(), json!(format!("{reason} at {step}: {detail}")));
+        self.out.insert("question".into(), json!(question));
+        self.out.insert("next".into(), json!(format!("Resolve the refusal, then resume run {}, or close it.", self.id)));
+        self.keep_claim = true;
+        let attempt = self.attempt(step);
+        if !self.journal.last_event().is_some_and(|event| event["kind"] == "waiting" && event["step"] == step && event["question"] == question) {
+            let event = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round,
+                "attempt": attempt, "reason": reason, "question": question }));
             self.infra(step, event)?;
         }
         Err(Halt)
@@ -2180,7 +2221,7 @@ impl Run {
         self.journal.events().iter().rfind(|event| event["kind"] == "done" && event["step"] == turn)
     }
 
-    fn writer_progress(&mut self, step: &str, turn: &str, round: u32, root: &Path, allowed: &[String]) -> Step<u64> {
+    fn writer_progress(&mut self, step: &str, turn: &str, round: u32, root: &Path, allowed: &[String], continuation: bool) -> Step<u64> {
         let attempt = self.attempt(turn);
         if let Some(event) = self.journal.last("writer progress", turn, attempt) {
             return Ok(event["noProgress"].as_u64().unwrap_or(0));
@@ -2192,17 +2233,14 @@ impl Run {
         let captured = agent::workspace_snapshot(root, allowed);
         let snapshot = self.infra(turn, captured)?;
         let prior: Vec<_> = self.journal.events().iter().filter(|event| event["writerStep"] == step).collect();
-        // The current turn's starting bytes are included. Restoring earlier bytes, or removing an unclaimed
-        // scratch edit from the dirty list, cannot by itself count as new work.
-        let changed = snapshot.as_object().expect("workspace snapshot").iter().any(|(path, signature)| {
-            prior.iter().all(|event| event["snapshot"].get(path) != Some(signature))
-        });
-        let no_progress = if changed { 0 } else {
+        let start = self.journal.last("writer turn started", turn, attempt).expect("writer start");
+        let changed = start["snapshot"] != snapshot;
+        let no_progress = if !continuation || changed { 0 } else {
             1 + prior.iter().rev().find_map(|event| event["noProgress"].as_u64()).unwrap_or(0)
         };
         let recorded = self.journal.append(json!({
             "kind": "writer progress", "step": turn, "writerStep": step, "round": round, "attempt": attempt,
-            "snapshot": snapshot, "noProgress": no_progress,
+            "snapshot": snapshot, "noProgress": no_progress, "changed": changed,
         }));
         self.infra(turn, recorded)?;
         Ok(no_progress)
@@ -2225,7 +2263,9 @@ impl Run {
         let notes = vars.into_iter().map(|(_, note)| note).collect::<Vec<_>>().join("\n\n");
         let mut previous_summary: Option<String> = None;
         let continuations = if self.args.budget().is_some() { u32::MAX } else { self.args.continuations };
-        for n in 0..=continuations {
+        let mut n = 0u32;
+        let mut used = 0u32;
+        loop {
             let turn = if n == 0 { step.to_string() } else { format!("{step} continue {n}") };
             if !applied {
                 self.resume_stalled_writer(step, &turn, round, &mut writer)?;
@@ -2276,11 +2316,26 @@ impl Run {
             let summary = data["summary"].as_str().unwrap_or("").to_string();
             let status = data["status"].as_str().unwrap_or("");
             if status == "more" && questions.is_empty() {
-                if !applied && self.writer_progress(step, &turn, round, &root, &allowed)? >= MAX_STALLED_TURNS {
-                    return self.wait_for_writer_progress(&turn, round, None);
+                if !applied {
+                    let stalled = self.writer_progress(step, &turn, round, &root, &allowed, n > 0)?;
+                    if n > 0 && stalled == 0 {
+                        used = used.saturating_add(1);
+                    }
+                    if stalled >= MAX_STALLED_TURNS {
+                        return self.wait_for_writer_progress(&turn, round, Some(&summary));
+                    }
+                } else if n > 0 {
+                    // Replay the same budget decisions after the patch has already been applied.
+                    // The workspace may have been removed, so use the recorded progress receipt.
+                    let progress = self.journal.last("writer progress", &turn, attempt);
+                    if progress.is_none_or(|event| event["changed"].as_bool()
+                        .unwrap_or_else(|| event["noProgress"].as_u64() == Some(0))) {
+                        used = used.saturating_add(1);
+                    }
                 }
-                if n < continuations {
+                if used < continuations {
                     previous_summary = Some(summary);
+                    n = n.saturating_add(1);
                     continue;
                 }
             }
@@ -2316,7 +2371,6 @@ impl Run {
             let done = status == "done" && questions.is_empty();
             return Ok(Patch { status: if done { "done" } else { "blocked" }.into(), summary, changes, unverified: vec![], questions });
         }
-        unreachable!("the last writer turn always returns")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2412,9 +2466,7 @@ impl Run {
         let outside = patch::outside(p, &self.claimed);
         let mut added = Vec::new();
         if let Some(folder) = outside.iter().find(|o| plain_ok(o) && self.git.root.join(o.as_str()).is_dir()) {
-            let r = self.record_done(step, round, json!({ "refused": "path", "why": format!("{folder} is a folder; a patch names files") }));
-            self.infra(step, r)?;
-            return self.replay_apply(step, &self.done(step).unwrap());
+            return self.wait_apply_refusal(step, round, "patch refused", &format!("{folder} is a folder; a patch names files"));
         }
         if !outside.is_empty() && p.changes.iter().all(|c| plain_ok(&c.path) && c.from.as_deref().is_none_or(plain_ok)) {
             let approval = self.approved_paths(round);
@@ -2433,28 +2485,36 @@ impl Run {
             let ext = claims::extend(&self.claims_dir, &self.args.label, &self.id, &keys);
             let conflicts = self.infra(step, ext)?;
             if !conflicts.is_empty() {
-                let r = self.record_done(step, round, json!({ "refused": "conflict", "conflicts": conflicts }));
-                self.infra(step, r)?;
-                return self.replay_apply(step, &self.done(step).unwrap());
+                self.out.insert("conflicts".into(), json!(conflicts));
+                return self.wait_apply_refusal(step, round, "claim conflict", &format!("Open packages claim these files: {}", conflicts.join("; ")));
             }
             self.claimed.extend(outside.iter().cloned());
             added = outside;
         }
-        let planned = patch::plan(&self.git, &self.args, &self.seed, p, &self.claimed);
+        let dropped: Vec<String> = self.journal.events().iter()
+            .filter(|event| event["kind"] == "protected dropped" && event["step"] == step && event["round"] == round)
+            .flat_map(|event| strings(&event["paths"]))
+            .collect();
+        let mut retained = p.clone();
+        retained.changes.retain(|change| !self.scope_allows(&dropped, &change.path)
+            && change.from.as_deref().is_none_or(|path| !self.scope_allows(&dropped, path)));
+        let planned = patch::plan(&self.git, &self.args, &self.seed, &retained, &self.claimed);
         let planned = self.infra(step, planned)?;
         let plan = match planned {
             Ok(plan) => plan,
+            Err(Refusal::Protected(paths)) => {
+                self.out.insert("protectedChanged".into(), json!(paths));
+                return self.scope_decision(step, step.strip_prefix("apply ").unwrap_or(step), round, &paths);
+            }
             Err(refusal) => {
-                let result = match refusal {
-                    Refusal::Outside(paths) => json!({ "refused": "outside", "paths": paths }),
-                    Refusal::Protected(paths) => json!({ "refused": "protected", "paths": paths }),
-                    Refusal::BadPath(why) => json!({ "refused": "path", "why": why }),
-                    Refusal::Stale(why) => json!({ "refused": "stale", "why": why }),
-                    Refusal::EditConflict(why) => json!({ "refused": "edit", "why": why }),
+                let (reason, detail) = match refusal {
+                    Refusal::Outside(paths) => ("patch outside the claim", paths.join(", ")),
+                    Refusal::Protected(paths) => ("protected change", paths.join(", ")),
+                    Refusal::BadPath(why) => ("patch refused", why),
+                    Refusal::Stale(why) => ("stale patch", why),
+                    Refusal::EditConflict(why) => ("patch refused", why),
                 };
-                let r = self.record_done(step, round, merge(&result, &json!({ "claimAdded": added })));
-                self.infra(step, r)?;
-                return self.replay_apply(step, &self.done(step).unwrap());
+                return self.wait_apply_refusal(step, round, reason, &detail);
             }
         };
         let file = format!("plans/{}.json", gateway::slug(step));
@@ -3513,10 +3573,6 @@ fn plain_ok(p: &str) -> bool {
 
 fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
-}
-
-fn merge(a: &Value, b: &Value) -> Value {
-    zodchi_core::util::merge(a, b)
 }
 
 /// What verified a round: the slowest source that ran and passed, from the real exit codes. The stamp names the
