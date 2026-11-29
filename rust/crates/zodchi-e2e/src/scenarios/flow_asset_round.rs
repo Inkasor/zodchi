@@ -1,3 +1,4 @@
+use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{FlowWorld, FIXED, STUB},
     harness::World,
@@ -96,9 +97,22 @@ impl AssetFixture {
     fn start(
         &self,
         w: &mut World,
+        observations: &mut Observations,
         exe: &Path,
         overrides: &[(&str, &str)],
     ) -> io::Result<(i32, Option<Value>)> {
+        observe(
+            w,
+            observations,
+            "assetPlanBeforeStart",
+            json!(fs::read(&self.args)?),
+        );
+        observe(
+            w,
+            observations,
+            "ledgerBeforeStart",
+            json!(fs::read(&self.ledger)?),
+        );
         self.flow.command(
             w,
             exe,
@@ -113,10 +127,11 @@ impl AssetFixture {
 }
 
 pub fn flow_asset_round_resume(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
-    run_scenario(
+    record_flow(
         bin,
         out,
         scratch,
+        "flow-asset-round-resume",
         "flow-asset-round-resume",
         |w, exe, observations| {
             let fixture = AssetFixture::create(w)?;
@@ -130,13 +145,15 @@ pub fn flow_asset_round_resume(bin: &Path, out: &Path, scratch: Option<&Path>) -
             )?;
             flow.answer("review 1", &FlowWorld::review("approved", vec![]))?;
 
-            let (code, _) = fixture.start(w, exe, &[("ZODCHI_FLOW_CUT", "asset ledger")])?;
+            let (code, _) =
+                fixture.start(w, observations, exe, &[("ZODCHI_FLOW_CUT", "asset ledger")])?;
             w.assertion(
                 "the parent stopped just after recording the ledger row".into(),
                 code == 75,
             )?;
-            observations["ledgerAfterCut"] = fixture.read()?;
-            let original = first_round(&observations["ledgerAfterCut"])?;
+            let ledger = fixture.read()?;
+            observe(w, observations, "ledgerAfterCut", ledger.clone());
+            let original = first_round(&ledger)?;
             w.assertion(
                 "one round awaits its owner".into(),
                 original["n"].as_f64() == Some(1.0) && original["owner"].is_null(),
@@ -152,7 +169,7 @@ pub fn flow_asset_round_resume(bin: &Path, out: &Path, scratch: Option<&Path>) -
                 code == 2 && waiting.unwrap_or(Value::Null)["status"] == "waiting",
             )?;
             let steps = flow.steps()?;
-            observations["stepsWhileWaiting"] = json!(steps);
+            observe(w, observations, "stepsWhileWaiting", json!(steps));
             w.assertion(
                 "the child model steps ran once".into(),
                 steps == ["write", "review 1"],
@@ -176,24 +193,24 @@ pub fn flow_asset_round_resume(bin: &Path, out: &Path, scratch: Option<&Path>) -
                 code == 0,
             )?;
             let (code, done) = flow.command(w, exe, &resume, &[])?;
-            observations["ledgerAfterAcceptance"] = fixture.read()?;
-            let rounds = observations["ledgerAfterAcceptance"]["rounds"]
-                .as_array()
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing asset ledger rounds")
-                })?;
+            let ledger = fixture.read()?;
+            observe(w, observations, "ledgerAfterAcceptance", ledger.clone());
+            let rounds = ledger["rounds"].as_array().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing asset ledger rounds")
+            })?;
             w.assertion(
                 "owner acceptance closes exactly one round".into(),
                 code == 0 && done.unwrap_or(Value::Null)["approved"] == true && rounds.len() == 1,
             )?;
             let ledger = fixture.read()?;
-            observations["ownerAfterAcceptance"] = first_round(&ledger)?["owner"].clone();
+            let owner = &first_round(&ledger)?["owner"];
+            observe(w, observations, "ownerAfterAcceptance", owner.clone());
             w.assertion(
                 "the ledger holds the exact verdict".into(),
-                observations["ownerAfterAcceptance"] == "accepted shelf support",
+                owner == "accepted shelf support",
             )?;
             let steps = flow.steps()?;
-            observations["stepsAfterAcceptance"] = json!(steps);
+            observe(w, observations, "stepsAfterAcceptance", json!(steps));
             w.assertion(
                 "acceptance never starts the child again".into(),
                 steps == ["write", "review 1"],
@@ -203,22 +220,23 @@ pub fn flow_asset_round_resume(bin: &Path, out: &Path, scratch: Option<&Path>) -
 }
 
 pub fn flow_asset_round_gate(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
-    run_scenario(
+    record_flow(
         bin,
         out,
         scratch,
         "flow-asset-round-gate",
+        "flow-asset-round-gate",
         |w, exe, observations| {
             let mut fixture = AssetFixture::create(w)?;
             fixture.write(EMPTY_LEDGER, 2)?;
-            let (code, _) = fixture.start(w, exe, &[])?;
+            let (code, _) = fixture.start(w, observations, exe, &[])?;
             w.assertion(
                 "the look stage needs a selected look method".into(),
                 code == 2,
             )?;
 
             fixture.write(LOOK_LEDGER, 2)?;
-            let (code, limited) = fixture.start(w, exe, &[])?;
+            let (code, limited) = fixture.start(w, observations, exe, &[])?;
             w.assertion(
                 "an earlier acceptance does not reset the limit under a new method".into(),
                 code == 2,
@@ -229,9 +247,9 @@ pub fn flow_asset_round_gate(bin: &Path, out: &Path, scratch: Option<&Path>) -> 
             )?;
 
             fixture.write(UNJUDGED_LEDGER, 1)?;
-            let (code, _) = fixture.start(w, exe, &[])?;
+            let (code, _) = fixture.start(w, observations, exe, &[])?;
             let steps = fixture.flow.steps()?;
-            observations["stepsAfterRefusal"] = json!(steps);
+            observe(w, observations, "stepsAfterRefusal", json!(steps));
             w.assertion(
                 "an unjudged prior round spends no model turns".into(),
                 code == 2 && steps.is_empty(),
@@ -254,44 +272,4 @@ fn mentions_round_limit(refused: &Value) -> bool {
         Value::Array(items) => items.iter().any(mentions_round_limit),
         _ => false,
     }
-}
-
-fn run_scenario(
-    bin: &Path,
-    out: &Path,
-    scratch: Option<&Path>,
-    id: &str,
-    run: impl FnOnce(&mut World, &Path, &mut Value) -> io::Result<()>,
-) -> io::Result<()> {
-    let exe = bin.join(if cfg!(windows) {
-        "zodchi.exe"
-    } else {
-        "zodchi"
-    });
-    let mut observations = json!({});
-    let (result, root, commands, assertions) = match World::for_scenario(out, scratch, id) {
-        Ok(mut w) => {
-            let result = run(&mut w, &exe, &mut observations);
-            (result, Some(w.root), w.commands, w.assertions)
-        }
-        Err(error) => (Err(error), None, vec![], vec![]),
-    };
-    let verdict = match &result {
-        Ok(()) => "pass",
-        Err(error) if error.to_string().contains("STATUS_DLL_INIT_FAILED") => "blocked",
-        Err(_) => "fail",
-    };
-    fs::create_dir_all(out)?;
-    fs::write(
-        out.join(format!("{id}.json")),
-        serde_json::to_vec_pretty(&json!({
-            "scenario": id,
-            "root": root,
-            "commands": commands,
-            "assertions": assertions,
-            "verdict": verdict,
-            "observations": observations,
-        }))?,
-    )?;
-    result
 }

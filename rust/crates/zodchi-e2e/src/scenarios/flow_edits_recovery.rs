@@ -1,3 +1,4 @@
+use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{fixture_commit, git, FlowWorld, FIXED, STUB},
     harness::World,
@@ -16,7 +17,7 @@ const CHECK: &str = "test/math.test.mjs";
 
 pub fn flow_edits_approve(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let id = "flow-edits-approve";
-    with_trace(bin, out, scratch, id, id, |w, exe| {
+    record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
         let file = f.repo.join(MATH);
         let original = STUB.replace('\n', "\r\n");
@@ -24,7 +25,7 @@ pub fn flow_edits_approve(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
         fs::write(&file, &original)?;
         git(&f.repo, &["add", "--", MATH])?;
         fixture_commit(&f.repo, &["-qm", "CRLF fixture"])?;
-        let base = git(&f.repo, &["rev-parse", "HEAD"])?;
+        let base = git_probe(w, &f, &["rev-parse", "HEAD"])?;
         answer_patch(
             &f,
             vec![edits(
@@ -45,31 +46,33 @@ pub fn flow_edits_approve(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
         let (code, _) = f.run(w, exe, &args, &[("ZODCHI_FLOW_CUT", "apply write")])?;
         check(w, "cut after applying both edits", code == 75)?;
         let expected = format!("// Keep x inside the range.\n{FIXED}").replace('\n', "\r\n");
+        let actual = read_observed(w, observations, &file, "mathAfterApply")?;
         check(
             w,
             "only the addressed ranges change and new lines use CRLF",
-            fs::read(&file)? == expected.as_bytes(),
+            actual == expected.as_bytes(),
         )?;
         let id = first_entry(&w.zhome.join("flows"))?;
         let (code, result) = resume(w, &f, exe, &id, &[])?;
-        let count = git(&f.repo, &["rev-list", "--count", &format!("{base}..HEAD")])?;
+        let count = git_probe(w, &f, &["rev-list", "--count", &format!("{base}..HEAD")])?;
+        let steps = observed_steps(w, observations, &f, "stepsAfterResume")?;
         equal(
             w,
             "the recorded plan is reconciled, checked and committed once",
-            json!([code, result["verdict"], count, f.steps()?]),
+            json!([code, result["verdict"], count, steps]),
             json!([0, "approved", "1", ["write", "review 1"]]),
         )
     })
 }
 
 pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
-    with_trace(
+    record_flow(
         bin,
         out,
         scratch,
         "flow-edits-refused",
         "flow-edits-absent",
-        |w, exe| {
+        |w, exe, observations| {
             let cases: [(&str, &[(&str, &str)], &str); 4] = [
                 (
                     "absent",
@@ -96,19 +99,19 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
                     vec![f.modify_from(OTHER_PATH, OTHER, CHANGED_OTHER)?, edit],
                 )?;
                 let (code, result) = start(w, &f, exe, &json!({"files": [MATH, OTHER_PATH]}))?;
+                let commits = commit_count(w, &f)?;
+                let steps = observed_steps(w, observations, &f, "stepsAfterRefusal")?;
                 equal(
                     w,
                     &format!("{name}: refused before checks or review"),
-                    json!([code, f.commits()?.len(), f.steps()?]),
+                    json!([code, commits, steps]),
                     json!([2, 0, ["write"]]),
                 )?;
+                let claim = observed_claim(w, observations, &f, "claimAfterRefusal")?;
                 equal(
                     w,
                     &format!("{name}: the run retains the patch"),
-                    json!([
-                        result["status"],
-                        f.claim()?.unwrap_or(Value::Null)["status"]
-                    ]),
+                    json!([result["status"], claim]),
                     json!(["waiting", "open"]),
                 )?;
                 check(
@@ -119,21 +122,29 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
                         .is_some_and(|text| text.contains(reason)),
                 )?;
                 let (_, resumed) = resume(w, &f, exe, run_id(&result)?, &[])?;
+                let steps = observed_steps(w, observations, &f, "stepsAfterResume")?;
                 equal(
                     w,
                     &format!("{name}: replay does not call the writer again"),
-                    json!([resumed["status"], f.steps()?]),
+                    json!([resumed["status"], steps]),
                     json!(["waiting", ["write"]]),
                 )?;
+                let math = read_observed(w, observations, &f.repo.join(MATH), "mathAfterResume")?;
                 check(
                     w,
                     "the conflicting file is untouched",
-                    fs::read(f.repo.join(MATH))? == STUB.as_bytes(),
+                    math == STUB.as_bytes(),
+                )?;
+                let other = read_observed(
+                    w,
+                    observations,
+                    &f.repo.join(OTHER_PATH),
+                    "otherAfterResume",
                 )?;
                 check(
                     w,
                     "the earlier valid change was not applied",
-                    fs::read(f.repo.join(OTHER_PATH))? == OTHER.as_bytes(),
+                    other == OTHER.as_bytes(),
                 )?;
             }
 
@@ -147,14 +158,11 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
                 ],
             )?;
             let (code, waiting) = start(w, &folder, exe, &json!({"extendClaim": true}))?;
+            let claim = observed_claim(w, observations, &folder, "claimWhileWaiting")?;
             equal(
                 w,
                 "a folder path retains the whole patch",
-                json!([
-                    code,
-                    waiting["status"],
-                    folder.claim()?.unwrap_or(Value::Null)["status"]
-                ]),
+                json!([code, waiting["status"], claim]),
                 json!([2, "waiting", "open"]),
             )?;
             check(
@@ -162,17 +170,19 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
                 "the folder refusal is explained",
                 contains(&waiting["question"], "folder"),
             )?;
+            let math = read_observed(w, observations, &folder.repo.join(MATH), "mathWhileWaiting")?;
             check(
                 w,
                 "the valid change is not applied early",
-                fs::read(folder.repo.join(MATH))? == STUB.as_bytes(),
+                math == STUB.as_bytes(),
             )?;
 
             *w = w.next_fixture("flow-edits-protected")?;
             let f = FlowWorld::create(w)?;
-            let original = fs::read_to_string(f.repo.join(CHECK))?;
+            let original = read_observed(w, observations, &f.repo.join(CHECK), "checkBeforeWrite")?;
+            let original = std::str::from_utf8(&original).map_err(io::Error::other)?;
             let replacements = [("clamp ok", "verified clamp")];
-            answer_patch(&f, vec![edits(&f, CHECK, &original, &replacements)?])?;
+            answer_patch(&f, vec![edits(&f, CHECK, original, &replacements)?])?;
             let (code, result) = start(w, &f, exe, &json!({"files": [CHECK]}))?;
             equal(
                 w,
@@ -180,16 +190,15 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
                 json!([code, result["status"], result["protectedChanged"]]),
                 json!([2, "waiting", [CHECK]]),
             )?;
-            check(
-                w,
-                "the check is untouched",
-                fs::read(f.repo.join(CHECK))? == original.as_bytes(),
-            )?;
+            let current = read_observed(w, observations, &f.repo.join(CHECK), "checkWhileWaiting")?;
+            check(w, "the check is untouched", current == original.as_bytes())?;
 
             for decision in ["allow", "drop"] {
                 *w = w.next_fixture(&format!("flow-edits-protected-{decision}"))?;
                 let f = FlowWorld::create(w)?;
-                let before = fs::read_to_string(f.repo.join(CHECK))?;
+                let before =
+                    read_observed(w, observations, &f.repo.join(CHECK), "checkBeforeWrite")?;
+                let before = String::from_utf8(before).map_err(io::Error::other)?;
                 answer_patch(
                     &f,
                     vec![
@@ -229,10 +238,11 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
                 )?;
                 check(w, "the owner decision is recorded", code == 0)?;
                 let (code, resumed) = resume(w, &f, exe, id, &[])?;
+                let steps = observed_steps(w, observations, &f, "stepsAfterResume")?;
                 equal(
                     w,
                     "the saved expert patch is replayed",
-                    json!([code, resumed["approved"], f.steps()?]),
+                    json!([code, resumed["approved"], steps]),
                     json!([0, true, ["write", "review 1"]]),
                 )?;
                 let expected = if allow {
@@ -240,10 +250,12 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
                 } else {
                     before
                 };
+                let current =
+                    read_observed(w, observations, &f.repo.join(CHECK), "checkAfterResume")?;
                 check(
                     w,
                     "the decision controls the check edit",
-                    fs::read(f.repo.join(CHECK))? == expected.as_bytes(),
+                    current == expected.as_bytes(),
                 )?;
             }
             Ok(())
@@ -253,7 +265,7 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
 
 pub fn flow_apply_claim_retry(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let id = "flow-apply-claim-retry";
-    with_trace(bin, out, scratch, id, id, |w, exe| {
+    record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
         let normalized = f.repo.to_string_lossy().replace('\\', "/");
         let folded = if cfg!(windows) {
@@ -283,14 +295,11 @@ pub fn flow_apply_claim_retry(bin: &Path, out: &Path, scratch: Option<&Path>) ->
         )?;
         approve_review(&f)?;
         let (code, waiting) = start(w, &f, exe, &json!({"extendClaim": true}))?;
+        let claim_status = observed_claim(w, observations, &f, "claimWhileWaiting")?;
         equal(
             w,
             "the conflict parks the run",
-            json!([
-                code,
-                waiting["status"],
-                f.claim()?.unwrap_or(Value::Null)["status"]
-            ]),
+            json!([code, waiting["status"], claim_status]),
             json!([2, "waiting", "open"]),
         )?;
         check(
@@ -298,23 +307,27 @@ pub fn flow_apply_claim_retry(bin: &Path, out: &Path, scratch: Option<&Path>) ->
             "the conflicting package is named",
             contains(&waiting["question"], "other"),
         )?;
-        check(
-            w,
-            "nothing was applied",
-            fs::read(f.repo.join(MATH))? == STUB.as_bytes(),
-        )?;
+        let math = read_observed(w, observations, &f.repo.join(MATH), "mathWhileWaiting")?;
+        check(w, "nothing was applied", math == STUB.as_bytes())?;
         fs::write(other_claim, serde_json::to_vec(&claim("closed"))?)?;
         let (code, resumed) = resume(w, &f, exe, run_id(&waiting)?, &[])?;
+        let steps = observed_steps(w, observations, &f, "stepsAfterResume")?;
         equal(
             w,
             "the saved patch applies without another writer call",
-            json!([code, resumed["approved"], f.steps()?]),
+            json!([code, resumed["approved"], steps]),
             json!([0, true, ["write", "review 1"]]),
+        )?;
+        let other = read_observed(
+            w,
+            observations,
+            &f.repo.join(OTHER_PATH),
+            "otherAfterResume",
         )?;
         check(
             w,
             "the newly available path is applied",
-            fs::read(f.repo.join(OTHER_PATH))? == CHANGED_OTHER.as_bytes(),
+            other == CHANGED_OTHER.as_bytes(),
         )
     })
 }
@@ -325,7 +338,7 @@ pub fn flow_index_reconcile_worktree(
     scratch: Option<&Path>,
 ) -> io::Result<()> {
     let id = "flow-index-reconcile-worktree";
-    with_trace(bin, out, scratch, id, id, |w, exe| {
+    record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
         answer_patch(&f, vec![f.modify_from(MATH, STUB, FIXED)?])?;
         let args = args_file(w, &f, &json!({}))?;
@@ -342,15 +355,20 @@ pub fn flow_index_reconcile_worktree(
             json!([code, result["stoppedAt"]]),
             json!([2, "commit (the work tree changed after the checks)"]),
         )?;
+        let staged = git_probe(w, &f, &["diff", "--cached", "--name-only"])?;
         check(
             w,
             "the unpublished entry is no longer staged",
-            git(&f.repo, &["diff", "--cached", "--name-only"])?.is_empty(),
+            staged.is_empty(),
         )?;
+        let contents = read_observed(w, observations, &file, "mathAfterResume")?;
+        let contents = String::from_utf8(contents).map_err(io::Error::other)?;
+        let commits = commit_count(w, &f)?;
+        let steps = observed_steps(w, observations, &f, "stepsAfterResume")?;
         equal(
             w,
             "the user's edit stays in the work tree",
-            json!([fs::read_to_string(file)?, f.commits()?.len(), f.steps()?]),
+            json!([contents, commits, steps]),
             json!([user_text, 0, ["write"]]),
         )
     })
@@ -358,7 +376,7 @@ pub fn flow_index_reconcile_worktree(
 
 pub fn flow_index_rollback(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let id = "flow-index-rollback";
-    with_trace(bin, out, scratch, id, id, |w, exe| {
+    record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
         answer_patch(
             &f,
@@ -388,17 +406,14 @@ pub fn flow_index_rollback(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
         let hook = hooks.join("reference-transaction");
         write_rollback_hook(&hook)?;
         let (code, failed) = resume(w, &f, exe, &id, &[])?;
+        let head = git_probe(w, &f, &["rev-parse", "HEAD"])?;
         equal(
             w,
             "the reference transaction did not publish a commit",
-            json!([
-                code,
-                failed["stoppedAt"],
-                git(&f.repo, &["rev-parse", "HEAD"])?
-            ]),
+            json!([code, failed["stoppedAt"], head]),
             json!([2, "infrastructure at commit 1", f.base]),
         )?;
-        let staged = git(&f.repo, &["diff", "--cached", "--name-only"])?;
+        let staged = git_probe(w, &f, &["diff", "--cached", "--name-only"])?;
         let mut paths: Vec<_> = staged.split('\n').collect();
         paths.sort_unstable();
         check(
@@ -406,17 +421,20 @@ pub fn flow_index_rollback(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
             "the candidate version already staged by the user and the unrelated staging survive",
             paths == [MATH, "unrelated.mjs"],
         )?;
+        let other = git_probe(w, &f, &["show", ":src/other.mjs"])?;
         check(
             w,
             "the index entry changed by the engine returned to its original blob",
-            git(&f.repo, &["show", ":src/other.mjs"])? + "\n" == OTHER,
+            other + "\n" == OTHER,
         )?;
         fs::remove_file(hook)?;
         let (code, resumed) = resume(w, &f, exe, &id, &[])?;
+        let commits = commit_count(w, &f)?;
+        let steps = observed_steps(w, observations, &f, "stepsAfterResume")?;
         equal(
             w,
             "after the error is cleared, the saved run finishes without a second writer turn",
-            json!([code, resumed["verdict"], f.commits()?.len(), f.steps()?]),
+            json!([code, resumed["verdict"], commits, steps]),
             json!([0, "approved", 1, ["write", "review 1"]]),
         )
     })
@@ -424,7 +442,7 @@ pub fn flow_index_rollback(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
 
 pub fn flow_claim_close_error(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let id = "flow-claim-close-error";
-    with_trace(bin, out, scratch, id, id, |w, exe| {
+    record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
         answer_patch(&f, vec![f.modify_from(MATH, STUB, FIXED)?])?;
         approve_review(&f)?;
@@ -450,53 +468,72 @@ pub fn flow_claim_close_error(bin: &Path, out: &Path, scratch: Option<&Path>) ->
         )?;
         fs::write(&claim, saved)?;
         let (code, result) = resume(w, &f, exe, &id, &[])?;
+        let status = observed_claim(w, observations, &f, "claimAfterResume")?;
+        let commits = commit_count(w, &f)?;
+        let steps = observed_steps(w, observations, &f, "stepsAfterResume")?;
         equal(
             w,
             "the retry closes the claim and returns the saved verdict",
-            json!([
-                code,
-                result["verdict"],
-                f.claim()?.unwrap_or(Value::Null)["status"],
-                f.commits()?.len(),
-                f.steps()?
-            ]),
+            json!([code, result["verdict"], status, commits, steps]),
             json!([0, "approved", "done", 1, ["write", "review 1"]]),
         )
     })
 }
 
-fn with_trace(
-    bin: &Path,
-    out: &Path,
-    scratch: Option<&Path>,
-    id: &str,
-    fixture: &str,
-    run: impl FnOnce(&mut World, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let exe = bin.join(if cfg!(windows) {
-        "zodchi.exe"
-    } else {
-        "zodchi"
-    });
-    let (result, root, commands, assertions) = match World::for_scenario(out, scratch, fixture) {
-        Ok(mut w) => {
-            let result = run(&mut w, &exe);
-            (result, json!(w.root), w.commands, w.assertions)
-        }
-        Err(error) => {
-            fs::create_dir_all(out)?;
-            (Err(error), json!(scratch), vec![], vec![])
-        }
-    };
-    let verdict = if result.is_ok() { "pass" } else { "fail" };
-    let receipt = json!({
-        "scenario": id, "root": root, "commands": commands, "assertions": assertions, "verdict": verdict,
-    });
-    fs::write(
-        out.join(format!("{id}.json")),
-        serde_json::to_vec_pretty(&receipt)?,
-    )?;
-    result
+fn git_probe(w: &mut World, f: &FlowWorld, args: &[&str]) -> io::Result<String> {
+    let mut argv = vec!["-C".into(), f.repo.to_string_lossy().into_owned()];
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let (code, stdout, stderr) = w.command(Path::new("git"), &argv, &f.repo)?;
+    if code != 0 {
+        return Err(io::Error::other(format!(
+            "git {} failed ({code}): {}",
+            args.join(" "),
+            stderr.trim(),
+        )));
+    }
+    Ok(stdout.trim().to_owned())
+}
+
+fn commit_count(w: &mut World, f: &FlowWorld) -> io::Result<usize> {
+    let commits = git_probe(w, f, &["rev-list", &format!("{}..HEAD", f.base)])?;
+    Ok(commits.lines().filter(|line| !line.is_empty()).count())
+}
+
+fn observed_steps(
+    w: &World,
+    observations: &mut Observations,
+    f: &FlowWorld,
+    name: &str,
+) -> io::Result<Vec<String>> {
+    let steps = f.steps()?;
+    observe(w, observations, name, json!(steps));
+    Ok(steps)
+}
+
+fn observed_claim(
+    w: &World,
+    observations: &mut Observations,
+    f: &FlowWorld,
+    name: &str,
+) -> io::Result<Value> {
+    let claim = f
+        .claim()?
+        .filter(|claim| !claim.is_null())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing package claim"))?;
+    let status = claim["status"].clone();
+    observe(w, observations, name, status.clone());
+    Ok(status)
+}
+
+fn read_observed(
+    w: &World,
+    observations: &mut Observations,
+    file: &Path,
+    name: &str,
+) -> io::Result<Vec<u8>> {
+    let bytes = fs::read(file)?;
+    observe(w, observations, name, json!(bytes));
+    Ok(bytes)
 }
 
 fn check(w: &mut World, name: &str, passed: bool) -> io::Result<()> {
