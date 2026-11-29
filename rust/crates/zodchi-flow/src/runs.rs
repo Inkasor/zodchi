@@ -32,7 +32,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 fn run_ids(flows: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(flows) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound && !flows.try_exists()? => {
+            return Ok(Vec::new());
+        }
         Err(error) => return Err(error.into()),
     };
     let mut ids = Vec::new();
@@ -275,16 +277,17 @@ pub(crate) fn package_isolated(run: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn repo_identity(path: &Path) -> Result<PathBuf> {
+pub(crate) fn repo_identity(path: &Path) -> Result<PathBuf> {
     if !path.is_dir() {
         return fail(format!("Expected a Git repository directory: {}", path.display()));
     }
-    let common = Git::new(path).run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = Git::new(path).run(&["rev-parse", "--git-common-dir"])?;
     let common = Path::new(common.trim_end_matches(['\r', '\n']));
-    if !common.is_absolute() {
-        return fail(format!("Cannot resolve the Git directory for {}.", path.display()));
+    if common.is_absolute() {
+        return Ok(fs::canonicalize(common)?);
     }
-    Ok(fs::canonicalize(common)?)
+    // Resolve relative output from Git against the physical directory, including through aliases.
+    Ok(fs::canonicalize(fs::canonicalize(path)?.join(common))?)
 }
 
 fn filter_repo(home: &Path, ids: &mut Vec<String>, repo: Option<&Path>) {
@@ -292,7 +295,13 @@ fn filter_repo(home: &Path, ids: &mut Vec<String>, repo: Option<&Path>) {
     let mut identities = HashMap::new();
     ids.retain(|id| {
         let Ok((_, run)) = Journal::open(home, id) else { return false };
-        let Some(path) = run["repo"].as_str() else { return false };
+        // A wave's frozen target identifies its row. Its launch links identify ownership.
+        let path = if run["workflow"] == "wave" {
+            run["inputs"]["repo"].as_str().or_else(|| run["repo"].as_str())
+        } else {
+            run["repo"].as_str()
+        };
+        let Some(path) = path else { return false };
         let identity = identities.entry(path.to_owned())
             .or_insert_with(|| repo_identity(Path::new(path)).ok());
         identity.as_deref() == Some(repo)
@@ -303,6 +312,7 @@ struct Integration {
     reference: String,
     commit: String,
     landed: bool,
+    landable: bool,
     legacy_base: Option<String>,
 }
 
@@ -335,6 +345,7 @@ fn integration_records(home: &Path) -> HashMap<String, Vec<Integration>> {
             .and_then(|count| usize::try_from(count).ok())
             .filter(|count| count.checked_sub(1).and_then(|index| items.get(index))
                 .is_some_and(|item| item["commit"].is_string() && item["commit"] == state["landed"]["commit"]));
+        let landable = state["status"] == "green" && state["pending"].is_null();
         for (index, item) in items.iter().enumerate() {
             let (Some(id), Some(commit)) = (item["runId"].as_str(), item["commit"].as_str())
                 else { continue };
@@ -342,6 +353,7 @@ fn integration_records(home: &Path) -> HashMap<String, Vec<Integration>> {
                 reference: reference.to_owned(),
                 commit: commit.to_owned(),
                 landed: landed.is_some_and(|count| index < count),
+                landable,
                 legacy_base: landed.is_none().then(|| state["base"].as_str().map(str::to_owned)).flatten(),
             });
         }
@@ -360,8 +372,8 @@ fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<A
     let now = SystemTime::now();
     let mut rows = Vec::new();
     let mut ids = run_ids(&flows)?;
-    filter_repo(home, &mut ids, repo);
     let (wave_runs, wave_labels) = wave_owners(home, &ids);
+    filter_repo(home, &mut ids, repo);
     let integrations = integration_records(home);
     for id in ids {
         let dir = flows.join(&id);
@@ -389,7 +401,7 @@ fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<A
             if records.iter().any(|record| record.landed(&run)) {
                 continue;
             }
-            records.iter().map(|record| record.reference.as_str()).min()
+            records.iter().min_by(|a, b| a.reference.cmp(&b.reference))
         } else {
             None
         };
@@ -403,12 +415,20 @@ fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<A
             _ => continue,
         };
         let workflow = row["workflow"].as_str().unwrap_or("");
-        let resume = format!("zodchi flow {workflow} --resume {id}");
+        let resume = if workflow == "wave" {
+            format!("zodchi flow wave resume {id}")
+        } else {
+            format!("zodchi flow {workflow} --resume {id}")
+        };
         let close = format!("zodchi flow close {id} --reason <text>");
         let commands = match (kind, integration, wave) {
             ("waiting", _, _) => vec![format!("zodchi flow reply {id} --file <text>"), resume, close],
             ("stopped" | "interrupted", _, _) => vec![resume, close],
-            ("integrated", Some(reference), _) => vec![format!("zodchi flow land {reference}")],
+            ("integrated", Some(record), _) => vec![if record.landable {
+                format!("zodchi flow land {}", record.reference)
+            } else {
+                format!("zodchi flow integrate --status {}", record.reference)
+            }],
             ("candidate", _, Some(wave)) => vec![format!("zodchi flow wave status {wave}")],
             ("candidate", _, None) => vec![format!("zodchi flow apply {id}")],
             _ => vec![],
@@ -419,7 +439,12 @@ fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<A
             .or_else(|| receipt["reason"].as_str()).or_else(|| receipt["stoppedAt"].as_str())
             .unwrap_or(match kind { "interrupted" => "Worker gone; run can be resumed", "candidate" => "Approved candidate awaits application", "stale" => "Live journal has not changed for over an hour", "waiting" => "Waiting for owner", _ => "Run stopped" });
         let cause = match (kind, integration, wave) {
-            ("integrated", Some(reference), _) => format!("Integrated into {reference}, awaiting landing"),
+            ("integrated", Some(record), _) if record.landable => {
+                format!("Integrated into {}, awaiting landing", record.reference)
+            }
+            ("integrated", Some(record), _) => {
+                format!("Integration into {} needs attention before landing", record.reference)
+            }
             ("candidate", _, Some(wave)) => format!("Approved candidate belongs to wave {wave}, which integrates it"),
             _ => cause.split_whitespace().collect::<Vec<_>>().join(" "),
         };
@@ -474,10 +499,6 @@ fn repo_arg(arg: Option<&str>) -> Result<PathBuf> {
     repo_identity(Path::new(path))
 }
 
-pub(crate) fn attention(args: &[String]) -> Result<Exit> {
-    attention_output(args, None)
-}
-
 pub(crate) fn attention_output(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
     let options = ListOptions::parse(args, true)?;
     let text = text.filter(|_| options.short);
@@ -517,10 +538,6 @@ fn hint(home: &Path, repo: Option<&Path>, shown: &[String]) {
             .is_some_and(|id| !shown.iter().any(|shown| shown == id))).count();
         if count > 0 { eprintln!("{count} runs need attention: zodchi flow attention"); }
     }
-}
-
-pub(crate) fn list(args: &[String]) -> Result<Exit> {
-    list_output(args, None)
 }
 
 pub(crate) fn list_output(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
