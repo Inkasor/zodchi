@@ -34,7 +34,7 @@
           "cargo": ["zodchi-e2e"],
           "e2e": ["flow-workflow-help"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-e2e --bins",
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-e2e --all-targets",
             "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
           ]
         },
@@ -43,7 +43,7 @@
           "cargo": ["zodchi-flow"],
           "e2e": ["flow-workflow-help"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow --lib",
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow --all-targets",
             "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
           ]
         },
