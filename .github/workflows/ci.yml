@@ -74,6 +74,57 @@ jobs:
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
+      - &checkout-pinned-gateway-wire-oracle
+        name: Check out the pinned gateway wire oracle
+        if: needs.select.outputs.mode != 'skip'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Inkasor/zodchi
+          ref: 2ed39929707e66f5ea7874395b7bb20063aaa417
+          path: .agent-tmp/pinned-gateway-wire-oracle
+          fetch-depth: 1
+          sparse-checkout: scripts/e2e/fake-codex.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - &setup-pinned-gateway-wire-node
+        name: Set up Node for the pinned gateway wire test
+        if: needs.select.outputs.mode != 'skip'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.19.0'
+      - &run-pinned-gateway-wire
+        name: Pinned native gateway wire differential
+        if: needs.select.outputs.mode != 'skip'
+        # Run this block locally with Node 24.19.0 and the path to an independent oracle checkout.
+        run: |
+          node --input-type=module - .agent-tmp/pinned-gateway-wire-oracle <<'NODE'
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          import { resolve } from "node:path";
+
+          const result = spawnSync("cargo", [
+            "test", "--profile", "dev", "--locked", "--manifest-path", "rust/Cargo.toml",
+            "-p", "zodchi-e2e", "--test", "fake_codex_wire",
+            "--", "--ignored", "--exact", "pinned_gateway_wire", "--color", "never",
+          ], {
+            encoding: "utf8",
+            stdio: ["inherit", "pipe", "inherit"],
+            env: {
+              ...process.env,
+              ZODCHI_FAKE_CODEX_ORACLE_REPO: resolve(process.argv[2]),
+              ZODCHI_FAKE_CODEX_NODE: process.execPath,
+            },
+          });
+          process.stdout.write(result.stdout ?? "");
+          if (result.error) throw result.error;
+          if (result.signal) throw new Error(`Cargo terminated by ${result.signal}`);
+          if (result.status !== 0) {
+            process.exitCode = result.status ?? 1;
+          } else {
+            assert.match(result.stdout, /^test pinned_gateway_wire \.\.\. ok\r?$/m);
+            assert.match(result.stdout, /^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;/m);
+          }
+          NODE
       - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -170,6 +221,9 @@ jobs:
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
+      - *checkout-pinned-gateway-wire-oracle
+      - *setup-pinned-gateway-wire-node
+      - *run-pinned-gateway-wire
       - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -266,6 +320,9 @@ jobs:
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
+      - *checkout-pinned-gateway-wire-oracle
+      - *setup-pinned-gateway-wire-node
+      - *run-pinned-gateway-wire
       - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
