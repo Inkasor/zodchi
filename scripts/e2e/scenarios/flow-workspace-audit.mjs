@@ -2,34 +2,43 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
-export default function register({ scenario, flowWorld, zodchi }) {
+export default function register({ scenario, flowWorld, gitOut, zodchi }) {
   scenario("flow-workspace-audit-search", "search without publishing private terms or traversing exclusions and links", async t => {
     const f = flowWorld(t, "flow-workspace-audit-search");
     const root = path.join(f.w.dir, "workspace");
     const term = "QuokkaPrivateFixture";
+    const sigmaTerm = "ΟΣ";
     const terms = path.join(f.w.dir, "terms.txt");
     fs.mkdirSync(path.join(root, "excluded", "nested"), { recursive: true });
-    fs.writeFileSync(terms, `unused\n${term}\n`);
-    const matchName = `match-${term}.txt`;
+    fs.writeFileSync(terms, `unused\n${term}\n${sigmaTerm}\n`);
+    const matchName = `match-${term}-${sigmaTerm}.txt`;
     fs.writeFileSync(path.join(root, matchName), `${term} ${term.toLowerCase()}\nother\n${term}\n`);
     fs.writeFileSync(path.join(root, "excluded", "nested", "hidden.txt"), term);
+    for (const dir of ["cache", "mycache"]) {
+      fs.mkdirSync(path.join(root, dir));
+      fs.writeFileSync(path.join(root, dir, "item.txt"), sigmaTerm);
+    }
     fs.writeFileSync(path.join(root, "binary.bin"), Buffer.concat([Buffer.from([0]), Buffer.from(term)]));
     fs.writeFileSync(path.join(root, "large.txt"), `${term}${"x".repeat(1024 * 1024)}`);
     const outside = path.join(f.w.dir, "outside.txt");
     fs.writeFileSync(outside, term);
     fs.symlinkSync(outside, path.join(root, "outside-link"), "file");
     const args = path.join(f.w.dir, "search.json");
-    fs.writeFileSync(args, JSON.stringify({ root, search: { terms, exclude: ["excluded"], maxFileMb: 1 } }));
+    fs.writeFileSync(args, JSON.stringify({ root, search: { terms, exclude: ["excluded", "**/cache"], maxFileMb: 1 } }));
     const result = await zodchi(t, f.w, ["flow", "workspace-audit", "--args", args], { cwd: f.r, env: f.w.env });
     t.eq(result.code, 0, "search completes");
     const inventory = JSON.parse(fs.readFileSync(result.json.inventory, "utf8"));
     t.eq(inventory.search.files.map(file => [file.path, file.terms]), [
-      ["match-[term 2].txt", [{ index: 2, count: 3, lines: [1, 3] }]],
-    ], "only the eligible text file matches, with line numbers and term index");
+      ["match-[term 2]-[term 3].txt", [{ index: 2, count: 3, lines: [1, 3] }]],
+      ["mycache/item.txt", [{ index: 3, count: 1, lines: [1] }]],
+    ], "only eligible text files match, with line numbers and term indices");
     t.eq(inventory.search.files[0].pathSha256, crypto.createHash("sha256").update(matchName).digest("hex"), "the redacted path retains a fingerprint of the original");
     const content = fs.readFileSync(path.join(root, matchName));
     t.eq([inventory.search.files[0].bytes, inventory.search.files[0].sha256],
       [content.length, crypto.createHash("sha256").update(content).digest("hex")], "matching file size and digest identify the inspected bytes");
+    const matchingItem = inventory.items.find(item => item.path === inventory.search.files[0].path);
+    t.eq([matchingItem?.state.bytes ?? null, matchingItem?.state.sha256 ?? null],
+      [inventory.search.files[0].bytes, inventory.search.files[0].sha256], "inventory and search describe the same bytes");
     t.eq(inventory.search.summary.find(term => term.index === 2), { index: 2, files: 1, matches: 3 }, "summary counts files and matches");
     const journalText = dir => fs.readdirSync(dir, { withFileTypes: true }).map(entry => {
       const file = path.join(dir, entry.name);
@@ -37,6 +46,18 @@ export default function register({ scenario, flowWorld, zodchi }) {
     }).join("\n");
     t.ok(!result.out.toLowerCase().includes(term.toLowerCase()), "stdout contains no term");
     t.ok(!journalText(result.json.journal).toLowerCase().includes(term.toLowerCase()), "journal contains no term");
+    t.ok(!result.out.includes(sigmaTerm) && !journalText(result.json.journal).includes(sigmaTerm),
+      "stdout and journal redact the term ending in uppercase sigma");
+
+    // Recreate the durable state immediately after journal creation.
+    fs.unlinkSync(result.json.inventory);
+    fs.unlinkSync(path.join(result.json.journal, "result.json"));
+    fs.truncateSync(path.join(result.json.journal, "events.jsonl"));
+    const interrupted = await zodchi(t, f.w, ["flow", "workspace-audit", "--resume", result.json.runId], { cwd: f.r, env: f.w.env });
+    t.ok(interrupted.code !== 0 && (interrupted.out + interrupted.err).includes("Start a new workspace audit with the original arguments."),
+      "resuming an interrupted search requests a restart");
+    t.ok(!fs.existsSync(result.json.inventory), "resume writes no inventory without the original search");
+    t.ok(!journalText(result.json.journal).includes(term), "the interrupted run does not publish the private filename");
   });
 
   scenario("flow-workspace-audit-copies", "approve a pinned inventory and copy only the eligible original bytes", async t => {
@@ -44,8 +65,10 @@ export default function register({ scenario, flowWorld, zodchi }) {
     const root = path.join(f.w.dir, "workspace");
     const archive = path.join(f.w.dir, "verified copy");
     fs.mkdirSync(root);
-    fs.mkdirSync(path.join(root, "source repo"));
-    fs.mkdirSync(path.join(root, "source repo", ".git"));
+    const nestedRepo = path.join(root, "source repo");
+    fs.mkdirSync(path.join(nestedRepo, "worktree-dir"), { recursive: true });
+    gitOut(nestedRepo, ["init", "--quiet"]);
+    fs.writeFileSync(path.join(nestedRepo, "worktree-dir", "working.txt"), "nested working file");
     fs.writeFileSync(path.join(root, "first.txt"), "original file");
     fs.writeFileSync(path.join(root, "second.txt"), "changes before copying");
     const args = path.join(f.w.dir, "audit.json");
@@ -59,6 +82,8 @@ export default function register({ scenario, flowWorld, zodchi }) {
     t.eq([status.json?.status, status.json?.step], ["waiting", "owner decisions"], "the next process sees the owner gate");
     const inventory = JSON.parse(fs.readFileSync(opened.json.inventory, "utf8"));
     t.eq(inventory.items.find(item => item.path === "source repo")?.archivable ?? null, false, "a repository is reported and cannot be picked");
+    t.eq(inventory.items.find(item => item.path === "source repo")?.state.kind ?? null, "git", "inventory reports the nested repository");
+    t.ok(!Object.hasOwn(inventory, "search"), "an inventory-only run with a nested worktree reports no search work");
     t.ok(!fs.existsSync(archive), "survey creates no archive");
     fs.writeFileSync(reply, JSON.stringify({ inventorySha256: "a different inventory", copy: ["first.txt"] }));
     const accepted = await run(["reply", id, "--file", reply]);
