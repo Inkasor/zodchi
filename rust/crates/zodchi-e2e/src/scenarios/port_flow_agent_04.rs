@@ -565,8 +565,10 @@ fn check_sign_in(w: &mut World, exe: &Path, observations: &mut Observations) -> 
         "rpcAccounts",
         serde_json::from_slice(&fs::read(&accounts)?)?,
     );
-    let rpc_fixture = w.dir.join("fake-codex-auth-rpc.mjs");
-    fs::write(&rpc_fixture, AUTH_RPC_FIXTURE)?;
+    let rpc_fixture = selected_codex_fixture(false)?;
+    let default_fault = f.codex.join("fake-auth-rpc-fault");
+    fs::write(&default_fault, "thread/start")?;
+    fs::write(expired.join("fake-auth-rpc-fault"), "account/read")?;
     let rpc = invoke(
         w,
         exe,
@@ -574,6 +576,7 @@ fn check_sign_in(w: &mut World, exe: &Path, observations: &mut Observations) -> 
         &job_args("codex-auth-rpc", "60", brief, "text"),
         &[AGENT[0], ("ZODCHI_CODEX_BIN", path_arg(&rpc_fixture)?)],
     )?;
+    fs::remove_file(default_fault)?;
     assert_sign_in(w, &rpc, "Codex RPC authentication failure")?;
     let rpc_job = &rpc.json["job"];
     equal(
@@ -692,29 +695,6 @@ fn check_sign_in(w: &mut World, exe: &Path, observations: &mut Observations) -> 
 
 // The shared fake does not emit RPC-level authorization errors for these methods.
 // This app-server fixture serves only the protocol needed by the authentication case.
-const AUTH_RPC_FIXTURE: &str = r#"import path from "node:path";
-import readline from "node:readline";
-
-if (process.argv[2] !== "app-server") process.exit(0);
-const expired = path.basename(process.env.CODEX_HOME) === "expired-codex";
-const results = {
-  initialize: {},
-  "account/read": { account: { type: "chatgpt" } },
-  "account/rateLimits/read": { ordinaryUsageAllowed: true },
-  "config/read": { config: {} },
-};
-for await (const line of readline.createInterface({ input: process.stdin })) {
-  const { id, method } = JSON.parse(line);
-  if (id == null) continue;
-  const denied = (expired && method === "account/read") || method === "thread/start";
-  const error = denied
-    ? { code: -32000, message: "Expired private-token-fixture", data: { codexErrorInfo: "unauthorized" } }
-    : { code: -32601, message: "Unexpected fixture method " + method };
-  const response = !denied && Object.hasOwn(results, method) ? { id, result: results[method] } : { id, error };
-  console.log(JSON.stringify(response));
-}
-"#;
-
 fn assert_sign_in(w: &mut World, result: &Invocation, note: &str) -> io::Result<()> {
     let line = result
         .stderr

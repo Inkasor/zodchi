@@ -21,6 +21,7 @@ struct Gateway<W> {
     stdout: W,
     pending: Vec<Pending>,
     image_thread: bool,
+    reject_auth_at: Option<String>,
 }
 
 struct Turn {
@@ -53,8 +54,16 @@ pub fn run() -> io::Result<()> {
             let _ = send.send(Err(error));
         }
     });
+    let home = env::var("CODEX_HOME").unwrap_or_default();
+    let reject_auth_at = match fs::read_to_string(join_home(&home, "fake-auth-rpc-fault")) {
+        Ok(method) if matches!(method.as_str(), "account/read" | "thread/start") => Some(method),
+        Ok(_) => return Err(io::Error::other("unknown auth RPC fixture method")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let mut gateway = Gateway {
-        home: env::var("CODEX_HOME").unwrap_or_default(),
+        home,
+        reject_auth_at,
         stdout: io::stdout().lock(),
         pending: Vec::new(),
         image_thread: false,
@@ -163,6 +172,21 @@ impl<W: Write> Gateway<W> {
         let id = id.take();
         let params = &msg["params"];
         let method = msg.get("method");
+        if let Some(fault) = self.reject_auth_at.as_deref() {
+            let method = method.and_then(Value::as_str).unwrap_or("");
+            let response = match method {
+                denied if denied == fault || denied == "thread/start" => json!({"id": id, "error": {
+                    "code": -32000, "message": "Expired private-token-fixture",
+                    "data": {"codexErrorInfo": "unauthorized"}
+                }}),
+                "initialize" => json!({"id": id, "result": {}}),
+                "account/read" => json!({"id": id, "result": {"account": {"type": "chatgpt"}}}),
+                "account/rateLimits/read" => json!({"id": id, "result": {"ordinaryUsageAllowed": true}}),
+                "config/read" => json!({"id": id, "result": {"config": {}}}),
+                other => json!({"id": id, "error": {"code": -32601, "message": format!("Unexpected fixture method {other}")}}),
+            };
+            return self.send(response);
+        }
         let result = match method.and_then(Value::as_str) {
             Some("initialize") => json!({}),
             Some("account/read") => {
@@ -389,6 +413,9 @@ impl<W: Write> Gateway<W> {
     }
 
     fn exit(&self) -> io::Result<()> {
+        if self.reject_auth_at.is_some() {
+            return Ok(());
+        }
         self.append("fake-exited", &format!("{}\n", process::id()))
     }
 }
