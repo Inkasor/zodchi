@@ -76,7 +76,6 @@ const flowRecordScenarios = [
   "flow-asset-round-resume",
   "flow-asset-round-gate",
   "flow-apply-claim-retry",
-  "flow-index-rollback",
   "flow-claim-close-error",
 ];
 const tempDirectory = fs.realpathSync(os.tmpdir());

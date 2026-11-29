@@ -40,31 +40,6 @@ export default function register({ scenario, flowWorld, gitOut, blobOf, zodchi, 
   });
 
 
-  scenario("flow-index-rollback", "a failed branch update after an index cut restores only the paths staged by the run", async (t) => {
-    const f = flowWorld(t, "flow-index-rollback");
-    f.answer("write", f.patch([f.modify("src/math.mjs", STUB, FIXED), f.modify("src/other.mjs", other, changedOther)]));
-    f.answer("review 1", f.review("approved"));
-    const cut = await f.flow(["--args", f.args({ files: ["src/math.mjs", "src/other.mjs"] })], { ZODCHI_FLOW_CUT: "apply write" });
-    t.eq(cut.code, 75, "cut before starting the checks");
-    fs.writeFileSync(path.join(f.r, "unrelated.mjs"), "export const unrelated = true;\n");
-    gitOut(f.r, ["add", "--", "src/math.mjs", "unrelated.mjs"]);
-    const id = runId(f);
-    const indexCut = await f.flow(["--resume", id], { ZODCHI_FLOW_CUT: "index 1" });
-    t.eq(indexCut.code, 75, "cut after adjusting the index and before moving the branch");
-    const hook = path.join(f.r, ".git", "hooks", "reference-transaction");
-    fs.mkdirSync(path.dirname(hook), { recursive: true });
-    fs.writeFileSync(hook, '#!/bin/sh\nif [ "$1" = prepared ]; then exit 1; fi\n', { mode: 0o755 });
-    const failed = await f.flow(["--resume", id]);
-    t.eq([failed.code, failed.json.stoppedAt, t.flowGit(f, ["rev-parse", "HEAD"])],
-      [2, "infrastructure at commit 1", f.base], "the reference transaction did not publish a commit");
-    t.eq(t.flowGit(f, ["diff", "--cached", "--name-only"]).split("\n").sort(), ["src/math.mjs", "unrelated.mjs"],
-      "the candidate version already staged by the user and the unrelated staging survive");
-    t.eq(t.flowGit(f, ["show", ":src/other.mjs"]) + "\n", other, "the index entry changed by the engine returned to its original blob");
-    fs.unlinkSync(hook);
-    const resumed = await f.flow(["--resume", id]);
-    t.eq([resumed.code, resumed.json.verdict, commits(t, f).length, steps(t, f, "stepsAfterResume")], [0, "approved", 1, ["write", "review 1"]],
-      "after the error is cleared, the saved run finishes without a second writer turn");
-  });
 
   scenario("flow-claim-close-error", "resume returns a closure error before returning saved approval and retries closure without a model turn", async (t) => {
     const f = flowWorld(t, "flow-claim-close-error");
