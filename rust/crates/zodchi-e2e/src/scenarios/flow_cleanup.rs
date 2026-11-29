@@ -1,0 +1,997 @@
+use crate::{
+    flow_world::{fixture_commit, git, FlowWorld, FIXED, STUB},
+    harness::{real_path, World},
+};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File, FileTimes},
+    io,
+    path::{Component, Path, PathBuf},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MATH: &str = "src/math.mjs";
+const ARGS: &str = "args-00000000-0000-4000-8000-000000000001.json";
+const ARTIFACT_AGE: Duration = Duration::from_secs(48 * 3600);
+
+pub fn flow_cleanup_build_cache(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
+    scenario(
+        bin,
+        out,
+        scratch,
+        "flow-cleanup-build-cache",
+        "flow-cleanup-build-cache",
+        |w, exe| {
+            let f = FlowWorld::create(w)?;
+            let root = w.zhome.join("flow-cache/fixture/writer");
+            write_json(
+                &w.zhome.join("flow-checks/fixture/repository.json"),
+                &json!({"path": f.repo}),
+            )?;
+            let old = root.join("target/debug/deps/old");
+            let fresh = root.join("target/debug/deps/fresh");
+            write(&old, "old artifact")?;
+            write(&fresh, "fresh artifact")?;
+            age_artifact(&old)?;
+            let (_, preview) = flow(w, &f, exe, &["cleanup"], &[])?;
+            let item = find_row(&preview, "items", &root, |row| row["kind"] == "build-cache");
+            w.assertion(
+                "preview counts only the old artifact".into(),
+                item["sizeBytes"] == "old artifact".len() as u64,
+            )?;
+            let (code, _) = flow(w, &f, exe, &["cleanup", "--apply"], &[])?;
+            w.assertion("sweep succeeds".into(), code == 0)?;
+            w.assertion(
+                "sweep keeps fresh artifacts".into(),
+                !old.exists() && fresh.exists(),
+            )
+        },
+    )
+}
+
+pub fn flow_cleanup_under_limit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
+    scenario(
+        bin,
+        out,
+        scratch,
+        "flow-cleanup-under-limit",
+        "flow-cleanup-under-limit",
+        |w, exe| {
+            let f = FlowWorld::create(w)?;
+            let ready = w.dir.join("artifact-path.txt");
+            let ready_literal = serde_json::to_string(&ready)?;
+            write(
+                &f.repo.join("make-old.mjs"),
+                format!(
+                    r#"
+import fs from "node:fs";
+import path from "node:path";
+const file = path.join(process.cwd(), "target", "debug", "deps", "old");
+fs.mkdirSync(path.dirname(file), {{ recursive: true }});
+fs.writeFileSync(file, "old artifact");
+const old = new Date(Date.now() - 48 * 3600_000);
+fs.utimesSync(file, old, old);
+fs.writeFileSync({ready_literal}, file);
+"#
+                ),
+            )?;
+            git(&f.repo, &["add", "--", "make-old.mjs"])?;
+            fixture_commit(&f.repo, &["-qm", "Add cache fixture"])?;
+            provide_approval(&f)?;
+            let args = w.dir.join(ARGS);
+            f.args(
+                &args,
+                &json!({"checks": ["node make-old.mjs"], "verify": []}),
+            )?;
+            let (code, result) = run_package(w, &f, exe, &args, &[])?;
+            w.assertion("the check completes".into(), code == 0)?;
+            let artifact = PathBuf::from(fs::read_to_string(ready)?);
+            w.assertion(
+                "the under-limit cache retains its old artifact".into(),
+                artifact.exists(),
+            )?;
+            let journal = fixture_journal(w, &result)?;
+            w.assertion(
+                "no automatic sweep is journaled".into(),
+                !read_events(&journal)?.iter().any(is_sweep),
+            )
+        },
+    )
+}
+
+pub fn flow_cleanup_interrupted(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
+    scenario(
+        bin,
+        out,
+        scratch,
+        "flow-cleanup-interrupted",
+        "flow-cleanup-cut",
+        |w, exe| {
+            let f = FlowWorld::create(w)?;
+            let flows = w.zhome.join("flows");
+            let old_id = "old-unreferenced";
+            let old = flows.join(old_id);
+            write_json(
+                &old.join("run.json"),
+                &json!({"runId": old_id, "workflow": "code-package"}),
+            )?;
+            write_events(
+                &old,
+                &[
+                    json!({"kind": "finished", "verdict": "blocked", "at": "2000-01-01T00:00:00.000Z"}),
+                ],
+            )?;
+            write_json(
+                &old.join("result.json"),
+                &json!({"runId": old_id, "approved": false, "verdict": "blocked"}),
+            )?;
+            let (code, _) = flow(
+                w,
+                &f,
+                exe,
+                &["cleanup", "--journals", "--retention-days", "1", "--apply"],
+                &[("ZODCHI_FLOW_CUT", "journal retired")],
+            )?;
+            w.assertion(
+                "cleanup stops immediately after retiring the journal".into(),
+                code == 75,
+            )?;
+            let retired = entries(&flows)?
+                .into_iter()
+                .find(|path| basename(path).starts_with(".cleanup-"));
+            w.assertion(
+                "the cut leaves a retirement directory".into(),
+                retired.is_some(),
+            )?;
+            let retired = retired.expect("retirement directory assertion passed");
+            w.assertion(
+                "the journal was moved into the retirement directory".into(),
+                !old.exists() && retired.join("journal/run.json").exists(),
+            )?;
+            reclaim(w, &f, exe, "retired-journal", &retired)?;
+
+            provide_approval(&f)?;
+            let args = w.dir.join(ARGS);
+            f.args(&args, &json!({}))?;
+            let (code, _) = run_package(
+                w,
+                &f,
+                exe,
+                &args,
+                &[("ZODCHI_FLOW_CUT", "check export staging")],
+            )?;
+            w.assertion("the package stops after exporting the candidate and before publishing the checkout".into(), code == 75)?;
+            let run = entries(&flows)?
+                .into_iter()
+                .find(|path| path.join("run.json").exists())
+                .ok_or_else(|| missing("staged run"))?;
+            let parent = first_entry(&w.zhome.join("flow-checks"))?;
+            let stage = entries(&parent)?
+                .into_iter()
+                .find(|path| basename(path).starts_with(".p-"));
+            w.assertion(
+                "the cut leaves an unpublished export in the repository's check directory".into(),
+                stage.is_some(),
+            )?;
+            let stage = stage.expect("stage directory assertion passed");
+            w.assertion(
+                "the candidate tree is still staged".into(),
+                stage.join(MATH).exists() && !parent.join("checkout").exists(),
+            )?;
+            reclaim(w, &f, exe, "check-stage", &stage)?;
+            let (code, resumed) = flow(
+                w,
+                &f,
+                exe,
+                &["code-package", "--resume", basename(&run)],
+                &[],
+            )?;
+            w.assertion(
+                "the interrupted package stages a new checkout and resumes to approval".into(),
+                code == 0 && resumed["approved"] == true,
+            )?;
+
+            let partial = flows.join(".cleanup-partial");
+            let evidence = partial.join("journal/events.jsonl");
+            let pending = w
+                .zhome
+                .join("packages/legacy-repo/applications/pending.json");
+            let pending_contents = serde_json::to_string(&json!({"runId": "legacy-cut-run"}))?;
+            write(&evidence, "remaining journal evidence\n")?;
+            write(&pending, &pending_contents)?;
+            let (code, protected) = flow(w, &f, exe, &["cleanup", "--claims", "--apply"], &[])?;
+            w.assertion(
+                "cleanup preserves the unfinished retirement and its possible reference".into(),
+                code == 0 && protected["bytesFreed"] == 0,
+            )?;
+            let kept = find_row(&protected, "kept", &partial, |row| {
+                row["kind"] == "retired-journal"
+            });
+            w.assertion(
+                "cleanup reports the unidentified retirement as kept".into(),
+                !kept.is_null(),
+            )?;
+            w.assertion(
+                "the partial legacy journal survives".into(),
+                fs::read_to_string(&evidence)? == "remaining journal evidence\n",
+            )?;
+            w.assertion(
+                "the pending application receipt survives".into(),
+                fs::read_to_string(&pending)? == pending_contents,
+            )?;
+            fs::remove_file(pending)?;
+            reclaim(w, &f, exe, "retired-journal", &partial)
+        },
+    )
+}
+
+fn reclaim(w: &mut World, f: &FlowWorld, exe: &Path, kind: &str, file: &Path) -> io::Result<()> {
+    let (code, preview) = flow(w, f, exe, &["cleanup"], &[])?;
+    w.assertion(
+        format!("the default cleanup previews the {kind}"),
+        code == 0 && preview["bytesFreed"] == 0,
+    )?;
+    let item = find_row(&preview, "items", file, |row| row["kind"] == kind);
+    w.assertion(
+        format!("preview reports the size of the {kind}"),
+        positive(&item["sizeBytes"]) && !truthy(&item["removed"]) && file.exists(),
+    )?;
+    let (code, applied) = flow(w, f, exe, &["cleanup", "--apply"], &[])?;
+    w.assertion(
+        format!("apply reports the bytes from the {kind}"),
+        code == 0 && applied["bytesFreed"] == item["sizeBytes"],
+    )?;
+    let row = find_row(&applied, "items", file, |row| row["kind"] == kind);
+    w.assertion(
+        format!("apply removes the {kind}"),
+        truthy(&row["removed"]) && !file.exists(),
+    )
+}
+
+pub fn flow_cleanup_command(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
+    let id = "flow-cleanup-command";
+    scenario(bin, out, scratch, id, id, |w, exe| {
+        let f = FlowWorld::create(w)?;
+        git(&f.repo, &["config", "core.autocrlf", "false"])?;
+        provide_approval(&f)?;
+        let args = w.dir.join(ARGS);
+        f.args(&args, &json!({"isolated": true}))?;
+        let (code, approved) = run_package(w, &f, exe, &args, &[])?;
+        w.assertion(
+            "an isolated candidate is approved".into(),
+            code == 0 && approved["application"]["status"] == "pending",
+        )?;
+        let run = approved["runId"].as_str().ok_or_else(|| missing("runId"))?;
+        let (code, _) = flow(
+            w,
+            &f,
+            exe,
+            &["apply", run],
+            &[("ZODCHI_FLOW_CUT", "candidate files")],
+        )?;
+        w.assertion(
+            "application is interrupted after recording its pending receipt".into(),
+            code == 75,
+        )?;
+        let legacy_packages = w.home.join(".zodchi/packages");
+        let shared = first_entry(&legacy_packages)?;
+        let pending = shared.join("applications/pending.json");
+        let claim = shared.join("clamp.json");
+        let pending_contents = fs::read_to_string(&pending)?;
+        let claim_contents = fs::read_to_string(&claim)?;
+        let pending_json: Value = serde_json::from_str(&pending_contents)?;
+        w.assertion(
+            "the pending receipt points at this run".into(),
+            pending_json["runId"] == run,
+        )?;
+        let claim_json: Value = serde_json::from_str(&claim_contents)?;
+        w.assertion(
+            "the interrupted application owns the shared claim".into(),
+            claim_json["run"] == run && claim_json["status"] == "open",
+        )?;
+
+        let old = three_days_ago()?;
+        let journal = fixture_journal(w, &approved)?;
+        if journal.file_name().and_then(|name| name.to_str()) != Some(run) {
+            return Err(io::Error::other(
+                "the application journal is for a different fixture run",
+            ));
+        }
+        let mut events = read_events(&journal)?;
+        for event in &mut events {
+            if event["kind"] == "finished" {
+                event["at"] = json!(old);
+            }
+        }
+        write_events(&journal, &events)?;
+        let unused = w.zhome.join("flows/old-unreferenced");
+        write_json(
+            &unused.join("run.json"),
+            &json!({"runId": "old-unreferenced", "workflow": "code-package"}),
+        )?;
+        write_events(
+            &unused,
+            &[json!({"kind": "finished", "verdict": "blocked", "at": old})],
+        )?;
+        write_json(
+            &unused.join("result.json"),
+            &json!({"approved": false, "verdict": "blocked"}),
+        )?;
+        let writers = w.zhome.join("flow-writers").join(run);
+        write(
+            &writers.join("old-writer/node_modules/fixture.js"),
+            "export default 1;\n",
+        )?;
+        let temp_root = w.dir.join("check-temp");
+        let temp = temp_root.join(format!("zodchi-flow-{run}-verify-0123abcd"));
+        write(&temp.join("left-over"), "interrupted check\n")?;
+        let packages = w.zhome.join("packages");
+        let stale = packages.join("another-checkout/stale.json");
+        let stale_claim =
+            json!({"run": "missing-run", "label": "stale", "status": "open", "files": [MATH]});
+        write_json(&stale, &stale_claim)?;
+
+        let check_root = w.zhome.join("flow-checks");
+        let cache_root = w.zhome.join("flow-cache");
+        let gone = "deleted-repository-fixture";
+        let gone_check = check_root.join(gone);
+        let gone_cache = cache_root.join(gone);
+        write_json(
+            &gone_check.join("repository.json"),
+            &json!({"path": w.dir.join("deleted-repository"), "lastUsed": old}),
+        )?;
+        write(&gone_check.join("checkout/payload"), "check cache payload")?;
+        let stage = gone_check.join(".p-deadbeef");
+        let marker = check_root.join(format!("{gone}.stage-.p-deadbeef"));
+        write(&stage.join("payload"), "abandoned stage")?;
+        write(&marker, "")?;
+        let read_only = gone_check.join("checkout/read-only");
+        write(&read_only, "read-only cache file")?;
+        #[cfg(windows)]
+        {
+            let mut permissions = fs::metadata(&read_only)?.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&read_only, permissions)?;
+        }
+        write(&gone_cache.join("payload"), "writer cache payload")?;
+        let existing = "existing-repository-fixture";
+        let existing_check = check_root.join(existing);
+        let existing_cache = cache_root.join(existing);
+        write_json(
+            &existing_check.join("repository.json"),
+            &json!({"path": f.repo, "lastUsed": old}),
+        )?;
+        write(
+            &existing_cache.join("payload"),
+            "keep existing repository cache",
+        )?;
+
+        let temp_path = temp_root.to_string_lossy();
+        let env = [
+            ("TEMP", temp_path.as_ref()),
+            ("TMP", temp_path.as_ref()),
+            ("TMPDIR", temp_path.as_ref()),
+        ];
+        let mut default_env = env.to_vec();
+        default_env.push(("ZODCHI_HOME", ""));
+        let (code, default_cleanup) = flow(
+            w,
+            &f,
+            exe,
+            &["cleanup", "--claims", "--apply"],
+            &default_env,
+        )?;
+        w.assertion(
+            "cleanup runs from the default profile while the custom home owns the run".into(),
+            code == 0,
+        )?;
+        for (file, contents) in [(&claim, &claim_contents), (&pending, &pending_contents)] {
+            let item = find_row(&default_cleanup, "kept", file, |item| {
+                item["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("journal home"))
+            });
+            let name = basename(file);
+            w.assertion(
+                format!("the default profile reports {name} without archiving it"),
+                !item.is_null(),
+            )?;
+            w.assertion(
+                format!("the default profile preserves {name}"),
+                fs::read_to_string(file)? == *contents,
+            )?;
+        }
+
+        let flags = ["cleanup", "--journals", "--retention-days", "1", "--claims"];
+        let caches = [&gone_check, &gone_cache];
+        let leftovers = [&writers, &temp, &unused, &stale];
+        let (code, preview) = flow(w, &f, exe, &flags, &env)?;
+        w.assertion(
+            "the default invocation is a dry run".into(),
+            code == 0 && preview["bytesFreed"] == 0,
+        )?;
+        for file in caches {
+            let item = lookup(&preview, file);
+            w.assertion(
+                "preview reports the deleted repository cache and its size".into(),
+                item["kind"] == "check-cache"
+                    && positive(&item["sizeBytes"])
+                    && !truthy(&item["removed"])
+                    && file.exists(),
+            )?;
+        }
+        w.assertion(
+            "the existing repository cache is kept".into(),
+            lookup(&preview, &existing_check).is_null()
+                && lookup(&preview, &existing_cache).is_null(),
+        )?;
+        w.assertion(
+            "preview retains the marker and counts the stage only in its cache".into(),
+            marker.exists() && lookup(&preview, &stage).is_null(),
+        )?;
+        for file in leftovers {
+            w.assertion(
+                format!("preview lists and keeps {}", basename(file)),
+                file.exists() && lookup(&preview, file)["removed"] == false,
+            )?;
+        }
+        w.assertion(
+            "the journal referenced by pending.json is ineligible even past retention".into(),
+            lookup(&preview, &journal).is_null(),
+        )?;
+
+        let mut apply_flags = flags.to_vec();
+        apply_flags.push("--apply");
+        let (code, applied) = flow(w, &f, exe, &apply_flags, &env)?;
+        w.assertion(
+            "cleanup reports the bytes it reclaimed".into(),
+            code == 0 && positive(&applied["bytesFreed"]),
+        )?;
+        for file in caches {
+            w.assertion(
+                "apply removes the deleted repository cache".into(),
+                truthy(&lookup(&applied, file)["removed"]) && !file.exists(),
+            )?;
+        }
+        w.assertion(
+            "cache removal also removes the abandoned stage marker".into(),
+            !marker.exists(),
+        )?;
+        let (code, _) = flow(w, &f, exe, &["cleanup"], &env)?;
+        w.assertion(
+            "cleanup can scan again after removing the stage marker".into(),
+            code == 0,
+        )?;
+        w.assertion(
+            "apply keeps the existing repository cache".into(),
+            existing_check.exists() && existing_cache.exists(),
+        )?;
+        for file in leftovers {
+            w.assertion(
+                format!("cleanup removes {}", basename(file)),
+                !file.exists() && lookup(&applied, file)["removed"] == true,
+            )?;
+        }
+        let destination = path_field(lookup(&applied, &stale), "movedTo")?;
+        assert_archive(
+            w,
+            &packages,
+            destination,
+            "the stale claim is archived under packages",
+        )?;
+        let archived: Value = serde_json::from_slice(&fs::read(destination)?)?;
+        w.assertion(
+            "the archived claim retains its contents".into(),
+            archived == stale_claim,
+        )?;
+        w.assertion(
+            "the journal and pending application survive cleanup".into(),
+            journal.exists() && pending.exists(),
+        )?;
+
+        let (code, resumed) = flow(w, &f, exe, &["apply", run], &[])?;
+        let head = git(&f.repo, &["rev-parse", "HEAD"])?;
+        w.assertion(
+            "the interrupted application reaches the approved commit".into(),
+            code == 0 && resumed["status"] == "applied" && approved["candidate"]["commit"] == head,
+        )?;
+        fs::rename(&journal, w.dir.join("retired-journal"))?;
+        let shared_records = [
+            (&claim, fs::read_to_string(&claim)?),
+            (&pending, fs::read_to_string(&pending)?),
+        ];
+        let (code, shared_preview) = flow(w, &f, exe, &["cleanup", "--claims"], &env)?;
+        w.assertion(
+            "the custom home can preview its stale shared records".into(),
+            code == 0,
+        )?;
+        for (file, contents) in &shared_records {
+            w.assertion(
+                format!(
+                    "preview lists and keeps the shared {} after its journal disappears",
+                    basename(file)
+                ),
+                lookup(&shared_preview, file)["removed"] == false
+                    && fs::read_to_string(file)? == *contents,
+            )?;
+        }
+        let (code, shared_cleanup) = flow(w, &f, exe, &["cleanup", "--claims", "--apply"], &env)?;
+        w.assertion(
+            "the owning custom home can archive the stale shared records".into(),
+            code == 0,
+        )?;
+        for (file, contents) in shared_records {
+            let item = lookup(&shared_cleanup, file);
+            w.assertion(
+                format!("cleanup archives the shared {}", basename(file)),
+                truthy(&item["removed"]) && !file.exists(),
+            )?;
+            let destination = path_field(item, "movedTo")?;
+            assert_archive(
+                w,
+                &legacy_packages,
+                destination,
+                "the shared record is archived in the default profile",
+            )?;
+            w.assertion(
+                "the archived record retains its contents".into(),
+                fs::read_to_string(destination)? == contents,
+            )?;
+        }
+
+        #[cfg(unix)]
+        inspection_errors(w, exe, &old)?;
+        busy_cache(w, exe, &old)
+    })
+}
+
+#[cfg(unix)]
+fn inspection_errors(w: &mut World, exe: &Path, old: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    *w = w.next_fixture("flow-cleanup-cache-inspection-errors")?;
+    let f = FlowWorld::create(w)?;
+    let checks = w.zhome.join("flow-checks");
+    let caches = w.zhome.join("flow-cache");
+    let blocked_record = checks.join("blocked-writer/repository.json");
+    let blocked_writer = caches.join("blocked-writer/unreadable");
+    let unrelated = checks.join("unrelated-unreadable");
+    let target = checks.join("removable-cache");
+    for record in [&blocked_record, &target.join("repository.json")] {
+        write_json(
+            record,
+            &json!({"path": w.dir.join("missing"), "lastUsed": old}),
+        )?;
+    }
+    write(&blocked_writer.join("payload"), "unreadable writer cache")?;
+    write(&unrelated.join("payload"), "unreadable unrelated cache")?;
+    write(&target.join(".p-deadbeef/payload"), "abandoned stage")?;
+    let marker = checks.join("removable-cache.stage-.p-deadbeef");
+    write(&marker, "")?;
+    let mode = |path: &Path, bits| fs::set_permissions(path, fs::Permissions::from_mode(bits));
+    mode(&blocked_writer, 0)?;
+    let result = (|| {
+        mode(&unrelated, 0)?;
+        // Privileged processes can still read these directories. Match Node's EACCES probe.
+        if fs::read_dir(&blocked_writer).is_err_and(|error| error.raw_os_error() == Some(13)) {
+            let (_, result) = flow(w, &f, exe, &["cleanup", "--apply"], &[])?;
+            w.assertion(
+                "inspection failures remain reported".into(),
+                result["errors"]
+                    .as_array()
+                    .is_some_and(|errors| !errors.is_empty()),
+            )?;
+            w.assertion(
+                "an unmeasurable writer cache retains its repository record".into(),
+                blocked_record.exists(),
+            )?;
+            w.assertion(
+                "an unrelated unreadable cache does not block removal of a staged cache".into(),
+                !target.exists() && !marker.exists(),
+            )?;
+        }
+        Ok(())
+    })();
+    let restore_writer = mode(&blocked_writer, 0o755);
+    let restore_unrelated = mode(&unrelated, 0o755);
+    restore_writer?;
+    restore_unrelated?;
+    result
+}
+
+fn busy_cache(w: &mut World, exe: &Path, old: &str) -> io::Result<()> {
+    *w = w.next_fixture("flow-cleanup-busy-cache")?;
+    let f = FlowWorld::create(w)?;
+    let ready = w.dir.join("check-ready");
+    let release = w.dir.join("check-release");
+    let ready_literal = serde_json::to_string(&ready)?;
+    let release_literal = serde_json::to_string(&release)?;
+    write(
+        &f.repo.join("wait-check.mjs"),
+        format!(
+            r#"
+import fs from "node:fs";
+fs.writeFileSync({ready_literal}, "ready");
+const deadline = Date.now() + 45000;
+while (!fs.existsSync({release_literal})) {{
+  if (Date.now() >= deadline) throw new Error("check timed out");
+  await new Promise(resolve => setTimeout(resolve, 25));
+}}
+"#
+        ),
+    )?;
+    git(&f.repo, &["add", "--", "wait-check.mjs"])?;
+    fixture_commit(&f.repo, &["-qm", "Add waiting check"])?;
+    provide_approval(&f)?;
+    write_json(&w.zhome.join("flow.json"), &json!({"cacheLimitGb": 0}))?;
+    let args = w.dir.join(ARGS);
+    f.args(
+        &args,
+        &json!({"checks": ["node wait-check.mjs"], "verify": []}),
+    )?;
+    // start_command uses the harness's fixture-local slot. The cleanup calls
+    // must share that slot with the background package to observe its lease.
+    let running = w.start_command(
+        exe,
+        &[
+            "flow".into(),
+            "code-package".into(),
+            "--args".into(),
+            args.to_string_lossy().into_owned(),
+        ],
+        &f.repo,
+    )?;
+    let slot = w.dir.join("check-slot");
+    let slot_text = slot.to_string_lossy();
+    let env = [("ZODCHI_CHECK_SLOT_DIR", slot_text.as_ref())];
+    let mut old_build = None;
+    let busy_result = (|| {
+        // Node's until logs readiness without adding an assertion to the receipt.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
+            if Instant::now() > deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for the check holds its slot",
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let busy_check = first_entry(&w.zhome.join("flow-checks"))?;
+        let busy_cache = w.zhome.join("flow-cache").join(basename(&busy_check));
+        let record = busy_check.join("repository.json");
+        let saved = fs::read_to_string(&record)?;
+        let saved_record: Value = serde_json::from_str(&saved)?;
+        w.assertion(
+            "checkout publication preserves the repository record".into(),
+            row_at(&saved_record, &f.repo),
+        )?;
+        write_json(
+            &record,
+            &json!({"path": w.dir.join("missing-repository"), "lastUsed": old}),
+        )?;
+        write(&busy_cache.join("payload"), "busy cache")?;
+        let (code, _) = flow(w, &f, exe, &["cleanup", "--apply"], &env)?;
+        w.assertion(
+            "cleanup runs while the check slot is busy".into(),
+            code == 0,
+        )?;
+        w.assertion(
+            "cleanup keeps both directories of a busy cache".into(),
+            busy_check.exists() && busy_cache.exists(),
+        )?;
+        let path = old_build.insert(busy_cache.join("writer/target/debug/deps/old"));
+        write(path, "old build")?;
+        age_artifact(path)?;
+        flow(w, &f, exe, &["cleanup", "--apply"], &env)?;
+        w.assertion(
+            "the busy slot protects build artifacts".into(),
+            path.exists(),
+        )?;
+        write(&record, saved)
+    })();
+
+    let released = write(&release, "release");
+    let completed = running.finish(w);
+    released?;
+    let (_, stdout, _) = completed?;
+    w.assertion(
+        "the over-limit cache is swept after the check".into(),
+        !old_build.is_some_and(|path| path.exists()),
+    )?;
+    let result: Value = serde_json::from_str(&stdout)?;
+    let journal = fixture_journal(w, &result)?;
+    w.assertion(
+        "the automatic sweep records its byte counts".into(),
+        read_events(&journal)?.iter().any(|event| {
+            is_sweep(event)
+                && event["bytesBefore"]
+                    .as_f64()
+                    .zip(event["bytesAfter"].as_f64())
+                    .is_some_and(|(before, after)| before > after)
+        }),
+    )?;
+    busy_result
+}
+
+fn scenario(
+    bin: &Path,
+    out: &Path,
+    scratch: Option<&Path>,
+    id: &str,
+    fixture: &str,
+    run: impl FnOnce(&mut World, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let exe = bin.join(if cfg!(windows) {
+        "zodchi.exe"
+    } else {
+        "zodchi"
+    });
+    let (result, root, commands, assertions) = match World::for_scenario(out, scratch, fixture) {
+        Ok(mut w) => {
+            let result = run(&mut w, &exe);
+            (result, Some(w.root), w.commands, w.assertions)
+        }
+        Err(error) => (Err(error), None, vec![], vec![]),
+    };
+    let verdict = match &result {
+        Ok(()) => "pass",
+        Err(error) if error.to_string().contains("STATUS_DLL_INIT_FAILED") => "blocked",
+        Err(_) => "fail",
+    };
+    fs::create_dir_all(out)?;
+    fs::write(
+        out.join(format!("{id}.json")),
+        serde_json::to_vec_pretty(&json!({
+            "scenario": id, "root": root, "commands": commands, "assertions": assertions, "verdict": verdict,
+        }))?,
+    )?;
+    result
+}
+
+fn flow(
+    w: &mut World,
+    f: &FlowWorld,
+    exe: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> io::Result<(i32, Value)> {
+    let slot = w.dir.join("slot");
+    let slot_text = slot.to_string_lossy();
+    // Cleanup can remove matching run directories beneath TEMP. Keep that scan
+    // inside the fixture even for the fixed synthetic ID old-unreferenced.
+    let temp = w.dir.join("temp");
+    fs::create_dir_all(&temp)?;
+    let temp_text = temp.to_string_lossy();
+    let mut env = vec![
+        ("ZODCHI_CHECK_SLOT_DIR", slot_text.as_ref()),
+        ("TEMP", temp_text.as_ref()),
+        ("TMP", temp_text.as_ref()),
+        ("TMPDIR", temp_text.as_ref()),
+    ];
+    env.extend_from_slice(extra_env);
+    let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let (code, result) = f.command(w, exe, &argv, &env)?;
+    Ok((code, result.unwrap_or(Value::Null)))
+}
+
+fn run_package(
+    w: &mut World,
+    f: &FlowWorld,
+    exe: &Path,
+    args_file: &Path,
+    env: &[(&str, &str)],
+) -> io::Result<(i32, Value)> {
+    flow(
+        w,
+        f,
+        exe,
+        &["code-package", "--args", &args_file.to_string_lossy()],
+        env,
+    )
+}
+
+fn provide_approval(f: &FlowWorld) -> io::Result<()> {
+    let patch = FlowWorld::patch(
+        vec![f.modify_from(MATH, STUB, FIXED)?],
+        "clamp keeps x in range",
+    );
+    f.answer("write", &patch)?;
+    f.answer("review 1", &FlowWorld::review("approved", vec![]))
+}
+
+fn write(file: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    fs::create_dir_all(file.parent().expect("fixture file has a parent"))?;
+    fs::write(file, contents)
+}
+
+fn write_json(file: &Path, value: &Value) -> io::Result<()> {
+    write(file, serde_json::to_vec(value)?)
+}
+
+fn read_events(journal: &Path) -> io::Result<Vec<Value>> {
+    fs::read_to_string(journal.join("events.jsonl"))?
+        .trim()
+        .split('\n')
+        .map(|line| serde_json::from_str(line).map_err(Into::into))
+        .collect()
+}
+
+fn write_events(journal: &Path, events: &[Value]) -> io::Result<()> {
+    let mut text = Vec::new();
+    for event in events {
+        serde_json::to_writer(&mut text, event)?;
+        text.push(b'\n');
+    }
+    write(&journal.join("events.jsonl"), text)
+}
+
+fn age_artifact(path: &Path) -> io::Result<()> {
+    let old = SystemTime::now() - ARTIFACT_AGE;
+    File::options()
+        .write(true)
+        .open(path)?
+        .set_times(FileTimes::new().set_accessed(old).set_modified(old))
+}
+
+fn three_days_ago() -> io::Result<String> {
+    const DAY: u64 = 86_400;
+    let elapsed = (SystemTime::now() - Duration::from_secs(3 * DAY))
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let mut day = elapsed.as_secs() / DAY;
+    let mut year = 1970;
+    let leap = loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = 365 + leap as u64;
+        if day < days {
+            break leap;
+        }
+        day -= days;
+        year += 1;
+    };
+    let days_per_month = [31, 28 + leap as u64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 1;
+    for days in days_per_month {
+        if day < days {
+            break;
+        }
+        day -= days;
+        month += 1;
+    }
+    let hour = elapsed.as_secs() % DAY / 3600;
+    let minute = elapsed.as_secs() % 3600 / 60;
+    let second = elapsed.as_secs() % 60;
+    Ok(format!(
+        "{year:04}-{month:02}-{:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z",
+        day + 1,
+        elapsed.subsec_millis()
+    ))
+}
+
+fn missing(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("missing {name}"))
+}
+
+fn path_field<'a>(value: &'a Value, field: &str) -> io::Result<&'a Path> {
+    value[field]
+        .as_str()
+        .map(Path::new)
+        .ok_or_else(|| missing(field))
+}
+
+fn fixture_journal(w: &World, result: &Value) -> io::Result<PathBuf> {
+    let journal = real_path(path_field(result, "journal")?)?;
+    if journal.parent() != Some(real_path(&w.zhome)?.join("flows").as_path()) {
+        return Err(io::Error::other(
+            "journal resolves outside the fixture flows directory",
+        ));
+    }
+    Ok(journal)
+}
+
+fn basename(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+}
+
+fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+fn first_entry(dir: &Path) -> io::Result<PathBuf> {
+    entries(dir)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| missing(&format!("entry in {}", dir.display())))
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    fn normalize(path: &Path) -> PathBuf {
+        real_path(path).unwrap_or_else(|_| {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            let mut normalized = PathBuf::new();
+            for part in absolute.components() {
+                if part == Component::ParentDir {
+                    normalized.pop();
+                } else {
+                    normalized.push(part.as_os_str());
+                }
+            }
+            normalized
+        })
+    }
+    let left = normalize(left);
+    let right = normalize(right);
+    if cfg!(windows) {
+        left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+    } else {
+        left == right
+    }
+}
+
+fn row_at(row: &Value, path: &Path) -> bool {
+    row["path"]
+        .as_str()
+        .is_some_and(|value| same_path(Path::new(value), path))
+}
+
+fn find_row<'a>(
+    report: &'a Value,
+    field: &str,
+    path: &Path,
+    predicate: impl Fn(&Value) -> bool,
+) -> &'a Value {
+    report[field]
+        .as_array()
+        .and_then(|items| items.iter().find(|row| predicate(row) && row_at(row, path)))
+        .unwrap_or(&Value::Null)
+}
+
+fn lookup<'a>(report: &'a Value, path: &Path) -> &'a Value {
+    find_row(report, "items", path, |_| true)
+}
+
+fn assert_archive(
+    w: &mut World,
+    packages: &Path,
+    destination: &Path,
+    message: &str,
+) -> io::Result<()> {
+    let archived = destination
+        .strip_prefix(packages)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .is_some_and(|part| part.as_os_str() == ".removed");
+    w.assertion(message.into(), archived)?;
+    if !real_path(destination)?.starts_with(real_path(packages)?.join(".removed")) {
+        return Err(io::Error::other(
+            "archive destination resolves outside the fixture archive",
+        ));
+    }
+    Ok(())
+}
+
+fn positive(value: &Value) -> bool {
+    value.as_f64().is_some_and(|number| number > 0.0)
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn is_sweep(event: &Value) -> bool {
+    event["action"] == "build-cache sweep"
+}
