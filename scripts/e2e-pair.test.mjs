@@ -802,6 +802,98 @@ for (const [argv, declared, extra] of [
     assert.throws(() => compare(left, right, nodeExe, rustExe), /step 1 stdoutBytes: expected/, `${argv.join(' ')} extra ${field}`);
   }
 }
+{
+  const scenario = 'cli-commands';
+  const bytes = text => [...Buffer.from(text)];
+  const json = value => bytes(JSON.stringify(value, null, 2));
+  const gateway = 'repo/.agent-tmp/gateway';
+  const make = (root, exe, checkout, pid, at) => {
+    const roles = path.join(checkout, 'roles');
+    const roleNames = ['architecture-review', 'art-critic', 'checkout-review', 'code-patch', 'code-review',
+      'flow-brief', 'flow-patch', 'flow-work', 'package-work', 'text'];
+    const roleFiles = roleNames.map(role => [`${role}.json`, json({ mode: 'expert', model: 'fake-model', effort: 'low' })]);
+    const signed = path.join(root, scenario), unsigned = path.join(root, `${scenario}-unsigned`);
+    const signedHome = path.join(signed, 'codex-home');
+    const fake = path.join(checkout, 'scripts', 'e2e', 'fake-codex.mjs');
+    const command = (dir, argv, code, stdoutBytes, stderrBytes = []) => {
+      const git = argv[0] === '-c';
+      return { program: git ? 'git' : exe, argv, cwd: git ? root : path.join(dir, 'repo'), code, stdoutBytes, stderrBytes,
+        timedOut: false, env: { HOME: path.join(dir, 'home'), USERPROFILE: path.join(dir, 'home'), ZODCHI_HOME: path.join(dir, 'zodchi-home'),
+          CODEX_HOME: path.join(dir, 'codex-home'), ZODCHI_ROLES: argv[0] === 'roles' ? roles : path.join(dir, 'roles'), ZODCHI_CODEX_BIN: fake,
+          ZODCHI_CHECK_SLOT_DIR: path.join(dir, 'check-slot'), GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', TZ: 'UTC' } };
+    };
+    const init = dir => command(dir, ['-c', 'init.defaultBranch=main', 'init', '-q', path.join(dir, 'repo')], 0, []);
+    const account = { name: 'default', codexHome: signedHome, connected: true, email: 't***@example.org', plan: 'plus',
+      ordinaryUsageAllowed: true, primary: { usedPercent: 1 }, secondary: null, credits: { hasCredits: false, balance: '0' } };
+    const request = { role: { name: 'ask', kind: 'text', mode: 'expert', model: 'fake-model', effort: 'low', instructions: '',
+      outputSchema: null, timeoutMin: 30 }, prompt: 'hi\n', images: [], credits: false, paid: false, resume: null };
+    const time = new Date(at);
+    const start = process.platform === 'win32' ? String(BigInt(time.valueOf()) * 10000n + 116444736000000000n)
+      : time.toUTCString().replace(/^(\w+), (\d+) (\w+) (\d+) ([\d:]+) GMT$/, '$1 $3 $2 $5 $4');
+    const job = { key: 's1', role: 'ask', kind: 'text', mode: 'expert', status: 'auth_required',
+      requestSha256: createHash('sha256').update(JSON.stringify(request)).digest('hex'), root: path.join(unsigned, 'repo'),
+      dir: path.join(unsigned, gateway, 's1'), workerPid: pid + 2, codexPid: pid + 3, codexStart: start,
+      createdAt: at, startedAt: at, codexSpawnAt: at, finishedAt: at, turnRequestedAt: null, turnStartedAt: null,
+      account: null, accountsSkipped: [{ account: 'default', reason: 'not signed in to a ChatGPT subscription' }],
+      error: "Codex is not signed in to a ChatGPT subscription. Sign in yourself: codex login (with CODEX_HOME set to the account's home)." };
+    const exits = bytes(`${pid}\n${pid + 1}\n`);
+    const commands = [init(signed), command(signed, ['help'], 0, bytes('Usage: zodchi\n')),
+      command(signed, ['frobnicate'], 1, bytes('Usage: zodchi\n')),
+      command(signed, ['roles'], 0, json(roleNames.map(role => ({ role, kind: 'text', mode: 'expert', model: 'fake-model', effort: 'low',
+        description: 'Shipped rôle', source: path.join(roles, `${role}.json`) })))),
+      { ...command(signed, ['account'], 0, json({ ...account, accounts: [account] })), fakeExitedBytes: bytes(`${pid}\n`) },
+      { ...command(signed, ['check', '--role', 'ask'], 0, json({ role: 'ask', account: 'default', ok: true, sandbox: 'read-only' })), fakeExitedBytes: exits },
+      init(unsigned), command(unsigned, ['run', '--role', 'ask', '--key', 's1', '--prompt', path.join(unsigned, 'prompts', 'p.md'),
+        '--wait-sec', '60'], 2, json({ job, created: true }))];
+    const effects = { 'codex-stderr.log': [], 'final.json': json(job), 'job.json': json(job), 'request.json': json(request),
+      'worker.lock': json({ pid: pid + 2, start }) };
+    const observe = (dir, connected) => ({ dir, codexFiles: connected ? ['fake-auth.json', 'fake-exited'] : ['fake-exited'],
+      jobs: connected ? null : ['s1'], jobFiles: connected ? null : Object.keys(effects), files: {
+        'repo/.git/HEAD': bytes('ref: refs/heads/main\n'), 'repo/.gitignore': bytes('.agent-tmp/\n'),
+        'roles/ask.json': bytes('{"description":"plain text","mode":"expert","model":"fake-model","effort":"low"}'),
+        'codex-home/fake-auth.json': connected ? bytes('{}') : null, 'codex-home/fake-turns.jsonl': null,
+        'codex-home/fake-exited': connected ? exits : bytes(`${pid + 3}\n`), 'prompts/p.md': connected ? null : bytes('hi\n'),
+        ...Object.fromEntries(Object.entries(effects).map(([name, value]) => [`${gateway}/s1/${name}`, connected ? null : value])),
+      } });
+    const assertions = ['git init repo', 'help prints the usage', 'an unknown command exits 1', 'roles prints a list',
+      'every role of this repository loads', 'the repository has its roles (10)', 'account shows the sign-in, masked',
+      'check opens the thread of the role and starts no turn', 'no turn ran', 'git init repo',
+      'without a sign-in the job ends auth_required'].map(name => ({ name, passed: true }));
+    return { scenario, root, verdict: 'pass', commands, assertions, shippedRoles: { dir: roles, files: roleFiles },
+      worlds: [observe(signed, true), observe(unsigned, false)] };
+  };
+  const left = make(path.resolve('node-cli'), nodeExe, path.resolve('pinned-source'), 100, '2026-11-29T12:01:00.000Z');
+  const right = make(path.resolve('rust-cli'), rustExe, path.resolve('candidate-source'), 200, '2026-11-29T12:01:01.000Z');
+  compare(left, right, nodeExe, rustExe);
+  const editOutput = (r, i, edit) => {
+    const value = JSON.parse(Buffer.from(r.commands[i].stdoutBytes));
+    edit(value);
+    r.commands[i].stdoutBytes = json(value);
+  };
+  for (const [pattern, edit] of [
+    [/step 4 fixture env/, r => {
+      const signed = r.commands[4].env, unsigned = r.commands[7].env;
+      [signed.CODEX_HOME, unsigned.CODEX_HOME] = [unsigned.CODEX_HOME, signed.CODEX_HOME];
+    }],
+    [/masked signed account/, r => editOutput(r, 4, account => {
+      account.codexHome = account.accounts[0].codexHome = r.commands[7].env.CODEX_HOME;
+    })],
+    [/role list/, r => editOutput(r, 3, roles => roles.reverse())],
+    [/role source/, r => editOutput(r, 3, roles => { roles[0].source = path.join(left.shippedRoles.dir, 'architecture-review.json'); })],
+    [/step 3 stdoutBytes/, r => editOutput(r, 3, roles => { roles[0].model = 'wrong-model'; })],
+    [/shipped role bytes/, r => { r.shippedRoles.files[0][1] = json({ frame: 'changed.md' }); }],
+    [/step 7 exit/, r => { r.commands[7].code = 1; }],
+    [/zero fake turns/, r => { r.worlds[1].files['codex-home/fake-turns.jsonl'] = bytes('{"prompt":"hi"}\n'); }],
+    [/worker.lock PID/, r => { r.worlds[1].files[`${gateway}/s1/worker.lock`] = json({ pid: 999, start: 'unused' }); }],
+    [/final.json and CLI job/, r => editOutput(r, 7, report => { report.job.finishedAt = '2026-11-29T12:01:02.000Z'; })],
+    [/step 2 stderrBytes/, r => { r.commands[2].stderrBytes = [255]; }],
+    [/unsigned job file effects/, r => { r.worlds[1].files[`${gateway}/s1/codex-stderr.log`] = bytes('changed\n'); }],
+  ]) {
+    const changed = structuredClone(right);
+    edit(changed);
+    assert.throws(() => compare(left, changed, nodeExe, rustExe), pattern);
+  }
+}
 if (process.argv.includes('--unit-only')) process.exit(0);
 const run = (...args) => spawnSync(process.execPath, [pair, ...args, scenario], { encoding: 'utf8' });
 const positive = run();

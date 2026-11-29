@@ -67,7 +67,12 @@ if (scratchOption && !recordOption) throw new Error("--scratch-root requires --r
 const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(path.join(tempDirectory, "zodchi-e2e-"));
 if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
-if (record && (argv.length !== 1 || !["cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "flow-isolated-apply", "flow-wave-validate"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+if (record && (argv.length !== 1 || !["cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "flow-isolated-apply", "flow-wave-validate", "cli-commands"].includes(record.scenario) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+const recordCli = record?.scenario === "cli-commands";
+const cliEnv = env => recordCli ? { env: Object.fromEntries([
+  "HOME", "USERPROFILE", "ZODCHI_HOME", "CODEX_HOME", "ZODCHI_ROLES", "ZODCHI_CODEX_BIN",
+  "ZODCHI_CHECK_SLOT_DIR", "GIT_TERMINAL_PROMPT", "LC_ALL", "TZ",
+].map(key => [key, env[key]])) } : {};
 // Windows keeps the executable of a detached worker locked until it exits. Keep candidate test workers off the
 // build artifacts so the next package can rebuild into the same Cargo target directory.
 const runBinDir = WIN && (binOption || profile === "check") ? path.join(scratch, "bin") : binDir;
@@ -189,7 +194,12 @@ function run(t, program, args, { cwd, env, input, label, timeoutMs = 120000 } = 
       const out = fs.readFileSync(`${base}.out`, "utf8");
       const err = fs.readFileSync(`${base}.err`, "utf8") + spawnError;
       if (record) {
-        record.commands.push({ program, argv: args, cwd: cwd || process.cwd(), code, stdout: out, stderr: err, stdoutBytes: [...fs.readFileSync(`${base}.out`)], stderrBytes: [...fs.readFileSync(`${base}.err`)], inputBytes, waveInputs, timedOut });
+        const entry = { program, argv: args, cwd: cwd || process.cwd(), code, stdout: out, stderr: err, stdoutBytes: [...fs.readFileSync(`${base}.out`)], stderrBytes: [...fs.readFileSync(`${base}.err`)], inputBytes, waveInputs, timedOut, ...cliEnv(env) };
+        if (recordCli && ["account", "check"].includes(args[0])) {
+          const file = path.join(env.CODEX_HOME, "fake-exited");
+          entry.fakeExitedBytes = fs.existsSync(file) ? [...fs.readFileSync(file)] : null;
+        }
+        record.commands.push(entry);
       }
       let json = null;
       try { json = JSON.parse(out); } catch { /* not JSON */ }
@@ -224,6 +234,7 @@ function world(name, { signedIn = true, maxParallelJobs } = {}) {
   const env = { ...process.env, ZODCHI_CODEX_BIN: FAKE, ZODCHI_HOME: zhome, ZODCHI_ROLES: roles, CODEX_HOME: codex, HOME: home, USERPROFILE: home };
   // The enclosing Flow run can already hold the machine-wide check slot.
   env.ZODCHI_CHECK_SLOT_DIR = path.join(dir, "check-slot");
+  if (recordCli) Object.assign(env, { GIT_TERMINAL_PROMPT: "0", LC_ALL: "C", TZ: "UTC" });
   delete env.OPENAI_API_KEY;
   delete env.ZODCHI_DENYLIST;
   return { dir, home, zhome, codex, roles, env };
@@ -234,7 +245,7 @@ function repo(t, w, name = "repo", { ignore = true } = {}) {
   const dir = path.join(w.dir, name);
   fs.mkdirSync(dir, { recursive: true });
   const r = spawnSync("git", ["-c", "init.defaultBranch=main", "init", "-q", dir], { env: w.env, ...(record ? { cwd: scratch } : {}), encoding: record ? "buffer" : "utf8", windowsHide: true });
-  if (record) record.commands.push({ program: "git", argv: ["-c", "init.defaultBranch=main", "init", "-q", dir], cwd: scratch, code: r.status, stdoutBytes: r.stdout && [...r.stdout], stderrBytes: r.stderr && [...r.stderr], timedOut: false });
+  if (record) record.commands.push({ program: "git", argv: ["-c", "init.defaultBranch=main", "init", "-q", dir], cwd: scratch, code: r.status, stdoutBytes: r.stdout && [...r.stdout], stderrBytes: r.stderr && [...r.stderr], timedOut: false, ...cliEnv(w.env) });
   checkStartup(r.status, "git");
   t.ok(r.status === 0, `git init ${name}`);
   if (ignore) fs.writeFileSync(path.join(dir, ".gitignore"), ".agent-tmp/\n");
@@ -527,6 +538,31 @@ scenario("cli-three-jobs", "three jobs at once in one repository: two run, the t
   }
 });
 
+async function recordCliWorld(t, w) {
+  const read = file => {
+    try { return fs.readFileSync(path.join(w.dir, file)); }
+    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  };
+  const list = dir => {
+    try { return fs.readdirSync(path.join(w.dir, dir)).sort(); }
+    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  };
+  const gateway = "repo/.agent-tmp/gateway";
+  const job = `${gateway}/s1`;
+  const final = read(`${job}/final.json`);
+  // run can observe final.json just before the worker mirrors it to job.json.
+  if (final) await t.until("job.json mirrors final.json", () => final.equals(read(`${job}/job.json`) ?? Buffer.alloc(0)), 2000);
+  const files = Object.fromEntries([
+    "repo/.git/HEAD", "repo/.gitignore", "roles/ask.json", "codex-home/fake-auth.json",
+    "codex-home/fake-turns.jsonl", "codex-home/fake-exited", "prompts/p.md",
+    ...["job.json", "final.json", "request.json", "worker.lock", "codex-stderr.log"].map(name => `${job}/${name}`),
+  ].map(file => {
+    const bytes = read(file);
+    return [file, bytes === null ? null : [...bytes]];
+  }));
+  (record.worlds ??= []).push({ dir: w.dir, codexFiles: list("codex-home"), jobs: list(gateway), jobFiles: list(job), files });
+}
+
 scenario("cli-commands", "help, roles of this repository, the account and the check of a role, without a model call", async (t) => {
   const w = world("cli-commands");
   const r = repo(t, w);
@@ -534,7 +570,9 @@ scenario("cli-commands", "help, roles of this repository, the account and the ch
   t.ok(help.code === 0 && /Usage: zodchi/.test(help.out), "help prints the usage");
   const unknown = await zodchi(t, w, ["frobnicate"], { cwd: r });
   t.eq(unknown.code, 1, "an unknown command exits 1");
-  const roles = await zodchi(t, w, ["roles"], { cwd: r, env: { ...w.env, ZODCHI_ROLES: path.join(ROOT, "roles") } });
+  const roleDir = path.join(ROOT, "roles");
+  if (recordCli) record.shippedRoles = { dir: roleDir, files: fs.readdirSync(roleDir).sort().map(name => [name, [...fs.readFileSync(path.join(roleDir, name))]]) };
+  const roles = await zodchi(t, w, ["roles"], { cwd: r, env: { ...w.env, ZODCHI_ROLES: roleDir } });
   t.ok(roles.code === 0 && Array.isArray(roles.json), "roles prints a list");
   t.eq(roles.json.filter((x) => x.error).map((x) => x.role), [], "every role of this repository loads");
   t.ok(roles.json.length >= 10, `the repository has its roles (${roles.json.length})`);
@@ -543,10 +581,12 @@ scenario("cli-commands", "help, roles of this repository, the account and the ch
   const check = await zodchi(t, w, ["check", "--role", "ask"], { cwd: r });
   t.eq([check.code, check.json.ok, check.json.sandbox], [0, true, "read-only"], "check opens the thread of the role and starts no turn");
   t.eq(readJsonl(path.join(w.codex, "fake-turns.jsonl")).length, 0, "no turn ran");
+  if (recordCli) await recordCliWorld(t, w);
   const unsigned = world("cli-commands-unsigned", { signedIn: false });
   const ur = repo(t, unsigned);
   const job = await zodchi(t, unsigned, ["run", "--role", "ask", "--key", "s1", "--prompt", prompt(unsigned, "p.md", "hi\n"), "--wait-sec", "60"], { cwd: ur });
   t.eq([job.code, job.json.job.status], [2, "auth_required"], "without a sign-in the job ends auth_required");
+  if (recordCli) await recordCliWorld(t, unsigned);
 });
 
 // A Windows job object around the submitting shell, as an agent's shell has: the worker must break away and live on.

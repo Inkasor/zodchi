@@ -10,7 +10,8 @@ import { isDeepStrictEqual } from 'node:util';
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const id = 'gateway-wait-keys-first-missing';
 const isolated = 'flow-isolated-apply';
-const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', isolated];
+const cliCommands = 'cli-commands';
+const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', isolated, cliCommands];
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, 'rust', 'target'));
 const manifestFile = 'scripts/e2e/oracle/manifest.json';
@@ -38,6 +39,7 @@ function mismatch(field, expected, actual, roots) {
 }
 
 export function compare(a, b, nodeExe, rustExe) {
+  if (a.scenario === cliCommands || b.scenario === cliCommands) return compareCliCommands(a, b, nodeExe, rustExe);
   if (a.scenario === isolated && b.scenario === isolated) return compareIsolated(a, b, nodeExe, rustExe);
   if (a.scenario !== id || b.scenario !== id) return compareJobs(a, b, nodeExe, rustExe);
   const fail = message => { throw new Error(message); };
@@ -453,6 +455,165 @@ function isolatedEvidence({ seed, fixtures }, read, parse, equal) {
 // compared as it is.
 const isoToken = t => /^"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z"$/.test(t) && Number.isFinite(Date.parse(JSON.parse(t)));
 const pidToken = t => /^[1-9]\d*$/.test(t) && Number.isSafeInteger(Number(t));
+
+function compareCliCommands(a, b, nodeExe, rustExe) {
+  const fail = field => { throw new Error(`${cliCommands} ${field}`); };
+  const equal = (x, y, field) => { if (!isDeepStrictEqual(x, y)) fail(mismatch(field, x, y, [a.root, b.root])); };
+  const bytes = (value, field) => {
+    if (!Array.isArray(value) || value.some(n => !Number.isInteger(n) || n < 0 || n > 255)) fail(field);
+    return Buffer.from(value);
+  };
+  const jsonBytes = (value, field, bind) => {
+    const raw = bytes(value, field);
+    const text = raw.toString('utf8');
+    if (!Buffer.from(text).equals(raw)) fail(`${field} UTF-8`);
+    const keys = new Set();
+    const comparable = rewriteJson(text, bind ?? (() => {}), location => {
+      const key = JSON.stringify(location);
+      if (keys.has(key)) fail(`${field} duplicate field ${location.join('.')}`);
+      keys.add(key);
+    });
+    if (comparable === null) fail(`${field} JSON`);
+    return { value: JSON.parse(text), comparable };
+  };
+  const assertions = count => [
+    'git init repo', 'help prints the usage', 'an unknown command exits 1', 'roles prints a list',
+    'every role of this repository loads', `the repository has its roles (${count})`, 'account shows the sign-in, masked',
+    'check opens the thread of the role and starts no turn', 'no turn ran', 'git init repo',
+    'without a sign-in the job ends auth_required',
+  ].map(name => ({ name, passed: true }));
+  const inspect = (r, exe) => {
+    if (r.scenario !== cliCommands || r.verdict !== 'pass' || !path.isAbsolute(r.root) || !plainRoot(r.root)) fail('scenario, root or verdict');
+    if (r.commands.length !== 8 || r.worlds?.length !== 2) fail('step or world count');
+    const { dir: roles, files: roleFiles } = r.shippedRoles ?? {};
+    if (typeof roles !== 'string' || !path.isAbsolute(roles) || !plainRoot(roles) || path.basename(roles) !== 'roles' || !Array.isArray(roleFiles)) fail('shipped roles provenance');
+    for (const [name, content] of roleFiles) {
+      if (name !== path.basename(name) || name === '.' || name === '..') fail('shipped role name');
+      bytes(content, 'shipped role bytes');
+    }
+    const names = roleFiles.map(([name]) => name);
+    equal(names, [...new Set(names)].sort(), 'shipped role files');
+    const roleNames = names.filter(name => name.endsWith('.json') && !name.endsWith('.schema.json') && !name.endsWith('.questions.json')).map(name => name.slice(0, -5));
+    if (roleNames.length < 10) fail('shipped role count');
+    equal(r.assertions, assertions(roleNames.length), 'assertions');
+    const [signed, unsigned] = [cliCommands, `${cliCommands}-unsigned`].map(name => path.join(r.root, name));
+    const fake = path.join(path.dirname(roles), 'scripts', 'e2e', 'fake-codex.mjs');
+    const gitInit = dir => ['-c', 'init.defaultBranch=main', 'init', '-q', path.join(dir, 'repo')];
+    const steps = [gitInit(signed), ['help'], ['frobnicate'], ['roles'], ['account'], ['check', '--role', 'ask'], gitInit(unsigned),
+      ['run', '--role', 'ask', '--key', 's1', '--prompt', path.join(unsigned, 'prompts', 'p.md'), '--wait-sec', '60']];
+    const output = r.commands.map((c, i) => {
+      const git = i === 0 || i === 6;
+      const dir = i < 6 ? signed : unsigned;
+      equal(c.program, git ? 'git' : exe, `step ${i} executable`);
+      equal(c.argv, steps[i], `step ${i} argv`);
+      equal(c.cwd, git ? r.root : path.join(dir, 'repo'), `step ${i} cwd`);
+      equal(c.env, { HOME: path.join(dir, 'home'), USERPROFILE: path.join(dir, 'home'), ZODCHI_HOME: path.join(dir, 'zodchi-home'),
+        CODEX_HOME: path.join(dir, 'codex-home'), ZODCHI_ROLES: i === 3 ? roles : path.join(dir, 'roles'), ZODCHI_CODEX_BIN: fake,
+        ZODCHI_CHECK_SLOT_DIR: path.join(dir, 'check-slot'), GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', TZ: 'UTC' }, `step ${i} fixture env`);
+      equal(c.code, i === 2 ? 1 : i === 7 ? 2 : 0, `step ${i} exit`);
+      equal(c.timedOut, false, `step ${i} timeout`);
+      bytes(c.stderrBytes, `step ${i} stderrBytes`);
+      return bytes(c.stdoutBytes, `step ${i} stdoutBytes`).toString('latin1');
+    });
+    if (!output[1].includes('Usage: zodchi')) fail('help usage');
+    const parseOutput = (i, bind) => {
+      const { value, comparable } = jsonBytes(r.commands[i].stdoutBytes, `step ${i} stdoutBytes`, bind);
+      output[i] = comparable;
+      return value;
+    };
+    const at = (location, ...fields) => isDeepStrictEqual(location, fields);
+    const roleRows = parseOutput(3, location => location.length === 2 && Number.isInteger(location[0]) && location[1] === 'source' ? bound('role source') : undefined);
+    if (!Array.isArray(roleRows)) fail('role list');
+    equal(roleRows.map(row => row.role), roleNames, 'role list');
+    for (const row of roleRows) {
+      if (row.error) fail(`role error ${row.role}`);
+      equal(row.source, path.join(roles, `${row.role}.json`), 'role source');
+    }
+    const account = parseOutput(4, location => at(location, 'codexHome') || at(location, 'accounts', 0, 'codexHome') ? bound('signed Codex home') : undefined);
+    const { accounts, ...first } = account;
+    equal(accounts, [first], 'account rows');
+    equal([first.name, first.codexHome, first.connected, first.plan, first.email],
+      ['default', path.join(signed, 'codex-home'), true, 'plus', 't***@example.org'], 'masked signed account');
+    const check = parseOutput(5);
+    equal([check.role, check.ok, check.sandbox, check.account], ['ask', true, 'read-only', 'default'], 'check result');
+
+    const gateway = 'repo/.agent-tmp/gateway';
+    const jobFiles = ['codex-stderr.log', 'final.json', 'job.json', 'request.json', 'worker.lock'];
+    const ask = [...Buffer.from('{"description":"plain text","mode":"expert","model":"fake-model","effort":"low"}')];
+    const observations = r.worlds.map((world, i) => {
+      equal(world.dir, i === 0 ? signed : unsigned, 'world identity');
+      equal(world.codexFiles, i === 0 ? ['fake-auth.json', 'fake-exited'] : ['fake-exited'], 'Codex home files');
+      equal(world.jobs, i === 0 ? null : ['s1'], 'gateway jobs');
+      equal(world.jobFiles, i === 0 ? null : jobFiles, 's1 files');
+      const file = name => world.files[name];
+      equal(file('repo/.git/HEAD'), [...Buffer.from('ref: refs/heads/main\n')], 'Git HEAD');
+      equal(file('repo/.gitignore'), [...Buffer.from('.agent-tmp/\n')], 'gitignore bytes');
+      equal(file('roles/ask.json'), ask, 'fixture ask role bytes');
+      equal(file('codex-home/fake-auth.json'), i === 0 ? [123, 125] : null, 'fake sign-in file');
+      equal(file('codex-home/fake-turns.jsonl'), null, 'zero fake turns');
+      equal(file('prompts/p.md'), i === 0 ? null : [104, 105, 10], 'prompt bytes');
+      const exited = bytes(file('codex-home/fake-exited'), 'fake-exited bytes').toString('latin1').split('\n');
+      if (exited.pop() !== '' || exited.length !== (i === 0 ? 2 : 1) || !exited.every(pidToken)) fail('fake-exited PIDs');
+      if (i === 0) {
+        equal(r.commands[4].fakeExitedBytes, [...Buffer.from(`${exited[0]}\n`)], 'account fake-exited checkpoint');
+        equal(r.commands[5].fakeExitedBytes, file('codex-home/fake-exited'), 'check fake-exited checkpoint');
+      }
+      const files = Object.fromEntries(jobFiles.map(name => [name, file(`${gateway}/s1/${name}`)]));
+      if (i === 0) equal(Object.values(files), jobFiles.map(() => null), 'signed job file absence');
+      return { files, exited };
+    });
+
+    const { files, exited } = observations[1];
+    const generated = ['createdAt', 'startedAt', 'codexSpawnAt', 'finishedAt', 'workerPid', 'codexPid', 'codexStart'];
+    const jobBindings = ['root', 'dir', ...generated];
+    const report = parseOutput(7, location => location.length === 2 && location[0] === 'job' && jobBindings.includes(location[1]) ? bound(location[1]) : undefined);
+    const job = report.job;
+    equal([report.created, job.key, job.role, job.status, job.turnRequestedAt, job.turnStartedAt], [true, 's1', 'ask', 'auth_required', null, null], 'unsigned job outcome');
+    equal(job.root, path.join(unsigned, 'repo'), 'unsigned job root');
+    equal(job.dir, path.join(unsigned, gateway, 's1'), 'unsigned job dir');
+    equal(job.codexPid, Number(exited[0]), 'unsigned job Codex PID from fake-exited');
+    const final = jsonBytes(files['final.json'], 'final.json bytes', location => location.length === 1 && jobBindings.includes(location[0]) ? bound(location[0]) : undefined);
+    equal(final.value, job, 'final.json and CLI job');
+    equal(files['job.json'], files['final.json'], 'job.json and final.json bytes');
+    const lock = jsonBytes(files['worker.lock'], 'worker.lock bytes', location => at(location, 'pid') || at(location, 'start') ? bound(location[0]) : undefined);
+    if (!pidToken(String(lock.value.pid)) || !Number.isInteger(lock.value.pid)) fail('worker.lock PID');
+    equal(job.workerPid, lock.value.pid, 'unsigned job worker.lock PID');
+    const dates = generated.slice(0, 4).map(field => {
+      if (!isoToken(JSON.stringify(job[field]) ?? '')) fail(`job ${field}`);
+      return Date.parse(job[field]);
+    });
+    const [created, started, spawned, finished] = dates;
+    if (created > started || started > spawned || spawned > finished) fail('job timestamp order');
+    // ps lstart has second precision. Windows process start uses FILETIME ticks.
+    const processTime = (value, from, to, field) => {
+      const windows = process.platform === 'win32';
+      const ms = typeof value !== 'string' ? NaN : windows
+        ? (/^[1-9]\d{16,17}$/.test(value) ? Number((BigInt(value) - 116444736000000000n) / 10000n) : NaN)
+        : (/^[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(value) ? Date.parse(value + ' UTC') : NaN);
+      if (!Number.isFinite(ms) || ms < from - 1000 || ms > to + 1000) fail(field);
+    };
+    processTime(lock.value.start, created, started, 'worker.lock process start');
+    processTime(job.codexStart, spawned, finished, 'Codex process start');
+    const request = jsonBytes(files['request.json'], 'request.json bytes');
+    equal([request.value.prompt, request.value.role.name, request.value.role.model, request.value.role.effort],
+      ['hi\n', 'ask', 'fake-model', 'low'], 'stored request input');
+    equal(job.requestSha256, createHash('sha256').update(JSON.stringify(request.value)).digest('hex'), 'stored request digest');
+    return { output, roleFiles, jobEffects: [final.comparable, lock.comparable, request.comparable,
+      [...bytes(files['codex-stderr.log'], 'codex-stderr.log bytes')]] };
+  };
+  if (a.root === b.root) fail('independent roots');
+  const left = inspect(a, nodeExe), right = inspect(b, rustExe);
+  equal(left.roleFiles.map(([name]) => name), right.roleFiles.map(([name]) => name), 'shipped role files');
+  for (const [i, [name, content]] of left.roleFiles.entries()) {
+    if (!Buffer.from(content).equals(Buffer.from(right.roleFiles[i][1]))) fail(`shipped role bytes ${name}`);
+  }
+  for (const [i, stdout] of left.output.entries()) {
+    equal(stdout, right.output[i], `step ${i} stdoutBytes`);
+    equal(a.commands[i].stderrBytes, b.commands[i].stderrBytes, `step ${i} stderrBytes`);
+  }
+  equal(left.jobEffects, right.jobEffects, 'unsigned job file effects');
+}
+
 const secondsToken = t => /^(0|[1-9]\d*)$/.test(t) && Number.isSafeInteger(Number(t));
 const jobFields = {
   createdAt: isoToken, startedAt: isoToken, finishedAt: isoToken, turnRequestedAt: isoToken, turnStartedAt: isoToken, codexSpawnAt: isoToken,
@@ -899,7 +1060,7 @@ function oracleGitEnv(temp) {
 }
 
 export function pairRunnerEnvs(checkout, temp, oracle, env = process.env) {
-  if (oracle.mode === 'pinned') {
+  if (oracle.mode === 'pinned' || oracle.scenario === cliCommands) {
     const common = { ...isolatedGitEnv(temp, env), GIT_ALLOW_PROTOCOL: 'file', ZODCHI_E2E_ROOT: checkout };
     // Each runner gets a fresh profile, including for tools that use APPDATA.
     const runner = name => {
@@ -914,6 +1075,16 @@ export function pairRunnerEnvs(checkout, temp, oracle, env = process.env) {
     : env;
   return { node: live, rust: live };
 }
+
+function verifyCliCheckout(record, source) {
+  const dir = path.join(fs.realpathSync(source), 'roles');
+  const files = fs.readdirSync(dir).sort().map(name => [name, [...fs.readFileSync(path.join(dir, name))]]);
+  if (!isDeepStrictEqual(record.shippedRoles, { dir, files })) throw new Error('cli-commands recorded roles differ from the lane checkout');
+}
+
+const roleReceipt = ({ shippedRoles: { dir, files } }) => ({
+  dir, sha256: createHash('sha256').update(JSON.stringify(files)).digest('hex'),
+});
 
 function oracleGit(cwd, env, args, label) {
   const result = spawnSync('git', ['-c', 'core.warnAmbiguousRefs=true', ...args], {
@@ -967,6 +1138,7 @@ export function recordNodeOracle(checkout, temp, oracle, bin, env) {
         !Array.isArray(data.commands) || !data.commands.length || !Array.isArray(data.assertions) || !data.assertions.length) {
       throw new Error(`Node oracle ${revision} did not produce a passing recording for ${scenario}`);
     }
+    if (scenario === cliCommands) verifyCliCheckout(data, source);
     return data;
   } finally {
     if (pinned) fs.rmSync(source, { recursive: true, force: true, maxRetries: 3 });
@@ -1031,8 +1203,12 @@ function main() {
     const rust = spawnSync(harness, rustArgs, { cwd: rustRoot, env: env.rust, stdio: 'inherit' });
     if (rust.status !== 0) throw new Error(`Rust scenario failed: ${rust.error?.message || rust.status}`);
     if (!isDeepStrictEqual(binHashes(bin), result.executables.candidate)) throw new Error('candidate executable bytes changed');
-    compare(left, JSON.parse(fs.readFileSync(path.join(rustOut, `${id}.json`))),
-      path.join(nodeBin, binaries[0]), path.join(bin, binaries[0]));
+    const right = JSON.parse(fs.readFileSync(path.join(rustOut, `${id}.json`)));
+    if (id === cliCommands) {
+      verifyCliCheckout(right, project);
+      result.roles = { node: roleReceipt(left), rust: roleReceipt(right) };
+    }
+    compare(left, right, path.join(nodeBin, binaries[0]), path.join(bin, binaries[0]));
     result.verdict = 'pass';
   } catch (error) {
     result.error = error.message;

@@ -161,20 +161,32 @@ impl World {
                 }
             }
         };
-        Self::at_root(out, root, name)
+        Self::at_root(out, root, name, true)
     }
 
     // A scenario can create another independently configured fixture under the
     // same scratch root. Move the shared receipt vectors into it so command and
     // assertion order stays identical to the Node recorder.
     pub fn next_fixture(&mut self, name: &str) -> io::Result<Self> {
-        let mut next = Self::at_root(&self.out, self.root.clone(), name)?;
+        self.next_fixture_with_auth(name, true)
+    }
+
+    pub fn next_unsigned_fixture(&mut self, name: &str) -> io::Result<Self> {
+        self.next_fixture_with_auth(name, false)
+    }
+
+    pub fn checkout(&self) -> io::Result<PathBuf> {
+        real_path(&self.checkout)
+    }
+
+    fn next_fixture_with_auth(&mut self, name: &str, signed_in: bool) -> io::Result<Self> {
+        let mut next = Self::at_root(&self.out, self.root.clone(), name, signed_in)?;
         next.commands = std::mem::take(&mut self.commands);
         next.assertions = std::mem::take(&mut self.assertions);
         Ok(next)
     }
 
-    fn at_root(out: &Path, root: PathBuf, name: &str) -> io::Result<Self> {
+    fn at_root(out: &Path, root: PathBuf, name: &str, signed_in: bool) -> io::Result<Self> {
         let checkout = fixture_checkout()?;
         let dir = root.join(name);
         let home = dir.join("home");
@@ -184,7 +196,9 @@ impl World {
         for p in [&home, &zhome, &codex, &roles, out] {
             fs::create_dir_all(p)?;
         }
-        fs::write(codex.join("fake-auth.json"), "{}")?;
+        if signed_in {
+            fs::write(codex.join("fake-auth.json"), "{}")?;
+        }
         for (name, value) in [
             (
                 "ask.json",
