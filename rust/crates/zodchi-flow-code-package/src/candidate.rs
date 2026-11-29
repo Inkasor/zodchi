@@ -73,6 +73,7 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
     fs::create_dir(&tmp)?;
     let create = || -> Result<()> {
         let snapshot = project.init_snapshot(&tmp)?;
+        project.prepare_snapshot_attributes(&snapshot, base)?;
         let config = project.run(&[
             "config", "--null", "--get-regexp",
             r"^user\.(name|email)$",
@@ -99,6 +100,7 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
             "--no-recurse-submodules",
             base,
         ], &[("GIT_ATTR_NOSYSTEM", "1".into())], None)?;
+        project.finish_snapshot_attributes(&snapshot)?;
         fs::rename(&tmp, &stage.root)?;
         Ok(())
     };
@@ -521,6 +523,7 @@ fn plan_application(
 // Run the same clean conversions as the live checkout against the planned bytes,
 // using a private worktree and index before recording an intent or writing files.
 fn preflight_application(git: &Git, parent: &str, expected: &str, paths: &[String], plan: &Plan, scratch: &Path) -> Result<()> {
+    git.validate_attributes_sources()?;
     let worktree = scratch.join("preflight");
     fs::create_dir_all(&worktree)?;
     let git_dir = git.run_env(&["rev-parse", "--absolute-git-dir"], &[], None)?;
@@ -537,6 +540,17 @@ fn preflight_application(git: &Git, parent: &str, expected: &str, paths: &[Strin
     for path in paths {
         let mut dir = Path::new(path).parent();
         while let Some(ancestor) = dir {
+            // Do not traverse a linked directory while looking for attributes.
+            let mut component = git.root.clone();
+            for part in ancestor.components() {
+                component.push(part);
+                match fs::symlink_metadata(&component) {
+                    Ok(meta) if meta.file_type().is_symlink() => return fail(format!("Cannot preflight attributes through linked directory {}.", component.display())),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
             let attr = ancestor.join(".gitattributes");
             let source = git.root.join(&attr);
             match fs::symlink_metadata(&source) {
@@ -545,6 +559,7 @@ fn preflight_application(git: &Git, parent: &str, expected: &str, paths: &[Strin
                     fs::create_dir_all(dest.parent().unwrap())?;
                     fs::copy(source, dest)?;
                 }
+                Ok(meta) if meta.file_type().is_symlink() => {},
                 Ok(_) => return fail(format!("Cannot preflight non-regular attributes file {}.", source.display())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -565,7 +580,53 @@ fn preflight_application(git: &Git, parent: &str, expected: &str, paths: &[Strin
     for path in paths {
         if worktree.join(path).exists() || git.exists_at(parent, path)? { add.push(path); }
     }
-    if add.len() > 4 { trial.run_env(&add, &env, None)?; }
+    if add.len() > 4 {
+        // Match the effective live configuration, including user-global rules.
+        // Anchor relative paths to the live worktree unless the plan replaces
+        // that source, in which case Git must see its planned trial contents.
+        let out = git.output(&["config", "--includes", "--path", "--get", "core.attributesFile"], &[], None)?;
+        match out.status.code() {
+            Some(0) => {
+                let value = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_owned();
+                let root = git.run(&["rev-parse", "--show-toplevel"])?;
+                let root = Path::new(root.trim());
+                let path = Path::new(&value);
+                let raw = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+                let live = if path.is_absolute() { raw.clone() } else {
+                    let mut normalized = std::path::PathBuf::new();
+                    for part in raw.components() {
+                        match part {
+                            std::path::Component::ParentDir => { normalized.pop(); }
+                            std::path::Component::CurDir => {}
+                            _ => normalized.push(part.as_os_str()),
+                        }
+                    }
+                    normalized
+                };
+                Git::validate_attributes_path(&raw)?;
+                Git::validate_attributes_path(&live)?;
+                let ignore_case = git.output(&["config", "--bool", "--get", "core.ignorecase"], &[], None)?;
+                let ignore_case = cfg!(windows) || (ignore_case.status.success() && String::from_utf8_lossy(&ignore_case.stdout).trim() == "true");
+                let source = plan.writes.keys().find(|p| {
+                    let planned = root.join(p);
+                    planned == live || (ignore_case && planned.to_string_lossy().replace('\\', "/").to_lowercase() == live.to_string_lossy().replace('\\', "/").to_lowercase())
+                        || (path.is_absolute() && resolved_destination(&live).zip(resolved_destination(&planned)).is_some_and(|(a, b)| {
+                            a == b || (ignore_case && a.to_string_lossy().replace('\\', "/").to_lowercase() == b.to_string_lossy().replace('\\', "/").to_lowercase())
+                        }))
+                }).map(|p| worktree.join(p)).unwrap_or(live);
+                let attributes = format!("core.attributesFile={}", source.display());
+                let mut configured = vec!["-c", attributes.as_str()];
+                configured.extend(add);
+                trial.run_env(&configured, &env, None)?;
+            }
+            Some(1) => {
+                let mut configured = vec!["-c", "core.attributesFile=/dev/null"];
+                configured.extend(add);
+                trial.run_env(&configured, &env, None)?;
+            }
+            _ => return fail(format!("cannot read effective Git configuration core.attributesFile: {}", String::from_utf8_lossy(&out.stderr))),
+        }
+    }
     let mut chmod = vec!["update-index", "--chmod=+x", "--"];
     chmod.extend(plan.exec.iter().map(String::as_str));
     if chmod.len() > 3 { trial.run_env(&chmod, &env, None)?; }
@@ -575,9 +636,353 @@ fn preflight_application(git: &Git, parent: &str, expected: &str, paths: &[Strin
     Ok(())
 }
 
+// Resolve the existing ancestor before appending missing normal components.
+// This preserves the filesystem's handling of `..` and links, while allowing
+// a planned write to create both its parent directories and its leaf.
+fn resolved_destination(path: &Path) -> Option<std::path::PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(path) => Some(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Some(resolved_destination(path.parent()?)?.join(path.file_name()?))
+        }
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod application_preflight_tests {
     use super::*;
+
+    #[test]
+    fn preflight_ignores_default_user_attributes() {
+        const CHILD: &str = "ZODCHI_PREFLIGHT_DEFAULT_ATTRIBUTES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+                .join(format!("preflight-default-{:08x}", rand::random::<u32>()));
+            fs::create_dir_all(root.join("xdg/git")).unwrap();
+            fs::write(root.join("xdg/git/attributes"), "*.txt text\n").unwrap();
+            fs::write(root.join("global"), "").unwrap();
+            for backend in ["program", "gix", "both"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "candidate::application_preflight_tests::preflight_ignores_default_user_attributes"])
+                    .env(CHILD, root.join(backend)).env("XDG_CONFIG_HOME", root.join("xdg"))
+                    .env("GIT_CONFIG_GLOBAL", root.join("global")).env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("ZODCHI_GIT_BACKEND", backend).status().unwrap();
+                assert!(status.success(), "backend {backend}");
+            }
+            let _ = fs::remove_dir_all(root);
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        fs::write(repo.join("new.txt"), b"one\r\ntwo\r\n").unwrap();
+        assert!(git.run(&["check-attr", "text", "--", "new.txt"]).unwrap().contains("text: set"));
+        let expected = git.candidate_tree(parent.trim(), &["new.txt".into()], &[], &root).unwrap();
+        fs::remove_file(repo.join("new.txt")).unwrap();
+        let paths = vec!["new.txt".to_owned()];
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert(paths[0].clone(), Some(b"one\r\ntwo\r\n".to_vec()));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        preflight_application(&git, parent.trim(), &expected, &paths, &plan, &scratch).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_rejects_global_linked_attributes() {
+        const CHILD: &str = "ZODCHI_GLOBAL_LINK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+                .join(format!("global-link-{:08x}", rand::random::<u32>()));
+            fs::create_dir_all(&root).unwrap();
+            let global = root.join("global");
+            fs::write(&global, "[core]\n attributesFile = linked/attrs\n").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "candidate::application_preflight_tests::preflight_rejects_global_linked_attributes"])
+                .env(CHILD, &root).env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1").status().unwrap();
+            let _ = fs::remove_dir_all(root);
+            assert!(status.success());
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let repo = root.join("repo");
+        let outside = root.join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("attrs"), "*.txt text\n").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("linked")).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        let paths = vec!["new.txt".to_owned()];
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert(paths[0].clone(), Some(b"content\n".to_vec()));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let error = preflight_application(&git, parent.trim(), parent.trim(), &paths, &plan, &scratch).unwrap_err();
+        assert!(error.to_string().contains("through link"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_rejects_linked_ancestor() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("preflight-link-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        let outside = root.join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("linked")).unwrap();
+        let paths = vec!["linked/new.txt".to_owned()];
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert(paths[0].clone(), Some(b"content\n".to_vec()));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let error = preflight_application(&git, parent.trim(), parent.trim(), &paths, &plan, &scratch).unwrap_err();
+        assert!(error.to_string().contains("linked directory"), "{error}");
+        assert!(!outside.join("new.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repository_attributes_match_live_conversion_in_preflight() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("preflight-attributes-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
+        fs::write(repo.join("attrs"), "*.txt text eol=lf\n").unwrap();
+        git.run(&["config", "--local", "core.attributesFile", if cfg!(windows) { "Attrs" } else { "attrs" }]).unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        let paths = vec!["new.txt".to_owned()];
+        let bytes = b"one\r\ntwo\r\n".to_vec();
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert(paths[0].clone(), Some(bytes.clone()));
+        for label in ["relative", "info"] {
+            if label == "info" { fs::write(repo.join(".git/info/attributes"), "*.txt -text\n").unwrap(); }
+            fs::write(repo.join("new.txt"), &bytes).unwrap();
+            git.run(&["add", "-f", "new.txt"]).unwrap();
+            let expected = git.run(&["write-tree"]).unwrap();
+            fs::remove_file(repo.join("new.txt")).unwrap();
+            let scratch = root.join(label);
+            fs::create_dir_all(&scratch).unwrap();
+            preflight_application(&git, parent.trim(), expected.trim(), &paths, &plan, &scratch).unwrap();
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preflight_normalizes_unchanged_attributes_path() {
+        const CHILD: &str = "ZODCHI_PREFLIGHT_NORMALIZED_ATTRIBUTES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+                .join(format!("preflight-normalized-{:08x}", rand::random::<u32>()));
+            fs::create_dir_all(&root).unwrap();
+            for backend in ["program", "gix", "both"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "candidate::application_preflight_tests::preflight_normalizes_unchanged_attributes_path"])
+                    .env(CHILD, root.join(backend)).env("ZODCHI_GIT_BACKEND", backend)
+                    .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", root.join("empty-global"))
+                    .status().unwrap();
+                assert!(status.success(), "backend {backend}");
+            }
+            let _ = fs::remove_dir_all(root);
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
+        git.run(&["config", "--local", "core.attributesFile", "rules/../attrs"]).unwrap();
+        fs::write(repo.join("attrs"), "*.txt text\n").unwrap();
+        assert!(!repo.join("rules").exists());
+        let parent = git.run(&["write-tree"]).unwrap();
+        let paths = vec!["new.txt".to_owned()];
+        let bytes = b"one\r\ntwo\r\n".to_vec();
+        fs::write(repo.join("new.txt"), &bytes).unwrap();
+        let expected = git.candidate_tree(parent.trim(), &paths, &[], &root.join("candidate")).unwrap();
+        assert_eq!(git.run(&["show", &format!("{expected}:new.txt")]).unwrap(), "one\ntwo\n");
+        fs::remove_file(repo.join("new.txt")).unwrap();
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert(paths[0].clone(), Some(bytes));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        preflight_application(&git, parent.trim(), &expected, &paths, &plan, &scratch).unwrap();
+        assert!(!repo.join("new.txt").exists());
+    }
+
+    #[test]
+    fn preflight_preserves_absolute_attributes_path() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("preflight-absolute-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
+        let top = git.run(&["rev-parse", "--show-toplevel"]).unwrap();
+        let configured = format!("{}/missing/../attrs", top.trim());
+        git.run(&["config", "--local", "core.attributesFile", &configured]).unwrap();
+        fs::write(repo.join("attrs"), "*.txt text\n").unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        let paths = vec!["new.txt".to_owned()];
+        let bytes = b"one\r\ntwo\r\n".to_vec();
+        fs::write(repo.join("new.txt"), &bytes).unwrap();
+        let expected = git.candidate_tree(parent.trim(), &paths, &[], &root.join("candidate")).unwrap();
+        fs::remove_file(repo.join("new.txt")).unwrap();
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert(paths[0].clone(), Some(bytes));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        preflight_application(&git, parent.trim(), &expected, &paths, &plan, &scratch).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn planned_new_absolute_attributes_source_controls_preflight() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("preflight-new-absolute-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("rules")).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
+        let top = git.run(&["rev-parse", "--show-toplevel"]).unwrap();
+        let configured = format!("{}/rules/../attrs", top.trim());
+        git.run(&["config", "--local", "core.attributesFile", &configured]).unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        fs::write(repo.join("attrs"), "*.txt text\n").unwrap();
+        fs::write(repo.join("new.txt"), b"one\r\ntwo\r\n").unwrap();
+        git.run(&["-c", "core.attributesFile=/dev/null", "add", "attrs", "new.txt"]).unwrap();
+        let expected = git.run(&["write-tree"]).unwrap();
+        fs::remove_file(repo.join("attrs")).unwrap();
+        fs::remove_file(repo.join("new.txt")).unwrap();
+        let paths = vec!["attrs".to_owned(), "new.txt".to_owned()];
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert("attrs".into(), Some(b"*.txt text\n".to_vec()));
+        plan.writes.insert("new.txt".into(), Some(b"one\r\ntwo\r\n".to_vec()));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let error = preflight_application(&git, parent.trim(), expected.trim(), &paths, &plan, &scratch).unwrap_err();
+        assert!(error.to_string().contains("cannot reproduce the approved tree"), "{error}");
+        assert!(!repo.join("attrs").exists());
+        assert!(!repo.join("new.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn planned_absolute_attributes_source_with_new_parent_controls_preflight() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("preflight-new-parent-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("rules")).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
+        let top = git.run(&["rev-parse", "--show-toplevel"]).unwrap();
+        let configured = format!("{}/rules/../newdir/attrs", top.trim());
+        git.run(&["config", "--local", "core.attributesFile", &configured]).unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        fs::create_dir_all(repo.join("newdir")).unwrap();
+        fs::write(repo.join("newdir/attrs"), "*.txt text\n").unwrap();
+        fs::write(repo.join("new.txt"), b"one\r\ntwo\r\n").unwrap();
+        git.run(&["-c", "core.attributesFile=/dev/null", "add", "newdir/attrs", "new.txt"]).unwrap();
+        let expected = git.run(&["write-tree"]).unwrap();
+        fs::remove_file(repo.join("newdir/attrs")).unwrap();
+        fs::remove_dir(repo.join("newdir")).unwrap();
+        fs::remove_file(repo.join("new.txt")).unwrap();
+        let paths = vec!["newdir/attrs".to_owned(), "new.txt".to_owned()];
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert("newdir/attrs".into(), Some(b"*.txt text\n".to_vec()));
+        plan.writes.insert("new.txt".into(), Some(b"one\r\ntwo\r\n".to_vec()));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let error = preflight_application(&git, parent.trim(), expected.trim(), &paths, &plan, &scratch).unwrap_err();
+        assert!(error.to_string().contains("cannot reproduce the approved tree"), "{error}");
+        assert!(!repo.join("newdir").exists());
+        assert!(!repo.join("new.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn planned_attributes_source_controls_preflight() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+            .join(format!("preflight-planned-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
+        let configured = if cfg!(windows) { repo.to_string_lossy().to_uppercase() + "/Attrs" } else { "attrs".into() };
+        git.run(&["config", "--local", "core.attributesFile", &configured]).unwrap();
+        fs::write(repo.join("attrs"), "*.txt -text\n").unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        fs::write(repo.join("attrs"), "*.txt text\n").unwrap();
+        fs::write(repo.join("new.txt"), b"one\r\ntwo\r\n").unwrap();
+        git.run(&["-c", "core.attributesFile=/dev/null", "add", "attrs", "new.txt"]).unwrap();
+        let expected = git.run(&["write-tree"]).unwrap();
+        fs::write(repo.join("attrs"), "*.txt -text\n").unwrap();
+        fs::remove_file(repo.join("new.txt")).unwrap();
+        let paths = vec!["attrs".to_owned(), "new.txt".to_owned()];
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert("attrs".into(), Some(b"*.txt text\n".to_vec()));
+        plan.writes.insert("new.txt".into(), Some(b"one\r\ntwo\r\n".to_vec()));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        assert!(preflight_application(&git, parent.trim(), expected.trim(), &paths, &plan, &scratch).is_err());
+        assert!(!repo.join("new.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn global_attributes_reject_before_application() {
+        const CHILD: &str = "ZODCHI_APPLICATION_ATTRIBUTES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
+                .join(format!("preflight-global-{:08x}", rand::random::<u32>()));
+            fs::create_dir_all(&root).unwrap();
+            let attrs = root.join("global-attributes");
+            fs::write(&attrs, "*.txt text\n").unwrap();
+            let global = root.join("global");
+            fs::write(&global, format!("[core]\n attributesFile = {}\n", attrs.display().to_string().replace('\\', "/"))).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "candidate::application_preflight_tests::global_attributes_reject_before_application", "--nocapture"])
+                .env(CHILD, &root).env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1").status().unwrap();
+            let _ = fs::remove_dir_all(root);
+            assert!(status.success());
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q"]).unwrap();
+        let parent = git.run(&["write-tree"]).unwrap();
+        fs::write(repo.join("new.txt"), b"one\r\ntwo\r\n").unwrap();
+        git.run(&["-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "add", "new.txt"]).unwrap();
+        let expected = git.run(&["write-tree"]).unwrap();
+        fs::remove_file(repo.join("new.txt")).unwrap();
+        let paths = vec!["new.txt".to_owned()];
+        let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: vec![], modes: BTreeMap::new() };
+        plan.writes.insert(paths[0].clone(), Some(b"one\r\ntwo\r\n".to_vec()));
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        assert!(preflight_application(&git, parent.trim(), expected.trim(), &paths, &plan, &scratch).is_err());
+        assert!(!repo.join("new.txt").exists());
+    }
 
     #[test]
     fn global_autocrlf_rejects_new_crlf_before_application() {
