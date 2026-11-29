@@ -209,6 +209,18 @@ pub(crate) fn recorded_tip(home: &Path, repo: &Path, reference: &str) -> Result<
     git.rev(reference).map(Some)
 }
 
+// Only discard an unpublished half-step. If the ref moved, retain the intent
+// as evidence and fail closed for an owner to inspect.
+fn discard_pending(git: &Git, dir: &Path, reference: &str, state: &mut Value) -> Result<()> {
+    let checked = state["integrated"].as_array().and_then(|items| items.last())
+        .and_then(|item| item["commit"].as_str()).unwrap_or(field(state, "base")?);
+    if git.rev(reference)? != checked {
+        return fail("Integration ref moved; the pending record was retained.");
+    }
+    state["pending"] = Value::Null;
+    save(dir, state)
+}
+
 fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
     use crate::candidate::{approved_candidate, moved_application, Application};
     use zodchi_core::util::read_stored;
@@ -224,7 +236,15 @@ fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Val
         let tip = git.rev(reference)?;
         let checked_tip = state["integrated"].as_array().and_then(|items| items.last()).and_then(|item| item["commit"].as_str()).unwrap_or(field(&state, "base")?).to_owned();
         state["tip"] = json!(tip);
-        if state["pending"]["receipt"]["ok"] == true && state["pending"]["commit"].as_str() == Some(tip.as_str()) {
+        let pending = &state["pending"];
+        let checked_pending = pending["receipt"]["ok"] == true
+            && pending["commit"].as_str() == Some(tip.as_str())
+            && pending["tree"].is_string()
+            && pending["receipt"]["tree"] == pending["tree"]
+            && git.rev(&format!("{tip}^{{tree}}")).ok().as_deref() == pending["tree"].as_str()
+            && pending["parent"].as_str().is_some_and(|parent| parent == tip
+                || git.rev(&format!("{tip}^")).ok().as_deref() == Some(parent));
+        if checked_pending {
             state["checkedTip"] = json!(tip);
             state["status"] = json!("pending");
             state["reason"] = json!("Checked integration ref is awaiting finalization.");
@@ -298,9 +318,20 @@ fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Val
         return fail("Resume the integration with the same check overrides.");
     }
     if state["pending"]["receipt"].is_null() {
-        let tree = field(&state["pending"], "tree")?.to_owned();
-        let step = field(&state["pending"], "step")?.to_owned();
-        let receipt = check_tree(&home, &git, &source, &mut journal, &step, &tree, &checks)?;
+        let (tree, step) = match (state["pending"]["tree"].as_str(), state["pending"]["step"].as_str()) {
+            (Some(tree), Some(step)) => (tree.to_owned(), step.to_owned()),
+            _ => {
+                discard_pending(&git, &dir, reference, &mut state)?;
+                return fail("Invalid pending integration check.");
+            }
+        };
+        let receipt = match check_tree(&home, &git, &source, &mut journal, &step, &tree, &checks) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                discard_pending(&git, &dir, reference, &mut state)?;
+                return Err(error);
+            }
+        };
         state["pending"]["receipt"] = receipt.clone();
         save(&dir, &state)?;
         journal.append(json!({"kind":"integration check done", "step":"integration check", "reference":reference, "receipt":receipt}))?;
@@ -308,6 +339,9 @@ fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Val
     }
     let pending = state["pending"].clone();
     if pending["receipt"]["ok"] != true {
+        let checked = state["integrated"].as_array().and_then(|items| items.last())
+            .and_then(|item| item["commit"].as_str()).unwrap_or(field(&state, "base")?);
+        if git.rev(reference)? != checked { return fail("Integration ref moved; the pending record was retained."); }
         state["lastRed"] = pending;
         state["pending"] = Value::Null;
         state["status"] = json!("red");
@@ -316,8 +350,23 @@ fn integrate_request(git: &Git, home: &Path, request: Request<'_>) -> Result<Val
         journal.append(json!({"kind":"integration red", "step":"integrate candidate", "reference":reference, "attempt":state["lastRed"]}))?;
         return Ok(state);
     }
-    let parent = field(&pending, "parent")?;
-    let commit = field(&pending, "commit")?;
+    let (parent, commit, tree) = match (pending["parent"].as_str(), pending["commit"].as_str(), pending["tree"].as_str()) {
+        (Some(parent), Some(commit), Some(tree)) => (parent, commit, tree),
+        _ => {
+            discard_pending(&git, &dir, reference, &mut state)?;
+            return fail("Invalid pending integration intent.");
+        }
+    };
+    // A persisted intent is not enough to publish: bind the green receipt to
+    // the actual commit and its parent before either moving or accepting a ref.
+    let checked = state["integrated"].as_array().and_then(|items| items.last())
+        .and_then(|item| item["commit"].as_str()).unwrap_or(field(&state, "base")?);
+    if parent != checked || pending["receipt"]["tree"].as_str() != Some(tree)
+        || git.rev(&format!("{commit}^{{tree}}")).ok().as_deref() != Some(tree)
+        || (commit != parent && git.rev(&format!("{commit}^")).ok().as_deref() != Some(parent)) {
+        discard_pending(&git, &dir, reference, &mut state)?;
+        return fail("Pending integration does not match its checked tree and parent.");
+    }
     let tip = git.rev(reference)?;
     if tip == parent && tip != commit {
         git.run(&["update-ref", "-m", "zodchi: integrate candidate", reference, commit, parent])?;

@@ -76,6 +76,52 @@ fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|error| GatewayError(format!("Cannot read {}: {error}", path.display())))
 }
 
+/// Capture a fix package before recording an amend decision. The caller must
+/// journal this value and use it on every subsequent reconciliation.
+pub(crate) fn freeze_fix(path: &Path, repo: &str) -> Result<Value> {
+    let raw = read(path)?;
+    let mut value: Value = serde_json::from_str(&raw)
+        .map_err(|error| GatewayError(format!("Cannot parse {}: {error}", path.display())))?;
+    value.as_object_mut().ok_or_else(|| GatewayError(format!("{} is not an object", path.display())))?
+        .insert("isolated".into(), Value::Bool(true));
+    let parsed = args::parse(&value).map_err(GatewayError)?;
+    let expected = fs::canonicalize(repo)?;
+    if fs::canonicalize(&parsed.repo)? != expected {
+        return Err(GatewayError("Fix package names a different repository".into()));
+    }
+    let brief = read(Path::new(&parsed.brief))?;
+    if read(path)? != raw || read(Path::new(&parsed.brief))? != brief {
+        return Err(GatewayError("Fix package inputs changed during capture".into()));
+    }
+    Ok(json!({"argsPath": path, "argsText": raw, "argsSha256": sha256_hex(raw.as_bytes()),
+        "args": value, "briefPath": parsed.brief, "briefSha256": sha256_hex(brief.as_bytes()), "brief": brief,
+        "files": parsed.files}))
+}
+
+/// Reconstruct amendments from journaled inputs, never from mutable files.
+pub(crate) fn with_fixes(frozen: &Value, events: &[Value]) -> Result<Value> {
+    let mut result = frozen.clone();
+    for event in events.iter().filter(|e| e["kind"] == "wave-amend") {
+        let node = event["node"].as_str().filter(|s| !s.is_empty())
+            .ok_or_else(|| GatewayError("Invalid amend node".into()))?;
+        let fix = &event["fix"];
+        let brief = fix["brief"].as_str().ok_or_else(|| GatewayError("Invalid amend brief".into()))?;
+        if fix["briefSha256"] != sha256_hex(brief.as_bytes()) {
+            return Err(GatewayError("Amend brief digest mismatch".into()));
+        }
+        let mut package = fix.clone();
+        package["id"] = json!(node);
+        result["packages"].as_array_mut().ok_or_else(|| GatewayError("Invalid frozen packages".into()))?.push(package);
+        let graph = &mut result["graph"];
+        graph["packages"].as_array_mut().ok_or_else(|| GatewayError("Invalid frozen graph".into()))?.push(json!({
+            "id": node, "argsPath": fix["argsPath"], "after": event["after"],
+            "files": fix["files"], "args": fix["args"]
+        }));
+        graph["layers"].as_array_mut().ok_or_else(|| GatewayError("Invalid frozen layers".into()))?.push(json!([node]));
+    }
+    Ok(result)
+}
+
 /// Capture all inputs before a reconciler can launch a package.
 pub fn freeze(path: &Path, plan: &Plan) -> Result<Value> {
     let text = read(path)?;
@@ -256,6 +302,38 @@ pub fn launch_args(journal: &Journal, frozen: &Value, node: &str, label: &str, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amendments_restore_frozen_graph_and_reject_tampered_brief() {
+        let frozen = json!({"packages": [], "graph": {"label":"w", "repo":"repo", "maxParallel":1,
+            "check":[], "derived":[], "layers":[], "packages":[]}});
+        let mut event = json!({"kind":"wave-amend", "node":"amend-1", "after":[], "fix": {
+            "argsPath":"fix.json", "args":{}, "files":["src"], "brief":"frozen", "briefSha256":sha256_hex(b"frozen")}});
+        let restored = with_fixes(&frozen, &[event.clone()]).unwrap();
+        let plan = restore(&restored).unwrap();
+        assert_eq!(plan.layers, vec![vec!["amend-1"]]);
+        assert_eq!(restored["packages"][0]["brief"], "frozen");
+        event["fix"]["brief"] = json!("changed");
+        assert!(with_fixes(&frozen, &[event]).is_err());
+    }
+
+    #[test]
+    fn fix_inputs_are_frozen_and_foreign_repositories_refused() {
+        let dir = std::env::temp_dir().join(format!("wave-fix-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir).unwrap();
+        let brief = dir.join("brief.md");
+        let args_path = dir.join("args.json");
+        fs::write(&brief, "original").unwrap();
+        fs::write(&args_path, json!({"label":"fix", "brief":brief, "repo":dir, "files":["src"]}).to_string()).unwrap();
+        let snapshot = freeze_fix(&args_path, dir.to_str().unwrap()).unwrap();
+        fs::write(&brief, "changed").unwrap();
+        assert_eq!(snapshot["brief"], "original");
+        assert_eq!(snapshot["args"]["isolated"], true);
+        assert_eq!(snapshot["briefSha256"], sha256_hex(b"original"));
+        assert!(freeze_fix(&args_path, std::env::temp_dir().to_str().unwrap()).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn compact_launch_labels_are_stable_bounded_and_distinct() {

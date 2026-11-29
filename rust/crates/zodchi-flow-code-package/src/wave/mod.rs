@@ -6,7 +6,7 @@ pub mod plan;
 pub mod state;
 mod journal;
 mod run;
-pub use run::{land, reconcile_locked, prepare_resume, retry, skip, start, status, wait, Hooks};
+pub use run::{amend, land, reconcile_locked, prepare_resume, retry, retry_final, skip, start, status, wait, Hooks};
 
 pub fn validate_wave(path: &str) -> Result<Exit> {
     let plan = plan::load(Path::new(path)).map_err(GatewayError)?;

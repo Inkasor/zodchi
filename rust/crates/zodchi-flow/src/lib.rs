@@ -346,6 +346,8 @@ fn wave(args: &[String]) -> Result<Exit> {
             wave::wait(id, Some(minutes))
         }
         ["retry", id, node, "--reason", reason] => wave::retry(id, node, reason),
+        ["retry", id, "--final"] => wave::retry_final(id),
+        ["amend", id, "--args", path] => wave::amend(id, path),
         ["skip", id, node, "--reason", reason] => wave::skip(id, node, reason),
         ["land", id] => wave::land(id),
         _ => fail(USAGE),

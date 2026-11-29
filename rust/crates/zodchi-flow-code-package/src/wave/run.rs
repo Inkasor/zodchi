@@ -57,7 +57,7 @@ pub(crate) fn generation(wave: &str, frozen: &Value, events: &[Value]) -> Result
         number: 1, reference: integration_ref(wave, 1),
         base: frozen["baseCommit"].as_str().ok_or_else(|| GatewayError("Invalid frozen base commit".into()))?.to_owned(),
     };
-    for event in events.iter().filter(|event| event["kind"] == "wave-retarget") {
+    for event in events.iter().filter(|event| event["kind"] == "wave-retarget" || event["kind"] == "wave-amend") {
         let base = event["base"].as_str().filter(|base| !base.is_empty());
         if event["generation"].as_u64() != Some(current.number + 1) || base.is_none() {
             return Err(GatewayError("Invalid wave retarget record".into()));
@@ -69,6 +69,52 @@ pub(crate) fn generation(wave: &str, frozen: &Value, events: &[Value]) -> Result
 
 fn in_generation(event: &Value, kind: &str, generation: u64) -> bool {
     event["kind"] == kind && event["generation"] == generation
+}
+
+// Skipped amendments carry the prior checked tip and its landing record.
+fn final_reference(wave: &str, events: &[Value], generation: u64) -> String {
+    let mut number = generation;
+    while number > 1
+        && events.iter().any(|e| in_generation(e, "wave-amend", number))
+        && !events.iter().any(|e| in_generation(e, "wave-integrate-done", number) && e["outcome"] == "green")
+    {
+        number -= 1;
+    }
+    integration_ref(wave, number)
+}
+
+#[test]
+fn skipped_amendments_carry_the_last_green_reference() {
+    let mut events = vec![json!({"kind":"wave-amend", "generation":2}),
+        json!({"kind":"wave-integrate-done", "generation":2, "outcome":"red"})];
+    assert_eq!(final_reference("w", &events, 2), integration_ref("w", 1));
+    events.push(json!({"kind":"wave-amend", "generation":3}));
+    assert_eq!(final_reference("w", &events, 3), integration_ref("w", 1));
+    events.push(json!({"kind":"wave-integrate-done", "generation":3, "outcome":"green"}));
+    assert_eq!(final_reference("w", &events, 3), integration_ref("w", 3));
+}
+
+fn final_events<'a>(events: &'a [Value], generation: u64, tip: &str) -> &'a [Value] {
+    let start = events.iter().rposition(|e| in_generation(e, "wave-final-retry", generation) && e["tip"] == tip)
+        .map_or(0, |index| index + 1);
+    &events[start..]
+}
+
+#[cfg(test)]
+#[test]
+fn final_retry_scopes_all_old_effects_to_the_previous_attempt() {
+    let events = vec![
+        json!({"kind":"wave-verify-done", "generation":1, "tip":"a", "verdict":"passed"}),
+        json!({"kind":"wave-review-intent", "generation":1, "tip":"a"}),
+        json!({"kind":"wave-final-retry", "generation":1, "tip":"a"}),
+        json!({"kind":"wave-verify-intent", "generation":1, "tip":"a"}),
+        json!({"kind":"wave-final-retry", "generation":2, "tip":"b"}),
+    ];
+    let current = final_events(&events, 1, "a");
+    assert_eq!(current.len(), 2);
+    assert_eq!(current[0]["kind"], "wave-verify-intent");
+    assert_eq!(final_events(&events, 2, "b").len(), 0);
+    assert_eq!(final_events(&events, 1, "other").len(), events.len());
 }
 
 /// The final verification and review of one integration tip.
@@ -454,21 +500,25 @@ fn final_stage(
     let tip = projection.tip.clone();
     let repo = Path::new(&plan.repo);
     let mut result = report(wave, plan, projection);
-    if tip != g.base {
-        if crate::integrate::recorded_tip(home, repo, &g.reference)?.as_deref() != Some(tip.as_str()) {
-            return Err(GatewayError(format!("{} is not at its recorded tip {tip}", g.reference)));
+    // An amendment must pass the final gates even if its approved candidate
+    // produces no new commit: its base was the tip of a failed final stage.
+    let amended = journal.events().iter().any(|e| in_generation(e, "wave-amend", g.number));
+    let reference = final_reference(wave, journal.events(), g.number);
+    if tip != g.base || amended {
+        if crate::integrate::recorded_tip(home, repo, &reference)?.as_deref() != Some(tip.as_str()) {
+            return Err(GatewayError(format!("{} is not at its recorded tip {tip}", reference)));
         }
         let at_tip = |event: &Value, kind: &str| in_generation(event, kind, g.number) && event["tip"] == tip.as_str();
         let verify = match projection.final_facts.verify.clone() {
             Some(done) => done,
             None => {
-                if !journal.events().iter().any(|e| at_tip(e, "wave-verify-intent")) {
+                if !final_events(journal.events(), g.number, &tip).iter().any(|e| at_tip(e, "wave-verify-intent")) {
                     journal.append(json!({"kind": "wave-verify-intent", "generation": g.number, "tip": tip}))?;
                 }
                 cut("wave verify intent");
                 // A verification only runs checks on an exported tree; a repeat
                 // after a cut has no other effect.
-                let linked = journal.events().iter().rev().find(|e| at_tip(e, "wave-verify-run"))
+                let linked = final_events(journal.events(), g.number, &tip).iter().rev().find(|e| at_tip(e, "wave-verify-run"))
                     .and_then(|e| e["runId"].as_str().map(str::to_owned));
                 let id = match linked {
                     Some(id) => Ok(id),
@@ -478,7 +528,7 @@ fn final_stage(
                 let mut done = json!({"kind": "wave-verify-done", "generation": g.number, "tip": tip});
                 match id {
                     Ok(id) => {
-                        if !journal.events().iter().any(|e| at_tip(e, "wave-verify-run")) {
+                        if !final_events(journal.events(), g.number, &tip).iter().any(|e| at_tip(e, "wave-verify-run")) {
                             journal.append(json!({"kind": "wave-verify-run", "generation": g.number, "tip": tip, "runId": id}))?;
                         }
                         done["runId"] = json!(id);
@@ -497,8 +547,10 @@ fn final_stage(
         let review = match projection.final_facts.review.clone() {
             Some(done) => done,
             None => {
-                let label = super::journal::short_label(wave, "final", &format!("g{}", g.number), &json!([wave, "final", g.number, tip]));
-                if let Some(intent) = journal.events().iter().find(|e| at_tip(e, "wave-review-intent")).cloned() {
+                let retry = journal.events().iter().filter(|e| at_tip(e, "wave-final-retry")).count();
+                let key = if retry == 0 { json!([wave, "final", g.number, tip]) } else { json!([wave, "final", g.number, tip, retry]) };
+                let label = super::journal::short_label(wave, "final", &format!("g{}", g.number), &key);
+                if let Some(intent) = final_events(journal.events(), g.number, &tip).iter().find(|e| at_tip(e, "wave-review-intent")).cloned() {
                     // A reconciler stopped during the review. Settle it from the
                     // review's own journal; never start a second paid review.
                     let label = intent["label"].as_str().unwrap_or(&label).to_owned();
@@ -539,10 +591,14 @@ fn final_stage(
     result["verdict"] = json!("approved");
     result["tip"] = json!(tip);
     result["base"] = json!(g.base);
-    result["reference"] = json!(g.reference);
+    // Amend generations start at the previous integration tip, while landing
+    // still compares the target branch with the last retarget (or original base).
+    result["targetBase"] = journal.events().iter().rev().find(|e| e["kind"] == "wave-retarget")
+        .map(|e| e["base"].clone()).unwrap_or_else(|| frozen["baseCommit"].clone());
+    result["reference"] = json!(reference);
     result["generation"] = json!(g.number);
     result["targetBranch"] = frozen["targetBranch"].clone();
-    if tip != g.base {
+    if result["targetBase"] != tip {
         result["next"] = json!(format!("zodchi flow wave land {wave}"));
     }
     journal.append(json!({"kind": "finished", "verdict": "approved", "generation": g.number, "tip": tip}))?;
@@ -554,7 +610,7 @@ fn final_view(done: &Value) -> Value {
     json!({"runId": done["runId"], "verdict": done["verdict"], "approved": done.get("approved"), "cause": done["cause"]})
 }
 
-/// The final review compares the tip with the generation's base. Its authors are
+/// The final review compares the tip with the target base. Its authors are
 /// the writers of every integrated attempt, so the reviewer differs from them.
 fn review_args(
     home: &Path, journal: &Journal, frozen: &Value, plan: &Plan, projection: &Projection,
@@ -574,7 +630,10 @@ fn review_args(
     }
     let name = format!("wave-final-brief-g{}.md", projection.generation.number);
     let path = std::path::absolute(journal.write_text(&name, &brief)?)?;
-    let mut args = json!({"repo": std::path::absolute(repo)?, "base": projection.generation.base, "head": projection.tip,
+    let target_base = journal.events().iter().rev().find(|e| e["kind"] == "wave-retarget")
+        .and_then(|e| e["base"].as_str()).or_else(|| frozen["baseCommit"].as_str())
+        .ok_or_else(|| GatewayError("Invalid target base".into()))?;
+    let mut args = json!({"repo": std::path::absolute(repo)?, "base": target_base, "head": projection.tip,
         "label": label, "author": authors, "brief": path});
     if let Some(id) = verification { args["verificationRun"] = json!(id); }
     Ok(args)
@@ -614,14 +673,15 @@ pub fn reconcile_locked(id: &str, hooks: Hooks) -> Result<Exit> {
         // A cut between the retarget record and the removal of the old result.
         let _ = std::fs::remove_file(journal.file("result.json"));
     }
-    let plan = super::journal::restore(frozen)?;
-    reconcile(&home, id, &mut journal, frozen, &plan, hooks)
+    let frozen = super::journal::with_fixes(frozen, journal.events())?;
+    let plan = super::journal::restore(&frozen)?;
+    reconcile(&home, id, &mut journal, &frozen, &plan, hooks)
 }
 
 /// The target moved past a finished, unlanded wave: start a new integration
 /// generation on the new target. Returns false when nothing is to be done.
 fn retarget(wave: &str, journal: &mut Journal, frozen: &Value, result: &Value) -> Result<bool> {
-    let (Some(tip), Some(base)) = (result["tip"].as_str(), result["base"].as_str()) else { return Ok(false) };
+    let (Some(tip), Some(base)) = (result["tip"].as_str(), result["targetBase"].as_str().or_else(|| result["base"].as_str())) else { return Ok(false) };
     if tip == base || landed(journal.events(), result) { return Ok(false); }
     let repo = frozen["repo"].as_str().ok_or_else(|| GatewayError("Invalid frozen repository".into()))?;
     let branch = frozen["targetBranch"].as_str().ok_or_else(|| GatewayError("Invalid frozen target branch".into()))?;
@@ -670,6 +730,16 @@ pub(crate) fn project_wave(home: &Path, wave: &str, frozen: &Value, plan: &Plan,
     // The tip is the commit of the last green integration of this generation.
     let mut tip = generation.base.clone();
     let mut integrated = HashMap::new();
+    // An amendment starts at the previous checked tip, which already contains
+    // these dependencies. Retargets instead rebuild the entire graph.
+    if let Some(amend) = events.iter().rev().find(|e| in_generation(e, "wave-amend", generation.number)) {
+        let carried = amend["integrated"].as_object().ok_or_else(|| GatewayError("Invalid amend integration snapshot".into()))?;
+        for (node, record) in carried {
+            let run = record["runId"].as_str().ok_or_else(|| GatewayError("Invalid amend run".into()))?;
+            let commit = record["commit"].as_str().ok_or_else(|| GatewayError("Invalid amend commit".into()))?;
+            integrated.insert(node.clone(), (run.to_owned(), commit.to_owned()));
+        }
+    }
     for event in events.iter().filter(|e| in_generation(e, "wave-integrate-done", generation.number) && e["outcome"] == "green") {
         let (Some(node), Some(run), Some(commit)) = (event["node"].as_str(), event["runId"].as_str(), event["commit"].as_str()) else {
             return Err(GatewayError("Invalid wave integration record".into()));
@@ -797,9 +867,10 @@ pub(crate) fn project_wave(home: &Path, wave: &str, frozen: &Value, plan: &Plan,
     let state = state::derive(plan, &facts);
     let mut final_facts = FinalFacts::default();
     let at_tip = |e: &&Value, kind: &str| in_generation(e, kind, generation.number) && e["tip"] == tip.as_str();
-    final_facts.verify = events.iter().rev().find(|e| at_tip(e, "wave-verify-done")).cloned();
-    final_facts.review = events.iter().rev().find(|e| at_tip(e, "wave-review-done")).cloned();
-    final_facts.review_unknown = events.iter().rev().find(|e| at_tip(e, "wave-review-unknown")).cloned();
+    let current = final_events(events, generation.number, &tip);
+    final_facts.verify = current.iter().rev().find(|e| at_tip(e, "wave-verify-done")).cloned();
+    final_facts.review = current.iter().rev().find(|e| at_tip(e, "wave-review-done")).cloned();
+    final_facts.review_unknown = current.iter().rev().find(|e| at_tip(e, "wave-review-unknown")).cloned();
     Ok(Projection { facts, details, state, generation, tip, integrated, final_facts })
 }
 
@@ -908,8 +979,9 @@ pub fn status(id: &str) -> Result<Exit> {
     let active = journal.active();
     let events = journal.snapshot()?;
     let finished = finished_result(&journal, &events);
-    let plan = super::journal::restore(&run["inputs"])?;
-    let projection = project_wave(&home, id, &run["inputs"], &plan, &events)?;
+    let frozen = super::journal::with_fixes(&run["inputs"], &events)?;
+    let plan = super::journal::restore(&frozen)?;
+    let projection = project_wave(&home, id, &frozen, &plan, &events)?;
     let mut result = report(id, &plan, &projection);
     result["runId"] = json!(id);
     result["landed"] = json!(finished.as_ref().is_some_and(|result| landed(&events, result)));
@@ -964,6 +1036,56 @@ pub fn retry(id: &str, node: &str, reason: &str) -> Result<Exit> {
     decide(id, node, reason, true)
 }
 
+/// Explicitly retry a settled final failure on the same tip.
+pub fn retry_final(id: &str) -> Result<Exit> {
+    let home = Config::new(None)?.home;
+    let (mut journal, run, _lock) = owner_journal(&home, id)?;
+    if finished_result(&journal, journal.events()).is_some() {
+        return Ok(refused(id, "The wave has finished.".into()));
+    }
+    let frozen = super::journal::with_fixes(&run["inputs"], journal.events())?;
+    let plan = super::journal::restore(&frozen)?;
+    let p = project_wave(&home, id, &frozen, &plan, journal.events())?;
+    let failed = p.final_facts.verify.as_ref().is_some_and(|v| v["verdict"] != "passed")
+        || p.final_facts.review.as_ref().is_some_and(|r| r["approved"] != true);
+    if !p.state.complete() || !failed || (p.final_facts.review_unknown.is_some() && p.final_facts.review.is_none()) {
+        return Ok(refused(id, "Only a settled final failure can be retried; inspect any unknown review first.".into()));
+    }
+    journal.append(json!({"kind": "wave-final-retry", "generation": p.generation.number, "tip": p.tip}))?;
+    Ok(Exit { code: 0, result: json!({"runId": id, "status": "final retry recorded", "next": format!("zodchi flow wave resume {id} --detach")}) })
+}
+
+/// Add frozen fix inputs after a settled final-stage failure.
+pub fn amend(id: &str, args_path: &str) -> Result<Exit> {
+    let home = Config::new(None)?.home;
+    let (mut journal, run, _lock) = owner_journal(&home, id)?;
+    if finished_result(&journal, journal.events()).is_some() {
+        return Ok(refused(id, "The wave has finished.".into()));
+    }
+    let frozen = super::journal::with_fixes(&run["inputs"], journal.events())?;
+    let plan = super::journal::restore(&frozen)?;
+    let p = project_wave(&home, id, &frozen, &plan, journal.events())?;
+    let failed = p.final_facts.verify.as_ref().is_some_and(|v| v["verdict"] != "passed")
+        || p.final_facts.review.as_ref().is_some_and(|r| r["approved"] != true);
+    if !p.state.complete() || !failed || (p.final_facts.review_unknown.is_some() && p.final_facts.review.is_none()) {
+        return Ok(refused(id, "Only a settled final failure can be amended; inspect any unknown review first.".into()));
+    }
+    let fix = super::journal::freeze_fix(Path::new(args_path), &plan.repo)?;
+    let mut number = 1;
+    let node = loop {
+        let candidate = format!("amend-{number}");
+        if !plan.packages.iter().any(|n| n.id.eq_ignore_ascii_case(&candidate)) { break candidate; }
+        number += 1;
+    };
+    let after: Vec<_> = plan.packages.iter().filter(|n| p.integrated.contains_key(&n.id)).map(|n| n.id.clone()).collect();
+    let generation = p.generation.number + 1;
+    let integrated: serde_json::Map<String, Value> = p.integrated.iter().map(|(node, (run, commit))|
+        (node.clone(), json!({"runId":run, "commit":commit}))).collect();
+    journal.append(json!({"kind":"wave-amend", "node":node, "after":after, "tip":p.tip,
+        "base":p.tip, "generation":generation, "integrated":integrated, "fix":fix}))?;
+    Ok(Exit { code: 0, result: json!({"runId":id, "status":"amend recorded", "node":node, "next":format!("zodchi flow wave resume {id} --detach")}) })
+}
+
 /// `wave skip <wave> <node> --reason`: abandon a node; its dependents become blocked.
 pub fn skip(id: &str, node: &str, reason: &str) -> Result<Exit> {
     decide(id, node, reason, false)
@@ -976,12 +1098,12 @@ fn decide(id: &str, node: &str, reason: &str, retry: bool) -> Result<Exit> {
     if finished_result(&journal, journal.events()).is_some() {
         return Ok(refused(id, "The wave has finished.".into()));
     }
-    let frozen = &run["inputs"];
-    let plan = super::journal::restore(frozen)?;
+    let frozen = super::journal::with_fixes(&run["inputs"], journal.events())?;
+    let plan = super::journal::restore(&frozen)?;
     if !plan.packages.iter().any(|n| n.id == node) {
         return Ok(refused(id, format!("The wave has no node {node}.")));
     }
-    let projection = project_wave(&home, id, frozen, &plan, journal.events())?;
+    let projection = project_wave(&home, id, &frozen, &plan, journal.events())?;
     let state = &projection.state.nodes[node];
     let facts = &projection.facts[node];
     let open = facts.attempts.iter().any(|a| matches!(a.outcome, Outcome::Running | Outcome::Waiting(_)));
@@ -1001,7 +1123,7 @@ fn decide(id: &str, node: &str, reason: &str, retry: bool) -> Result<Exit> {
         }
         journal.append(json!({"kind": "wave-skip", "node": node, "reason": reason}))?;
     }
-    let projection = project_wave(&home, id, frozen, &plan, journal.events())?;
+    let projection = project_wave(&home, id, &frozen, &plan, journal.events())?;
     let mut result = report(id, &plan, &projection);
     result["runId"] = json!(id);
     result["status"] = json!(if retry { "retry recorded" } else { "skip recorded" });
@@ -1019,7 +1141,7 @@ pub fn land(id: &str) -> Result<Exit> {
         return Ok(refused(id, format!("The wave has not finished. See zodchi flow wave status {id}.")));
     };
     let frozen = &run["inputs"];
-    let (Some(tip), Some(base), Some(reference)) = (result["tip"].as_str(), result["base"].as_str(), result["reference"].as_str()) else {
+    let (Some(tip), Some(base), Some(reference)) = (result["tip"].as_str(), result["targetBase"].as_str().or_else(|| result["base"].as_str()), result["reference"].as_str()) else {
         return Ok(refused(id, "The wave result names no integration tip.".into()));
     };
     let landed_result = |journal: &Journal| json!({"runId": id, "status": "landed", "branch": frozen["targetBranch"], "commit": tip,
@@ -1394,6 +1516,9 @@ mod tests {
             "commit":"c1", "tree":"t1", "receipt":{"ok":true,"tree":"t1"}});
         let p = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &[old.clone(), events[0].clone()]).unwrap();
         assert_eq!((p.tip.as_str(), p.integrated.len()), ("moved", 0));
+        let amend = json!({"kind":"wave-amend", "generation":2, "base":"c1", "integrated":{"a":{"runId":"r", "commit":"c1"}}});
+        let p = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &[old.clone(), amend]).unwrap();
+        assert_eq!((p.generation.number, p.tip.as_str(), p.state.nodes["a"].clone()), (2, "c1", NodeState::Integrated));
         let p = project_wave(Path::new("unused"), "wave-id", &frozen(), &plan, &[old]).unwrap();
         assert_eq!(p.tip, "c1");
     }

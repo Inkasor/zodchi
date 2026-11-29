@@ -254,6 +254,76 @@ function registerRuns({ scenario, flowWorld, gitOut, zodchi, STUB, FIXED }) {
     t.eq((await x.status(id)).landed, true, "status reports the landing");
   });
 
+  scenario("flow-wave-final-retry", "a final review failure requires a fresh verify and approval before landing", async (t) => {
+    const x = waveWorld(t, "flow-wave-final-retry");
+    const { f } = x;
+    x.write({ math: f.patch([f.modify(math, STUB, FIXED)]) });
+    f.answer("review 1", f.review("approved"));
+    f.answer("review", f.review("changes_requested", [f.finding("F1")]));
+    const planFile = x.plan([{ id: "math", args: x.node("math", [math], ["node test/math.test.mjs"]) }]);
+    const id = await x.start(planFile);
+    const failed = await x.waitFor(id);
+    t.eq([failed.code, failed.json.final?.review?.verdict], [2, "changes_requested"], "final review escalates");
+    t.eq((await x.wave(["land", id])).code, 2, "unapproved wave cannot land");
+    const tip = failed.json.integration.tip;
+    f.answer("review", f.review("approved"));
+    t.eq((await x.wave(["retry", id, "--final"])).code, 0, "retry recorded");
+    t.eq((await x.wave(["resume", id], { timeoutMs: 240000 })).code, 0, "final stage succeeds");
+    const status = await x.status(id);
+    t.eq([status.integration.tip, status.final?.verify?.verdict, status.final?.review?.verdict], [tip, "passed", "approved"], "same tip is freshly verified and approved");
+    t.eq(x.runs("verify").map((run) => run.commit), [tip, tip], "both final attempts verify the tip");
+    t.eq(x.runs("branch-review").length, 2, "retry starts a distinct review");
+    t.eq((await x.wave(["land", id])).code, 0, "approved retry can land");
+  });
+
+  scenario("flow-wave-final-amend", "a fix starts at the failed final tip and requires fresh checks", async (t) => {
+    const x = waveWorld(t, "flow-wave-final-amend");
+    const { f } = x;
+    x.write({ math: f.patch([f.modify(math, STUB, FIXED)]), fix: f.patch([f.modify(other, OTHER, "export const other = 2;\n")]) });
+    f.answer("review 1", f.review("approved"));
+    f.answer("review", f.review("changes_requested", [f.finding("F1")]));
+    const id = await x.start(x.plan([{ id: "math", args: x.node("math", [math], ["node test/math.test.mjs"]) }]));
+    const failed = await x.waitFor(id);
+    t.eq([failed.code, failed.json.final?.review?.verdict], [2, "changes_requested"], "final review escalates");
+    const oldTip = failed.json.integration.tip;
+    const fix = x.node("fix", [other], []);
+    t.eq((await x.wave(["amend", id, "--args", fix])).code, 0, "fix is recorded");
+    fs.writeFileSync(fix, "{}");
+    f.answer("review", f.review("approved"));
+    t.eq((await x.wave(["resume", id], { timeoutMs: 240000 })).code, 0, "fix and final stage succeed");
+    const status = await x.status(id);
+    t.ok(status.integration.tip !== oldTip, "fix advances the integration tip");
+    t.eq([status.integration.generation, status.integration.base, status.integration.reference],
+      [2, oldTip, `refs/zodchi/integration/${id}-g2`], "amend starts a numbered generation at the checked tip");
+    t.eq(gitOut(f.r, ["rev-parse", `refs/zodchi/integration/${id}`]), oldTip, "the previous generation stays at its checked tip");
+    t.eq([status.final?.verify?.verdict, status.final?.review?.verdict], ["passed", "approved"], "new tip is verified and approved");
+    const fixRun = x.packages().find((run) => run.inputs?.args?.base === oldTip);
+    t.ok(fixRun, "fix package uses the prior integration tip as its base");
+    t.eq(x.show(status.integration.tip, other), "export const other = 2;\n", "approved fix was integrated");
+    t.eq((await x.wave(["land", id])).code, 0, "reviewed fix can land");
+  });
+
+  scenario("flow-wave-integration-cut", "an interrupted integration resumes exactly once on its checked tree", async (t) => {
+    for (const point of ["integration check", "integration ref"]) {
+      const x = waveWorld(t, `flow-wave-cut-${point.replaceAll(" ", "-")}`);
+      x.write({ math: x.f.patch([x.f.modify(math, STUB, FIXED)]) });
+      x.f.answer("review 1", x.f.review("approved"));
+      x.f.answer("review", x.f.review("approved"));
+      const planFile = x.plan([{ id: "math", args: x.node("math", [math], ["node test/math.test.mjs"]) }]);
+      const cut = await x.wave(["run", planFile], { env: { ZODCHI_FLOW_CUT: point }, timeoutMs: 240000 });
+      t.eq(cut.code, 75, `cut at ${point}`);
+      const id = cut.json?.runId || x.runs("wave").at(-1)?.id;
+      t.ok(id, "the interrupted wave is recorded");
+      const resumed = await x.wave(["resume", id], { timeoutMs: 240000 });
+      t.eq(resumed.code, 0, `resume after ${point}`);
+      const records = x.events(id).filter(e => e.kind === "wave-integrate-done" && e.outcome === "green");
+      t.eq(records.length, 1, "one integration result");
+      const tip = gitOut(x.f.r, ["rev-parse", `refs/zodchi/integration/${id}`]);
+      t.eq([tip, gitOut(x.f.r, ["rev-parse", `${tip}^{tree}`])], [records[0].commit, records[0].receipt.tree], "the published commit is the checked tree");
+      t.eq(gitOut(x.f.r, ["rev-parse", `${tip}^`]), x.base, "the candidate was integrated once");
+    }
+  });
+
   scenario("flow-wave-rework", "a red integration check starts a charged rework attempt that integrates on the second try", async (t) => {
     const x = waveWorld(t, "flow-wave-rework", { checks: ["node test/math.test.mjs"] });
     const { f } = x;
