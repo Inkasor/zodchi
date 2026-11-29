@@ -756,6 +756,34 @@ fn same_path(a: &Path, b: &Path) -> io::Result<bool> {
     })
 }
 
+fn seed_guide_run(
+    home: &Path,
+    id: &str,
+    mut record: Value,
+    events: &[Value],
+    result: Option<&Value>,
+) -> io::Result<()> {
+    let journal = home.join("flows").join(id);
+    fs::create_dir_all(&journal)?;
+    record["runId"] = json!(id);
+    write_json(&journal.join("run.json"), &record)?;
+    let lines: String = events.iter().map(|event| format!("{event}\n")).collect();
+    fs::write(journal.join("events.jsonl"), lines)?;
+    if let Some(result) = result {
+        write_json(&journal.join("result.json"), result)?;
+    }
+    Ok(())
+}
+
+fn sorted_run_ids(rows: &Value) -> io::Result<Vec<&str>> {
+    let mut ids = array(rows)?
+        .iter()
+        .map(|row| string(&row["runId"]))
+        .collect::<io::Result<Vec<_>>>()?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
 pub fn flow_workflow_help(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     record_flow(
         bin,
@@ -976,8 +1004,13 @@ pub fn flow_workflow_help(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
             fs::create_dir_all(&settings)?;
             let config = settings.join("workflows.json");
             write_json(&config, &json!({"domains": ["video"]}))?;
+            write_json(&settings.join("models.json"), &json!({"roles": {}}))?;
             git(w, &repo, &["init", "-q"])?;
-            git(w, &repo, &["add", ".zodchi/workflows.json"])?;
+            git(
+                w,
+                &repo,
+                &["add", ".zodchi/workflows.json", ".zodchi/models.json"],
+            )?;
             git(
                 w,
                 &repo,
@@ -1076,13 +1109,23 @@ fn check_guide(
             .iter()
             .any(|domain| domain == "web-apps"),
     )?;
-    let verify_setting = array(&project_settings["settingsAtHead"])?
+    let settings_at_head = array(&project_settings["settingsAtHead"])?;
+    let verify_setting = settings_at_head
         .iter()
         .find(|setting| setting["path"] == ".zodchi/verify.json");
     assert(
         w,
         "an uncommitted plan does not appear as project policy",
         verify_setting.is_some_and(|setting| setting["state"] == "absent"),
+    )?;
+    assert(
+        w,
+        "guide inventories the committed repository role table",
+        settings_at_head
+            .iter()
+            .filter(|setting| setting["path"] == ".zodchi/models.json")
+            .map(|setting| &setting["state"])
+            .eq([&json!("committed")]),
     )?;
     let routes = array(&report["routes"]["workflows"])?;
     assert(
@@ -1194,6 +1237,20 @@ fn check_guide(
             code == 1 && stdout.is_empty(),
         )?;
     }
+    let broken = w.root.join("guide broken repo");
+    fs::create_dir(&broken)?;
+    fs::write(broken.join(".git"), "gitdir: missing-git-directory\n")?;
+    let (code, stdout, stderr) = help.guide(w, exe, &broken, &["--json"])?;
+    assert(
+        w,
+        "guide rejects an unreadable Git worktree",
+        code == 1 && stdout.is_empty(),
+    )?;
+    assert(
+        w,
+        "guide identifies the invalid scope",
+        stderr.contains("readable Git worktree"),
+    )?;
     check_tree(
         w,
         observations,
@@ -1223,7 +1280,7 @@ fn check_guide(
     assert(
         w,
         "empty project has no selected commit",
-        empty_report["target"]["head"].is_null(),
+        empty_report["target"].get("head") == Some(&Value::Null),
     )?;
     assert(
         w,
@@ -1254,21 +1311,20 @@ fn check_guide(
         "guide still leaves a missing home absent",
     )?;
 
+    // Use real journal readers without starting model jobs.
     for (id, directory) in [
         ("guide-selected", repo),
         ("guide-unrelated", empty.as_path()),
     ] {
-        let journal = help.home.join("flows").join(id);
-        fs::create_dir_all(&journal)?;
         let resolved = real_path(directory)?;
-        write_json(
-            &journal.join("run.json"),
-            &json!({"runId": id, "workflow": "code-package", "repo": resolved,
-                    "label": "private-journal-label", "inputs": {"args": {"repo": resolved}}}),
+        seed_guide_run(
+            &help.home,
+            id,
+            json!({"workflow": "code-package", "repo": resolved,
+                   "label": "private-journal-label", "inputs": {"args": {"repo": resolved}}}),
+            &[json!({"kind": "waiting", "step": "write", "question": "private-journal-question"})],
+            None,
         )?;
-        let event =
-            json!({"kind": "waiting", "step": "write", "question": "private-journal-question"});
-        fs::write(journal.join("events.jsonl"), format!("{event}\n"))?;
     }
     let initial_home = snapshot(&help.home)?;
     let (code, with_work, with_work_stderr) = help.guide(w, exe, repo, &["--json"])?;
@@ -1281,54 +1337,103 @@ fn check_guide(
     let work = &work_report["work"];
     let (_, work_text, _) = help.guide(w, exe, repo, &[])?;
     for name in ["runs", "attention"] {
-        let (code, stdout, _) = help.flow(w, exe, &[name, "--repo", &repo_arg])?;
-        if code == 1 && work[name]["state"] == "unsupported" {
-            assert(
-                w,
-                format!("guide reports that scoped {name} is unsupported"),
-                work[name].get("items").is_none(),
-            )?;
-            assert(
-                w,
-                "text reports the same missing capability",
-                work_text.contains("(unsupported)"),
-            )?;
+        let (expected_code, state_key) = if name == "runs" {
+            (0, "status")
         } else {
-            assert(
-                w,
-                format!("scoped {name} opens the selected journal"),
-                code == if name == "runs" { 0 } else { 2 },
-            )?;
-            let rows: Value = serde_json::from_str(&stdout)?;
-            let ids: Vec<_> = array(&rows)?.iter().map(|row| &row["runId"]).collect();
-            assert(
-                w,
-                format!("scoped {name} excludes the unrelated journal"),
-                json!(ids) == json!(["guide-selected"]),
-            )?;
-            assert(
-                w,
-                format!("guide reads scoped {name}"),
-                work[name]["state"] == "available",
-            )?;
-            assert(
-                w,
-                format!("guide reports only the selected repository's {name}"),
-                work[name]["items"]
-                    == json!([{"runId": "guide-selected", "workflow": "code-package", "state": "waiting"}]),
-            )?;
-            assert(
-                w,
-                format!("guide distinguishes an empty {name} result from an unavailable reader"),
-                report["work"][name]["items"] == json!([]),
-            )?;
-            assert(
-                w,
-                "text shows the matching work item",
-                work_text.contains("guide-selected  code-package  waiting"),
-            )?;
-        }
+            (2, "kind")
+        };
+        let (code, stdout, _) = help.flow(w, exe, &[name, "--repo", &repo_arg])?;
+        assert(
+            w,
+            format!("scoped {name} opens the selected journal"),
+            code == expected_code,
+        )?;
+        let rows: Value = serde_json::from_str(&stdout)?;
+        let summaries: Vec<_> = array(&rows)?
+            .iter()
+            .map(|row| [&row["runId"], &row["workflow"], &row[state_key]])
+            .collect();
+        assert(
+            w,
+            format!("scoped {name} reports only the selected waiting run"),
+            json!(summaries) == json!([["guide-selected", "code-package", "waiting"]]),
+        )?;
+
+        let (code, stdout, _) = help.flow(w, exe, &[name])?;
+        assert(
+            w,
+            format!("unscoped {name} preserves its exit code"),
+            code == expected_code,
+        )?;
+        let rows: Value = serde_json::from_str(&stdout)?;
+        assert(
+            w,
+            format!("unscoped {name} still reads both repositories"),
+            sorted_run_ids(&rows)? == ["guide-selected", "guide-unrelated"],
+        )?;
+
+        let (code, stdout, _) = help.flow(w, exe, &[name, "--repo", &repo_arg, "--short"])?;
+        assert(
+            w,
+            format!("scoped {name} text preserves its exit code"),
+            code == expected_code,
+        )?;
+        assert(
+            w,
+            format!("scoped {name} renders the selected run as text"),
+            stdout.starts_with("private-journal-label  guide-selected  code-package  waiting")
+                && !stdout.contains("guide-unrelated"),
+        )?;
+
+        assert(
+            w,
+            format!("guide includes the {name} section"),
+            work[name].is_object() && report["work"][name].is_object(),
+        )?;
+        // Match the original's serialized object comparison, including field order.
+        let expected_work = json!({
+            "command": ["zodchi", "flow", name, "--repo", report["target"]["repo"]],
+            "state": "available",
+            "items": [{"runId": "guide-selected", "workflow": "code-package", "state": "waiting"}],
+        });
+        assert(
+            w,
+            format!("guide reports the scoped {name}"),
+            work[name].to_string() == expected_work.to_string(),
+        )?;
+        let expected_empty = json!({
+            "command": work[name]["command"], "state": "available", "items": [],
+        });
+        assert(
+            w,
+            format!("guide distinguishes an empty {name} result from an unavailable reader"),
+            report["work"][name].to_string() == expected_empty.to_string(),
+        )?;
+        assert(
+            w,
+            "text shows the matching work item",
+            work_text.contains("guide-selected  code-package  waiting"),
+        )?;
     }
+    let (code, stdout, _) = help.flow(
+        w,
+        exe,
+        &["attention", "--repo", &repo_arg, "--short", "--json"],
+    )?;
+    assert(
+        w,
+        "explicit attention JSON preserves the attention exit code",
+        code == 2,
+    )?;
+    let rows: Value = serde_json::from_str(&stdout)?;
+    assert(
+        w,
+        "explicit JSON takes precedence over short text",
+        array(&rows)?
+            .iter()
+            .map(|row| &row["runId"])
+            .eq([&json!("guide-selected")]),
+    )?;
     let home = help.home.to_string_lossy();
     for output in [&with_work, &with_work_stderr, &work_text] {
         assert(
@@ -1359,5 +1464,172 @@ fn check_guide(
         &initial_repo,
         "repoAfterGuideWithWork",
         "guide with existing work still leaves the repository unchanged",
+    )?;
+
+    check_mixed_guide_work(w, exe, help, repo, &empty, &report["target"]["head"])?;
+
+    let unreadable_help = WorkflowHelp {
+        cwd: help.cwd.clone(),
+        home: w.root.join("guide-unreadable-home"),
+        codex: help.codex.clone(),
+    };
+    fs::create_dir(&unreadable_help.home)?;
+    fs::write(unreadable_help.home.join("flows"), "private-journal-store")?;
+    let (code, stdout, _) = unreadable_help.guide(w, exe, repo, &["--json"])?;
+    assert(
+        w,
+        "guide can describe a valid repository when the journal store cannot be read",
+        code == 0,
+    )?;
+    let unreadable: Value = serde_json::from_str(&stdout)?;
+    for name in ["runs", "attention"] {
+        let section = &unreadable["work"][name];
+        assert(
+            w,
+            format!("guide includes the unavailable {name} section"),
+            section.is_object(),
+        )?;
+        let expected = json!({"command": work[name]["command"], "state": "unavailable"});
+        assert(
+            w,
+            format!("guide marks failed {name} reads as unavailable"),
+            section.to_string() == expected.to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+fn check_mixed_guide_work(
+    w: &mut World,
+    exe: &Path,
+    help: &WorkflowHelp,
+    repo: &Path,
+    other: &Path,
+    head: &Value,
+) -> io::Result<()> {
+    let finished = json!({"kind": "finished", "step": "result"});
+    let approved = json!({"approved": true});
+    for (id, directory, label) in [
+        ("selected-candidate", repo, "selected-node"),
+        ("foreign-candidate", other, "foreign-node"),
+    ] {
+        seed_guide_run(
+            &help.home,
+            id,
+            json!({"workflow": "code-package", "repo": real_path(directory)?,
+                   "inputs": {"args": {"isolated": true, "label": label}}}),
+            std::slice::from_ref(&finished),
+            Some(&approved),
+        )?;
+    }
+    seed_guide_run(
+        &help.home,
+        "mixed-wave",
+        json!({"workflow": "wave", "inputs": {"repo": real_path(other)?}}),
+        &[
+            json!({"kind": "wave-launch-run", "node": "selected", "attempt": 1, "runId": "selected-candidate"}),
+            json!({"kind": "wave-launch-intent", "node": "foreign", "attempt": 1, "label": "foreign-node"}),
+            json!({"kind": "stop", "stoppedAt": "wave checks"}),
+        ],
+        None,
+    )?;
+
+    for (directory, ids) in [
+        (repo, &["guide-selected", "selected-candidate"][..]),
+        (
+            other,
+            &["foreign-candidate", "guide-unrelated", "mixed-wave"][..],
+        ),
+    ] {
+        let directory = directory.to_string_lossy();
+        let (code, stdout, _) = help.flow(w, exe, &["runs", "--repo", &directory])?;
+        assert(
+            w,
+            "runs can scope a home with a mixed wave record",
+            code == 0,
+        )?;
+        let rows: Value = serde_json::from_str(&stdout)?;
+        assert(
+            w,
+            "a wave row follows its frozen target and package rows follow their own repositories",
+            sorted_run_ids(&rows)?.as_slice() == ids,
+        )?;
+
+        let (code, stdout, _) =
+            help.flow(w, exe, &["attention", "--repo", &directory, "--json"])?;
+        assert(
+            w,
+            "scoped attention reports the mixed wave's actionable work",
+            code == 2,
+        )?;
+        let rows: Value = serde_json::from_str(&stdout)?;
+        assert(
+            w,
+            "wave ownership does not add rows from another repository",
+            sorted_run_ids(&rows)?.as_slice() == ids,
+        )?;
+        assert(
+            w,
+            "a wave-owned candidate points to its owner even when the wave row is outside the scope",
+            array(&rows)?
+                .iter()
+                .filter(|row| row["kind"] == "candidate")
+                .map(|row| &row["commands"])
+                .eq([&json!(["zodchi flow wave status mixed-wave"])]),
+        )?;
+    }
+
+    let reference = "refs/zodchi/integration/guide-fixture";
+    seed_guide_run(
+        &help.home,
+        "integrated-candidate",
+        json!({"workflow": "code-package", "repo": real_path(repo)?,
+               "inputs": {"args": {"isolated": true}}}),
+        std::slice::from_ref(&finished),
+        Some(&approved),
+    )?;
+    let integration = help.home.join("integrations/guide-fixture");
+    fs::create_dir_all(&integration)?;
+    write_json(
+        &integration.join("state.json"),
+        &json!({"reference": reference, "status": "red",
+                "integrated": [{"runId": "integrated-candidate", "commit": head}]}),
+    )?;
+    let (code, stdout, _) = help.flow(
+        w,
+        exe,
+        &["attention", "--repo", &repo.to_string_lossy(), "--json"],
+    )?;
+    assert(w, "a red integration remains in attention", code == 2)?;
+    let rows: Value = serde_json::from_str(&stdout)?;
+    assert(
+        w,
+        "attention opens the integration record when landing would be refused",
+        array(&rows)?
+            .iter()
+            .filter(|row| row["kind"] == "integrated")
+            .map(|row| &row["commands"])
+            .eq([&json!([format!(
+                "zodchi flow integrate --status {reference}"
+            )])]),
+    )?;
+
+    let (code, stdout, _) = help.guide(w, exe, repo, &["--json"])?;
+    assert(w, "guide reports scoped work from a mixed home", code == 0)?;
+    let mixed_work: Value = serde_json::from_str(&stdout)?;
+    let mut states = array(&mixed_work["work"]["attention"]["items"])?
+        .iter()
+        .map(|item| Ok((string(&item["runId"])?, string(&item["state"])?)))
+        .collect::<io::Result<Vec<_>>>()?;
+    states.sort_unstable();
+    assert(
+        w,
+        "guide preserves integrated state and omits other repositories' rows",
+        states
+            == [
+                ("guide-selected", "waiting"),
+                ("integrated-candidate", "integrated"),
+                ("selected-candidate", "candidate"),
+            ],
     )
 }
