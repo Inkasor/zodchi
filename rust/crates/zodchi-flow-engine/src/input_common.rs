@@ -750,6 +750,11 @@ impl Scrubber {
     }
 
     /// Check model output for private words and recognizable credential values.
+    /// Classify a rejected answer without attributing a private-word match to a credential.
+    pub fn answer_contains_credential(text: &str) -> bool {
+        Self { words: Vec::new() }.answer_is_private(text)
+    }
+
     pub fn answer_is_private(&self, text: &str) -> bool {
         self.has_private_word(text)
             || Self::secret_value_ranges(text).next().is_some()

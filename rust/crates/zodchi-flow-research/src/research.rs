@@ -651,10 +651,10 @@ fn validate_answer(
     } else {
         "role answer".into()
     };
-    let credentials = input_common::Scrubber::with_private_words("");
-    let class = if has_private_field(fact.map_or(value, |(_, row)| row), &|text| {
-        credentials.answer_is_private(text)
-    }) {
+    let class = if has_private_field(
+        fact.map_or(value, |(_, row)| row),
+        &input_common::Scrubber::answer_contains_credential,
+    ) {
         "credential"
     } else {
         "private material"
@@ -1780,9 +1780,8 @@ mod tests {
         let submitted = submitted_fact_batch(&resumed, step).unwrap();
         assert_eq!(submitted, facts);
 
-        let verified_facts = ["F1.1", "F1.2"].map(|id| {
-            json!({"id": id, "verdict": "supported", "note": "Checked the line."})
-        });
+        let verified_facts = ["F1.1", "F1.2"]
+            .map(|id| json!({"id": id, "verdict": "supported", "note": "Checked the line."}));
         let verdicts = json!({"verdicts": verified_facts});
         let mut reports = Vec::new();
         let stop = collect_verdicts(&facts, &verdicts, &mut reports, &mut Vec::new(), |fact| {
