@@ -23,6 +23,18 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED })
     f.answer("review 1", f.review("approved"));
     const crlf = await f.flow(["--args", f.args({ mode: "agent", isolated: true, checks: [check(true)] })]);
     t.eq(crlf.code, 0, "repository autocrlf produces CRLF in the check checkout");
+    gitOut(f.r, ["config", "--local", "core.autocrlf", "false"]);
+    put(f, "local-attributes", "*.mjs text eol=crlf\n");
+    gitOut(f.r, ["config", "--local", "core.attributesFile", "local-attributes"]);
+    f.answer("write", { status: "done", flowWrites: { [math]: FIXED }, summary: "update", criteria: [], questions: [], changedFiles: [], checks: [] });
+    f.answer("review 1", f.review("approved"));
+    const relative = await f.flow(["--args", f.args({ mode: "agent", isolated: true, checks: [check(true)] })]);
+    t.eq(relative.code, 0, "relative repository attributes produce CRLF in the check checkout");
+    fs.writeFileSync(path.join(f.r, ".git", "info", "attributes"), "*.mjs text eol=lf\n");
+    f.answer("write", { status: "done", flowWrites: { [math]: FIXED }, summary: "update", criteria: [], questions: [], changedFiles: [], checks: [] });
+    f.answer("review 1", f.review("approved"));
+    const info = await f.flow(["--args", f.args({ mode: "agent", isolated: true, checks: [check(false)] })]);
+    t.eq(info.code, 0, "info attributes take precedence in the check checkout");
   });
 
   scenario("flow-isolated-apply", "a candidate keeps the live checkout unchanged and the approved commit is applied once after cuts", async (t) => {
