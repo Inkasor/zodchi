@@ -356,7 +356,7 @@ fn new_run(home: &Path, git: &Git, commit: &str, tree: &str, fields: Value) -> R
         "runId": id, "workflow": NAME, "version": VERSION, "release": env!("CARGO_PKG_VERSION"),
         "createdAt": iso(), "repo": git.root, "commit": commit, "tree": tree,
     });
-    let journal = Journal::create(home, &id, &zodchi_core::util::merge(run, &fields))?;
+    let journal = Journal::create(home, &id, &zodchi_core::util::merge(&run, &fields))?;
     Ok((id, journal))
 }
 
