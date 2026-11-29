@@ -236,7 +236,7 @@ fn pinned_file(root: &Path) -> (PathBuf, PathBuf) {
 
 enum Fixture<'a> {
     Node(&'a Path, &'a Path),
-    Native(&'a Path),
+    Native(&'a Path, &'a Path),
 }
 
 struct Home {
@@ -273,17 +273,22 @@ impl Home {
                 command.arg(script);
                 command
             }
-            Fixture::Native(exe) => Command::new(exe),
+            Fixture::Native(exe, _) => Command::new(exe),
         };
         isolated(&mut command, &self.cwd, &self.profile);
         command.env("CODEX_HOME", &self.codex);
+        if let Fixture::Native(_, node) = fixture {
+            command.env("ZODCHI_FAKE_CODEX_NODE", node);
+        }
         Process::spawn(command.args(args))
     }
 
     fn receipts(&self, pid: u32, expected: &[Value]) -> Vec<String> {
-        for dir in [&self.cwd, &self.profile] {
-            assert_eq!(fs::read_dir(dir).unwrap().count(), 0, "{dir:?} was touched");
-        }
+        assert_eq!(
+            fs::read_dir(&self.profile).unwrap().count(),
+            0,
+            "profile was touched"
+        );
         let mut actual = BTreeMap::new();
         for dir in [Path::new(""), Path::new("fake-flow")] {
             for entry in fs::read_dir(self.codex.join(dir)).unwrap() {
@@ -312,6 +317,9 @@ impl Home {
             assert_eq!(line, format!("{object}\n").as_bytes(), "receipt JSON bytes");
             object["pid"] = json!("<pid>");
             object["at"] = json!("<at>");
+            if object["cwd"] == json!(self.cwd) {
+                object["cwd"] = json!("<workspace>");
+            }
             normalized.push(object.to_string());
         }
         let expected: Vec<_> = expected
@@ -326,6 +334,42 @@ impl Home {
             .collect();
         assert_eq!(normalized, expected, "ordered turn receipts");
         normalized
+    }
+
+    fn workspace(&self, files: &[(&str, &[u8])]) -> Workspace {
+        let mut expected = Workspace::new();
+        for (name, contents) in files {
+            let path: PathBuf = name.split('/').collect();
+            for parent in path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| !p.as_os_str().is_empty())
+            {
+                expected.insert(parent.to_owned(), None);
+            }
+            expected.insert(path, Some(contents.to_vec()));
+        }
+        let mut actual = Workspace::new();
+        read_workspace(&self.cwd, Path::new(""), &mut actual);
+        assert_eq!(actual, expected, "workspace files or directories");
+        actual
+    }
+}
+
+type Workspace = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+fn read_workspace(root: &Path, relative: &Path, files: &mut Workspace) {
+    for entry in fs::read_dir(root.join(relative)).unwrap() {
+        let entry = entry.unwrap();
+        let name = relative.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            files.insert(name.clone(), None);
+            read_workspace(root, &name, files);
+        } else {
+            assert!(kind.is_file(), "unexpected workspace entry {name:?}");
+            files.insert(name, Some(fs::read(entry.path()).unwrap()));
+        }
     }
 }
 
@@ -352,6 +396,7 @@ fn assert_timestamp(at: &str) {
 struct Evidence {
     lines: Vec<Vec<u8>>,
     receipts: Vec<String>,
+    workspace: Workspace,
 }
 
 fn compare(oracle: &Evidence, native: &Evidence) -> Result<(), &'static str> {
@@ -360,6 +405,9 @@ fn compare(oracle: &Evidence, native: &Evidence) -> Result<(), &'static str> {
     }
     if native.receipts != oracle.receipts {
         return Err("ordered turn receipts differ");
+    }
+    if native.workspace != oracle.workspace {
+        return Err("workspace contents differ");
     }
     Ok(())
 }
@@ -382,6 +430,12 @@ impl Wire {
     }
 
     fn expect(&mut self, expected: Value) {
+        let (line, actual) = self.read(&expected.to_string());
+        assert_eq!(actual, expected, "{}", self.process.name);
+        self.lines.push(line);
+    }
+
+    fn read(&self, expected: &str) -> (Vec<u8>, Value) {
         let line = self
             .process
             .stdout
@@ -395,11 +449,21 @@ impl Wire {
             "expected LF framing: {line:?}"
         );
         let actual: Value = serde_json::from_slice(&line).expect("parse protocol line");
-        assert_eq!(actual, expected, "{}", self.process.name);
-        self.lines.push(line);
+        (line, actual)
     }
 
     fn finish(self, home: &Home, receipts: &[Value], code: i32, stderr: &str) -> Evidence {
+        self.finish_with_files(home, receipts, code, stderr, &[])
+    }
+
+    fn finish_with_files(
+        self,
+        home: &Home,
+        receipts: &[Value],
+        code: i32,
+        stderr: &str,
+        files: &[(&str, &[u8])],
+    ) -> Evidence {
         let pid = self.process.child.id();
         let output = self.process.finish();
         assert_eq!(output.code, Some(code), "{output:?}");
@@ -408,6 +472,7 @@ impl Wire {
         Evidence {
             lines: self.lines,
             receipts: home.receipts(pid, receipts),
+            workspace: home.workspace(files),
         }
     }
 
@@ -420,12 +485,11 @@ impl Wire {
     }
 
     fn success(&mut self, thread_id: Option<Value>, text: &str) {
-        let params = turn_params(
-            thread_id.clone(),
-            "item",
-            json!({"id":"msg-1","type":"agentMessage","text":text}),
-        );
-        self.expect(json!({"method":"item/completed","params":params}));
+        self.expect(agent_message(thread_id.clone(), text));
+        self.completed(thread_id);
+    }
+
+    fn completed(&mut self, thread_id: Option<Value>) {
         let params = turn_params(
             thread_id,
             "turn",
@@ -442,6 +506,15 @@ impl Wire {
         );
         self.expect(json!({"method":"turn/completed","params":params}));
     }
+}
+
+fn agent_message(thread_id: Option<Value>, text: &str) -> Value {
+    let params = turn_params(
+        thread_id,
+        "item",
+        json!({"id":"msg-1","type":"agentMessage","text":text}),
+    );
+    json!({"method":"item/completed","params":params})
 }
 
 fn turn_params(thread_id: Option<Value>, name: &str, value: Value) -> Value {
@@ -467,6 +540,7 @@ fn verbs(home: &Home, fixture: &Fixture<'_>) {
         );
     }
     home.receipts(0, &[]);
+    home.workspace(&[]);
 }
 
 fn probes(home: &mut Home, fixture: &Fixture<'_>) -> Evidence {
@@ -539,7 +613,7 @@ fn answers(home: &mut Home, fixture: &Fixture<'_>) -> Evidence {
     home.seed("fake-flow/markers.json", r#"{"flowByPrompt":{"SECOND":{"chosen":"insertion"},"FIRST":{"chosen":"wrong regular"},"10":{"chosen":"wrong index"},"2":{"chosen":"index"}}}"#);
     home.seed(
         "fake-flow/error.json",
-        r#"{"flowError":{"message":"fixture failure","detail":{"z":1,"a":2}},"flowHang":true}"#,
+        r#"{"flowError":{"message":"fixture failure","detail":{"z":1,"a":2}},"flowWrites":{"must-not-write.txt":"unreachable"},"flowNodeTest":"unreachable.mjs","flowHang":true}"#,
     );
     home.seed("fake-flow/hang.json", r#"{"flowHang":true}"#);
 
@@ -649,35 +723,216 @@ fn pending_eof(home: &mut Home, fixture: &Fixture<'_>) -> Evidence {
     wire.finish(home, &[json!({"step":"eof","prompt":text})], 0, "")
 }
 
-fn deferred(root: &Path, fixture: &Fixture<'_>) {
-    for (mode, scripted) in [
+fn workspace_request(wire: &mut Wire, cwd: &Path, sandbox: &str) {
+    wire.send(&format!(
+        "{}\n",
+        json!({"id":"workspace","method":"thread/start","params":{"sandbox":sandbox,"cwd":cwd}})
+    ));
+    wire.reply(json!("workspace"), json!({"thread":{"id":"thread-1"},"sandbox":sandbox,"approvalPolicy":"never","instructionSources":[]}));
+}
+
+fn checked_success(wire: &mut Wire, home: &Home, id: u32, code: i32, marker: &str) {
+    let (line, actual) = wire.read("a scripted writer report with a Node check");
+    let text = actual["params"]["item"]["text"].as_str().unwrap();
+    let report: Value = serde_json::from_str(text).unwrap();
+    let result = report["checks"][1]["result"].as_str().unwrap();
+    assert!(
+        result.contains(marker),
+        "check did not see the scripted write: {result}"
+    );
+    assert!(
+        result.contains("synthetic stderr"),
+        "check output was lost: {result}"
+    );
+    assert!(
+        result.contains("fixture with space.mjs"),
+        "expected Node test output: {result}"
+    );
+    assert_eq!(result, result.trim());
+    let mut expected = json!({"status":"done","checks":[
+        {"command":"already recorded","exitCode":0,"result":"seed"},
+        {"command":"node --test fixture with space.mjs","exitCode":code,"result":result}
+    ],"summary":"synthetic writer"});
+    let thread_id = Some(json!(id));
+    assert_eq!(
+        line,
+        format!(
+            "{}\n",
+            agent_message(thread_id.clone(), &expected.to_string())
+        )
+        .as_bytes(),
+        "{}",
+        wire.process.name,
+    );
+    let workspace = home.cwd.to_str().unwrap();
+    let normalized = result
+        .lines()
+        .map(|line| {
+            let line = line.replace(workspace, "<workspace>");
+            // Node's spec reporter includes elapsed time in test labels and summary diagnostics.
+            if let Some((label, duration)) = line.rsplit_once(" (") {
+                if let Some(duration) = duration.strip_suffix("ms)") {
+                    assert!(duration.parse::<f64>().unwrap().is_finite());
+                    return format!("{label} (<duration>ms)");
+                }
+            }
+            for label in ["duration_ms:", "duration_ms "] {
+                if let Some((prefix, duration)) = line.split_once(label) {
+                    assert!(duration.trim().parse::<f64>().unwrap().is_finite());
+                    return format!("{prefix}{} <duration>", label.trim_end());
+                }
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    expected["checks"][1]["result"] = json!(normalized);
+    wire.lines.push(
+        format!(
+            "{}\n",
+            agent_message(thread_id.clone(), &expected.to_string())
+        )
+        .into_bytes(),
+    );
+    wire.completed(thread_id);
+}
+
+fn checked_workspace(home: &mut Home, fixture: &Fixture<'_>) -> Evidence {
+    const TEST: &str = "import fs from 'node:fs';\n\
+        const text = fs.readFileSync('nested/message.txt', 'utf8').trim();\n\
+        fs.appendFileSync('check-calls.txt', text + '\\n');\n\
+        console.log('synthetic stdout ' + text);\n\
+        console.error('synthetic stderr');\n\
+        if (text === 'second') process.exitCode = 7;\n";
+    let checked = |writes: Value| {
+        json!({"status":"done","flowWrites":writes,"checks":[
+        {"command":"already recorded","exitCode":0,"result":"seed"}
+    ],"flowNodeTest":"fixture with space.mjs","summary":"synthetic writer"})
+    };
+    home.seed(
+        "fake-flow/write.json",
+        &json!({"flowByPrompt": {
+            "INITIAL": checked(json!({
+                "nested/message.txt":"first\n",
+                "nested/image.bin":{"bytes":[0,255,256,-1,13,10]},
+                "obsolete.txt":"delete on second turn",
+                "fixture with space.mjs":TEST
+            })),
+            "REPEAT": checked(json!({
+                "nested/./message.txt":"second\n",
+                "obsolete.txt":null,
+                "nested/missing.txt":null
+            })),
+            "HOLD": {"flowWrites":{"nested/held.txt":"edit before hang"},"flowHang":true},
+            "AFTER": {"status":"done","flowWrites":false,"flowNodeTest":null}
+        }})
+        .to_string(),
+    );
+
+    let mut wire = Wire::new(home, fixture);
+    workspace_request(&mut wire, &home.cwd, "workspace-write");
+    let initial = prompt("write", "INITIAL");
+    turn(&mut wire, 1, &initial);
+    checked_success(&mut wire, home, 1, 0, "synthetic stdout first");
+    assert_eq!(
+        fs::read(home.cwd.join("obsolete.txt")).unwrap(),
+        b"delete on second turn"
+    );
+
+    let repeat = prompt("write", "REPEAT");
+    turn(&mut wire, 2, &repeat);
+    checked_success(&mut wire, home, 2, 1, "synthetic stdout second");
+    turn(&mut wire, 3, &repeat);
+    checked_success(&mut wire, home, 3, 1, "synthetic stdout second");
+
+    let hold = prompt("write", "HOLD");
+    turn(&mut wire, 4, &hold);
+    let after = prompt("write", "AFTER");
+    turn(&mut wire, 5, &after);
+    wire.success(
+        Some(json!(5)),
+        r#"{"status":"done","flowWrites":false,"flowNodeTest":null}"#,
+    );
+
+    let receipts = [initial, repeat.clone(), repeat, hold, after]
+        .map(|prompt| json!({"step":"write","prompt":prompt,"cwd":"<workspace>"}));
+    wire.finish_with_files(
+        home,
+        &receipts,
+        0,
+        "",
+        &[
+            ("check-calls.txt", b"first\nsecond\nsecond\n"),
+            ("fixture with space.mjs", TEST.as_bytes()),
+            ("nested/message.txt", b"second\n"),
+            ("nested/image.bin", &[0, 255, 0, 255, 13, 10]),
+            ("nested/held.txt", b"edit before hang"),
+        ],
+    )
+}
+
+fn workspace_guards(root: &Path, native: &Fixture<'_>) {
+    let workspace_error = "expected a writable writer fixture workspace";
+    for (name, sandbox, outside, script, error) in [
         (
-            "flowWrites",
+            "read-only",
+            "read-only",
+            false,
             r#"{"flowWrites":{"would-write.txt":"synthetic"}}"#,
+            workspace_error,
         ),
         (
-            "flowNodeTest",
-            r#"{"flowByPrompt":{"SELECT":{"flowNodeTest":"would-run.mjs","checks":[]}}}"#,
+            "read-only-test",
+            "read-only",
+            false,
+            r#"{"flowNodeTest":"would-run.mjs","checks":[]}"#,
+            workspace_error,
+        ),
+        (
+            "other-cwd",
+            "workspace-write",
+            true,
+            r#"{"flowWrites":{"would-write.txt":"synthetic"}}"#,
+            workspace_error,
+        ),
+        (
+            "escaped-write",
+            "workspace-write",
+            false,
+            r#"{"flowWrites":{"../profile/would-write.txt":"synthetic"}}"#,
+            "fixture path outside its workspace",
+        ),
+        (
+            "escaped-test",
+            "workspace-write",
+            false,
+            r#"{"flowNodeTest":"../profile/would-run.mjs","checks":[]}"#,
+            "fixture path outside its workspace",
         ),
     ] {
-        let mut home = Home::new(root, mode);
-        home.seed("fake-flow/deferred.json", scripted);
-        let mut wire = Wire::new(&home, fixture);
-        wire.send("{\"id\":\"workspace\",\"method\":\"thread/start\",\"params\":{\"sandbox\":\"workspace-write\",\"cwd\":\".\"}}\n");
-        wire.reply(json!("workspace"), json!({"thread":{"id":"thread-1"},"sandbox":"workspace-write","approvalPolicy":"never","instructionSources":[]}));
-        let text = prompt("deferred", "SELECT");
+        let mut home = Home::new(root, name);
+        home.seed("fake-flow/guard.json", script);
+        let mut wire = Wire::new(&home, native);
+        let cwd = if outside { &home.profile } else { &home.cwd };
+        workspace_request(&mut wire, cwd, sandbox);
+        let text = prompt("guard", "");
         turn(&mut wire, 1, &text);
         // Keep stdin open until stdout closes, so EOF cannot cancel the guard.
         let closed = wire.process.stdout.recv_timeout(TIMEOUT);
         assert!(
             matches!(closed, Err(RecvTimeoutError::Disconnected)),
-            "{mode}: {closed:?}"
+            "{name}: {closed:?}"
         );
+        let cwd = if outside {
+            json!(cwd)
+        } else {
+            json!("<workspace>")
+        };
         wire.finish(
             &home,
-            &[json!({"step":"deferred","prompt":text,"cwd":"."})],
+            &[json!({"step":"guard","prompt":text,"cwd":cwd})],
             78,
-            &format!("fake codex flow native: out of slice: {mode}\n"),
+            &format!("fake codex flow native: out of slice: {error}\n"),
         );
     }
 }
@@ -693,20 +948,21 @@ fn pinned_flow_wire() {
     );
     let (node, script) = pinned_file(&scratch.0);
     let oracle = Fixture::Node(&node, &script);
-    let candidate = Fixture::Native(native);
+    let candidate = Fixture::Native(native, &node);
     let oracle_root = scratch.0.join("oracle");
     let native_root = scratch.0.join("native");
     verbs(&Home::new(&oracle_root, "verbs"), &oracle);
     verbs(&Home::new(&native_root, "verbs"), &candidate);
 
     type Scenario = fn(&mut Home, &Fixture<'_>) -> Evidence;
-    let scenarios: [(&str, Scenario); 4] = [
+    let scenarios: [(&str, Scenario); 5] = [
         ("probes", probes),
         ("answers", answers),
         ("empty-eof", |home, fixture| {
             Wire::new(home, fixture).finish(home, &[], 0, "")
         }),
         ("pending-eof", pending_eof),
+        ("checked-workspace", checked_workspace),
     ];
     for (name, run) in scenarios {
         let expected = run(&mut Home::new(&oracle_root, name), &oracle);
@@ -732,5 +988,5 @@ fn pinned_flow_wire() {
             );
         }
     }
-    deferred(&native_root, &candidate);
+    workspace_guards(&native_root, &candidate);
 }

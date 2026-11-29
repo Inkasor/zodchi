@@ -4,6 +4,7 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
     sync::mpsc::{self, RecvTimeoutError, Sender},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -319,9 +320,21 @@ impl<W: Write> Flow<W> {
         if truthy(&result["flowError"]) {
             return self.fail(params, result["flowError"].take());
         }
-        for mode in ["flowWrites", "flowNodeTest"] {
-            if truthy(&result[mode]) {
-                return Err(Error::OutOfSlice(mode));
+        if truthy(&result["flowWrites"]) || truthy(&result["flowNodeTest"]) {
+            let workspace = self.writable_workspace()?;
+            let fields = result.as_object_mut().expect("scripted workspace answer");
+            if let Some(writes) = fields.get("flowWrites").filter(|value| truthy(value)) {
+                apply_writes(&workspace, writes)?;
+                fields.shift_remove("flowWrites");
+            }
+            if let Some(test) = fields.get("flowNodeTest").filter(|value| truthy(value)) {
+                let check = node_check(&workspace, test)?;
+                let checks = fields
+                    .get_mut("checks")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| io::Error::other("expected a checks array for flowNodeTest"))?;
+                checks.push(check);
+                fields.shift_remove("flowNodeTest");
             }
         }
         if truthy(&result["flowHang"]) {
@@ -341,6 +354,213 @@ impl<W: Write> Flow<W> {
         params["turn"] = json!({"id": "turn-1", "status": "failed", "error": error});
         self.send(json!({"method": "turn/completed", "params": params}))
     }
+
+    fn writable_workspace(&self) -> Result<PathBuf, Error> {
+        const SUBJECT: &str = "expected a writable writer fixture workspace";
+        if self.thread_request["sandbox"] != "workspace-write" {
+            return Err(Error::OutOfSlice(SUBJECT));
+        }
+        let requested = self.thread_request["cwd"]
+            .as_str()
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .ok_or(Error::OutOfSlice(SUBJECT))?;
+        let launch_cwd = env::current_dir()?;
+        let workspace = fs::canonicalize(&launch_cwd)?;
+        // The launcher chooses the disposable cwd. A thread request may only opt in to that cwd.
+        if fs::canonicalize(requested)? != workspace
+            || !is_fixture_home(&launch_cwd)
+            || !is_fixture_home(&workspace)
+            || workspace.starts_with(&self.home)
+            || self.home.starts_with(&workspace)
+        {
+            return Err(Error::OutOfSlice(SUBJECT));
+        }
+        Ok(workspace)
+    }
+}
+
+fn workspace_relative(name: &str) -> Result<PathBuf, Error> {
+    const SUBJECT: &str = "fixture path outside its workspace";
+    let mut path = PathBuf::new();
+    for part in Path::new(name).components() {
+        match part {
+            Component::Normal(name) => {
+                let text = name.to_string_lossy();
+                if cfg!(windows) && (text.contains(':') || text.ends_with(['.', ' '])) {
+                    return Err(Error::OutOfSlice(SUBJECT));
+                }
+                path.push(name);
+            }
+            Component::CurDir => {}
+            Component::ParentDir if path.pop() => {}
+            _ => return Err(Error::OutOfSlice(SUBJECT)),
+        }
+    }
+    if path.as_os_str().is_empty() {
+        return Err(Error::OutOfSlice(SUBJECT));
+    }
+    Ok(path)
+}
+
+fn workspace_file(
+    workspace: &Path,
+    relative: &Path,
+    create_parents: bool,
+) -> Result<(PathBuf, Option<fs::Metadata>), Error> {
+    const SUBJECT: &str = "expected a regular file inside the fixture workspace";
+    let mut target = workspace.to_owned();
+    let mut parts = relative.iter().peekable();
+    while let Some(part) = parts.next() {
+        target.push(part);
+        let leaf = parts.peek().is_none();
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if is_link(&metadata)
+                    || (leaf && !metadata.is_file())
+                    || (!leaf && !metadata.is_dir())
+                {
+                    return Err(Error::OutOfSlice(SUBJECT));
+                }
+                if leaf {
+                    return Ok((target, Some(metadata)));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if leaf {
+                    return Ok((target, None));
+                }
+                if create_parents {
+                    fs::create_dir(&target)?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!("workspace-relative paths have a filename")
+}
+
+fn apply_writes(workspace: &Path, writes: &Value) -> Result<(), Error> {
+    let entries = writes
+        .as_object()
+        .ok_or_else(|| io::Error::other("expected a flowWrites object"))?;
+    for (name, data) in ordered_fields(entries) {
+        let relative = workspace_relative(name)?;
+        let (target, existing) = workspace_file(workspace, &relative, true)?;
+        if data.is_null() {
+            if existing.is_some() {
+                fs::remove_file(target)?;
+            }
+            continue;
+        }
+        let bytes;
+        let contents = if let Some(text) = data.as_str() {
+            text.as_bytes()
+        } else {
+            bytes = data["bytes"]
+                .as_array()
+                .ok_or_else(|| {
+                    io::Error::other("expected a flowWrites string, null or bytes array")
+                })?
+                .iter()
+                // Buffer.from(array) truncates and wraps numbers to one byte.
+                .map(|byte| match byte {
+                    Value::Bool(value) => u8::from(*value),
+                    _ => js_string(byte)
+                        .trim()
+                        .parse::<f64>()
+                        .map_or(0, |number| (number.trunc() % 256.0) as i16 as u8),
+                })
+                .collect::<Vec<_>>();
+            &bytes
+        };
+        replace_file(&target, existing, contents)?;
+    }
+    Ok(())
+}
+
+fn replace_file(target: &Path, existing: Option<fs::Metadata>, data: &[u8]) -> io::Result<()> {
+    if existing
+        .as_ref()
+        .is_some_and(|file| file.permissions().readonly())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "fixture file is read-only",
+        ));
+    }
+    // Replace the directory entry so an existing hard link cannot redirect a write.
+    let (temporary, mut file) = (0..)
+        .find_map(|index| {
+            let path =
+                target.with_file_name(format!(".fake-flow-{}-{index}.tmp", std::process::id()));
+            match fs::File::create_new(&path) {
+                Ok(file) => Some(Ok((path, file))),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .expect("temporary filename search")?;
+    let written = file.write_all(data).and_then(|()| match existing {
+        Some(metadata) => file.set_permissions(metadata.permissions()),
+        None => Ok(()),
+    });
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, target));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn node_check(workspace: &Path, test: &Value) -> Result<Value, Error> {
+    let name = test
+        .as_str()
+        .filter(|name| !name.starts_with('-') && !name.contains(['*', '?', '[', ']', '{', '}']))
+        .ok_or(Error::OutOfSlice("expected a fixture Node test file"))?;
+    let relative = workspace_relative(name)?;
+    workspace_file(workspace, &relative, false)?;
+    let file = if Path::new(name)
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        Path::new(".").join(relative)
+    } else {
+        PathBuf::from(name)
+    };
+    // Keep Node's spawnSync timeout, output decoding, and error reporting for this Node-only check.
+    const CHECK: &str = r#"
+const { spawnSync } = require('node:child_process');
+const [file, name] = process.argv.slice(1);
+const check = spawnSync(process.execPath, ['--test', file], {
+  encoding: 'utf8', timeout: 15000, windowsHide: true,
+});
+process.stdout.write(JSON.stringify({
+  command: 'node --test ' + name, exitCode: check.status,
+  result: [check.stdout, check.stderr, check.error?.message].filter(Boolean).join('\n').trim(),
+}));
+"#;
+    let node = env::var_os("ZODCHI_FAKE_CODEX_NODE").unwrap_or_else(|| "node".into());
+    let mut command = Command::new(node);
+    command
+        .stdin(Stdio::null())
+        .args(["-e", CHECK, "--"])
+        .arg(file)
+        .arg(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "fixture Node check adapter failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout).map_err(io::Error::other)?)
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {
