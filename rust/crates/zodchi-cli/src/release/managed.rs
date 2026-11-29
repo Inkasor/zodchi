@@ -421,7 +421,10 @@ pub(super) fn register(selected: &str) -> Result<Value> {
 
 pub(super) fn existing_run(args: &[String]) -> Option<&str> {
     let (command, flow_args) = args.split_first()?;
-    if command != "flow" || zodchi_flow::requests_dry_run(flow_args) {
+    if command != "flow"
+        || zodchi_flow::requests_help(flow_args)
+        || zodchi_flow::requests_dry_run(flow_args)
+    {
         return None;
     }
     if let Some(flag) = args.iter().position(|arg| arg == "--resume") {
@@ -563,6 +566,25 @@ mod tests {
         };
         state.save(home, &state.active).unwrap();
         state
+    }
+
+    #[test]
+    fn flow_help_uses_the_active_release_without_a_run_id() {
+        for command in ["status", "apply", "reply", "remark", "budget"] {
+            for flag in ["-h", "--help"] {
+                let help = ["flow", command, flag].map(String::from);
+                assert_eq!(existing_run(&help), None, "{help:?}");
+            }
+        }
+        for args in [
+            &["flow", "status", "original", "--short"][..],
+            &["flow", "code-package", "--resume", "original"][..],
+            &["flow", "reply", "original", "--file", "--help"][..],
+            &["flow", "video", "publish", "original", "--file", "request.json"][..],
+        ] {
+            let args: Vec<_> = args.iter().copied().map(String::from).collect();
+            assert_eq!(existing_run(&args), Some("original"), "{args:?}");
+        }
     }
 
     #[test]

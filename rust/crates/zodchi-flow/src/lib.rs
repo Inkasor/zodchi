@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 mod child_package;
+mod command_help;
 mod control;
 mod guide;
 mod input;
@@ -177,13 +178,9 @@ impl UsageCommand<'_> {
     }
 }
 
-// Controls with dedicated parsers already publish their forms in the usage diagnostic.
-fn documented_commands<'a>(usage: &'a str, prefix: &str) -> BTreeMap<&'a str, UsageCommand<'a>> {
+fn documented_commands(usage: &str) -> BTreeMap<&str, UsageCommand<'_>> {
     let mut commands = BTreeMap::new();
-    for line in usage.lines() {
-        let line = line.trim_start();
-        let line = line.strip_prefix("Usage: ").unwrap_or(line);
-        let Some(form) = line.strip_prefix(prefix) else { continue };
+    for form in usage.lines().filter_map(command_help::command_form) {
         let mut words = form.split_whitespace().peekable();
         let is_command = |word: &str| word.starts_with(|c: char| c.is_ascii_lowercase());
         let Some(name) = words.next().filter(|word| is_command(word)) else { continue };
@@ -207,6 +204,8 @@ fn documented_commands<'a>(usage: &'a str, prefix: &str) -> BTreeMap<&'a str, Us
                 Some("<text>") if word == "--file" => "text-file",
                 Some(kind @ ("<text>" | "<name>")) => kind.trim_matches(['<', '>']),
                 Some("1,2|all") => "decision-list",
+                Some("stage") if word == "--on" => "stage",
+                Some("<cursor|start>") => "cursor|start",
                 _ => "boolean",
             };
             command.flags.insert(word, kind);
@@ -220,9 +219,20 @@ fn documented_commands<'a>(usage: &'a str, prefix: &str) -> BTreeMap<&'a str, Us
 
 /// Command and workflow options from this installation's catalog and parser.
 pub fn usage() -> Value {
-    let mut commands = documented_commands(USAGE, "zodchi flow ");
-    commands.extend(documented_commands(guide::USAGE, "zodchi flow "));
-    commands.entry("guide").or_default().flags.extend(HELP_FLAGS.map(|name| (name, "boolean")));
+    let mut commands = documented_commands(USAGE);
+    commands.extend(documented_commands(command_help::DETAILED_USAGE));
+    commands.extend(documented_commands(guide::USAGE));
+    let help_flags = HELP_FLAGS.map(|name| (name, "boolean"));
+    for (name, command) in &mut commands {
+        if command_help::is_control(name) {
+            command.flags.extend(help_flags);
+        }
+        if *name == "wave" {
+            for subcommand in command.subcommands.values_mut() {
+                subcommand.flags.extend(help_flags);
+            }
+        }
+    }
     for entry in registry::catalog_entries() {
         let name = entry["name"].as_str().expect("workflow name");
         let command = commands.entry(name).or_default();
@@ -230,9 +240,8 @@ pub fn usage() -> Value {
         command.flags.extend(RUN_FLAGS.iter().copied().filter(|(flag, _)| {
             *flag != "--dry-run" || supports_preview
         }));
-        command.flags.extend(HELP_FLAGS.map(|name| (name, "boolean")));
+        command.flags.extend(help_flags);
     }
-    commands.entry("cleanup").or_default().flags.extend(HELP_FLAGS.map(|name| (name, "boolean")));
     let mut subcommands: Vec<_> = commands.into_iter()
         .map(|(name, command)| command.describe(name))
         .collect();
@@ -288,9 +297,7 @@ pub fn starts_run(args: &[String]) -> bool {
     // The launcher may predate workflows in the next release.
     if !name.starts_with(|c: char| c.is_ascii_lowercase())
         || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || matches!(name.as_str(),
-            "cleanup" | "guide" | "runs" | "attention" | "wait" | "cancel" | "close" | "list" | "status"
-                | "apply" | "integrate" | "land" | "wave" | "budget" | "remark" | "reply")
+        || command_help::is_control(name)
     {
         return false;
     }
@@ -298,6 +305,11 @@ pub fn starts_run(args: &[String]) -> bool {
         options.file.is_some_and(|file| !file.is_empty() && !file.starts_with("--"))
             && options.resume.is_none() && options.rerun.is_none() && !options.dry_run
     })
+}
+
+/// Whether a Flow invocation requests help for the catalog, a command, or a wave subcommand.
+pub fn requests_help(args: &[String]) -> bool {
+    command_help::path(args).is_some()
 }
 
 /// Whether the arguments after `flow` include the preview switch. The launcher checks this before any updates.
@@ -376,6 +388,18 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
     if name == "guide" {
         return guide::cli(&args[1..], text);
     }
+    if let Some(path) = command_help::path(args) {
+        return match path {
+            [] => Ok(Exit { code: 0, result: json!({ "usage": USAGE, "catalog": compiled_catalog() }) }),
+            [name] if name == "cleanup" => cleanup::cli(&args[1..]),
+            [name] if !command_help::is_control(name) => {
+                let entry = registry::catalog_entry(name)
+                    .ok_or_else(|| GatewayError(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.")))?;
+                Ok(Exit { code: 0, result: entry.clone() })
+            }
+            _ => command_help::usage_for(path).ok_or_else(|| GatewayError(USAGE.into())),
+        };
+    }
     let entry = registry::get(name);
     let preview = entry.and_then(|entry| entry.dry_run);
     if preview.is_none() && requests_dry_run(args) {
@@ -396,12 +420,6 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
         _ => {}
     }
     match args {
-        [flag] if HELP_FLAGS.contains(&flag.as_str()) => return Ok(Exit { code: 0, result: serde_json::json!({ "usage": USAGE, "catalog": compiled_catalog() }) }),
-        [name, flag] if HELP_FLAGS.contains(&flag.as_str()) => {
-            let entry = registry::catalog_entry(name)
-                .ok_or_else(|| GatewayError(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.")))?;
-            return Ok(Exit { code: 0, result: entry.clone() });
-        }
         [command] if command == "list" => return Ok(Exit { code: 0, result: compiled_catalog() }),
         [command, flag, root] if command == "list" && flag == "--repo" => {
             return Ok(Exit { code: 0, result: catalog::project(std::path::Path::new(root), compiled_catalog)? });
