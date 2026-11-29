@@ -38,6 +38,7 @@ pub struct Piped {
 }
 
 pub struct World {
+    checkout: PathBuf,
     pub root: PathBuf,
     pub repo: PathBuf,
     pub home: PathBuf,
@@ -49,6 +50,30 @@ pub struct World {
     pub commands: Vec<Value>,
     pub assertions: Vec<Value>,
     pub flow: bool,
+}
+
+fn fixture_checkout() -> io::Result<PathBuf> {
+    // CI supplies the checkout on the runner that downloaded the harness.
+    // A locally built harness also supports the oracle's scratch launch cwd.
+    let checkout = env::var_os("ZODCHI_E2E_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."));
+    let checkout = env::current_dir()?.join(checkout);
+    for file in [
+        "scripts/e2e/fake-codex.mjs",
+        "scripts/e2e/fake-codex-flow.mjs",
+    ] {
+        if !checkout.join(file).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "missing fixture {} (set ZODCHI_E2E_ROOT to the checkout)",
+                    checkout.join(file).display()
+                ),
+            ));
+        }
+    }
+    Ok(checkout)
 }
 
 // A command in flight is needed to observe waits while fake turns are held.
@@ -87,6 +112,7 @@ impl World {
         let out = self.out.join(format!("pending-{id}"));
         fs::create_dir_all(&out)?;
         let mut worker = Self {
+            checkout: self.checkout.clone(),
             root: self.root.clone(),
             repo: self.repo.clone(),
             home: self.home.clone(),
@@ -149,6 +175,7 @@ impl World {
     }
 
     fn at_root(out: &Path, root: PathBuf, name: &str) -> io::Result<Self> {
+        let checkout = fixture_checkout()?;
         let dir = root.join(name);
         let home = dir.join("home");
         let zhome = dir.join("zodchi-home");
@@ -187,6 +214,7 @@ impl World {
             fs::write(roles.join(name), serde_json::to_vec(&value)?)?;
         }
         Ok(Self {
+            checkout,
             root,
             repo: dir.join("repo"),
             home,
@@ -210,16 +238,16 @@ impl World {
             .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
             .env(
                 "ZODCHI_CODEX_BIN",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join(if self.flow {
-                    "../../../scripts/e2e/fake-codex-flow.mjs"
+                self.checkout.join(if self.flow {
+                    "scripts/e2e/fake-codex-flow.mjs"
                 } else {
-                    "../../../scripts/e2e/fake-codex.mjs"
+                    "scripts/e2e/fake-codex.mjs"
                 }),
             )
             .env(
                 "ZODCHI_ROLES",
                 if self.flow {
-                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../roles")
+                    self.checkout.join("roles")
                 } else {
                     self.roles.clone()
                 },

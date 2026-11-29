@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
-import { browserShardCount, ciShardPlan, loadDurations, parseJobs, phasePlan, phaseShardLabel, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
+import { browserShardCount, ciShardPlan, loadCoverage, loadDurations, parseJobs, phasePlan, phaseShardLabel, runE2e, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
 
 const skip = { mode: "skip", scenarios: [] };
 const full = { mode: "full", scenarios: [] };
@@ -212,3 +214,204 @@ test("shard process status stays separate from scenario counts", () => {
   assert.deepEqual(shardResult([2, 0, 0, 0, 1], 3, 2), { counts: [2, 0, 0, 0, 1], status: 2 });
   assert.deepEqual(shardResult([1, 1, 0, 1, 0], 3, 2), { counts: [1, 1, 0, 1, 0], status: 1 });
 });
+
+const retired = "gateway-wait-keys-first-missing";
+const pilot = "flow-isolated-apply";
+const selected = (...scenarios) => ({ mode: "selected", scenarios });
+
+test("protected source mappings select Rust ports alongside live Node registrations", async () => {
+  const nodeFile = "scripts/e2e/scenarios/gateway-wait-keys-order.mjs";
+  const rustFile = "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs";
+  assert.deepEqual(await selectChanges([nodeFile]), selected(retired));
+  assert.deepEqual(await selectChanges([nodeFile], new Set(), async () => []), selected(retired));
+  assert.deepEqual(await selectChanges(["scripts/e2e/scenarios/gateway-batch.mjs"], new Set(), async () => []),
+    selected("gateway-batch-submit", "gateway-wait-many"));
+  assert.deepEqual(await selectChanges([rustFile]), selected("cli-parallel-jobs", "cli-status", "cli-submit-pipe"));
+  assert.deepEqual(await selectChanges(["scripts/e2e/scenarios/gateway-batch-list-fields.mjs"]), selected("gateway-batch-submit"));
+  const wave = await selectChanges(["scripts/e2e/scenarios/flow-wave.mjs", rustFile]);
+  assert.equal(wave.mode, "selected");
+  for (const name of ["flow-wave-validate", "flow-wave-parallel", "cli-status"]) assert.ok(wave.scenarios.includes(name));
+  assert.deepEqual(await selectChanges(["rust/crates/zodchi-e2e/src/scenarios/unmapped.rs", nodeFile]), full);
+  assert.deepEqual(await selectChanges(["rust/crates/zodchi-e2e/src/harness.rs"]), full);
+});
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-selector-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  return dir;
+}
+
+function stubRunners(t) {
+  const dir = scratch(t);
+  const config = path.join(dir, "config.json");
+  const log = path.join(dir, "calls.jsonl");
+  const stub = path.join(dir, "runner.mjs");
+  fs.writeFileSync(stub, `
+    import fs from "node:fs";
+    import path from "node:path";
+    const [config, log, kind, ...args] = process.argv.slice(2);
+    const settings = JSON.parse(fs.readFileSync(config));
+    const sentinel = ":ci-list-scenarios:";
+    if (kind === "node" && args.includes(sentinel)) {
+      if (!settings.breakNodeList) console.error("No scenario " + sentinel + ". Scenarios: " + settings.node.join(", "));
+      process.exit(1);
+    }
+    if (kind === "rust" && args[0] === "--list") {
+      console.log(JSON.stringify(settings.rust));
+      process.exit(settings.breakRustList ? 1 : 0);
+    }
+    const out = args[args.indexOf("--out") + 1];
+    const binDir = args[args.indexOf("--bin-dir") + 1];
+    for (const file of ["zodchi", "zodchi-server"]) {
+      fs.accessSync(path.join(binDir, file + (process.platform === "win32" ? ".exe" : "")));
+    }
+    const names = kind === "rust" ? args.slice(6) : args.slice(7);
+    if (!names.length || (kind === "rust" && names.length !== 1)) throw new Error("unfiltered or invalid invocation");
+    fs.appendFileSync(log, JSON.stringify({ kind, names, out }) + "\\n");
+    fs.mkdirSync(out, { recursive: true });
+    const codes = names.map(id => settings.codes?.[id] ?? 0);
+    for (const [index, id] of names.entries()) {
+      if (settings.missingTrace === id) continue;
+      if (kind === "node") {
+        fs.writeFileSync(path.join(out, id + ".log"), id);
+      } else {
+        if (!process.env.ZODCHI_E2E_ROOT) throw new Error("checkout missing");
+        fs.writeFileSync(path.join(out, id + ".json"), JSON.stringify({
+          scenario: id, verdict: ["pass", "fail", "blocked"][codes[index]],
+          commands: [{ stdout: "zs_synthetic", stdoutBytes: [1] }], assertions: [{ name: "stub", passed: true }],
+        }));
+      }
+    }
+    process.exit(codes.includes(1) ? 1 : codes.includes(2) ? 2 : 0);
+  `);
+  for (const name of ["zodchi", "zodchi-server"]) {
+    fs.writeFileSync(path.join(dir, name + (process.platform === "win32" ? ".exe" : "")), "");
+  }
+  const { pinned, ports } = loadCoverage();
+  const settings = {
+    node: [...pinned.keys()].filter(name => name !== retired).concat("new-node-case"),
+    rust: [...ports.keys(), pilot],
+  };
+  return {
+    dir,
+    out: path.join(dir, "traces"),
+    settings,
+    calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [],
+    run: (plan, env = {}) => {
+      fs.writeFileSync(config, JSON.stringify(settings));
+      return runE2e(plan, path.join(dir, "traces"), {
+        env: { CI_E2E_SHARDS: "1", CI_E2E_BROWSER_SHARDS: "2", ...env },
+        binDir: dir,
+        node: [process.execPath, stub, config, log, "node"],
+        rust: [process.execPath, stub, config, log, "rust"],
+      });
+    },
+  };
+}
+
+test("full CI shards run the complete union once and keep browser shards first", async t => {
+  const stubs = stubRunners(t);
+  const { ports } = loadCoverage();
+  assert.ok(stubs.settings.node.includes(pilot));
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await stubs.run(full, { CI_E2E_SHARD: String(i) }), 0);
+  }
+  const calls = stubs.calls();
+  const actual = calls.flatMap(({ kind, names }) => names.map(name => [name, kind]));
+  const expected = [...new Set([...stubs.settings.node, retired])].map(name => [name, ports.has(name) ? "rust" : "node"]);
+  assert.deepEqual(actual.sort(), expected.sort());
+  for (const call of calls.filter(call => call.kind === "node")) {
+    const browserShard = !call.out.endsWith("shard-2");
+    assert.ok(call.names.every(name => /browser|acceptance/.test(name) === browserShard));
+  }
+  const trace = JSON.parse(fs.readFileSync(path.join(stubs.out, "shard-2", "rust", retired + ".json"), "utf8"));
+  assert.equal(trace.commands[0].stdout, "zs_<redacted>");
+  assert.equal(trace.commands[0].stdoutBytes, undefined);
+  assert.deepEqual(trace.assertions, [{ name: "stub", passed: true }]);
+});
+
+test("selected routing uses only the requested names and never invokes an empty subset", async t => {
+  const stubs = stubRunners(t);
+  assert.equal(await stubs.run(selected(retired, retired, pilot, "new-node-case")), 0);
+  assert.equal(await stubs.run(selected(retired)), 0);
+  assert.equal(await stubs.run(selected(pilot)), 0);
+  assert.equal(await stubs.run(selected(retired), { CI_E2E_SHARD: "0" }), 0);
+  assert.equal(await stubs.run(selected()), 0);
+  assert.equal(await stubs.run(skip), 0);
+  stubs.settings.node = [];
+  assert.equal(await stubs.run(selected(retired)), 0);
+  assert.deepEqual(stubs.calls().map(({ kind, names }) => [kind, names.sort()]), [
+    ["node", [pilot, "new-node-case"]], ["rust", [retired]], ["rust", [retired]], ["node", [pilot]], ["rust", [retired]],
+  ]);
+});
+
+test("registry failures and missing IDs stop dispatch", async t => {
+  const stubs = stubRunners(t);
+  await assert.rejects(stubs.run(selected("missing")), /Scenario missing is missing/);
+  stubs.settings.node = stubs.settings.node.filter(name => name !== pilot);
+  await assert.rejects(stubs.run(full), /flow-isolated-apply is missing/);
+  await assert.rejects(stubs.run(selected(pilot)), /flow-isolated-apply is missing/);
+  stubs.settings.breakNodeList = true;
+  await assert.rejects(stubs.run(full), /Could not list Node scenarios/);
+  stubs.settings.breakNodeList = false;
+  stubs.settings.breakRustList = true;
+  await assert.rejects(stubs.run(selected("new-node-case")), /Could not list Rust scenarios/);
+  stubs.settings.breakRustList = false;
+  stubs.settings.rust = stubs.settings.rust.filter(name => name !== retired);
+  await assert.rejects(stubs.run(selected("new-node-case")), /Configured port .* is missing from the Rust registry/);
+  assert.deepEqual(stubs.calls(), []);
+});
+
+test("selected coverage requires pinned IDs after a whole module or one registration disappears", async t => {
+  const file = "scripts/e2e/scenarios/flow-wave.mjs";
+  const removed = "flow-wave-parallel";
+  const live = await selectChanges([file]);
+  assert.equal(live.mode, "selected");
+  assert.ok(live.scenarios.includes(removed));
+  const { pinned } = loadCoverage();
+  const pinnedInModule = [...pinned].filter(([, source]) => source === file).map(([id]) => id);
+  const stubs = stubRunners(t);
+  const otherModules = stubs.settings.node.filter(id => !live.scenarios.includes(id));
+
+  for (const [registrations, error] of [
+    [[], /Scenario flow-wave-[a-z-]+ is missing/],
+    [live.scenarios.filter(id => id !== removed), /Scenario flow-wave-parallel is missing/],
+  ]) {
+    const plan = await selectChanges([file], new Set(), async () => registrations);
+    assert.deepEqual(plan, selected(...[...new Set([...pinnedInModule, ...registrations])].sort()));
+    stubs.settings.node = [...otherModules, ...registrations];
+    await assert.rejects(stubs.run(plan), error);
+  }
+  assert.deepEqual(stubs.calls(), []);
+});
+
+test("mixed exit status gives failures precedence over blocks and checks successful traces", async t => {
+  const stubs = stubRunners(t);
+  const plan = selected(retired, pilot);
+  stubs.settings.codes = { [retired]: 2 };
+  assert.equal(await stubs.run(plan), 2);
+  stubs.settings.codes[pilot] = 1;
+  assert.equal(await stubs.run(plan), 1);
+  stubs.settings.codes = { [pilot]: 2, [retired]: 1 };
+  assert.equal(await stubs.run(plan), 1);
+  stubs.settings.codes = {};
+  stubs.settings.missingTrace = retired;
+  assert.equal(await stubs.run(plan), 1);
+  stubs.settings.missingTrace = pilot;
+  assert.equal(await stubs.run(plan), 1);
+  assert.deepEqual(stubs.calls().map(({ names }) => names), [[pilot], [retired], [pilot], [retired],
+    [pilot], [retired], [pilot], [retired], [pilot], [retired]]);
+});
+
+const smokeBinDir = process.argv[2] === "--smoke" && process.argv[3];
+if (process.argv[2] === "--smoke" && !smokeBinDir) throw new Error("--smoke requires the prebuilt binary directory");
+if (smokeBinDir) {
+  test("prebuilt Rust harness runs a real fake-backed scenario through the CI adapter", async t => {
+    const out = scratch(t);
+    const id = "cli-status";
+    assert.equal(await runE2e(selected(id), out, { binDir: path.resolve(smokeBinDir), env: { CI_E2E_SHARDS: "1" } }), 0);
+    const trace = JSON.parse(fs.readFileSync(path.join(out, "phase-2-shard-1", "rust", id + ".json"), "utf8"));
+    assert.equal(trace.verdict, "pass");
+    assert.ok(trace.commands.length && trace.assertions.length && trace.assertions.every(assertion => assertion.passed));
+  });
+}

@@ -68,13 +68,13 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
-      - name: Build the two gateway binaries in the test profile
+      - name: Build the gateway binaries and Rust e2e harness in the test profile
         if: needs.select.outputs.mode != 'skip'
-        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
+        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server -p zodchi-e2e --bins
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
-      - name: Upload gateway binaries
+      - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -83,6 +83,7 @@ jobs:
           path: |
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-windows:
@@ -110,9 +111,10 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
         env:
+          CI_E2E_BIN_DIR: rust/target/debug
           CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
           CI_E2E_SHARD: ${{ matrix.shard }}
         run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
@@ -162,13 +164,13 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
-      - name: Build the two gateway binaries in the test profile
+      - name: Build the gateway binaries and Rust e2e harness in the test profile
         if: needs.select.outputs.mode != 'skip'
-        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
+        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server -p zodchi-e2e --bins
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
-      - name: Upload gateway binaries
+      - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -177,6 +179,7 @@ jobs:
           path: |
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-macos:
@@ -204,9 +207,10 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
         env:
+          CI_E2E_BIN_DIR: rust/target/debug
           CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
           CI_E2E_SHARD: ${{ matrix.shard }}
         run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
@@ -256,13 +260,13 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
-      - name: Build the two gateway binaries in the test profile
+      - name: Build the gateway binaries and Rust e2e harness in the test profile
         if: needs.select.outputs.mode != 'skip'
-        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
+        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server -p zodchi-e2e --bins
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
-      - name: Upload gateway binaries
+      - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -271,6 +275,7 @@ jobs:
           path: |
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-ubuntu:
@@ -298,9 +303,10 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
         env:
+          CI_E2E_BIN_DIR: rust/target/debug
           CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
           CI_E2E_SHARD: ${{ matrix.shard }}
         run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
