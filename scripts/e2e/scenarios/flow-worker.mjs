@@ -19,8 +19,8 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
   async function checkJournalReaders(t, f) {
     const home = path.join(f.w.dir, "reader-home");
     fs.mkdirSync(home);
-    const caller = (args, extraEnv = {}) => zodchi(t, f.w, ["flow", ...args], {
-      cwd: f.w.dir, env: { ...f.w.env, ZODCHI_HOME: home, ...extraEnv }, timeoutMs: 10000,
+    const caller = (args, extraEnv = {}, cwd = f.w.dir) => zodchi(t, f.w, ["flow", ...args], {
+      cwd, env: { ...f.w.env, ZODCHI_HOME: home, ...extraEnv }, timeoutMs: 10000,
     });
     const empty = await caller(["runs"]);
     t.eq([empty.code, empty.json], [0, []], "a home without a flows directory has no runs");
@@ -31,14 +31,14 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     const newest = Math.floor(Date.now() / 1000) - 30;
     const old = newest - 7200;
     const leapDay = Date.parse("2020-02-29T12:34:56.500Z") / 1000;
-    const seed = (id, event, { workflow = "code-package", label, runAt, eventsAt, result, resultAt, ownerFile, ownerPid, tail = "", isolated = false }) => {
+    const seed = (id, event, { workflow = "code-package", label, runAt, eventsAt, result, resultAt, ownerFile, ownerPid, tail = "", isolated = false, repo = f.r }) => {
       const put = (name, contents, at) => {
         const file = path.join(home, "flows", id, name);
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, contents);
         if (at !== undefined) fs.utimesSync(file, at, at);
       };
-      put("run.json", JSON.stringify({ runId: id, workflow, label, inputs: { args: { isolated } } }), runAt);
+      put("run.json", JSON.stringify({ runId: id, workflow, label, repo, inputs: { args: { isolated } } }), runAt);
       put("events.jsonl", (typeof event === "string" ? event : JSON.stringify(event)) + "\n" + tail, eventsAt);
       if (result !== undefined) put("result.json", JSON.stringify(result), resultAt);
       if (ownerFile) put(ownerFile, JSON.stringify({ pid: ownerPid }));
@@ -83,6 +83,95 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       ["zodchi flow code-package --resume dead", "zodchi flow close dead --reason <text>"],
       ["zodchi flow apply candidate"],
     ], "attention gives exact reply, resume, close and apply commands");
+
+    const secondRepo = path.join(f.w.dir, "independent-checkout");
+    gitOut(f.w.dir, ["clone", "--quiet", "--local", f.r, secondRepo]);
+    t.eq(gitOut(secondRepo, ["rev-parse", "HEAD"]), f.base, "the independent checkout starts at the same commit");
+    const worktree = path.join(f.w.dir, "linked-worktree");
+    gitOut(f.r, ["worktree", "add", "--quiet", "--detach", worktree, f.base]);
+    t.eq(gitOut(worktree, ["rev-parse", "HEAD"]), f.base, "the linked worktree starts at the same commit");
+    const alias = path.join(f.w.dir, "worktree-alias");
+    fs.symlinkSync(worktree, alias, process.platform === "win32" ? "junction" : "dir");
+    seed("foreign", { kind: "intent", step: "write" }, {
+      repo: secondRepo, runAt: newest, eventsAt: newest,
+    });
+    const waitingAt = newest - 8 * 86400;
+    seed("old-waiting", { kind: "waiting", step: "write", question: "Still waiting?" }, {
+      repo: worktree, runAt: waitingAt, eventsAt: waitingAt,
+    });
+    const scoped = ["--repo", alias];
+    const scopedRuns = await caller(["runs", "--repo", `.${path.sep}${path.basename(alias)}`]);
+    t.ok(scopedRuns.code === 0 && scopedRuns.json.some(row => row.runId === "old-waiting")
+      && scopedRuns.json.some(row => row.runId === "fresh") && scopedRuns.json.every(row => row.runId !== "foreign"),
+      "runs uses the common Git directory across the main checkout, linked worktree and relative alias");
+    const foreignRuns = await caller(["runs", "--repo", secondRepo]);
+    t.eq([foreignRuns.code, foreignRuns.json.map(row => row.runId)], [0, ["foreign"]],
+      "an independent checkout of the same commit has its own runs");
+    const scopedAttention = await caller(["attention", ...scoped, "--json"]);
+    t.eq([scopedAttention.code, scopedAttention.json.map(row => row.runId)],
+      [2, ["dead", "old-waiting", "stale", "candidate", "awaiting"]],
+      "attention filters by repository and preserves oldest-first JSON ordering");
+    const aged = scopedAttention.json.find(row => row.runId === "old-waiting");
+    t.eq([Date.parse(aged.lastWriteAt), aged.ageDays, aged.old], [waitingAt * 1000, 8, true],
+      "an eight-day-old waiting run stays visible and is marked old");
+    t.ok(scopedAttention.json.filter(row => row.runId !== "old-waiting").every(row => row.old === false),
+      "only old waiting runs get the old marker");
+    const liveOnly = await caller(["runs", ...scoped, "--live"]);
+    t.eq([liveOnly.code, liveOnly.json.map(row => row.runId)], [0, ["fresh", "stale"]], "runs --live includes only live workers");
+    t.ok(liveOnly.err.includes("4 runs need attention: zodchi flow attention"),
+      "runs --live counts only omitted attention rows from the selected repository");
+    const scopedWait = await caller(["wait", "--all", ...scoped, "--timeout-min", "0"]);
+    t.ok(scopedWait.code === 3 && scopedWait.err.includes("4 runs need attention: zodchi flow attention"),
+      "wait --all scopes its attention hint to the selected repository");
+    for (const args of [["runs", "--repo", f.w.dir], ["attention", "--repo", f.w.dir]]) {
+      const result = await caller(args, { GIT_CEILING_DIRECTORIES: path.dirname(f.w.dir) });
+      t.eq(result.code, 1, "a non-repository directory is a wrong call");
+    }
+
+    const runsText = await caller(["runs", ...scoped, "--live", "--short"]);
+    const liveStatus = await caller(["status", "fresh", "--short"]);
+    t.ok(runsText.code === 0 && runsText.out.trimEnd().split(/\r?\n/).length === 2
+      && runsText.out.split(/\r?\n/)[0] === liveStatus.out.trimEnd()
+      && runsText.out.includes("stale  code-package  running  review r1"),
+      "runs --short uses the short status line for each selected run");
+    const attentionText = await caller(["attention", ...scoped, "--short"]);
+    const textLines = attentionText.out.trimEnd().split(/\r?\n/);
+    const heading = textLines.indexOf("older than 7 days:");
+    t.ok(attentionText.code === 2 && heading > 0 && textLines[0].startsWith("dead  code-package  interrupted  writer")
+      && textLines[heading + 1].startsWith("old-waiting  code-package  waiting  writer")
+      && textLines[heading + 1].includes("Still waiting?")
+      && textLines[heading + 2] === "  zodchi flow reply old-waiting --file <text>",
+      "attention --short puts old rows last, with the cause and indented commands");
+
+    const ref = "refs/zodchi/integration/attention";
+    const root = fs.realpathSync.native(f.r);
+    const canonicalRoot = process.platform === "win32" && !root.startsWith("\\\\?\\")
+      ? (root.startsWith("\\\\") ? "\\\\?\\UNC\\" + root.slice(2) : "\\\\?\\" + root)
+      : root;
+    const key = createHash("sha256").update(canonicalRoot + "\n" + ref).digest("hex");
+    const integrationDir = path.join(home, "integrations", key);
+    fs.mkdirSync(integrationDir, { recursive: true });
+    const stateFile = path.join(integrationDir, "state.json");
+    const item = { runId: "candidate", commit: f.base };
+    const state = { reference: ref, base: f.base, tip: f.base, status: "green", integrated: [], pending: item };
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    const pendingAttention = await caller(["attention", ...scoped]);
+    t.eq(pendingAttention.json.find(row => row.runId === "candidate")?.kind ?? null, "candidate",
+      "a pending integration has not taken the candidate");
+    gitOut(f.r, ["update-ref", ref, f.base]);
+    fs.writeFileSync(stateFile, JSON.stringify({ ...state, integrated: [item], pending: null }));
+    const integrated = await caller(["attention", ...scoped]);
+    const integratedRows = integrated.json.filter(row => row.runId === "candidate");
+    t.eq(integratedRows.map(row => [row.kind, row.cause, row.commands]),
+      [["integrated", "Integrated into " + ref + ", awaiting landing", ["zodchi flow land " + ref]]],
+      "a recorded integration replaces apply with a single landing action");
+    const land = await caller(["land", ref], {}, f.r);
+    t.eq([land.code, land.json?.status], [0, "landed"], "land records a successful fast-forward");
+    const afterLanding = await caller(["attention", ...scoped]);
+    t.ok(afterLanding.json.every(row => row.runId !== "candidate"), "the landed candidate leaves the queue");
+    for (const id of ["foreign", "old-waiting"]) {
+      fs.rmSync(path.join(home, "flows", id), { recursive: true });
+    }
     fs.rmSync(path.join(home, "flows", "candidate"), { recursive: true });
     fs.rmSync(path.join(home, "flows", "applied"), { recursive: true });
 
@@ -204,7 +293,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     const beforeStop = await watchReceipt("--after", "start");
     t.eq([beforeStop.code, beforeStop.json?.events?.map((event) => [event.kind, event.seq]) ?? null],
       [0, [["stage", 1]]], "the live run delivers its writer stage");
-    putReceipt("worker-result.json", JSON.stringify({ status: "stopped", stoppedAt: "worker" }));
+    putReceipt("worker-result.json", JSON.stringify({ status: "stopped", stoppedAt: "worker" }), Date.parse(at) / 1000 + 1);
     const liveWithReceipt = await watchReceipt("--after", beforeStop.json.cursor);
     t.eq([liveWithReceipt.code, liveWithReceipt.json?.cursor ?? null], [3, beforeStop.json.cursor],
       "a worker receipt does not report a stop while the owner is live");
@@ -226,15 +315,24 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       schemaVersion: 1, status: "timeout", events: [], cursor: stoppedAfterStage.json.cursor,
     }], "the cursor delivers the receipt-backed stop once");
     t.eq(snapshot(), receiptState, "watching a receipt-backed stop leaves the fixture home unchanged");
+
+    const legacy = seed("legacy-stop", { kind: "intent", step: "write" }, { runAt: old, eventsAt: old });
+    legacy("worker-result.json", JSON.stringify({ status: "stopped", stoppedAt: "worker", next: "Legacy worker advice." }), old + 1);
+    const shortLegacy = await caller(["status", "legacy-stop", "--short", "--json"]);
+    t.eq([shortLegacy.code, shortLegacy.json?.run?.state, shortLegacy.json?.run?.stop?.next],
+      [0, "stopped", "Legacy worker advice."], "a legacy receipt newer than its journal still supplies stop details");
+    legacy("events.jsonl", [
+      { kind: "intent", step: "write" },
+      { kind: "stop", step: "write", stoppedAt: "fixture stop", next: "Use the latest journal advice." },
+    ].map(JSON.stringify).join("\n") + "\n", old + 2);
+    const legacyBefore = snapshot();
+    const updatedLegacy = await caller(["status", "legacy-stop", "--short", "--json"]);
+    t.eq([updatedLegacy.code, updatedLegacy.json?.run?.stop?.stoppedAt, updatedLegacy.json?.run?.stop?.next],
+      [0, "fixture stop", "Use the latest journal advice."], "a legacy stop uses its newer journal when the receipt is stale");
+    t.eq(snapshot(), legacyBefore, "short status leaves the legacy journal unchanged");
   }
 
-  async function checkRemarkDuringWrite(t, { failReview = false } = {}) {
-    const f = flowWorld(t, failReview ? "flow-worker-remark-rerun" : "flow-worker-live-remark");
-    f.answer("write", f.patch([f.modify("src/math.mjs", STUB, FIXED)]));
-    const review = f.review("changes_requested", [f.finding("F1")]);
-    f.answer("review 1", failReview ? { flowError: { message: "Fixture review failed." } } : review);
-    f.answer("close 1", f.patch([f.modify("src/math.mjs", FIXED, `// Keep values in range.\n${FIXED}`)]));
-    f.answer("review 2", f.review("approved"));
+  function holdTurnCompletion(t, f) {
     const release = path.join(f.w.dir, "release-held-writer");
     const wrapper = path.join(f.w.dir, "hold-writer.mjs");
     fs.writeFileSync(wrapper, `
@@ -256,7 +354,19 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       await import(${JSON.stringify(pathToFileURL(f.w.env.ZODCHI_CODEX_BIN).href)});
     `);
     f.w.env.ZODCHI_CODEX_BIN = wrapper;
-    t.cleanups.push(() => fs.writeFileSync(release, ""));
+    const releaseTurn = () => fs.writeFileSync(release, "");
+    t.cleanups.push(releaseTurn);
+    return releaseTurn;
+  }
+
+  async function checkRemarkDuringWrite(t, { failReview = false } = {}) {
+    const f = flowWorld(t, failReview ? "flow-worker-remark-rerun" : "flow-worker-live-remark");
+    f.answer("write", f.patch([f.modify("src/math.mjs", STUB, FIXED)]));
+    const review = f.review("changes_requested", [f.finding("F1")]);
+    f.answer("review 1", failReview ? { flowError: { message: "Fixture review failed." } } : review);
+    f.answer("close 1", f.patch([f.modify("src/math.mjs", FIXED, `// Keep values in range.\n${FIXED}`)]));
+    f.answer("review 2", f.review("approved"));
+    const releaseTurn = holdTurnCompletion(t, f);
     const owner = (...args) => zodchi(t, f.w, ["flow", ...args], { cwd: f.r, env: f.w.env });
     const started = await f.flow(["--args", f.args({ rounds: 2 }), "--detach"]);
     t.eq([started.code, started.json?.status], [0, "submitted"], "the fake writer runs in the detached worker");
@@ -275,7 +385,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
       t.eq([status.code, status.json?.status, status.json?.pendingRemarks?.map(row => [row.remarkId, row.text])],
         [0, "running", [[remarkId, message]]], "status lists the remark while the writer is still running");
     } finally {
-      fs.writeFileSync(release, "");
+      releaseTurn();
     }
     const waited = await owner("wait", id, "--timeout-min", "0.5");
     if (failReview) {
@@ -627,5 +737,59 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, STUB, FI
     const restoredStored = await caller(["code-package", "--resume", storedId]);
     t.eq([restoredStored.code, restoredStored.json, f.steps()], [0, closedStored.json, afterClose[2]],
       "resume returns the stored long-label result without a model call");
+
+    const resumed = flowWorld(t, "flow-owner-reply-foreground");
+    resumed.answer("write", { ...resumed.patch([]), status: "blocked", questions: ["Initial detached question?"] });
+    const detached = await resumed.flow(["--args", resumed.args(), "--detach"]);
+    const resumedId = detached.json.runId;
+    const resumedJournal = path.join(resumed.w.zhome, "flows", resumedId);
+    const receiptFile = path.join(resumedJournal, "worker-result.json");
+    await t.until("the detached writer has recorded its waiting receipt", () => fs.existsSync(receiptFile));
+    const resumedCaller = (args) => zodchi(t, resumed.w, ["flow", ...args], {
+      cwd: resumed.r, env: resumed.w.env,
+    });
+    await t.until("the detached writer has exited", async () => {
+      const live = await resumedCaller(["runs", "--live"]);
+      return live.code === 0 && live.json.every(row => row.runId !== resumedId);
+    });
+    const waitingAdvice = JSON.parse(fs.readFileSync(receiptFile, "utf8"));
+    t.eq([waitingAdvice.status, waitingAdvice.question], ["waiting", "Initial detached question?"],
+      "the receipt contains the detached writer's question");
+    const answer = path.join(resumed.w.dir, "answer.txt");
+    fs.writeFileSync(answer, "Continue with the requested scope.\n");
+    t.eq((await resumedCaller(["reply", resumedId, "--file", answer])).code, 0,
+      "the owner answers the detached writer");
+    resumed.answer("write", { flowError: { message: "Foreground writer failed." } });
+    const releaseTurn = holdTurnCompletion(t, resumed);
+    const foreground = resumed.flow(["--resume", resumedId]);
+    let failure;
+    try {
+      await t.until("the resumed writer has started its held turn", () => resumed.steps().length === 2);
+      t.eq(JSON.parse(fs.readFileSync(receiptFile, "utf8")), waitingAdvice,
+        "the earlier waiting receipt is still on disk while the foreground writer is live");
+      const liveStatus = await resumedCaller(["status", resumedId]);
+      t.eq([liveStatus.code, liveStatus.json?.status], [0, "running"],
+        "plain status reports the live foreground resume as running");
+      t.ok(!Object.hasOwn(liveStatus.json, "lastResult"), "plain status omits the earlier waiting receipt during the resume");
+    } finally {
+      releaseTurn();
+      failure = await foreground;
+    }
+    t.eq(failure.code, 2, "the foreground resume stops the writer");
+    t.eq(JSON.parse(fs.readFileSync(receiptFile, "utf8")), waitingAdvice,
+      "the detached receipt remains on disk after foreground resume");
+    const resumedBefore = homeState(resumedJournal);
+    const resumedStatus = await resumedCaller(["status", resumedId, "--short", "--json"]);
+    t.eq([resumedStatus.code, resumedStatus.json?.run?.state, resumedStatus.json?.run?.stop?.stoppedAt, resumedStatus.json?.run?.stop?.next],
+      [0, "stopped", failure.json?.stoppedAt ?? null, null],
+      "short status uses the foreground stop and omits the detached worker's obsolete advice");
+    const plainStatus = await resumedCaller(["status", resumedId]);
+    t.ok(plainStatus.code === 0 && plainStatus.json?.event === "stop" && !("lastResult" in plainStatus.json),
+      "plain status also omits the old worker result");
+    const resumedAttention = await resumedCaller(["attention"]);
+    const currentRow = resumedAttention.json.find(row => row.runId === resumedId);
+    t.ok(currentRow?.kind === "stopped" && !currentRow.cause.includes(waitingAdvice.question),
+      "attention reports the foreground stop without the previous question");
+    t.eq(homeState(resumedJournal), resumedBefore, "readers leave the resumed run's journal unchanged");
   });
 }
