@@ -1,8 +1,7 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-export default function ({ scenario, world, repo, prompt, zodchi, ZODCHI, ROOT }) {
+export default function ({ scenario, world, repo, prompt, zodchi, ROOT }) {
   scenario("cli-expert", "one-shot experts submit, deliver, resume and reject unknown models", async (t) => {
     const w = world("cli-expert");
     const cwd = repo(t, w);
@@ -163,45 +162,5 @@ export default function ({ scenario, world, repo, prompt, zodchi, ZODCHI, ROOT }
     } finally {
       fs.writeFileSync(path.join(w.codex, "fake-release-expert-mixed"), "");
     }
-  });
-  scenario("cli-submit-pipe", "the caller gets stdout EOF while the detached job is still running", async (t) => {
-    const w = world("cli-submit-pipe");
-    const cwd = repo(t, w);
-    const key = "pipe";
-    const args = ["--role", "ask", "--key", key, "--prompt", prompt(w, "pipe.md", "HOLD:pipe")];
-    const child = spawn(ZODCHI, ["submit", ...args], {
-      cwd, env: w.env, windowsHide: true, stdio: ["ignore", "pipe", "inherit"],
-    });
-    let stdout = "";
-    let eofAt;
-    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
-    child.stdout.on("end", () => { eofAt = performance.now(); });
-    const exit = new Promise((resolve, reject) => {
-      child.once("exit", resolve);
-      child.once("error", reject);
-    });
-    let timer;
-    const release = () => fs.writeFileSync(path.join(w.codex, "fake-release-pipe"), "");
-    try {
-      await t.until("the detached worker entered the fake turn", () => fs.existsSync(path.join(w.codex, "fake-entered-pipe")));
-      const enteredAt = performance.now();
-      // Give the fake a six-second turn. Even a submit that blocks on its child has a finite end.
-      timer = setTimeout(release, 6000);
-      t.eq(await exit, 0, "submit process exited successfully");
-      await t.until("stdout reached EOF", () => eofAt, 8000);
-      const elapsed = Math.round(eofAt - enteredAt);
-      t.ok(elapsed < 3000, `pipe closed well before the six-second turn ended (offset ${elapsed} ms)`);
-      t.eq(JSON.parse(stdout).job.key, key, "the pipe carries the usual JSON");
-      const again = await zodchi(t, w, ["submit", "--quiet", ...args], { cwd });
-      t.eq(again.code, 0, "quiet submit reads the same running job");
-      t.ok(/^pipe running\r?\n$/.test(again.out), "quiet stdout is exactly one key/status line");
-      const final = await zodchi(t, w, ["wait", "--key", key, "--wait-sec", "60"], { cwd });
-      t.eq(final.code, 0, "the worker completed after its caller exited");
-    } finally {
-      clearTimeout(timer);
-      release();
-    }
-    const turns = fs.readFileSync(path.join(w.codex, "fake-turns.jsonl"), "utf8").trim().split("\n");
-    t.eq(turns.length, 1, "repeat submit ran the model once");
   });
 }

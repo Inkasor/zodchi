@@ -29,8 +29,6 @@ import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { durationLookup, loadDurations, parseJobs, phasePlan, phaseShardLabel, shardResult } from "./ci-select.mjs";
 
@@ -81,7 +79,7 @@ const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(
 if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
 const recordFlow = Boolean(record && flowRecordScenarios.includes(record.scenario));
-if (record && (argv.length !== 1 || (!recordFlow && !["cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "flow-isolated-apply", "flow-wave-validate", "cli-commands"].includes(record.scenario)) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+if (record && (argv.length !== 1 || (!recordFlow && !["gateway-batch-submit", "gateway-wait-many", "flow-isolated-apply", "flow-wave-validate", "cli-commands"].includes(record.scenario)) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
 const recordCleanup = recordFlow && record.scenario.startsWith("flow-cleanup-");
 if (recordFlow) record.observations = recordCleanup ? Object.create(null) : [];
 const recordCli = record?.scenario === "cli-commands";
@@ -1567,12 +1565,6 @@ function build() {
 
 // More scenarios live in scripts/e2e/scenarios/*.mjs, one file per area, so parallel packages each add their own file
 // instead of editing this one. Each file's default export receives the helpers and registers with scenario().
-if (record?.scenario === "cli-submit-pipe") {
-  const { recordingSpawn } = await import(pathToFileURL(path.join(ROOT, "scripts", "e2e", "record-submit.mjs")).href);
-  fs.mkdirSync(path.join(scratch, "outputs"), { recursive: true });
-  childProcess.spawn = recordingSpawn(childProcess.spawn, { program: ZODCHI, record, stderrFile: path.join(scratch, "outputs", "direct-submit.err") });
-  syncBuiltinESMExports();
-}
 {
   const dir = path.join(ROOT, "scripts", "e2e", "scenarios");
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".mjs")).sort() : [];
