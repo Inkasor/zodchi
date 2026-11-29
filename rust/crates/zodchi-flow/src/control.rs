@@ -1093,7 +1093,9 @@ mod rendering_tests {
         let worker = json!({ "stoppedAt": "start worker" });
         let stop = stopped_details(&row, &records[..1], &records[0], &worker);
         assert_eq!(stop["stoppedAt"], "start worker");
-        assert!(stop["commandStarted"].is_null());
+        assert_eq!(stop["failureKind"], "process_start");
+        assert_eq!(stop["commandStarted"], false);
+        assert!(stop["command"].is_null());
 
         receipt["verification"]["evidence"][2]["note"] = json!("stopped at its time limit of 30 s");
         assert_eq!(

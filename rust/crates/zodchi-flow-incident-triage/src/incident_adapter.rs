@@ -53,31 +53,24 @@ fn contain_unix(
                         libc::close(fd);
                     }
                 }
-                loop {
-                    let mut now: libc::timespec = std::mem::zeroed();
-                    libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
-                    let elapsed_ms = (now.tv_sec - start.tv_sec) as i64 * 1000
-                        + (now.tv_nsec - start.tv_nsec) as i64 / 1_000_000;
-                    let remaining =
-                        (timeout as i64 * 1000 - elapsed_ms).clamp(0, i32::MAX as i64) as i32;
-                    let mut pollfd = libc::pollfd {
-                        fd: read_fd,
-                        events: libc::POLLIN | libc::POLLHUP,
-                        revents: 0,
-                    };
-                    let ready = libc::poll(&mut pollfd, 1, remaining);
-                    if ready == 0 {
-                        // Tell the collector why the group is being killed before
-                        // killing it, so reaping cannot race the timeout report.
-                        let marker = [1u8];
-                        libc::write(read_fd, marker.as_ptr().cast(), 1);
-                    }
-                    if ready >= 0 {
-                        break;
-                    }
-                    // An interrupted or failed poll is conservatively contained.
-                    break;
+                let mut now: libc::timespec = std::mem::zeroed();
+                libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+                let elapsed_ms = (now.tv_sec - start.tv_sec) as i64 * 1000
+                    + (now.tv_nsec - start.tv_nsec) as i64 / 1_000_000;
+                let remaining =
+                    (timeout as i64 * 1000 - elapsed_ms).clamp(0, i32::MAX as i64) as i32;
+                let mut pollfd = libc::pollfd {
+                    fd: read_fd,
+                    events: libc::POLLIN | libc::POLLHUP,
+                    revents: 0,
+                };
+                if libc::poll(&mut pollfd, 1, remaining) == 0 {
+                    // Send the timeout marker before killing the group so reaping
+                    // cannot race the timeout report.
+                    let marker = [1u8];
+                    libc::write(read_fd, marker.as_ptr().cast(), 1);
                 }
+                // A closed pipe or failed poll also ends the process group.
                 libc::kill(-group, libc::SIGKILL);
                 libc::_exit(0);
             }
