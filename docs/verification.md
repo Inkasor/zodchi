@@ -35,6 +35,13 @@ goes to the lead. At the continuation limit the claim is marked `awaiting`.
 for `args.rerun`. Raising `args.continuations` also lets the run continue.
 An `unknown` outcome waits for a human decision.
 
+Every code-package writer, including the tool-free expert and any repair or continuation, must hand off without
+building or running tests. Flow runs the package's declared checks after handoff. For wave packages, the lead runs
+end-to-end verification after integration. A project can pin `writerBlockedTools` to intercept named tools through
+the local agent writer's PATH, including PATH inherited by child processes. Hosts and executors without native guard
+support report rule-only enforcement. When supported guard preparation fails, Flow stops before the writer turn.
+Denials appear in the run journal and in `zodchi flow status <id>`. See [Flow verification policy](flow.md#check-command-environment).
+
 On Windows, `0xC0000142` (`3221225794` or `-1073741502`) is
 `STATUS_DLL_INIT_FAILED`. It records a process initialization failure.
 An `EPERM` when creating a test fixture link indicates an unavailable prerequisite.

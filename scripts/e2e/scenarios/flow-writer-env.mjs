@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, samePath }) {
-  scenario("flow-writer-env", "the writer environment stays pinned through resume and the workspace is reclaimed after approval", async (t) => {
+  scenario("flow-writer-env", "the writer environment and native build guard stay pinned through resume", async (t) => {
     const f = flowWorld(t, "flow-writer-env");
     const config = path.join(f.r, ".zodchi", "verify.json");
     const writerEnv = { CARGO_TARGET_DIR: "{writerCache}/target", CARGO_BUILD_JOBS: "4" };
@@ -16,28 +16,73 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
     fs.writeFileSync(config, JSON.stringify({
       env: { FLOW_CHECK_CACHE: "{cache}", CARGO_BUILD_JOBS: "6" },
       writerEnv: { ...writerEnv, [privateName]: privateValue },
+      writerBlockedTools: ["cargo", "rustc", "cargo"],
       setup: [setup],
     }));
     fs.writeFileSync(path.join(f.r, "writer-env-fixture.mjs"), `import assert from "node:assert/strict";
       import fs from "node:fs";
       import path from "node:path";
+      import { spawnSync } from "node:child_process";
       const { CARGO_BUILD_JOBS: jobs, CARGO_TARGET_DIR: target, FLOW_CHECK_CACHE: checkCache } = process.env;
-      assert.ok(path.isAbsolute(checkCache));
+      const spawn = (tool, args, env) => spawnSync(tool, args, { env, encoding: "utf8", timeout: 15000, windowsHide: true });
       if (process.argv[2] === "setup") {
+        assert.ok(path.isAbsolute(checkCache));
         assert.equal(jobs, "4");
         assert.equal(path.normalize(target), path.join(checkCache, "writer", "target"));
         assert.ok(fs.statSync(path.dirname(target)).isDirectory());
         fs.writeFileSync(path.join(path.dirname(target), "setup-ready"), "ready");
-      } else {
+      } else if (process.argv[2] === "verify") {
+        assert.ok(path.isAbsolute(checkCache));
         assert.equal(jobs, "6");
         assert.equal(target, undefined);
+        for (const tool of ["cargo", "rustc"]) {
+          const real = spawn(tool, ["--version"], process.env);
+          assert.equal(real.status, 0, real.stderr || real.error?.message);
+          assert.match(real.stdout, new RegExp("^" + tool + " "));
+        }
+        for (const step of ["write", "write continue 1"]) {
+          assert.equal(fs.readFileSync(path.join(checkCache, "writer", step + "-guarded"), "utf8"), "guarded");
+        }
+      } else {
+        // The fake app-server records thread/start config. Apply its shell settings to real child processes.
+        const turn = fs.readFileSync(path.join(process.env.CODEX_HOME, "fake-turns.jsonl"), "utf8")
+          .trim().split("\\n").map(JSON.parse).at(-1);
+        const set = turn.config["shell_environment_policy.set"];
+        const env = { ...process.env };
+        for (const key of Object.keys(env)) {
+          if (process.platform === "win32" && Object.keys(set).some(name => name.toUpperCase() === key.toUpperCase())) {
+            delete env[key];
+          }
+        }
+        Object.assign(env, set);
+        const denied = (result, tool) => {
+          assert.equal(result.status, 126, result.stderr || result.error?.message);
+          assert.ok(result.stderr.includes(tool + " is blocked during the writer turn"));
+          assert.ok(result.stderr.includes("Flow runs the configured checks after handoff"));
+          assert.ok(!result.stderr.includes("receipt could not be recorded"));
+        };
+        denied(spawn("cargo", ["--version", "private-fixture-tool-arg"], env), "cargo");
+        const nested = `const {spawnSync} = require("node:child_process");
+          const child = spawnSync("rustc", ["--version", "private-fixture-tool-arg"], {encoding: "utf8"});
+          process.stderr.write(child.stderr || child.error?.message || "");
+          process.exit(child.status ?? 1);`;
+        denied(spawn("node", ["-e", nested], env), "rustc");
+        assert.equal(spawn("node", ["-e", "process.stdout.write('benign')"], env).stdout, "benign");
+        const inbox = turn.config["sandbox_workspace_write.writable_roots"].at(-1);
+        fs.writeFileSync(path.join(inbox, "0".repeat(32) + ".json"), JSON.stringify({ tool: "node", invokedAtMs: Date.now() }));
+        fs.writeFileSync(path.join(inbox, "1".repeat(32) + ".json"), JSON.stringify({
+          tool: "cargo", invokedAtMs: Date.now(), path: turn.cwd,
+        }));
+        fs.writeFileSync(path.join(inbox, "." + "2".repeat(32) + ".tmp"), JSON.stringify({ tool: "cargo", invokedAtMs: Date.now() }));
+        fs.writeFileSync(path.join(path.dirname(set.CARGO_TARGET_DIR), turn.step + "-guarded"), "guarded");
       }
     `);
     gitOut(f.r, ["add", "--", ".zodchi/verify.json", "writer-env-fixture.mjs"]);
     gitOut(f.r, ["commit", "-qm", "Declare the writer environment and a setup fixture"]);
 
     const report = (status, flowWrites) => ({
-      status, flowWrites, summary: "Clamp implementation", criteria: [], questions: [], changedFiles: [], checks: [],
+      status, flowWrites, flowNodeTest: "writer-env-fixture.mjs",
+      summary: "Clamp implementation", criteria: [], questions: [], changedFiles: [], checks: [],
     });
     f.answer("write", report("more", { "src/math.mjs": FIXED }));
     f.answer("write continue 1", report("done", {}));
@@ -46,6 +91,10 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
     t.eq(cut.code, 75, "the package reaches its first writer turn after setup");
     fs.writeFileSync(config, JSON.stringify({ writerEnv: { CARGO_BUILD_JOBS: "1" } }));
     const [id] = fs.readdirSync(path.join(f.w.zhome, "flows"));
+    const completed = await f.flow(["--resume", id], { ZODCHI_FLOW_CUT: "writer guard completed write continue 1" });
+    t.eq(completed.code, 75, "the continuation invokes the stand-ins before the cut");
+    const status = async () => (await zodchi(t, f.w, ["flow", "status", id], { cwd: f.r })).json;
+    t.eq((await status()).writerToolDenials?.count, 2, "the first turn projected receipts and the cut interrupted the second projection");
     const result = await f.flow(["--resume", id]);
     t.eq([result.code, result.json?.approved], [0, true], "the resumed package finishes with passing checks");
     const verified = result.json.verification.evidence.filter(e => e.source === "args.verify");
@@ -54,6 +103,7 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
     const run = JSON.parse(fs.readFileSync(path.join(result.json.journal, "run.json"), "utf8"));
     const checkCache = run.verificationPlan.env.FLOW_CHECK_CACHE;
     const cache = path.join(checkCache, "writer");
+    t.eq(run.verificationPlan.writerBlockedTools, ["cargo", "rustc"], "the run retains and deduplicates the tool policy from the base");
     t.ok(samePath(path.dirname(checkCache), path.join(f.w.zhome, "flow-cache")), "the check cache is under the Zodchi home");
     t.ok(samePath(run.verificationPlan.writerCache, cache), "the pinned writer cache uses the same repo slug");
     t.eq(fs.readFileSync(path.join(cache, "setup-ready"), "utf8"), "ready", "setup writes to the resolved writer cache");
@@ -63,10 +113,18 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
     for (const turn of turns.slice(0, 2)) {
       const env = turn.config["shell_environment_policy.set"];
       const roots = turn.config["sandbox_workspace_write.writable_roots"];
-      t.eq(Object.keys(env).sort(), [...Object.keys(writerEnv), privateName].sort(), `${turn.step} receives the writer variables`);
+      t.eq(Object.keys(env).sort(), [...Object.keys(writerEnv), privateName, "PATH"].sort(),
+        `${turn.step} receives the writer variables and native guard settings`);
       t.eq(env.CARGO_BUILD_JOBS, "4", `${turn.step} receives the pinned job limit`);
       t.ok(samePath(env.CARGO_TARGET_DIR, path.join(cache, "target")), `${turn.step} receives the pinned Cargo target`);
-      t.ok(roots.length === 1 && samePath(roots[0], cache), `${turn.step} has exactly one configured writable root`);
+      const token = path.basename(roots[1]);
+      const bin = path.join(result.json.journal, "writer-guard-bin", token);
+      t.ok(samePath(env.PATH.split(path.delimiter)[0].replace(/^"|"$/g, ""), bin), `${turn.step} prepends the native stand-ins`);
+      t.ok(roots.length === 2 && samePath(roots[0], cache)
+        && samePath(roots[1], path.join(result.json.journal, "writer-guard-inboxes", token)),
+      `${turn.step} adds only the per-turn inbox to the existing writer cache root`);
+      t.ok(!turn.prompt.includes(token) && !turn.prompt.includes(bin)
+        && turn.prompt.includes("Do not build or run tests"), `${turn.step} has the no-build rule with no guard paths or token`);
       t.ok(Object.keys(writerEnv).every(name => turn.prompt.includes(name)) && !turn.prompt.includes(cache),
         `${turn.step} names the variables in the prompt`);
       t.eq(env[privateName], privateValue, `${turn.step} keeps the screened variable in the shell configuration`);
@@ -76,6 +134,25 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, FIXED, s
 
     const writers = path.join(f.w.zhome, "flow-writers", id);
     const events = fs.readFileSync(path.join(result.json.journal, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    const intents = events.filter(event => event.writerBuildGuard?.mode === "native");
+    t.eq(intents.map(event => event.step), ["write", "write continue 1"], "both writer turns pin native enforcement");
+    t.eq(new Set(intents.map(event => event.writerBuildGuard.token)).size, 2, "each turn has a separate inbox");
+    for (const intent of intents) {
+      const request = JSON.parse(fs.readFileSync(path.join(result.json.journal, intent.request), "utf8"));
+      t.eq(request.role.config["shell_environment_policy.set"].PATH, undefined, "the pinned request omits inherited PATH");
+    }
+    const denials = events.filter(event => event.kind === "writer tool denied");
+    t.eq(denials.map(event => [event.step, event.tool]).sort(),
+      [["write", "cargo"], ["write", "rustc"], ["write continue 1", "cargo"], ["write continue 1", "rustc"]],
+      "resume projects the complete direct and nested receipts exactly once");
+    t.eq(new Set(denials.map(event => event.id)).size, 4, "each invocation gets a unique receipt");
+    const fields = ["kind", "id", "runId", "step", "round", "attempt", "tool", "invokedAtMs", "seq", "at"].sort();
+    t.ok(denials.every(event => event.runId === id && event.round === 0 && event.attempt === 1
+      && JSON.stringify(Object.keys(event).sort()) === JSON.stringify(fields)), "denials contain only the bounded public fields");
+    const latest = [...denials].sort((a, b) => b.invokedAtMs - a.invokedAtMs || b.seq - a.seq)[0];
+    t.eq((await status()).writerToolDenials, { count: 4, latest }, "status exposes the projected denials");
+    t.eq((await f.flow(["--resume", id])).code, 0, "a finished run can be resumed again");
+    t.eq((await status()).writerToolDenials, { count: 4, latest }, "repeated resume leaves status unchanged");
     t.ok(events.some(event => event.kind === "writer prepared"), "a writer workspace was prepared");
     t.ok(!fs.existsSync(writers), "the finished run has no writer workspace");
     const cleanup = events.find(event => event.kind === "cleanup");
