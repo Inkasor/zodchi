@@ -562,8 +562,13 @@ pub fn flow_wave_parallel(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
             let (code, waited) = wave.wait(w, exe, observations, id, 4)?;
             w.assertion("the wave finishes without escalations".into(),
                 code == 0 && waited["reconciler"] == "finished" && waited["escalations"] == json!([]))?;
-            w.assertion("every node is integrated".into(),
-                node_states(&waited).to_string() == json!({"math": "integrated", "other": "integrated", "after": "integrated"}).to_string())?;
+            w.assertion(
+                "every node is integrated".into(),
+                serde_json::to_vec(&node_states(&waited))?
+                    == serde_json::to_vec(&json!({
+                        "math": "integrated", "other": "integrated", "after": "integrated",
+                    }))?,
+            )?;
 
             let runs = wave.runs("code-package")?;
             observe(w, observations, "packageRuns", json!(runs.iter().map(|run| json!({
@@ -673,7 +678,10 @@ pub fn flow_wave_parallel(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
             w.assertion("attempts and both budgets are counted per node".into(),
                 json!(attempts) == json!([["math", 1, 0, 0], ["other", 1, 0, 0], ["after", 1, 0, 0]]))?;
             let (_, plain) = wave.command(w, exe, &["status", id])?;
-            w.assertion("status without --json prints the same JSON".into(), plain.to_string() == shape.to_string())?;
+            w.assertion(
+                "status without --json prints the same JSON".into(),
+                serde_json::to_vec(&plain)? == serde_json::to_vec(&shape)?,
+            )?;
 
             let (_, attention) = wave.flow_command(w, exe, &["attention", "--json"])?;
             let rows: Vec<_> = items(&attention).iter()
@@ -817,9 +825,10 @@ pub fn flow_wave_failure(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
                 w.assertion("wait returns 2 for a failed node".into(), code == 2)?;
                 w.assertion(
                     "failure propagates to every dependent".into(),
-                    node_states(&waited).to_string()
-                        == json!({"math": "failed", "dep": "blocked-by", "leaf": "blocked-by"})
-                            .to_string(),
+                    serde_json::to_vec(&node_states(&waited))?
+                        == serde_json::to_vec(&json!({
+                            "math": "failed", "dep": "blocked-by", "leaf": "blocked-by",
+                        }))?,
                 )?;
                 let causes: Vec<_> = items(&waited["nodes"])
                     .iter()

@@ -250,7 +250,7 @@ impl<'a> Fixture<'a> {
             .as_object()
             .ok_or_else(|| io::Error::other("expected helper answer object"))?
             .clone();
-        let last = body.keys().last().map(String::as_str) == Some("lineSha256");
+        let last = body.keys().next_back().map(String::as_str) == Some("lineSha256");
         let line_digest = body.shift_remove("lineSha256");
         let computed = self.digest(&serde_json::to_vec(&Value::Object(body))?)?;
         self.require(

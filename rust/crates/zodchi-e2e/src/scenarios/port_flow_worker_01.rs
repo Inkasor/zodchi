@@ -1659,8 +1659,19 @@ fn live_state(f: &FlowWorld, dir: &Path) -> io::Result<Value> {
     ]))
 }
 
-fn finished_state(f: &FlowWorld, dir: &Path) -> io::Result<(TreeState, Value, Vec<String>)> {
-    Ok((tree(dir)?, claim(f)?, f.steps()?))
+#[derive(PartialEq)]
+struct FinishedState {
+    journal: TreeState,
+    claim: Value,
+    steps: Vec<String>,
+}
+
+fn finished_state(f: &FlowWorld, dir: &Path) -> io::Result<FinishedState> {
+    Ok(FinishedState {
+        journal: tree(dir)?,
+        claim: claim(f)?,
+        steps: f.steps()?,
+    })
 }
 
 fn detached(w: &mut World, f: &FlowWorld, exe: &Path, obs: &mut Observations) -> io::Result<()> {
@@ -2830,7 +2841,7 @@ fn close_waiting_run(
         w,
         "resume prints the saved owner close without a model call or touching the earlier run",
         json!([restored.code, restored.value, steps, earlier_unchanged]),
-        json!([0, saved, before.2, true]),
+        json!([0, saved, before.steps, true]),
     )?;
     let after = finished_state(f, &dir)?;
     let repeated = reader(w, exe, &["close", id, "--reason", "A second reason."])?;
@@ -2851,7 +2862,7 @@ fn close_waiting_run(
         .iter()
         .find(|event| event["kind"] == "done" && event["step"] == "claim")
         .ok_or_else(|| io::Error::other("missing claim event"))?;
-    close_stored_claim(w, f, exe, obs, &dir, claim_event, &after.1, &after.2)
+    close_stored_claim(w, f, exe, obs, &dir, claim_event, &after)
 }
 
 fn close_stored_claim(
@@ -2861,8 +2872,7 @@ fn close_stored_claim(
     obs: &mut Observations,
     waiting_dir: &Path,
     claim_event: &Value,
-    original_claim: &Value,
-    original_steps: &[String],
+    original: &FinishedState,
 ) -> io::Result<()> {
     // The stored label contract accepts 60 characters, while fresh runs cap labels at 40.
     let id = "stored-code-package";
@@ -2930,7 +2940,7 @@ fn close_stored_claim(
             own["status"],
             other
         ]),
-        json!([0, "closed", id, "closed", original_claim]),
+        json!([0, "closed", id, "closed", original.claim]),
     )?;
     let restored = reader(w, exe, &["code-package", "--resume", id])?;
     let steps = f.steps()?;
@@ -2939,7 +2949,7 @@ fn close_stored_claim(
         w,
         "resume returns the stored long-label result without a model call",
         json!([restored.code, restored.value, steps]),
-        json!([0, closed.value, original_steps]),
+        json!([0, closed.value, original.steps]),
     )
 }
 

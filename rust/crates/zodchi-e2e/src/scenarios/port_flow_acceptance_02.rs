@@ -186,7 +186,8 @@ pub fn flow_release_acceptance_resume(
             "the handoff carries the exact finished scenario".into(),
             handoff["status"] == "finished"
                 && handoff["verdict"] == "pass"
-                && handoff["scenarios"].to_string() == r#"[{"id":"first","status":"pass"}]"#,
+                && serde_json::to_vec(&handoff["scenarios"])?.as_slice()
+                    == br#"[{"id":"first","status":"pass"}]"#,
         )
     })
 }
@@ -304,11 +305,11 @@ pub fn flow_release_acceptance_filters(
         );
         w.assertion(
             "the adapter retains matching domain cookies and explicitly asks for each checkbox state".into(),
-            json!(controls).to_string() == json!([
+            serde_json::to_vec(&controls)? == serde_json::to_vec(&json!([
                 {"cookies": ["parent", "host"], "origins": [base_url]},
                 {"selector": "#account", "state": true},
                 {"selector": "#account", "state": false},
-            ]).to_string(),
+            ]))?,
         )?;
 
         fs::write(&f.args, stale_plan)?;
@@ -383,9 +384,9 @@ pub fn flow_release_acceptance_evidence(
         )?;
         w.assertion(
             "blocked requests keep their path without query data".into(),
-            diagnostics["network"].to_string() == json!([
+            serde_json::to_vec(&diagnostics["network"])? == serde_json::to_vec(&json!([
                 {"kind": "blocked request", "method": "POST", "sameOrigin": true, "path": "/preferences"},
-            ]).to_string(),
+            ]))?,
         )?;
         let console = diagnostics["console"].as_array().map(|rows| {
             rows.iter()

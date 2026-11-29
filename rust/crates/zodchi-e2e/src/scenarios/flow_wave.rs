@@ -45,29 +45,6 @@ fn args_bytes(name: &str, repo: &Path, file: &str) -> io::Result<Vec<u8>> {
     .into_bytes())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wave_fixture_json_uses_node_insertion_order() -> io::Result<()> {
-        let mut plan = json!({"label":"wave","repo":"repo","packages":[
-            {"id":"a","args":"a.json"}, {"id":"b","args":"b.json","after":["a"]}
-        ]});
-        assert_eq!(
-            String::from_utf8(plan_bytes(&plan)?).unwrap(),
-            r#"{"label":"wave","repo":"repo","packages":[{"id":"a","args":"a.json"},{"id":"b","args":"b.json","after":["a"]}]}"#
-        );
-        plan["packages"][0]["after"] = json!([]);
-        plan["derived"] = json!(["src/a"]);
-        assert_eq!(
-            String::from_utf8(plan_bytes(&plan)?).unwrap(),
-            r#"{"label":"wave","repo":"repo","packages":[{"id":"a","args":"a.json","after":[]},{"id":"b","args":"b.json","after":["a"]}],"derived":["src/a"]}"#
-        );
-        Ok(())
-    }
-}
-
 pub fn validate(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let mut w = World::for_scenario(out, scratch, "flow-wave-validate")?;
     let result = (|| -> io::Result<()> {
@@ -144,4 +121,27 @@ pub fn validate(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()
         )?,
     )?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_fixture_json_uses_node_insertion_order() -> io::Result<()> {
+        let mut plan = json!({"label":"wave","repo":"repo","packages":[
+            {"id":"a","args":"a.json"}, {"id":"b","args":"b.json","after":["a"]}
+        ]});
+        assert_eq!(
+            String::from_utf8(plan_bytes(&plan)?).unwrap(),
+            r#"{"label":"wave","repo":"repo","packages":[{"id":"a","args":"a.json"},{"id":"b","args":"b.json","after":["a"]}]}"#
+        );
+        plan["packages"][0]["after"] = json!([]);
+        plan["derived"] = json!(["src/a"]);
+        assert_eq!(
+            String::from_utf8(plan_bytes(&plan)?).unwrap(),
+            r#"{"label":"wave","repo":"repo","packages":[{"id":"a","args":"a.json","after":[]},{"id":"b","args":"b.json","after":["a"]}],"derived":["src/a"]}"#
+        );
+        Ok(())
+    }
 }

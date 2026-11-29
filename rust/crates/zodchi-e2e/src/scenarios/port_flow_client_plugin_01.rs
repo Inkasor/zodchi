@@ -1381,7 +1381,7 @@ fn check_guide(
         assert(
             w,
             format!("guide reports the scoped {name}"),
-            work[name].to_string() == expected_work.to_string(),
+            serde_json::to_vec(&work[name])? == serde_json::to_vec(&expected_work)?,
         )?;
         let expected_empty = json!({
             "command": work[name]["command"], "state": "available", "items": [],
@@ -1389,7 +1389,7 @@ fn check_guide(
         assert(
             w,
             format!("guide distinguishes an empty {name} result from an unavailable reader"),
-            report["work"][name].to_string() == expected_empty.to_string(),
+            serde_json::to_vec(&report["work"][name])? == serde_json::to_vec(&expected_empty)?,
         )?;
         assert(
             w,
@@ -1475,7 +1475,7 @@ fn check_guide(
         assert(
             w,
             format!("guide marks failed {name} reads as unavailable"),
-            section.to_string() == expected.to_string(),
+            serde_json::to_vec(section)? == serde_json::to_vec(&expected)?,
         )?;
     }
     Ok(())

@@ -703,7 +703,11 @@ fn check(w: &mut World, message: &str, passed: bool) -> io::Result<()> {
 
 fn equal(w: &mut World, message: &str, actual: Value, expected: Value) -> io::Result<()> {
     // The original assertions also compare the order of fields in JSON objects.
-    check(w, message, actual.to_string() == expected.to_string())
+    check(
+        w,
+        message,
+        serde_json::to_vec(&actual)? == serde_json::to_vec(&expected)?,
+    )
 }
 
 fn run_entries(runs: &Path) -> io::Result<Vec<String>> {

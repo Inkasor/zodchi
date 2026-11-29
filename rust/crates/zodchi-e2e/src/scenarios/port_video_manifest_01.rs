@@ -397,7 +397,7 @@ impl Fixture<'_> {
                 format!("{name} puts lineSha256 last"),
                 answer
                     .as_object()
-                    .and_then(|fields| fields.keys().last())
+                    .and_then(|fields| fields.keys().next_back())
                     .map(String::as_str)
                     == Some("lineSha256"),
             )?;

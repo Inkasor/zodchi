@@ -106,11 +106,13 @@ fn fixture_checkout() -> io::Result<PathBuf> {
     Ok(checkout)
 }
 
+type RecordedCommand = (io::Result<(i32, String, String)>, Value);
+
 // A command in flight is needed to observe waits while fake turns are held.
 // Its record is appended on completion, just as the Node recorder does.
 #[allow(dead_code)]
 pub struct PendingCommand {
-    thread: thread::JoinHandle<(io::Result<(i32, String, String)>, Value)>,
+    thread: thread::JoinHandle<RecordedCommand>,
 }
 
 #[allow(dead_code)]

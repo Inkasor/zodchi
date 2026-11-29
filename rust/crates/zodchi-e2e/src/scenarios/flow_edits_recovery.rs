@@ -65,6 +65,8 @@ pub fn flow_edits_approve(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
     })
 }
 
+type RefusedEditCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
 pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     record_flow(
         bin,
@@ -73,7 +75,7 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
         "flow-edits-refused",
         "flow-edits-absent",
         |w, exe, observations| {
-            let cases: [(&str, &[(&str, &str)], &str); 4] = [
+            let cases: [RefusedEditCase<'_>; 4] = [
                 (
                     "absent",
                     &[("not in the file", "changed")],

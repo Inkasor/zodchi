@@ -264,17 +264,28 @@ fn held(w: &mut World, exe: &Path, keys: &[&str]) -> io::Result<String> {
     Ok(file)
 }
 
+struct ExpectedWaitReport<'a> {
+    code: i32,
+    mode: &'a str,
+    keys: &'a [&'a str],
+    done: &'a [&'a str],
+    pending: &'a [&'a str],
+}
+
 #[allow(dead_code)]
 fn check_report(
     w: &mut World,
     code: i32,
     out: &str,
-    expected_code: i32,
-    mode: &str,
-    keys: &[&str],
-    done: &[&str],
-    pending: &[&str],
+    expected: ExpectedWaitReport<'_>,
 ) -> io::Result<serde_json::Value> {
+    let ExpectedWaitReport {
+        code: expected_code,
+        mode,
+        keys,
+        done,
+        pending,
+    } = expected;
     w.assertion(format!("exit code of --{mode}"), code == expected_code)?;
     let report: serde_json::Value = serde_json::from_str(out)?;
     let jobs = report["jobs"]
@@ -384,7 +395,18 @@ fn wait_many_any(w: &mut World, exe: &Path) -> io::Result<()> {
         "--any wakes on completion before its deadline".into(),
         released.elapsed() < Duration::from_secs(15),
     )?;
-    let report = check_report(w, code, &out, 0, "any", &["a", "b"], &["a"], &["b"])?;
+    let report = check_report(
+        w,
+        code,
+        &out,
+        ExpectedWaitReport {
+            code: 0,
+            mode: "any",
+            keys: &["a", "b"],
+            done: &["a"],
+            pending: &["b"],
+        },
+    )?;
     delivered(w, &report["jobs"][0], "a.out")?;
     w.assertion(
         "pending b has no delivery".into(),
@@ -417,7 +439,18 @@ fn wait_many_remaining(w: &mut World, exe: &Path) -> io::Result<()> {
     )?;
     w.release("d")?;
     let (code, out, _) = all.finish(w)?;
-    let report = check_report(w, code, &out, 0, "all", &["c", "d"], &["c", "d"], &[])?;
+    let report = check_report(
+        w,
+        code,
+        &out,
+        ExpectedWaitReport {
+            code: 0,
+            mode: "all",
+            keys: &["c", "d"],
+            done: &["c", "d"],
+            pending: &[],
+        },
+    )?;
     for key in ["c", "d"] {
         let row = &report["jobs"][if key == "c" { 0 } else { 1 }];
         delivered(w, row, &format!("{key}.out"))?;
@@ -437,7 +470,18 @@ fn wait_many_remaining(w: &mut World, exe: &Path) -> io::Result<()> {
                 "2",
             ],
         )?;
-        let report = check_report(w, code, &out, 3, mode, &["e"], &[], &["e"])?;
+        let report = check_report(
+            w,
+            code,
+            &out,
+            ExpectedWaitReport {
+                code: 3,
+                mode,
+                keys: &["e"],
+                done: &[],
+                pending: &["e"],
+            },
+        )?;
         w.assertion(
             "timeout leaves e pending".into(),
             report["jobs"][0]["status"] == "running"
@@ -459,7 +503,18 @@ fn wait_many_remaining(w: &mut World, exe: &Path) -> io::Result<()> {
         None,
     )?;
     let (code, out, _) = call(w, exe, &["wait", "--any", "--list", &subset, "--keys", "b"])?;
-    let report = check_report(w, code, &out, 0, "any", &["b"], &["b"], &[])?;
+    let report = check_report(
+        w,
+        code,
+        &out,
+        ExpectedWaitReport {
+            code: 0,
+            mode: "any",
+            keys: &["b"],
+            done: &["b"],
+            pending: &[],
+        },
+    )?;
     delivered(w, &report["jobs"][0], "subset/b")?;
     w.assertion(
         "only the selected file was written".into(),
@@ -497,11 +552,13 @@ fn wait_many_remaining(w: &mut World, exe: &Path) -> io::Result<()> {
             w,
             code,
             &out,
-            2,
-            mode,
-            &["failed", "c"],
-            &["failed", "c"],
-            &[],
+            ExpectedWaitReport {
+                code: 2,
+                mode,
+                keys: &["failed", "c"],
+                done: &["failed", "c"],
+                pending: &[],
+            },
         )?;
         w.assertion(
             "the failed job has no delivery".into(),

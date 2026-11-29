@@ -1625,12 +1625,12 @@ fn binding(w: &mut World) -> io::Result<()> {
     );
 
     let (original, _) = engine("n_aaaa1111");
-    let frozen = original.display().to_string();
+    let frozen = serde_json::to_vec(&original.display())?;
     let copy = normalize(&original, &create_decl, &mut Bindings::default())?;
     checked(
         w,
         "the input view is not mutated and the result is a deep copy",
-        original.display().to_string() == frozen
+        serde_json::to_vec(&original.display())? == frozen
             && !std::ptr::eq(&original, &copy.view)
             && !std::ptr::eq(original.get("response")?, copy.view.get("response")?)
             && !std::ptr::eq(
@@ -2091,7 +2091,7 @@ fn substitution(w: &mut World) -> io::Result<()> {
         "headers":{"x-note":"{{noteId}}","{{noteId}}":"key-kept"},
         "body":{"{{noteId}}":"key","list":["{{noteId}}",{"deep":"pre-{{noteId}}-{{other}}-post"}],"count":1},
     });
-    let frozen = request.to_string();
+    let frozen = serde_json::to_vec(&request)?;
     let sub = substitute(&request, &names)?;
     eq!(w, "the path is replaced", sub["path"], "/notes/n_1/archive");
     eq!(
@@ -2128,7 +2128,7 @@ fn substitution(w: &mut World) -> io::Result<()> {
     checked(
         w,
         "the request is not mutated",
-        request.to_string() == frozen && !std::ptr::eq(&request, &sub),
+        serde_json::to_vec(&request)? == frozen && !std::ptr::eq(&request, &sub),
     )?;
     eq!(
         w,
@@ -2357,19 +2357,19 @@ impl EffectGraph {
         node
     }
 
-    fn from_json(&mut self, value: &Value) -> Node {
+    fn add_json(&mut self, value: &Value) -> Node {
         let value = match value {
             Value::Object(fields) => EffectValue::Object(
                 Prototype::Ordinary,
                 fields
                     .iter()
-                    .map(|(key, child)| (EffectKey::Text(key.clone()), self.from_json(child)))
+                    .map(|(key, child)| (EffectKey::Text(key.clone()), self.add_json(child)))
                     .collect(),
             ),
             Value::Array(items) => EffectValue::Array(
                 items
                     .iter()
-                    .map(|child| Some(self.from_json(child)))
+                    .map(|child| Some(self.add_json(child)))
                     .collect(),
             ),
             Value::Number(number) => EffectValue::Number(number.as_f64().unwrap_or(f64::NAN)),
@@ -2503,13 +2503,13 @@ fn good_effects() -> Value {
 
 fn effect_fixture() -> (EffectGraph, Node) {
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&good_effects());
+    let root = graph.add_json(&good_effects());
     (graph, root)
 }
 
 fn validate_json_effects(value: Value, seen: f64) -> Option<&'static str> {
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&value);
+    let root = graph.add_json(&value);
     graph.validate(root, seen)
 }
 
@@ -2533,7 +2533,7 @@ fn effects(w: &mut World) -> io::Result<()> {
         Value::Null
     );
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&json!({"rows":{"t":[{"a":1}]},"calls":[],"jobs":[]}));
+    let root = graph.add_json(&json!({"rows":{"t":[{"a":1}]},"calls":[],"jobs":[]}));
     let table = graph.field(graph.field(root, "rows")?, "t")?;
     let row = graph.index(table, 0)?;
     let EffectValue::Object(prototype, _) = &mut graph.0[row] else {
@@ -2548,9 +2548,9 @@ fn effects(w: &mut World) -> io::Result<()> {
     );
 
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&json!({"rows":{"t":[{}]},"calls":[],"jobs":[]}));
+    let root = graph.add_json(&json!({"rows":{"t":[{}]},"calls":[],"jobs":[]}));
     let row = graph.index(graph.field(graph.field(root, "rows")?, "t")?, 0)?;
-    let shared = graph.from_json(&json!({"v":1}));
+    let shared = graph.add_json(&json!({"v":1}));
     graph.set(row, EffectKey::Text("a".into()), shared)?;
     graph.set(row, EffectKey::Text("b".into()), shared)?;
     eq!(
@@ -2635,7 +2635,7 @@ fn effects(w: &mut World) -> io::Result<()> {
         } else {
             json!({"jobs":[{}]})
         };
-        let root = graph.from_json(&merged(good_effects(), patch));
+        let root = graph.add_json(&merged(good_effects(), patch));
         let parent = graph.field(root, section)?;
         let array = if section == "rows" {
             graph.field(parent, "notes")?
@@ -2652,7 +2652,7 @@ fn effects(w: &mut World) -> io::Result<()> {
         malformed(w, label, graph.validate(root, 0.0))?;
     }
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&merged(good_effects(), json!({"rows":{"notes":[{}]}})));
+    let root = graph.add_json(&merged(good_effects(), json!({"rows":{"notes":[{}]}})));
     let row = graph.index(graph.field(graph.field(root, "rows")?, "notes")?, 0)?;
     let one = graph.add(EffectValue::Number(1.0));
     let three = graph.add(EffectValue::Number(3.0));
@@ -2660,7 +2660,7 @@ fn effects(w: &mut World) -> io::Result<()> {
     graph.set(row, EffectKey::Text("tags".into()), sparse)?;
     malformed(w, "a hole in an array", graph.validate(root, 0.0))?;
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&merged(good_effects(), json!({"jobs":[{}]})));
+    let root = graph.add_json(&merged(good_effects(), json!({"jobs":[{}]})));
     let job = graph.index(graph.field(root, "jobs")?, 0)?;
     let one = graph.add(EffectValue::Number(1.0));
     graph.set(job, EffectKey::Symbol("k".into()), one)?;
@@ -2680,7 +2680,7 @@ fn effects(w: &mut World) -> io::Result<()> {
     malformed(w, "a text effects", validate_json_effects(json!("x"), 0.0))?;
 
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&merged(
+    let root = graph.add_json(&merged(
         good_effects(),
         json!({"rows":{"notes":[{"id":"c"}]}}),
     ));
@@ -2688,7 +2688,7 @@ fn effects(w: &mut World) -> io::Result<()> {
     graph.set(row, EffectKey::Text("self".into()), row)?;
     malformed(w, "a cycle in a row", graph.validate(root, 0.0))?;
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&merged(good_effects(), json!({"jobs":[{"x":[]}]})));
+    let root = graph.add_json(&merged(good_effects(), json!({"jobs":[{"x":[]}]})));
     let job = graph.index(graph.field(root, "jobs")?, 0)?;
     let list = graph.field(job, "x")?;
     graph.0[list] = EffectValue::Array(vec![Some(job)]);
@@ -2707,7 +2707,7 @@ fn effects(w: &mut World) -> io::Result<()> {
     )?;
 
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&json!({"rows":{"t":[{}]},"calls":[],"jobs":[]}));
+    let root = graph.add_json(&json!({"rows":{"t":[{}]},"calls":[],"jobs":[]}));
     let mut tail = graph.index(graph.field(graph.field(root, "rows")?, "t")?, 0)?;
     for _ in 0..200_000 {
         let next = graph.add(EffectValue::Object(Prototype::Ordinary, BTreeMap::new()));
@@ -2743,13 +2743,13 @@ fn effects(w: &mut World) -> io::Result<()> {
         &mut Bindings::default(),
     )?;
     let mut graph = EffectGraph::default();
-    let root = graph.from_json(&json!({"rows":{"notes":[{}]},"calls":[],"jobs":[]}));
+    let root = graph.add_json(&json!({"rows":{"notes":[{}]},"calls":[],"jobs":[]}));
     let row = graph.index(graph.field(graph.field(root, "rows")?, "notes")?, 0)?;
     let id = normalized.view.get(NOTE_AT)?;
     let bound = if id.is_bound() {
         graph.add(EffectValue::Reference)
     } else {
-        graph.from_json(&id.display())
+        graph.add_json(&id.display())
     };
     graph.set(row, EffectKey::Text("id".into()), bound)?;
     checked(

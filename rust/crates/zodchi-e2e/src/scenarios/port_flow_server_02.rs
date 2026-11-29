@@ -339,10 +339,9 @@ impl ServerUser {
             }
         };
         let result = (|| {
-            let address = server.wait_for_address().map_err(|error| {
+            let address = server.wait_for_address().inspect_err(|error| {
                 trace["readinessError"] = json!(error.to_string());
                 trace["timedOut"] = json!(error.kind() == io::ErrorKind::TimedOut);
-                error
             })?;
             observe(w, observations, "serverListening", json!(address));
             let token_file = w.dir.join("flow-token");

@@ -104,12 +104,10 @@ pub fn run() -> Result<(), Error> {
                 return Err(io::Error::other("stdin reader disconnected before EOF").into());
             }
             Err(RecvTimeoutError::Timeout) => {
-                if flow
+                if let Some(turn) = flow
                     .pending
-                    .front()
-                    .is_some_and(|turn| turn.due <= Instant::now())
+                    .pop_front_if(|turn| turn.due <= Instant::now())
                 {
-                    let turn = flow.pending.pop_front().expect("turn deadline");
                     flow.finish(turn)?;
                 }
             }
