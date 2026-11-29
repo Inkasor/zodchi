@@ -1276,13 +1276,13 @@ fn continuation(w: &mut World, exe: &Path, observations: &mut Observations) -> i
         review["role"].is_object() && review["role"].get("config").is_none(),
     )?;
     let review_prompt = prompt(&review)?;
-    let zhome = w.zhome.to_string_lossy();
+    let zhome = w.zhome.to_string_lossy().into_owned();
     for body in [prompt(&write)?, review_prompt] {
         check(
             w,
             "machine path rewrites reach both prompts without refusing the brief",
             body.contains("Workspace folders: <repo> and <zodchi-home>")
-                && !body.contains(zhome.as_ref()),
+                && !body.contains(zhome.as_str()),
         )?;
         check(
             w,

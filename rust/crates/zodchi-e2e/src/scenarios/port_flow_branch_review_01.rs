@@ -1,4 +1,4 @@
-use super::{observe, record_flow, Observations};
+use super::{observe, record_flow};
 use crate::{
     flow_world::{fixture_commit, git, FlowWorld, FIXED},
     harness::World,
