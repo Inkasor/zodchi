@@ -1,6 +1,6 @@
 # Research release audit
 
-Source examined: Zodchi `1.0.8`, research workflow `1`, from the package snapshot `56c14df02162497a850e8989921bc5d0da643509` (tree `4a61abd266855e3f5200312250c46475611a9b05`). This audit observed the checked-in source and fixture assertions. Runtime results below are expectations from those fixtures.
+The source review used commit `d6369703aa00225e3fe78151f6cee85598f0327a`. The Windows execution below used native scenario binaries from `e73befd5855fab43d95b0bdab28624ae547c3a5b` with scripted model responses.
 
 ## Public CLI and source boundary
 
@@ -19,4 +19,12 @@ Source examined: Zodchi `1.0.8`, research workflow `1`, from the package snapsho
 
 `research::cite` allows at most 40 inclusive lines in an existing numbered attachment. The checker excerpt can include up to two extra lines on either side. An unknown alias, out-of-bounds range or range of 41 or more lines goes to `facts.json.mechanicalNotFound` and the owner list's missing-facts section. The case can still reach owner decisions. Clarify that consequence in the research guide, which currently states only the citation limit. A controlled boundary case should capture the outcome for 40 and 41 cited lines. [Range validation](../../rust/crates/zodchi-flow-research/src/research.rs#L1230) · [Report and list](../../rust/crates/zodchi-flow-research/src/research.rs#L972)
 
-The lead can run `zodchi-e2e --bin-dir <dir> --out <dir> <scenario>` against the release candidate with the IDs above. Attach the exit codes, waiting and final CLI output, and retained artifacts, plus recorded submissions, retries, repeated commands and elapsed time. Report slot waiting separately from command execution if recorded. This audit has no execution receipts or timing measurements. [Runner and scenario registry](../../rust/crates/zodchi-e2e/src/main.rs)
+## Windows execution
+
+| Scenario | CLI commands | Passed assertions |
+|---|---:|---:|
+| `flow-research-owner-resume` | 17 | 46 |
+| `flow-research-contradicted` | 3 | 9 |
+| `flow-research-unknown` | 11 | 45 |
+
+Run these IDs with `zodchi-e2e --bin-dir <dir> --out <dir> <scenario>` to reproduce the receipts. Each count covers one successful scenario execution. The recorded command traces have no separate slot-wait timing. [Native runner](../../rust/crates/zodchi-e2e/src/main.rs)
