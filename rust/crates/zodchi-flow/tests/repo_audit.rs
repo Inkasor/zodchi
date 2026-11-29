@@ -7,6 +7,13 @@ use std::{
 use zodchi_core::util::read_stored;
 use zodchi_flow_engine::{boundary::CUT_EXIT, journal::new_run_id};
 
+#[path = "support/fixture_binaries.rs"]
+mod fixture_binaries;
+
+fn checkout() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap()
+}
+
 const PATH: &str = "src/parse[1].txt";
 const LEFT: &str = "parse left pinned\nreturn zero\n";
 const RIGHT: &str = "parse right pinned\nreturn error\n";
@@ -84,20 +91,13 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], cut: Option<&str>) -> Output {
-        let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(3)
-            .unwrap();
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.current_dir(&self.root)
             .args(["--exact", "fixture_cli", "--nocapture"])
             .env("ZODCHI_REPO_AUDIT_FIXTURE_ARGS", json!(args).to_string())
             .env("ZODCHI_HOME", self.root.join("zodchi"))
-            .env("ZODCHI_ROLES", checkout.join("roles"))
-            .env(
-                "ZODCHI_CODEX_BIN",
-                checkout.join("scripts/e2e/fake-codex-flow.mjs"),
-            )
+            .env("ZODCHI_ROLES", checkout().join("roles"))
+            .env("ZODCHI_CODEX_BIN", &fixture_binaries::binaries().flow_codex)
             .env("ZODCHI_DENYLIST", self.root.join("private-words.txt"))
             .env("CODEX_HOME", self.root.join("codex"))
             .env_remove("OPENAI_API_KEY")

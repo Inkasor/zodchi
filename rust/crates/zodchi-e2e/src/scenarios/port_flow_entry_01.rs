@@ -566,7 +566,7 @@ fn check_skill_contract(w: &mut World, root: &Path) -> io::Result<()> {
                 .is_some_and(|s| !s.is_empty()))
     )?;
     for doc in ["docs/flow.md", "docs/watching.md"] {
-        check_public_doc(w, root, doc)?;
+        check_public_doc(w, root, &skill, doc)?;
     }
     for command in [
         r#"zodchi flow guide --repo "<directory>""#,
