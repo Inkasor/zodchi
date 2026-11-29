@@ -7,25 +7,28 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { createPairScratch } from './e2e/pair-scratch.mjs';
+import * as assetRound from './e2e/pairs/flow-asset-round.mjs';
+import * as budget from './e2e/pairs/flow-budget.mjs';
 import * as checkRecords from './e2e/pairs/flow-check-records.mjs';
 import * as cleanup from './e2e/pairs/flow-cleanup.mjs';
 import * as editsRecovery from './e2e/pairs/flow-edits-recovery.mjs';
 import * as methodQuestion from './e2e/pairs/flow-method-question.mjs';
 import * as rubricProbe from './e2e/pairs/flow-rubric-probe.mjs';
 import * as workspaceAudit from './e2e/pairs/flow-workspace-audit.mjs';
+import * as videoManifest from './e2e/pairs/video-manifest.mjs';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const id = 'gateway-wait-keys-first-missing';
 const isolated = 'flow-isolated-apply';
 const cliCommands = 'cli-commands';
 const flowComparators = new Map();
-for (const group of [checkRecords, cleanup, editsRecovery, methodQuestion, rubricProbe, workspaceAudit]) {
+for (const group of [assetRound, budget, checkRecords, cleanup, editsRecovery, methodQuestion, rubricProbe, workspaceAudit]) {
   for (const scenario of group.scenarios) {
     if (flowComparators.has(scenario)) throw new Error(`duplicate comparator for ${scenario}`);
     flowComparators.set(scenario, group.compare);
   }
 }
-const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', isolated, cliCommands, ...flowComparators.keys()];
+const scenarios = [id, 'cli-status', 'cli-submit-pipe', 'gateway-batch-submit', 'gateway-wait-many', 'cli-parallel-jobs', 'flow-wave-validate', isolated, cliCommands, ...flowComparators.keys(), ...videoManifest.scenarios];
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(project, 'rust', 'target'));
 const manifestFile = 'scripts/e2e/oracle/manifest.json';
@@ -65,6 +68,13 @@ function bindFlowFixture(record, executable, expected) {
 }
 
 export function compare(a, b, nodeExe, rustExe, nodeSource = project) {
+  if (videoManifest.scenarios.includes(a.scenario) || videoManifest.scenarios.includes(b.scenario)) {
+    for (const [lane, source] of [[a, nodeSource], [b, project]]) {
+      const helper = path.join(source, 'scripts', 'e2e', 'fixtures', 'video-manifest-v1.mjs');
+      if (lane.commands.some(command => command.argv?.[0] !== helper)) throw new Error('video helper belongs to another checkout');
+    }
+    return videoManifest.compare(a, b, nodeExe, rustExe);
+  }
   const flowCompare = flowComparators.get(a.scenario) ?? flowComparators.get(b.scenario);
   if (flowCompare) {
     const left = bindFlowFixture(a, nodeExe, path.join(nodeSource, 'scripts', 'e2e', 'fake-codex-flow.mjs'));

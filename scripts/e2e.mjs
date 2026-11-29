@@ -74,7 +74,9 @@ const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(
 if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
 const recordFlow = Boolean(record && flowRecordScenarios.includes(record.scenario));
-if (record && (argv.length !== 1 || !recordFlow || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+const recordVideo = Boolean(record && ["video-manifest-init", "video-manifest-check", "video-manifest-renders",
+  "video-manifest-status", "video-manifest-paths"].includes(record.scenario));
+if (record && (argv.length !== 1 || (!recordFlow && !recordVideo) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
 if (recordFlow) record.observations = [];
 // Windows keeps the executable of a detached worker locked until it exits. Keep candidate test workers off the
 // build artifacts so the next package can rebuild into the same Cargo target directory.
@@ -1498,6 +1500,7 @@ function build() {
   const dir = path.join(ROOT, "scripts", "e2e", "scenarios");
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".mjs")).sort() : [];
   const helpers = { scenario, world, repo, prompt, zodchi, run, ZODCHI, serve, admin, user, finished, flowWorld, gitOut, blobOf, samePath, ROOT, FAKE, FAKE_FLOW, STUB, FIXED, scratch };
+  if (recordVideo) helpers.videoRecording = { record, checkStartup };
   for (const f of files) (await import(pathToFileURL(path.join(dir, f)).href)).default(helpers);
 }
 

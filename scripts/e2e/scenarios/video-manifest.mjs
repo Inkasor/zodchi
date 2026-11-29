@@ -27,13 +27,6 @@ function snapshot(dir) {
   return entries;
 }
 
-// In scripts/e2e.mjs, admit the five video-manifest scenario IDs to --record
-// independently of recordFlow. Pass videoRecording: { record, checkStartup }
-// in the registration helpers only for that mode. The normal verdict/write
-// block writes this record. In scripts/e2e-pair.mjs import
-// ./e2e/pairs/video-manifest.mjs and dispatch its compare before
-// bindFlowFixture. Add its scenarios to the selectable IDs and pin an oracle
-// revision containing the recording hook for each ID in e2e/oracle/manifest.json.
 export default function register({ scenario, ROOT, videoRecording }) {
   const helper = path.join(ROOT, "scripts/e2e/fixtures/video-manifest-v1.mjs");
   const record = videoRecording?.record;
