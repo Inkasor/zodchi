@@ -508,8 +508,8 @@ pub fn handle_reply(
             return fail("--answered and --no-new-decisions apply only to design-brief.");
         }
         let gaps = waiting["gaps"].as_array().expect("waiting review gaps");
-        let mut decisions = (input.read_input)(file, false)
-            .and_then(|answer| gap_decisions(&answer, gaps))
+        let answer = (input.read_input)(file, false)?;
+        let mut decisions = gap_decisions(&answer, gaps)
             .map_err(|error| invalid_gap_reply(gaps, error))?;
         let scrubber = Scrubber::new(config)?;
         let places = (input.private_places)(config, run);
