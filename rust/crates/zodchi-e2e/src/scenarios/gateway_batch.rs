@@ -49,6 +49,12 @@ pub fn wait_many(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<(
 
 pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let mut w = World::for_scenario(out, scratch, "gateway-batch-submit")?;
+    let exe = bin.join(if cfg!(windows) {
+        "zodchi.exe"
+    } else {
+        "zodchi"
+    });
+    let fixture = std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_FIXTURE");
     let result = (|| {
         fs::create_dir_all(&w.repo)?;
         let repo = w.repo.clone();
@@ -66,11 +72,10 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
         )?;
         w.assertion("git init repo".into(), code == 0)?;
         fs::write(repo.join(".gitignore"), ".agent-tmp/\n")?;
-        let exe = bin.join(if cfg!(windows) {
-            "zodchi.exe"
-        } else {
-            "zodchi"
-        });
+        // The Git setup uses the ordinary environment. All following children are CLI calls.
+        if let Some(path) = &fixture {
+            w.set_command_fixture(&exe, path.as_os_str().into())?;
+        }
         submit_preflight(&mut w, &exe)
     })();
     let verdict = match &result {
@@ -85,7 +90,36 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
             "assertions": w.assertions, "verdict": verdict
         }))?,
     )?;
-    result
+    result?;
+    if fixture.is_some() {
+        record_trial_delivery(&mut w, &exe)?;
+    }
+    Ok(())
+}
+
+fn record_trial_delivery(w: &mut World, exe: &Path) -> io::Result<()> {
+    // Record a new wait on the completed jobs after the original trace is saved.
+    let jobs = r#"[{"key":"plain","out":"delivered/plain.txt"},{"key":"attached","out":"delivered/attached.txt"},{"key":"structured","out":"delivered/structured.json"},{"key":"k1","out":"delivered/k1.txt"},{"key":"k2","out":"delivered/k2.txt"}]"#;
+    let file = list(w, "trial-delivery", jobs, None)?;
+    w.out = w.out.join("delivery");
+    fs::create_dir(&w.out)?;
+    w.commands.clear();
+    let result = call(
+        w,
+        exe,
+        &["wait", "--all", "--list", &file, "--wait-sec", "30"],
+    );
+    fs::write(
+        w.out.join("command.json"),
+        serde_json::to_vec_pretty(&w.commands[0])?,
+    )?;
+    let (code, _, _) = result?;
+    if code != 0 {
+        return Err(io::Error::other(format!(
+            "trial delivery wait exited {code}"
+        )));
+    }
+    Ok(())
 }
 
 // The caller supplies a JSON string in Node's property order: list input bytes
