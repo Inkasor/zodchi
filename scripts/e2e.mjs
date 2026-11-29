@@ -63,7 +63,6 @@ const binaries = ["zodchi" + EXE, "zodchi-server" + EXE];
 const wanted = argv;
 
 const flowRecordScenarios = [
-  "flow-cleanup-under-limit",
   "flow-workspace-audit-search",
   "flow-package-budget",
   "flow-package-no-progress",
@@ -77,8 +76,7 @@ if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch ro
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
 const recordFlow = Boolean(record && flowRecordScenarios.includes(record.scenario));
 if (record && (argv.length !== 1 || !recordFlow || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
-const recordCleanup = recordFlow && record.scenario.startsWith("flow-cleanup-");
-if (recordFlow) record.observations = recordCleanup ? Object.create(null) : [];
+if (recordFlow) record.observations = [];
 // Windows keeps the executable of a detached worker locked until it exits. Keep candidate test workers off the
 // build artifacts so the next package can rebuild into the same Cargo target directory.
 const runBinDir = WIN && (binOption || profile === "check") ? path.join(scratch, "bin") : binDir;
@@ -119,10 +117,6 @@ class Trace {
     this.file = path.join(traces, `${name}.log`);
     this.lines = [];
     this.cleanups = [];
-    if (recordCleanup) this.observeCleanup = (key, value) => {
-      if (Object.hasOwn(record.observations, key)) throw new Error(`duplicate cleanup observation: ${key}`);
-      record.observations[key] = value;
-    };
   }
   get recordingFlow() { return recordFlow; }
   log(text) {
