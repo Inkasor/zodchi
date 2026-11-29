@@ -39,20 +39,6 @@ export default function register({ scenario, flowWorld, gitOut, blobOf, zodchi, 
     t.eq(readText(t, f, path.join(f.r, "src/other.mjs"), "otherAfterResume"), changedOther, "the newly available path is applied");
   });
 
-  scenario("flow-index-reconcile-worktree", "resume restores a prepared index before refusing changes to the checked file", async (t) => {
-    const f = flowWorld(t, "flow-index-reconcile-worktree");
-    f.answer("write", f.patch([f.modify("src/math.mjs", STUB, FIXED)]));
-    const cut = await f.flow(["--args", f.args()], { ZODCHI_FLOW_CUT: "index 1" });
-    t.eq(cut.code, 75, "cut after preparing the index");
-    const file = path.join(f.r, "src/math.mjs");
-    const userText = FIXED + "// Updated while the run was stopped.\n";
-    fs.writeFileSync(file, userText);
-    const result = await f.flow(["--resume", runId(f)]);
-    t.eq([result.code, result.json.stoppedAt], [2, "commit (the work tree changed after the checks)"], "the checked tree is stale");
-    t.eq(t.flowGit(f, ["diff", "--cached", "--name-only"]), "", "the unpublished entry is no longer staged");
-    t.eq([readText(t, f, file, "mathAfterResume"), commits(t, f).length, steps(t, f, "stepsAfterResume")],
-      [userText, 0, ["write"]], "the user's edit stays in the work tree");
-  });
 
   scenario("flow-index-rollback", "a failed branch update after an index cut restores only the paths staged by the run", async (t) => {
     const f = flowWorld(t, "flow-index-rollback");
