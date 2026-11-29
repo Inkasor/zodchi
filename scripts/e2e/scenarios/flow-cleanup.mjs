@@ -11,13 +11,14 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
     .trim().split("\n").map(JSON.parse);
   const observePaths = (t, name, ...files) =>
     t.observeCleanup?.(name, files.map(file => [file, fs.existsSync(file)]));
-  const fixtureRead = (root, file, encoding = "utf8") => {
+  const fixturePath = (root, file) => {
     const relative = path.relative(fs.realpathSync(root), fs.realpathSync(file));
     if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
       throw new Error(`cleanup observation outside its fixture: ${file}`);
     }
-    return fs.readFileSync(file, encoding);
+    return file;
   };
+  const fixtureRead = (root, file, encoding = "utf8") => fs.readFileSync(fixturePath(root, file), encoding);
   const stageCommit = (stage) => {
     const head = fixtureRead(stage, path.join(stage, ".git", "HEAD"));
     const ref = /^ref: (refs\/heads\/(?:main|master))\r?\n$/.exec(head)?.[1];
@@ -27,23 +28,23 @@ export default function register({ scenario, flowWorld, gitOut, zodchi, samePath
     const file = path.join(stage, ".git", "objects", oid.slice(0, 2), oid.slice(2));
     return [head, oid, [...fixtureRead(stage, file, null)]];
   };
+  const directoryBytes = file => {
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink()) return 0;
+    return stat.isDirectory()
+      ? fs.readdirSync(file).reduce((sum, name) => sum + directoryBytes(path.join(file, name)), 0)
+      : stat.size;
+  };
   const busySizes = (f, report) => {
     const flows = path.join(f.w.zhome, "flows");
     const [run] = fs.readdirSync(flows).filter(name => /^\d{8}-\d{6}-[0-9a-f]{6}$/.test(name));
     if (!run) throw new Error("missing busy run");
     const journal = path.join(flows, run);
     const expected = [journal, path.join(journal, "tmp"), path.join(f.w.zhome, "flow-writers", run)];
-    const size = file => {
-      const stat = fs.lstatSync(file);
-      if (stat.isSymbolicLink()) return 0;
-      return stat.isDirectory()
-        ? fs.readdirSync(file).reduce((sum, name) => sum + size(path.join(file, name)), 0)
-        : stat.size;
-    };
     return report.kept.filter(row => row.reason === "run has a live worker or lock owner").map(row => {
       const file = expected.find(file => samePath(file, row.path));
       if (!file || !fs.lstatSync(file).isDirectory()) throw new Error("unexpected busy keep path");
-      return [file, size(file)];
+      return [file, directoryBytes(file)];
     });
   };
   const sweepEvents = (t, f, result) => {
@@ -369,6 +370,11 @@ while (!fs.existsSync(${JSON.stringify(release)})) {
       t.ok(sweeps.some(event => event.bytesBefore > event.bytesAfter),
         "the automatic sweep records its byte counts");
       observePaths(t, "busyAfter", oldBuild);
+      if (t.observeCleanup) {
+        const checks = path.join(busy.w.zhome, "flow-checks");
+        const checkout = fixturePath(busy.w.zhome, path.join(checks, fs.readdirSync(checks)[0], "checkout"));
+        t.observeCleanup("busyCheckoutBytes", [checkout, directoryBytes(checkout)]);
+      }
       t.observeCleanup?.("busySweeps", sweeps);
     }
   });

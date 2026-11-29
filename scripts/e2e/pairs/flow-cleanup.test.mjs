@@ -241,20 +241,29 @@ function commandRecord(lane, sharedBatch) {
 
   const busy = record("flow-cleanup-busy-cache", lane, []);
   const busyId = runId.replace("150000", "150300");
-  report(busy, ["--apply"]);
-  report(busy, ["--apply"]);
   const { home: busyHome, slug } = commandPackage(busy, busyId, "node wait-check.mjs");
+  const completed = busy.data.commands.pop();
   const busyCheck = join(busyHome, "flow-checks", slug);
   const busyCache = join(busyHome, "flow-cache", slug);
   const writer = join(busyCache, "writer");
   const old = join(writer, leaf);
+  report(busy, ["--apply"]);
+  busy.run(["cleanup", "--apply"], {
+    apply: true, items: [{ path: writer, kind: "build-cache", sizeBytes: 9, reason: "inactive build artifacts", removed: false }],
+    kept: [], errors: [writer + ": the check slot is busy or has an unsettled child"], totalBytes: 9, bytesFreed: 0,
+  });
+  busy.data.commands.at(-1).code = 2;
+  busy.data.commands.push(completed);
   data.commands.push(...busy.data.commands.slice(1));
   Object.assign(seen, busy.data.observations, {
     busyRecord: [join(busy.dir, "check-ready"), "ready", join(busyCheck, "repository.json"),
       JSON.stringify({ path: busy.repo, lastUsed: "2026-11-29T15:03:00.000Z" })],
     busyKeptBefore: [], busyKeptAfter: [], busyCaches: [[busyCheck, true], [busyCache, true]],
     busyBuild: [[old, true]], busyAfter: [[old, false]],
-    busySweeps: [{ path: writer, at: "2026-11-29T15:04:00.000Z", seq: 5,
+    busyCheckoutBytes: [join(busyCheck, "checkout"), 2400],
+    busySweeps: [{ path: join(busyCheck, "checkout"), at: "2026-11-29T15:04:00.000Z", seq: 4,
+      kind: "cleanup", action: "build-cache sweep", error: null, bytesBefore: 2400, bytesAfter: 2400 },
+    { path: writer, at: "2026-11-29T15:04:00.000Z", seq: 5,
       kind: "cleanup", action: "build-cache sweep", error: null, bytesBefore: 9, bytesAfter: 0 }],
   });
   assertions("the fixture copy has the seed baseline commit", "checkout publication preserves the repository record",
@@ -304,6 +313,20 @@ test("rejects a reused batch and a wrong destination even when archive observati
     changeJson(right, commandIndex, report => { report.items[1].movedTo = changed; });
     right.observations.sharedArchives[1][0] = changed;
     assert.throws(() => comparePair(left, right), error);
+  }
+});
+
+test("binds the busy diagnostic and both sweep events to the measured fixture", () => {
+  for (const mutate of [
+    r => { r.commands.at(-2).code = 0; },
+    r => { changeJson(r, r.commands.length - 2, report => { report.errors = ["slot busy"]; }); },
+    r => { r.observations.busyCheckoutBytes[1]++; },
+    r => { r.observations.busySweeps[0].bytesAfter--; },
+    r => { r.observations.busySweeps.pop(); },
+  ]) {
+    const right = commandRecord("rust", true);
+    mutate(right);
+    assert.throws(() => comparePair(commandRecord("node", true), right));
   }
 });
 

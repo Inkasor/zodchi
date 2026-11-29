@@ -294,7 +294,7 @@ function lane(record, exe) {
 
   const batches = new Set();
   function cleanup(world, flags, catalog, { required = [], diagnostic, verify, liveRows } = {}) {
-    const out = world.flow(["cleanup", ...flags]);
+    const out = world.flow(["cleanup", ...flags], diagnostic ? 2 : 0);
     const text = utf8([...out.stdout], "cleanup stdout");
     out.stdout = boundJson(text, (report, bind) => {
       const apply = flags.includes("--apply");
@@ -697,27 +697,41 @@ function lane(record, exe) {
       bind(["path"], data.path, marker("busy repo"));
       bind(["lastUsed"], data.lastUsed, marker("lastUsed"));
     }));
-    function busyCleanup(key) {
+    function busyCleanup(key, options) {
       const rows = observed(key);
       requireValue(Array.isArray(rows), key + " sizes");
-      cleanup(busy, ["--apply"], busyEntries, { liveRows: [...rows],
-        verify: report => equal(report.items, [], "busy cache removal plan") });
+      cleanup(busy, ["--apply"], busyEntries, { liveRows: [...rows], ...options });
     }
-    busyCleanup("busyKeptBefore");
+    busyCleanup("busyKeptBefore", { verify: report => equal(report.items, [], "busy cache removal plan") });
     paths("busyCaches", [[busy.parent, true], [busyHome, true]]);
-    busyCleanup("busyKeptAfter");
+    busyCleanup("busyKeptAfter", {
+      required: [item("busy writer", "build-cache", false)],
+      verify: report => equal([report.items.length, report.items[0].sizeBytes, report.items[0].reason],
+        [1, length("old build"), "inactive build artifacts"], "protected build cache"),
+      diagnostic(errors, bind) {
+        const suffix = ": the check slot is busy or has an unsettled child";
+        equal(errors, [busyWriter + suffix], "protected build diagnostic");
+        bind(["errors", 0], errors[0], marker("busy writer") + suffix);
+      },
+    });
     paths("busyBuild", [[busyArtifact, true]]);
     const completed = packageStep(busy, { check: "node wait-check.mjs", busy: true });
     equal(completed.run, busyRun, "busy completed runId");
     paths("busyAfter", [[busyArtifact, false]]);
     const sweeps = observed("busySweeps");
-    requireValue(Array.isArray(sweeps) && sweeps.length === 1, "busy sweep events");
-    const { path: swept, at: time, ...sweep } = sweeps[0];
-    at(swept, busyWriter, "sweep path");
-    requireValue(timestamp(time) && Number.isSafeInteger(sweep.seq) && sweep.seq > 0, "sweep event metadata");
-    equal([sweep.kind, sweep.action, sweep.error, sweep.bytesBefore, sweep.bytesAfter],
-      ["cleanup", "build-cache sweep", null, length("old build"), 0], "busy sweep result");
-    result.push(sweep);
+    requireValue(Array.isArray(sweeps) && sweeps.length === 2, "busy sweep events");
+    const [checkoutPath, checkoutBytes, ...unexpected] = observed("busyCheckoutBytes");
+    at(checkoutPath, busy.checkout, "measured checkout");
+    requireValue(!unexpected.length && Number.isSafeInteger(checkoutBytes) && checkoutBytes > 0, "measured checkout bytes");
+    for (const [i, [file, before, after]] of [[busy.checkout, checkoutBytes, checkoutBytes], [busyWriter, length("old build"), 0]].entries()) {
+      const { path: swept, at: time, bytesBefore, bytesAfter, ...sweep } = sweeps[i];
+      at(swept, file, "sweep path");
+      requireValue(timestamp(time) && Number.isSafeInteger(sweep.seq) && sweep.seq > 0, "sweep event metadata");
+      equal([sweep.kind, sweep.action, sweep.error, bytesBefore, bytesAfter],
+        ["cleanup", "build-cache sweep", null, before, after], "busy sweep result");
+      result.push(sweep);
+    }
+    equal(sweeps[1].seq, sweeps[0].seq + 1, "busy sweep sequence");
     assertionsAt("checkout publication preserves the repository record", "cleanup runs while the check slot is busy",
       "cleanup keeps both directories of a busy cache", "the busy slot protects build artifacts",
       "the over-limit cache is swept after the check", "the automatic sweep records its byte counts");

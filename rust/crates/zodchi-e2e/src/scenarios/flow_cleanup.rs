@@ -954,24 +954,30 @@ while (!fs.existsSync({release_literal})) {{
             .as_deref()
             .ok_or_else(|| missing("busy artifact"))?],
     );
+    let check = first_entry(&w.zhome.join("flow-checks"))?;
+    let checkout = fixture_file(&w.zhome, &check.join("checkout"))?;
+    observations.insert(
+        "busyCheckoutBytes".into(),
+        json!([checkout, directory_bytes(&checkout)?]),
+    );
     observations.insert("busySweeps".into(), json!(sweeps));
     Ok(())
 }
 
-fn busy_sizes(w: &World, report: &Value) -> io::Result<Value> {
-    fn size(file: &Path) -> io::Result<u64> {
-        let meta = fs::symlink_metadata(file)?;
-        if meta.is_symlink() {
-            return Ok(0);
-        }
-        if !meta.is_dir() {
-            return Ok(meta.len());
-        }
-        entries(file)?
-            .iter()
-            .try_fold(0, |total, path| Ok(total + size(path)?))
+fn directory_bytes(file: &Path) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(file)?;
+    if meta.is_symlink() {
+        return Ok(0);
     }
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    entries(file)?
+        .iter()
+        .try_fold(0, |total, path| Ok(total + directory_bytes(path)?))
+}
 
+fn busy_sizes(w: &World, report: &Value) -> io::Result<Value> {
     let journal = entries(&w.zhome.join("flows"))?
         .into_iter()
         .find(|path| path.join("run.json").is_file())
@@ -992,7 +998,7 @@ fn busy_sizes(w: &World, report: &Value) -> io::Result<Value> {
                 .find(|path| row_at(row, path))
                 .ok_or_else(|| missing("expected busy keep path"))?;
             let path = fixture_file(&w.zhome, path)?;
-            rows.push(json!([path, size(&path)?]));
+            rows.push(json!([path, directory_bytes(&path)?]));
         }
     }
     Ok(json!(rows))
