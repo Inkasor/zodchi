@@ -2365,7 +2365,12 @@ fn read_review_output(
 }
 
 pub fn temp_dir(run: &str, tag: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!(
+    let root = std::env::temp_dir();
+    // macOS supplies TMPDIR below /var, an alias for /private/var. Use its
+    // physical path so Git's attribute checks can still reject links inside it.
+    #[cfg(unix)]
+    let root = root.canonicalize()?;
+    let dir = root.join(format!(
         "zodchi-flow-{run}-{}-{:08x}",
         tag.replace([' ', '.'], "-"),
         rand::random::<u32>()

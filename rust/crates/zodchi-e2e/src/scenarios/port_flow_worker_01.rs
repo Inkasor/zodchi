@@ -2064,9 +2064,9 @@ fn worker_exited(pid: u32) -> io::Result<bool> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(error) => return Err(error),
         };
-        return Ok(stat
+        Ok(stat
             .rsplit_once(") ")
-            .is_some_and(|(_, rest)| rest.starts_with("Z ")));
+            .is_some_and(|(_, rest)| rest.starts_with("Z ")))
     }
     #[cfg(not(target_os = "linux"))]
     Ok(false)

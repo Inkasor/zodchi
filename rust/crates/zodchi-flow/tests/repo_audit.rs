@@ -5,7 +5,7 @@ use std::{
     process::{Command, Output},
 };
 use zodchi_core::util::read_stored;
-use zodchi_flow_engine::{boundary::CUT_EXIT, journal::new_run_id};
+use zodchi_flow_engine::{boundary::CUT_EXIT, checks};
 
 #[path = "support/fixture_binaries.rs"]
 mod fixture_binaries;
@@ -45,7 +45,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = env::temp_dir().join(format!("zodchi-audit-{}", new_run_id()));
+        let root = checks::temp_dir("test", "repo-audit").unwrap();
         let mut args = json!({
             "questions":["How is empty input handled?", "Is the return value logged?"],
             "allowNoScrub":true,

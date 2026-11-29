@@ -5,7 +5,7 @@ use std::{
     process::{self, Command},
 };
 use zodchi_core::{job::LIMIT_PROMPT, util::sha256_hex};
-use zodchi_flow::journal::new_run_id;
+use zodchi_flow_engine::checks;
 
 struct Fixture {
     root: PathBuf,
@@ -18,7 +18,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = env::temp_dir().join(format!("branch-review-{}", new_run_id()));
+        let root = checks::temp_dir("test", "branch-review").unwrap();
         let repo = root.join("fixture repo");
         let home = root.join("zodchi");
         fs::create_dir_all(&repo).unwrap();

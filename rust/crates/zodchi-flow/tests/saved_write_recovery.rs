@@ -161,7 +161,7 @@ impl Fixture {
 #[test]
 fn saved_write_is_inspectable_and_replayed_after_refusal() {
     let Some(root) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
-        let root = std::env::temp_dir().join(format!("saved-write-{}", new_run_id()));
+        let root = zodchi_flow_engine::checks::temp_dir("test", "saved-write").unwrap();
         fs::create_dir_all(root.join("home")).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([

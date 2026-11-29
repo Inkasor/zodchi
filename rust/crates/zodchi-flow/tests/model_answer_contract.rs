@@ -7,7 +7,7 @@ use std::{
     process::Command,
 };
 use zodchi_core::util::sha256_hex;
-use zodchi_flow_engine::{gateway, journal::new_run_id, review_contract::check_review};
+use zodchi_flow_engine::{checks, gateway, review_contract::check_review};
 
 #[path = "support/fixture_binaries.rs"]
 mod fixture_binaries;
@@ -30,7 +30,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("zodchi-model-answer-{}", new_run_id()));
+        let root = checks::temp_dir("test", "model-answer").unwrap();
         let repo = root.join("repo");
         for dir in [
             &repo,

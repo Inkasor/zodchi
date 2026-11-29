@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
-use zodchi_flow_engine::{journal, verify::release::Target};
+use zodchi_flow_engine::{checks, journal, verify::release::Target};
 
 const CHILD_ARGS: &str = "ZODCHI_RELEASE_GATE_FIXTURE_ARGS";
 const CUT_AFTER_FIRST: &str = "verify project.levels.release #1";
@@ -35,7 +35,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(release: Value) -> Self {
-        let root = std::env::temp_dir().join(format!("zrv-{}", journal::new_run_id()));
+        let root = checks::temp_dir("test", "release").unwrap();
         let repo = root.join("repo");
         let home = root.join("flow");
         for dir in [repo.join(".zodchi"), root.join("user"), root.join("slot")] {
