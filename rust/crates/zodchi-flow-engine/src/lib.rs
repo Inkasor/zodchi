@@ -31,6 +31,7 @@ pub mod patch;
 pub mod publish;
 pub mod review_contract;
 pub mod review_source;
+pub mod stages;
 pub mod verify;
 pub mod video_media;
 

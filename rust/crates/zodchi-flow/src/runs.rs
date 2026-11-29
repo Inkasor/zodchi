@@ -9,13 +9,17 @@ use std::{
     collections::HashMap,
     fs,
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use zodchi_core::{
-    config::Config,
+    config::{user_home, Config},
     util::{fail, GatewayError, Result},
+};
+use zodchi_flow_engine::{
+    journal::{decode_stage_cursor, encode_stage_cursor, StageCursor, StagePosition},
+    stages::{has_stage_table, public_stage, Stage},
 };
 
 const STALE_SECONDS: u64 = 3600;
@@ -348,19 +352,36 @@ struct WaitOptions<'a> {
     ids: Vec<&'a str>,
     all: bool,
     timeout: Option<Duration>,
+    on_stage: bool,
+    after: Option<&'a str>,
 }
 
 impl<'a> WaitOptions<'a> {
     fn parse(args: &'a [String]) -> Result<Self> {
+        let stage_mode = args.windows(2).any(|pair| pair == ["--on", "stage"]);
         let mut options = Self {
             ids: Vec::new(),
             all: false,
             timeout: None,
+            on_stage: false,
+            after: None,
         };
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             match arg {
                 "--all" if !options.all => options.all = true,
+                "--on" if stage_mode && !options.on_stage => {
+                    if args.next() != Some("stage") {
+                        return fail(USAGE);
+                    }
+                    options.on_stage = true;
+                }
+                "--after" if stage_mode && options.after.is_none() => {
+                    options.after = Some(args.next().ok_or_else(|| {
+                        GatewayError("--after needs a stage cursor or start.".into())
+                    })?);
+                }
+                "--json" if stage_mode => {}
                 "--timeout-min" if options.timeout.is_none() => {
                     let Some(timeout) = args
                         .next()
@@ -378,7 +399,7 @@ impl<'a> WaitOptions<'a> {
             }
         }
         // --all takes no IDs. A named wait takes at least one ID.
-        if options.all != options.ids.is_empty() {
+        if options.all != options.ids.is_empty() || stage_mode != options.on_stage {
             return fail(USAGE);
         }
         Ok(options)
@@ -388,6 +409,9 @@ impl<'a> WaitOptions<'a> {
 pub(crate) fn wait(args: &[String]) -> Result<Exit> {
     let options = WaitOptions::parse(args)?;
     let started = Instant::now();
+    if options.on_stage {
+        return wait_stages(options, started);
+    }
     let home = Config::new(None)?.home;
     let flows = journal::flows_dir(&home);
     let ids = if options.all {
@@ -438,5 +462,730 @@ pub(crate) fn wait(args: &[String]) -> Result<Exit> {
             POLL_INTERVAL
         };
         thread::sleep(sleep);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StageVisit<'a> {
+    definition: Stage<'a>,
+    step: &'a str,
+    round: Option<u64>,
+    attempt: u64,
+}
+
+impl StageVisit<'_> {
+    fn same_step(self, other: Stage<'_>) -> bool {
+        self.definition.name == other.name
+            && self.definition.round == other.round
+            && self.definition.attempt == other.attempt
+    }
+
+    fn same_stage(self, other: Self) -> bool {
+        self.same_step(other.definition)
+            && (self.round == other.round || self.round.is_none() || other.round.is_none())
+    }
+
+    fn describe(self, row: &mut Value) {
+        row["stage"] = json!(self.definition.name);
+        if let Some(round) = self.round {
+            row["round"] = json!(round);
+        }
+        row["attempt"] = json!(self.attempt);
+    }
+}
+
+#[derive(Default)]
+struct StepAttempts {
+    reruns: u64,
+    started: u64,
+}
+
+fn stage_visit<'a>(
+    workflow: &str,
+    run: &Value,
+    event: &'a Value,
+    step: &'a str,
+    current: Option<StageVisit<'a>>,
+    attempts: &HashMap<&str, StepAttempts>,
+) -> Option<StageVisit<'a>> {
+    let queued_setup =
+        if workflow == "code-package" && event["kind"] == "waiting for the check slot" {
+            step.strip_prefix("setup ")
+        } else {
+            None
+        };
+    let mut definition = public_stage(workflow, queued_setup.unwrap_or(step))?;
+    if queued_setup.is_some() {
+        // Writer setup shares the check slot, and the queue itself belongs to checks.
+        definition.name = public_stage(workflow, "checks")?.name;
+        if current.is_some_and(|visit| {
+            visit.definition.name == definition.name && visit.round == definition.round
+        }) {
+            return current;
+        }
+    }
+    let previous = current.filter(|visit| visit.same_step(definition));
+    let round = event["round"]
+        .as_u64()
+        .or_else(|| previous.and_then(|visit| visit.round))
+        .or(definition.round)
+        .or_else(|| run["round"].as_u64())
+        .or_else(|| {
+            current
+                .filter(|_| workflow == "code-package")
+                .and_then(|visit| visit.round)
+        });
+    // Continuations belong to their parent's attempt. Preparation records use
+    // attempt 1 for the saved checkout, even when a later writer attempt uses it.
+    let step = definition.continuation_of.unwrap_or(step);
+    let known_attempt = attempts
+        .get(step)
+        .map(|known| known.started.max(known.reruns + 1));
+    let recorded_attempt = event["attempt"].as_u64();
+    let attempt = if definition.continuation_of.is_some() {
+        Some(known_attempt.unwrap_or(1))
+    } else if event["kind"] == "writer prepared" {
+        known_attempt.or(recorded_attempt)
+    } else {
+        recorded_attempt.or(known_attempt)
+    }
+    .or(definition.attempt)
+    .unwrap_or(1);
+    Some(StageVisit {
+        definition,
+        step,
+        round,
+        attempt,
+    })
+}
+
+struct StageBatch {
+    position: StagePosition,
+    needs_attention: bool,
+    events: Vec<Value>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct StageSnapshot<'a> {
+    records: &'a [Value],
+    result: Option<&'a Value>,
+    worker: Option<&'a Value>,
+    live: bool,
+}
+
+fn stage_batch(
+    id: &str,
+    run: &Value,
+    snapshot: StageSnapshot<'_>,
+    after: Option<StagePosition>,
+) -> Result<StageBatch> {
+    let StageSnapshot {
+        records,
+        result,
+        worker,
+        live,
+    } = snapshot;
+    let Some(workflow) = run["workflow"].as_str().filter(|name| !name.is_empty()) else {
+        return fail(format!("The journal for {id} has no workflow in run.json."));
+    };
+    let label = run["label"]
+        .as_str()
+        .or_else(|| run["inputs"]["args"]["label"].as_str());
+    let generic = !has_stage_table(workflow);
+    let finish_seq = finished_event(records, result).and_then(|event| event["seq"].as_u64());
+    let last = last_state_event(records).unwrap_or(&Value::Null);
+    let tail = records
+        .last()
+        .and_then(|event| event["seq"].as_u64())
+        .unwrap_or(0);
+    if after.is_some_and(|position| position.seq > tail) {
+        return fail(format!(
+            "The stage cursor is ahead of the journal for {id}."
+        ));
+    }
+    let position = after.unwrap_or_else(|| {
+        let mut seq = tail;
+        if finish_seq.is_none()
+            && matches!(last["kind"].as_str(), Some("waiting" | "stop" | "finished"))
+        {
+            seq = last["seq"].as_u64().unwrap_or(tail).saturating_sub(1);
+        }
+        StagePosition {
+            seq,
+            ..StagePosition::default()
+        }
+    });
+    let mut batch = StageBatch {
+        position,
+        needs_attention: false,
+        events: Vec::new(),
+    };
+    if position.finished {
+        return Ok(batch);
+    }
+    let event_row = |event: &Value, seq: u64, kind: &str, stage: Option<StageVisit<'_>>| {
+        let mut row = json!({
+            "runId": id, "seq": seq, "at": event["at"], "workflow": workflow,
+            "label": label, "kind": kind,
+        });
+        if generic {
+            row["stageCoverage"] = json!("generic");
+        }
+        if let Some(stage) = stage {
+            stage.describe(&mut row);
+        }
+        row
+    };
+    let mut current: Option<StageVisit> = None;
+    let mut attempts: HashMap<&str, StepAttempts> = HashMap::new();
+    let mut last_seq = 0;
+    for event in records {
+        let (Some(seq), Some(kind)) = (
+            event["seq"].as_u64().filter(|seq| *seq > last_seq),
+            event["kind"].as_str(),
+        ) else {
+            return fail(format!(
+                "The journal for {id} has an event with an invalid sequence or kind."
+            ));
+        };
+        last_seq = seq;
+        let step = event["checkStep"]
+            .as_str()
+            .or_else(|| event["step"].as_str());
+        let previous = current;
+        let mut stage = current;
+        let reported = match kind {
+            "rerun" => {
+                if let Some(step) = step {
+                    attempts.entry(step).or_default().reruns += 1;
+                }
+                continue;
+            }
+            "waiting" | "stop" => {
+                stage = step
+                    .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts))
+                    .or(current);
+                if kind == "waiting" {
+                    "question"
+                } else {
+                    "stopped"
+                }
+            }
+            "finished" if finish_seq == Some(seq) => "finished",
+            "intent"
+            | "submitted"
+            | "done"
+            | "writer prepared"
+            | "writer turn started"
+            | "sources"
+            | "fact batch"
+            | "waiting for the check slot"
+            | "check slot acquired"
+            | "check started"
+            | "child intent"
+            | "editor intent"
+            | "read intent"
+            | "publishing"
+            | "ops-start"
+            | "ops-done"
+            | "render allocation"
+            | "render intent"
+            | "youtube channel checked"
+            | "youtube session saved"
+            | "youtube uploaded"
+            | "youtube processing" => {
+                let Some(visit) = step
+                    .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts))
+                else {
+                    continue;
+                };
+                let started = &mut attempts.entry(visit.step).or_default().started;
+                let retry = visit.attempt > (*started).max(1);
+                *started = (*started).max(visit.attempt);
+                if let Some(before) = previous.filter(|before| visit.same_stage(*before) && !retry)
+                {
+                    current = Some(StageVisit {
+                        round: before.round.or(visit.round),
+                        ..before
+                    });
+                    continue;
+                }
+                current = Some(visit);
+                stage = current;
+                "stage"
+            }
+            _ => continue,
+        };
+        // A confirmed finish can still be undelivered after a later stage or stop.
+        if seq <= position.seq && finish_seq != Some(seq) {
+            continue;
+        }
+        let mut row = event_row(event, seq, reported, stage);
+        match reported {
+            "stage" => {
+                row["previousStage"] = json!(previous.map(|visit| visit.definition.name));
+                if kind == "waiting for the check slot" {
+                    if let Some(holder) = event["holder"].as_str() {
+                        row["queuedBehind"] = json!(holder);
+                    }
+                }
+            }
+            "question" => {
+                batch.needs_attention = true;
+                row["question"] = event["question"].clone();
+            }
+            "stopped" => {
+                batch.needs_attention = true;
+                row["stoppedAt"] = json!(event["stoppedAt"].as_str().or(step));
+            }
+            "finished" => {
+                let result = result.expect("a confirmed finish has a result");
+                batch.position.finished = true;
+                batch.position.receipt_stop_seq = None;
+                batch.needs_attention |= !finished_approved(workflow, result);
+                row["outcome"] = json!(result["verdict"]
+                    .as_str()
+                    .or_else(|| event["verdict"].as_str())
+                    .or_else(|| result["status"].as_str())
+                    .or_else(|| event["status"].as_str())
+                    .unwrap_or_else(|| if !result["refused"].is_null() {
+                        "refused"
+                    } else {
+                        "finished"
+                    }));
+                if let Some(at) = result["stoppedAt"]
+                    .as_str()
+                    .or_else(|| event["stoppedAt"].as_str())
+                {
+                    row["stoppedAt"] = json!(at);
+                }
+            }
+            _ => unreachable!(),
+        }
+        batch.events.push(row);
+        batch.position.seq = batch.position.seq.max(seq);
+    }
+    let seq = last["seq"].as_u64().unwrap_or(0);
+    if let Some(receipt) = worker.filter(|_| {
+        last["kind"] != "stop"
+            && batch.position.receipt_stop_seq != Some(seq)
+            && status_outcome(last, finish_seq.is_some(), live, true) == "stopped"
+    }) {
+        let mut row = event_row(last, seq, "stopped", current);
+        row["stoppedAt"] = json!(receipt["stoppedAt"]
+            .as_str()
+            .or_else(|| last["stoppedAt"].as_str())
+            .or_else(|| last["checkStep"].as_str())
+            .or_else(|| last["step"].as_str()));
+        batch.events.push(row);
+        batch.needs_attention = true;
+        batch.position.seq = batch.position.seq.max(seq);
+        batch.position.receipt_stop_seq = Some(seq);
+    }
+    Ok(batch)
+}
+
+fn wait_stages(options: WaitOptions<'_>, started: Instant) -> Result<Exit> {
+    let replay = options.after == Some("start");
+    let mut positions = match options.after {
+        Some(cursor) if !replay => decode_stage_cursor(cursor)?,
+        _ => StageCursor::new(),
+    };
+    let home = std::env::var_os("ZODCHI_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home().join(".zodchi"));
+    let flows = journal::flows_dir(&home);
+    let mut ids = if options.all {
+        let mut live = run_ids(&flows)?;
+        live.retain(|id| Journal::active_at(&flows.join(id)));
+        live.extend(positions.keys().cloned());
+        live
+    } else {
+        options.ids.iter().map(|id| (*id).to_owned()).collect()
+    };
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return fail("No live runs to wait for.");
+    }
+    positions.retain(|id, _| ids.binary_search(id).is_ok());
+
+    loop {
+        let mut events = Vec::new();
+        let mut all_finished = true;
+        let mut needs_attention = false;
+        for id in &ids {
+            let position = positions.get(id).copied();
+            if position.is_some_and(|position| position.finished) {
+                continue;
+            }
+            let (journal, run) = Journal::open(&home, id)?;
+            // Sample worker state before its receipt and the journal, as status does.
+            let live = journal.active();
+            let worker = journal.read_value("worker-result.json");
+            let records = journal.snapshot()?;
+            let result = read_result(&journal)?;
+            let snapshot = StageSnapshot {
+                records: &records,
+                result: result.as_ref(),
+                worker: worker.as_ref(),
+                live,
+            };
+            let after = position.or_else(|| replay.then(StagePosition::default));
+            let batch = stage_batch(id, &run, snapshot, after)?;
+            positions.insert(id.clone(), batch.position);
+            all_finished &= batch.position.finished;
+            needs_attention |= batch.needs_attention;
+            events.extend(batch.events);
+        }
+        if !events.is_empty() {
+            let cursor = encode_stage_cursor(&positions);
+            return Ok(Exit {
+                code: if needs_attention { 2 } else { 0 },
+                result: json!({ "schemaVersion": 1, "status": "changed", "events": events, "cursor": cursor }),
+            });
+        }
+        if all_finished {
+            return fail(
+                "All selected runs have finished and their finishes were already delivered.",
+            );
+        }
+        let sleep = if let Some(timeout) = options.timeout {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                let cursor = encode_stage_cursor(&positions);
+                return Ok(Exit {
+                    code: 3,
+                    result: json!({ "schemaVersion": 1, "status": "timeout", "events": [], "cursor": cursor }),
+                });
+            }
+            remaining.min(POLL_INTERVAL)
+        } else {
+            POLL_INTERVAL
+        };
+        thread::sleep(sleep);
+    }
+}
+
+#[cfg(test)]
+mod stage_wait_tests {
+    use super::*;
+
+    const START: Option<StagePosition> = Some(StagePosition {
+        seq: 0,
+        finished: false,
+        receipt_stop_seq: None,
+    });
+
+    fn journal(mut events: Vec<Value>) -> Vec<Value> {
+        for (index, event) in events.iter_mut().enumerate() {
+            event["seq"] = json!(index + 1);
+            event["at"] = json!("2026-11-28T00:00:00.000Z");
+        }
+        events
+    }
+
+    fn scan(
+        id: &str,
+        run: &Value,
+        records: &[Value],
+        result: Option<&Value>,
+        after: Option<StagePosition>,
+    ) -> Result<StageBatch> {
+        let snapshot = StageSnapshot {
+            records,
+            result,
+            ..StageSnapshot::default()
+        };
+        stage_batch(id, run, snapshot, after)
+    }
+
+    fn kinds(batch: &StageBatch) -> Vec<(&str, Option<&str>, u64)> {
+        batch
+            .events
+            .iter()
+            .map(|event| {
+                (
+                    event["kind"].as_str().unwrap(),
+                    event["stage"].as_str(),
+                    event["seq"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stage_changes_coalesce_technical_records_and_keep_new_attempts_and_rounds() {
+        let run = json!({ "workflow": "code-package", "inputs": { "args": { "label": "clamp" } } });
+        let records = journal(vec![
+            json!({ "kind": "done", "step": "claim" }),
+            json!({ "kind": "intent", "step": "setup write" }),
+            json!({ "kind": "writer prepared", "step": "write", "round": 0, "attempt": 1 }),
+            json!({ "kind": "intent", "step": "write", "round": 0, "attempt": 1 }),
+            json!({ "kind": "submitted", "step": "write", "attempt": 1 }),
+            json!({ "kind": "done", "step": "write continue 1", "round": 0, "attempt": 1 }),
+            json!({ "kind": "done", "step": "apply write" }),
+            json!({ "kind": "waiting for the check slot", "step": "checks 1 (held by another)", "checkStep": "checks 1", "holder": "another", "attempt": 1 }),
+            json!({ "kind": "check slot acquired", "step": "checks 1", "attempt": 1 }),
+            json!({ "kind": "done", "step": "checks 1", "round": 1, "attempt": 1 }),
+            json!({ "kind": "intent", "step": "fix 1.1", "round": 1, "attempt": 1 }),
+            json!({ "kind": "done", "step": "checks 1.1", "round": 1, "attempt": 1 }),
+            json!({ "kind": "done", "step": "commit 1" }),
+            json!({ "kind": "intent", "step": "review 1", "round": 1, "attempt": 1 }),
+            json!({ "kind": "waiting", "step": "review gaps 1", "round": 1, "question": "More evidence?\nWhich rule?" }),
+            json!({ "kind": "intent", "step": "review 2", "round": 1, "attempt": 1 }),
+            json!({ "kind": "intent", "step": "close 1" }),
+            json!({ "kind": "intent", "step": "checks 2", "round": 2, "attempt": 1 }),
+            json!({ "kind": "stop", "step": "checks 2", "stoppedAt": "infrastructure at checks 2" }),
+            json!({ "kind": "rerun", "step": "checks 2" }),
+            json!({ "kind": "check slot acquired", "step": "checks 2", "attempt": 2 }),
+            json!({ "kind": "intent", "step": "checks 2", "round": 2, "attempt": 2 }),
+            json!({ "kind": "intent", "step": "review 3", "round": 2, "attempt": 1 }),
+            json!({ "kind": "check slot acquired", "step": "verify full", "attempt": 1 }),
+            json!({ "kind": "done", "step": "verify full", "round": 2, "attempt": 1 }),
+            json!({ "kind": "finished", "verdict": "approved" }),
+        ]);
+        let result = json!({ "approved": true, "verdict": "approved" });
+        let began = scan("run", &run, &records[..10], None, START).unwrap();
+        assert_eq!(
+            kinds(&began),
+            [("stage", Some("writer"), 3), ("stage", Some("checks"), 8)]
+        );
+        assert_eq!(began.events[1]["queuedBehind"], "another");
+        assert_eq!(began.events[1]["previousStage"], "writer");
+        assert_eq!(began.events[1]["round"], 1);
+        let ran = scan("run", &run, &records, Some(&result), Some(began.position)).unwrap();
+        assert_eq!(
+            kinds(&ran),
+            [
+                ("stage", Some("writer"), 11),
+                ("stage", Some("checks"), 12),
+                ("stage", Some("review"), 14),
+                ("question", Some("review"), 15),
+                ("stage", Some("review"), 16),
+                ("stage", Some("close"), 17),
+                ("stage", Some("checks"), 18),
+                ("stopped", Some("checks"), 19),
+                ("stage", Some("checks"), 21),
+                ("stage", Some("review"), 23),
+                ("stage", Some("checks"), 24),
+                ("finished", Some("checks"), 26),
+            ]
+        );
+        assert_eq!(ran.events[3]["question"], "More evidence?\nWhich rule?");
+        assert_eq!(ran.events[7]["stoppedAt"], "infrastructure at checks 2");
+        assert_eq!(ran.events[8]["attempt"], 2);
+        assert_eq!(ran.events[10]["round"], 2);
+        assert!(ran.position.finished && ran.needs_attention);
+        let consumed = scan("run", &run, &records, Some(&result), Some(ran.position)).unwrap();
+        assert!(consumed.position.finished && consumed.events.is_empty());
+    }
+
+    #[test]
+    fn stage_baseline_skips_history_except_for_current_attention_or_finish() {
+        let run = json!({ "workflow": "research", "round": 3 });
+        let records = journal(vec![
+            json!({ "kind": "intent", "step": "constraints", "round": 3 }),
+            json!({ "kind": "intent", "step": "ask q1", "round": 3 }),
+            json!({ "kind": "intent", "step": "ask q2", "round": 3 }),
+            json!({ "kind": "done", "step": "ask q1" }),
+            json!({ "kind": "fact batch", "step": "check f1", "attempt": 1 }),
+            json!({ "kind": "done", "step": "check f2", "round": 3 }),
+            json!({ "kind": "waiting", "step": "owner decisions", "question": "What should we keep?" }),
+            json!({ "kind": "cleanup" }),
+            json!({ "kind": "stop", "step": "apply decisions", "stoppedAt": "apply decisions" }),
+            json!({ "kind": "finished", "step": "result" }),
+        ]);
+        let replay = scan("other", &run, &records[..6], None, START).unwrap();
+        assert_eq!(
+            kinds(&replay),
+            [
+                ("stage", Some("constraints"), 1),
+                ("stage", Some("experts"), 2),
+                ("stage", Some("fact-check"), 5),
+            ]
+        );
+        let new_run = scan("other", &run, &records[..6], None, None).unwrap();
+        assert!(new_run.events.is_empty());
+        assert_eq!(new_run.position.seq, 6);
+        let waiting = scan("other", &run, &records[..8], None, None).unwrap();
+        assert_eq!(kinds(&waiting), [("question", Some("fact-check"), 7)]);
+        let stopped = scan("other", &run, &records[..9], None, None).unwrap();
+        assert_eq!(kinds(&stopped), [("stopped", Some("fact-check"), 9)]);
+        let pending = scan("other", &run, &records, None, None).unwrap();
+        assert!(!pending.position.finished && pending.events.is_empty());
+        assert_eq!(pending.position.seq, 9);
+        let result = json!({ "approved": false, "refused": "Refusal from the workflow" });
+        for after in [None, Some(pending.position)] {
+            let finished = scan("other", &run, &records, Some(&result), after).unwrap();
+            assert_eq!(kinds(&finished), [("finished", Some("fact-check"), 10)]);
+            assert_eq!(finished.events[0]["outcome"], "refused");
+            assert!(finished.position.finished && finished.needs_attention);
+        }
+    }
+
+    #[test]
+    fn receipt_stop_is_delivered_once_even_at_the_cursor_sequence() {
+        let run = json!({ "workflow": "code-package" });
+        let records = journal(vec![
+            json!({ "kind": "intent", "step": "write" }),
+            json!({ "kind": "cleanup" }),
+        ]);
+        let worker = json!({ "status": "stopped", "stoppedAt": "worker" });
+        let inactive = StageSnapshot {
+            records: &records,
+            worker: Some(&worker),
+            ..StageSnapshot::default()
+        };
+        let active = StageSnapshot {
+            live: true,
+            ..inactive
+        };
+        let began = stage_batch("run", &run, active, START).unwrap();
+        assert_eq!(kinds(&began), [("stage", Some("writer"), 1)]);
+        for after in [None, Some(began.position)] {
+            let stopped = stage_batch("run", &run, inactive, after).unwrap();
+            assert_eq!(kinds(&stopped), [("stopped", Some("writer"), 1)]);
+            assert_eq!(stopped.events[0]["stoppedAt"], "worker");
+            assert_eq!(stopped.events[0]["at"], records[0]["at"]);
+            assert!(stopped.needs_attention && !stopped.position.finished);
+            let next = stage_batch("run", &run, inactive, Some(stopped.position)).unwrap();
+            assert!(next.events.is_empty());
+            assert_eq!(next.position, stopped.position);
+        }
+    }
+
+    #[test]
+    fn receipt_stop_can_be_delivered_before_the_first_journal_record() {
+        let run = json!({ "workflow": "code-package" });
+        let worker = json!({ "status": "stopped", "stoppedAt": "start worker" });
+        let snapshot = StageSnapshot {
+            worker: Some(&worker),
+            ..StageSnapshot::default()
+        };
+        let stopped = stage_batch("run", &run, snapshot, None).unwrap();
+        assert_eq!(kinds(&stopped), [("stopped", None, 0)]);
+        assert_eq!(stopped.events[0]["stoppedAt"], "start worker");
+        assert!(stopped.events[0]["at"].is_null());
+        let next = stage_batch("run", &run, snapshot, Some(stopped.position)).unwrap();
+        assert!(next.events.is_empty());
+    }
+
+    #[test]
+    fn stop_after_an_unconfirmed_finish_is_visible_in_replay_and_at_baseline() {
+        let run = json!({ "workflow": "code-package" });
+        let records = journal(vec![
+            json!({ "kind": "intent", "step": "write" }),
+            json!({ "kind": "finished", "verdict": "approved" }),
+            json!({ "kind": "stop", "step": "write", "stoppedAt": "close claim" }),
+        ]);
+        let claim_open = json!({ "verdict": "blocked", "claimLeftOpen": "claim.json" });
+        let confirmed = json!({ "approved": true, "verdict": "approved" });
+        for result in [None, Some(&claim_open)] {
+            let replay = scan("run", &run, &records, result, START).unwrap();
+            assert_eq!(
+                kinds(&replay),
+                [("stage", Some("writer"), 1), ("stopped", Some("writer"), 3)]
+            );
+            let baseline = scan("run", &run, &records, result, None).unwrap();
+            assert_eq!(kinds(&baseline), [("stopped", Some("writer"), 3)]);
+            for batch in [replay, baseline] {
+                assert!(batch.needs_attention && !batch.position.finished);
+                let pending = scan("run", &run, &records, result, Some(batch.position)).unwrap();
+                assert!(pending.events.is_empty());
+                assert_eq!(pending.position, batch.position);
+
+                let finished =
+                    scan("run", &run, &records, Some(&confirmed), Some(pending.position)).unwrap();
+                assert_eq!(kinds(&finished), [("finished", Some("writer"), 2)]);
+                assert!(finished.position.finished && !finished.needs_attention);
+                assert_eq!(finished.position.seq, 3);
+                let consumed =
+                    scan("run", &run, &records, Some(&confirmed), Some(finished.position)).unwrap();
+                assert!(consumed.events.is_empty());
+            }
+        }
+
+        let replay = scan("run", &run, &records, Some(&confirmed), START).unwrap();
+        assert_eq!(
+            kinds(&replay),
+            [
+                ("stage", Some("writer"), 1),
+                ("finished", Some("writer"), 2),
+                ("stopped", Some("writer"), 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn stage_retry_counts_once_even_when_the_next_batch_starts_at_attempt_one() {
+        let run = json!({ "workflow": "design-brief" });
+        let records = journal(vec![
+            json!({ "kind": "intent", "step": "plan", "attempt": 1 }),
+            json!({ "kind": "done", "step": "replan", "attempt": 1 }),
+            json!({ "kind": "sources", "step": "facts 1", "attempt": 1 }),
+            json!({ "kind": "sources", "step": "facts 2", "attempt": 1 }),
+            json!({ "kind": "stop", "step": "facts 2" }),
+            json!({ "kind": "rerun", "step": "facts 2" }),
+            json!({ "kind": "sources", "step": "facts 2", "attempt": 2 }),
+            json!({ "kind": "done", "step": "facts 2", "attempt": 2 }),
+            json!({ "kind": "sources", "step": "facts 3", "attempt": 1 }),
+            json!({ "kind": "done", "step": "facts 3", "attempt": 1 }),
+            json!({ "kind": "intent", "step": "draft", "attempt": 1 }),
+        ]);
+        let batch = scan("brief", &run, &records, None, START).unwrap();
+        assert_eq!(
+            kinds(&batch),
+            [
+                ("stage", Some("facts"), 1),
+                ("stopped", Some("facts"), 5),
+                ("stage", Some("facts"), 7),
+                ("stage", Some("draft"), 11),
+            ]
+        );
+        assert_eq!(batch.events[2]["attempt"], 2);
+    }
+
+    #[test]
+    fn stage_writer_retry_uses_the_turn_attempt_instead_of_the_checkout_receipt_attempt() {
+        let run = json!({ "workflow": "code-package" });
+        let records = journal(vec![
+            json!({ "kind": "done", "step": "checks 2.2", "round": 2, "attempt": 1 }),
+            json!({ "kind": "waiting for the check slot", "checkStep": "setup fix 2.3", "holder": "another", "attempt": 1 }),
+            json!({ "kind": "stop", "step": "fix 2.3" }),
+            json!({ "kind": "rerun", "step": "fix 2.3" }),
+            json!({ "kind": "writer prepared", "step": "fix 2.3", "round": 2, "attempt": 1 }),
+            json!({ "kind": "writer turn started", "step": "fix 2.3", "round": 2, "attempt": 2 }),
+            json!({ "kind": "done", "step": "fix 2.3 continue 1", "round": 2, "attempt": 1 }),
+        ]);
+        let batch = scan("repair", &run, &records, None, START).unwrap();
+        assert_eq!(
+            kinds(&batch),
+            [
+                ("stage", Some("checks"), 1),
+                ("stopped", Some("writer"), 3),
+                ("stage", Some("writer"), 5),
+            ]
+        );
+        assert_eq!(batch.events[2]["attempt"], 2);
+    }
+
+    #[test]
+    fn stage_generic_steps_keep_their_counters_and_coverage_marker() {
+        let run = json!({ "workflow": "unknown" });
+        let records = journal(vec![
+            json!({ "kind": "intent", "step": "process 4.3" }),
+            json!({ "kind": "done", "step": "process 4.3" }),
+            json!({ "kind": "intent", "step": "process 5" }),
+        ]);
+        let batch = scan("run", &run, &records, None, START).unwrap();
+        assert_eq!(
+            kinds(&batch),
+            [("stage", Some("process"), 1), ("stage", Some("process"), 3)]
+        );
+        assert_eq!(batch.events[0]["stageCoverage"], "generic");
+        assert_eq!(batch.events[0]["round"], 4);
+        assert_eq!(batch.events[0]["attempt"], 3);
     }
 }

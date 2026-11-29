@@ -8,8 +8,9 @@ use crate::{
     boundary::{Exit, WORKFLOW},
     budget::Budget,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -298,6 +299,81 @@ pub(crate) fn source_ids(run: &Value) -> impl Iterator<Item = &str> {
 pub fn is_run_id(text: &str) -> bool {
     !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && text.as_bytes()[0].is_ascii_alphanumeric()
+}
+
+/// Delivery state for one watched run. Sequence zero denotes the start of the journal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StagePosition {
+    pub seq: u64,
+    /// A finish can be confirmed after a later journal sequence was delivered.
+    pub finished: bool,
+    /// A worker receipt can report a stop at a sequence already delivered as a stage.
+    pub receipt_stop_seq: Option<u64>,
+}
+
+pub type StageCursor = BTreeMap<String, StagePosition>;
+
+pub fn encode_stage_cursor(positions: &StageCursor) -> String {
+    // The optional third field keeps cursors without receipt stops in their original format.
+    let stored: BTreeMap<_, _> = positions
+        .iter()
+        .map(|(id, position)| {
+            let StagePosition {
+                seq,
+                finished,
+                receipt_stop_seq,
+            } = *position;
+            let fields = match receipt_stop_seq {
+                Some(stop) => json!([seq, finished, stop]),
+                None => json!([seq, finished]),
+            };
+            (id, fields)
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&stored).expect("run IDs and sequence numbers serialize");
+    let digest = sha256_hex(&bytes);
+    format!("v1.{}.{digest}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub fn decode_stage_cursor(cursor: &str) -> Result<StageCursor> {
+    let invalid = || {
+        GatewayError("Invalid stage cursor. Use a cursor from flow wait or --after start.".into())
+    };
+    let (encoded, digest) = cursor
+        .strip_prefix("v1.")
+        .and_then(|rest| rest.split_once('.'))
+        .ok_or_else(invalid)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+    if sha256_hex(&bytes) != digest {
+        return Err(invalid());
+    }
+    let stored: BTreeMap<String, Vec<Value>> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    stored
+        .into_iter()
+        .map(|(id, fields)| {
+            let (seq, finished, receipt_stop_seq) = match fields.as_slice() {
+                [seq, finished] => (seq, finished, None),
+                [seq, finished, stop] => (seq, finished, Some(stop.as_u64().ok_or_else(invalid)?)),
+                _ => return Err(invalid()),
+            };
+            let seq = seq.as_u64().ok_or_else(invalid)?;
+            let finished = finished.as_bool().ok_or_else(invalid)?;
+            if !is_run_id(&id)
+                || (seq == 0 && finished)
+                || receipt_stop_seq.is_some_and(|stop| stop > seq)
+            {
+                return Err(invalid());
+            }
+            Ok((
+                id,
+                StagePosition {
+                    seq,
+                    finished,
+                    receipt_stop_seq,
+                },
+            ))
+        })
+        .collect()
 }
 
 pub fn new_run_id() -> String {
@@ -651,6 +727,82 @@ impl Drop for RunLock {
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
+
+#[cfg(test)]
+mod stage_cursor_tests {
+    use super::*;
+
+    fn position(seq: u64, finished: bool) -> StagePosition {
+        StagePosition {
+            seq,
+            finished,
+            ..StagePosition::default()
+        }
+    }
+
+    #[test]
+    fn stage_cursor_round_trips_and_keeps_existing_positions_when_a_run_is_added() {
+        let old = StageCursor::from([
+            ("run-1".into(), position(9, true)),
+            ("run_2".into(), position(0, false)),
+        ]);
+        let encoded = encode_stage_cursor(&old);
+        let mut positions = decode_stage_cursor(&encoded).unwrap();
+        assert_eq!(positions, old);
+        assert_eq!(encode_stage_cursor(&positions), encoded);
+        assert_eq!(positions.get("run.3"), None);
+        positions.insert("run.3".into(), position(4, false));
+        assert_eq!(
+            decode_stage_cursor(&encode_stage_cursor(&positions)).unwrap(),
+            positions
+        );
+        assert_eq!(positions["run-1"], position(9, true));
+        assert_eq!(positions["run_2"], position(0, false));
+    }
+
+    #[test]
+    fn stage_cursor_preserves_original_positions_and_adds_receipt_stop_sequences() {
+        let bytes = br#"{"run":[5,false]}"#;
+        let legacy = format!("v1.{}.{}", URL_SAFE_NO_PAD.encode(bytes), sha256_hex(bytes));
+        let mut positions = decode_stage_cursor(&legacy).unwrap();
+        assert_eq!(positions["run"], position(5, false));
+        assert_eq!(encode_stage_cursor(&positions), legacy);
+        positions.insert(
+            "start".into(),
+            StagePosition {
+                receipt_stop_seq: Some(0),
+                ..StagePosition::default()
+            },
+        );
+        positions.get_mut("run").unwrap().receipt_stop_seq = Some(4);
+        assert_eq!(
+            decode_stage_cursor(&encode_stage_cursor(&positions)).unwrap(),
+            positions
+        );
+        positions.get_mut("run").unwrap().receipt_stop_seq = Some(6);
+        assert!(decode_stage_cursor(&encode_stage_cursor(&positions)).is_err());
+    }
+
+    #[test]
+    fn damaged_stage_cursors_are_errors() {
+        let old = StageCursor::from([("run".into(), position(21, false))]);
+        let encoded = encode_stage_cursor(&old);
+        let new = encode_stage_cursor(&StageCursor::from([("run".into(), position(22, false))]));
+        let (payload, _) = encoded.rsplit_once('.').unwrap();
+        let (_, wrong_digest) = new.rsplit_once('.').unwrap();
+        let damaged = format!("{payload}.{wrong_digest}");
+        assert!(decode_stage_cursor(&damaged).is_err());
+        assert!(decode_stage_cursor(&encoded[..encoded.len() - 1]).is_err());
+        assert!(
+            decode_stage_cursor(&encode_stage_cursor(&StageCursor::from([(
+                "../run".into(),
+                position(0, false)
+            )])))
+            .is_err()
+        );
+    }
+}
+
 #[cfg(all(test, windows))]
 mod owner_tests {
     use super::*;
