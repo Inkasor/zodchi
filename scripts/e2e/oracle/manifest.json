@@ -25,7 +25,11 @@
   {
    "id": "cli-commands",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/cli_commands.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; signed and unsigned homes, command and role evidence; commit afd5f569b515; flow verify 20261129-135957-e189a1"
+   },
+   "nodeReplayRevision": "3a5b5704b9f734ead98d7dfe69438faba7884298"
   },
   {
    "id": "cli-worker-outlives-job-object",

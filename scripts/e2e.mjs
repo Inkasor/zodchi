@@ -76,7 +76,7 @@ const scratch = scratchOption ? fs.realpathSync(scratchOption) : fs.mkdtempSync(
 if (scratchOption && fs.readdirSync(scratch).length) throw new Error("scratch root must be empty");
 const record = recordOption ? { scenario: argv[0], root: scratch, commands: [], assertions: [], verdict: null } : null;
 const recordFlow = Boolean(record && flowRecordScenarios.includes(record.scenario));
-if (record && (argv.length !== 1 || (!recordFlow && !["cli-status", "cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "cli-parallel-jobs", "flow-isolated-apply", "flow-wave-validate", "cli-commands"].includes(record.scenario)) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
+if (record && (argv.length !== 1 || (!recordFlow && !["cli-submit-pipe", "gateway-batch-submit", "gateway-wait-many", "flow-isolated-apply", "flow-wave-validate", "cli-commands"].includes(record.scenario)) || jobs !== 1)) throw new Error("--record requires a supported single scenario and --jobs 1");
 if (recordFlow) record.observations = [];
 const recordCli = record?.scenario === "cli-commands";
 const cliEnv = env => recordCli ? { env: Object.fromEntries([
