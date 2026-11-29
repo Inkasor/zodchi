@@ -799,6 +799,7 @@ fn check_cli_contract(
                 {"name":"--args","valueKind":"json-file"},
                 {"name":"--detach","valueKind":"boolean"},
                 {"name":"--only","valueKind":"checks|verify"},
+                {"name":"--release","valueKind":"boolean"},
                 {"name":"--repo","valueKind":"directory"},
                 {"name":"--rerun","valueKind":"step"},
                 {"name":"--resume","valueKind":"run-id"},

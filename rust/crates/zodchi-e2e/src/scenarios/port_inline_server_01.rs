@@ -1058,10 +1058,10 @@ fn sha256_hex(token: &str) -> String {
     padded.resize(padded.len() + zeroes, 0);
     padded.extend_from_slice(&(token.len() as u64 * 8).to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut words = [0u32; 64];
-        for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes(bytes.try_into().expect("a four-byte word"));
+        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         for i in 16..64 {
             let x = words[i - 15];

@@ -73,7 +73,7 @@ pub fn flow_fork_publish_guard(bin: &Path, out: &Path, scratch: Option<&Path>) -
         let math = "src/clamp.rs";
         let script = fs::read(w.checkout()?.join("scripts/check.mjs"))?;
         let skill = b"---\nname: zodchi-flow\ndescription: Fixture for the guard.\n---\n";
-        let support: [(&str, &[u8]); 8] = [
+        let support: [(&str, &[u8]); 9] = [
             (
                 math,
                 b"pub fn clamp(x: i32, _lo: i32, _hi: i32) -> i32 { x }\n",
@@ -83,6 +83,7 @@ pub fn flow_fork_publish_guard(bin: &Path, out: &Path, scratch: Option<&Path>) -
             (".claude-plugin/marketplace.json", b"{\"plugins\":[]}\n"),
             (".zodchi/allowed-words.txt", b"publish-guard-fixture\n"),
             ("scripts/check.mjs", &script),
+            ("skills/zodchi-flow/SKILL.md", skill),
             ("plugins/codex/skills/zodchi-flow/SKILL.md", skill),
             (
                 "plugins/claude-code/core/skills/zodchi-flow/SKILL.md",

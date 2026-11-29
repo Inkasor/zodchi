@@ -56,6 +56,7 @@ mod youtube_publish_entry;
 
 pub(crate) use zodchi_flow_code_package::PinnedClaim as ShutdownClaim;
 
+type SpecialCommand = fn(&[String]) -> Option<Result<Exit>>;
 type Start = fn(&Value, Option<Launch>) -> Result<Exit>;
 type Resume = fn(&str, Option<&Value>, Option<&str>) -> Result<Exit>;
 type Handoff = fn(&str, &Value, &Value, &Value, &Path) -> Value;
@@ -77,7 +78,7 @@ pub(crate) struct Entry {
     start: Start,
     resume: Resume,
     pub dry_run: Option<fn(&Value) -> Result<Exit>>,
-    pub special: Option<fn(&[String]) -> Option<Result<Exit>>>,
+    pub special: Option<SpecialCommand>,
     pub requests_consent: Option<fn(&[String]) -> bool>,
     status: StatusHooks,
     pub handoff_from_run: Option<Handoff>,

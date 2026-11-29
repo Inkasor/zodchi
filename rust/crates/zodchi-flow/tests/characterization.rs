@@ -1428,7 +1428,7 @@ fn asset_child_context_cut_reenters_the_existing_child() {
         starts,
         "resume must not reach another child start gate"
     );
-    assert_eq!(w.runs("code-package"), [child.clone()]);
+    assert_eq!(w.runs("code-package").as_slice(), std::slice::from_ref(&child));
     assert_eq!(fs::read(child_run).unwrap(), original);
     assert_eq!(
         fs::read(dir.join("brief.md")).unwrap(),
@@ -1501,7 +1501,7 @@ fn ops_repair_context_cut_stays_unresolved_without_starting_again() {
         starts,
         "the recorded repair intent prevents another start"
     );
-    assert_eq!(w.runs("code-package"), [child.clone()]);
+    assert_eq!(w.runs("code-package").as_slice(), std::slice::from_ref(&child));
     assert_eq!(fs::read(child_run).unwrap(), frozen);
     assert!(!w.run(&child).join("initialized").exists());
     assert!(!w.run(&child).join("brief.md").exists());

@@ -145,11 +145,11 @@ mod process_group {
         for c in arg.encode_wide() {
             if c == b'\\' as u16 { slashes += 1; continue; }
             let count = if c == b'"' as u16 { slashes * 2 + 1 } else { slashes };
-            output.extend(std::iter::repeat(b'\\' as u16).take(count));
+            output.extend(std::iter::repeat_n(b'\\' as u16, count));
             output.push(c);
             slashes = 0;
         }
-        output.extend(std::iter::repeat(b'\\' as u16).take(slashes * 2));
+        output.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
         output.push(b'"' as u16);
     }
     pub struct Group(Handle);

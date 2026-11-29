@@ -335,6 +335,11 @@ jobs:
       - name: Build the gateway binaries and Rust e2e harness in the test profile
         if: needs.select.outputs.mode != 'skip'
         run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server -p zodchi-e2e --bins
+      - name: Check Rust formatting and Clippy
+        if: needs.select.outputs.mode != 'skip'
+        run: |
+          cargo fmt --all --manifest-path rust/Cargo.toml -- --check
+          cargo clippy --workspace --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml

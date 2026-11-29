@@ -283,7 +283,9 @@
             "os": "linux",
             "runnerLabel": "ubuntu-latest",
             "steps": [
-              "Rust tests"
+              "Rust tests",
+              "Check Rust formatting and Clippy",
+              "Verify native server shutdown with POSIX signals"
             ]
           },
           {
@@ -331,7 +333,8 @@
             "os": "macos",
             "runnerLabel": "macos-latest",
             "steps": [
-              "Rust tests"
+              "Rust tests",
+              "Verify native server shutdown with POSIX signals"
             ]
           },
           {
