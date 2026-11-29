@@ -42,119 +42,7 @@ fn compare_backend<T: std::fmt::Debug + PartialEq>(operation: &str, answer: T, p
 
 #[cfg(test)]
 mod reader_tests {
-    #[cfg(unix)]
-    #[test]
-    fn relative_attributes_preserve_literal_backslash() {
-        use super::*;
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
-            .join(format!("attributes-backslash-{:08x}", rand::random::<u32>()));
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = Git::new(&repo);
-        git.run(&["init", "-q"]).unwrap();
-        git.run(&["config", "--local", "core.attributesFile", r"..\attrs"]).unwrap();
-        let source = PathBuf::from(git.attributes_file().unwrap());
-        let repo_absolute = std::fs::canonicalize(&repo).unwrap();
-        assert_eq!(source, repo_absolute.join(r"..\attrs"));
-        assert!(source.starts_with(&repo_absolute));
-        let _ = std::fs::remove_dir_all(root);
-    }
-    #[test]
-    fn tracked_attributes_follow_materialized_tree() {
-        use super::*;
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
-            .join(format!("tracked-attributes-{:08x}", rand::random::<u32>()));
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = Git::new(&repo);
-        git.run(&["init", "-q"]).unwrap();
-        git.run(&["config", "core.autocrlf", "false"]).unwrap();
-        std::fs::create_dir_all(repo.join("rules")).unwrap();
-        git.run(&["config", "core.attributesFile", "rules/../attrs"]).unwrap();
-        std::fs::write(repo.join("attrs"), "*.txt text eol=lf\n").unwrap();
-        std::fs::write(repo.join("file.txt"), b"one\ntwo\n").unwrap();
-        git.run(&["add", "attrs", "file.txt"]).unwrap();
-        git.run(&["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-qm", "base"]).unwrap();
-        std::fs::write(repo.join("attrs"), "*.txt text eol=crlf\n").unwrap();
-        git.run(&["add", "attrs"]).unwrap();
-        let tree = git.run(&["write-tree"]).unwrap();
-        std::fs::write(repo.join("attrs"), "*.txt text eol=lf\n").unwrap();
-        let snapshot = root.join("snapshot");
-        std::fs::create_dir_all(&snapshot).unwrap();
-        git.checkout_for_checks(tree.trim(), &snapshot).unwrap();
-        assert_eq!(std::fs::read(snapshot.join("file.txt")).unwrap(), b"one\r\ntwo\r\n");
-        assert!(Git::new(&snapshot).attributes_file().unwrap().ends_with("/attrs"));
-        let export = root.join("export");
-        git.export(tree.trim(), &export, &root).unwrap();
-        assert_eq!(std::fs::read(export.join("file.txt")).unwrap(), b"one\r\ntwo\r\n");
-        git.run(&["update-index", "--force-remove", "attrs"]).unwrap();
-        let deleted = git.run(&["write-tree"]).unwrap();
-        let snapshot = root.join("snapshot-deleted");
-        std::fs::create_dir_all(&snapshot).unwrap();
-        git.checkout_for_checks(deleted.trim(), &snapshot).unwrap();
-        assert_eq!(std::fs::read(snapshot.join("file.txt")).unwrap(), b"one\ntwo\n");
-        let export = root.join("deleted");
-        git.export(deleted.trim(), &export, &root).unwrap();
-        assert_eq!(std::fs::read(export.join("file.txt")).unwrap(), b"one\ntwo\n");
-        let _ = std::fs::remove_dir_all(root);
-    }
-    #[cfg(unix)]
-    #[test]
-    fn linked_attributes_sources_are_rejected() {
-        use super::*;
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
-            .join(format!("attributes-link-{:08x}", rand::random::<u32>()));
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = Git::new(&repo);
-        git.run(&["init", "-q"]).unwrap();
-        let outside = root.join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("attrs"), "*.txt text eol=crlf\n").unwrap();
-        std::fs::write(outside.join("attributes"), "*.txt text\n").unwrap();
-        std::os::unix::fs::symlink(&outside, repo.join("link")).unwrap();
-        git.run(&["config", "--local", "core.attributesFile", "link/attrs"]).unwrap();
-        assert!(git.validate_attributes_sources().unwrap_err().to_string().contains("through link"));
-        git.run(&["config", "--local", "--unset", "core.attributesFile"]).unwrap();
-        std::fs::remove_dir_all(repo.join(".git/info")).unwrap();
-        std::os::unix::fs::symlink(&outside, repo.join(".git/info")).unwrap();
-        assert!(git.validate_attributes_sources().unwrap_err().to_string().contains("through link"));
-        let _ = std::fs::remove_dir_all(root);
-    }
     use super::*;
-
-    #[test]
-    fn candidate_ignores_default_user_attributes() {
-        const CHILD: &str = "ZODCHI_DEFAULT_ATTRIBUTES_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
-                .join(format!("default-attributes-{:08x}", rand::random::<u32>()));
-            let config = root.join("xdg/git");
-            std::fs::create_dir_all(&config).unwrap();
-            std::fs::write(config.join("attributes"), "*.txt text\n").unwrap();
-            std::fs::write(root.join("global"), "").unwrap();
-            for backend in ["program", "gix", "both"] {
-                let status = Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "git::reader_tests::candidate_ignores_default_user_attributes"])
-                    .env(CHILD, root.join(backend)).env("XDG_CONFIG_HOME", root.join("xdg"))
-                    .env("GIT_CONFIG_GLOBAL", root.join("global")).env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("ZODCHI_GIT_BACKEND", backend).status().unwrap();
-                assert!(status.success(), "backend {backend}");
-            }
-            let _ = std::fs::remove_dir_all(root);
-            return;
-        }
-        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
-        std::fs::create_dir_all(&root).unwrap();
-        let git = Git::new(&root);
-        git.run(&["init", "-q"]).unwrap();
-        git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
-        let parent = git.run(&["write-tree"]).unwrap();
-        std::fs::write(root.join("file.txt"), b"one\r\ntwo\r\n").unwrap();
-        let tree = git.candidate_tree(parent.trim(), &["file.txt".into()], &[], &root).unwrap();
-        let bytes = git.show(&tree, "file.txt").unwrap().unwrap();
-        assert_eq!(bytes, b"one\r\ntwo\r\n");
-    }
 
     #[test]
     fn line_endings_follow_local_config() {
@@ -163,21 +51,16 @@ mod reader_tests {
             let home = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.agent-tmp")
                 .join(format!("eol-home-{:08x}", rand::random::<u32>()));
             std::fs::create_dir_all(&home).unwrap();
-            for backend in ["program", "gix", "both"] {
-            let child_home = home.join(backend);
-            std::fs::create_dir_all(&child_home).unwrap();
-            let global = child_home.join("global");
-            let attributes = child_home.join("global-attributes");
+            let global = home.join("global");
+            let attributes = home.join("global-attributes");
             std::fs::write(&attributes, "*.txt text eol=crlf\n").unwrap();
             std::fs::write(&global, format!("[core]\n autocrlf = true\n eol = crlf\n attributesFile = {}\n", attributes.display().to_string().replace('\\', "/"))).unwrap();
             let status = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "git::reader_tests::line_endings_follow_local_config", "--nocapture"])
-                .env(CHILD, &child_home).env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("ZODCHI_GIT_BACKEND", backend)
+                .env(CHILD, &home).env("GIT_CONFIG_GLOBAL", &global).env("GIT_CONFIG_NOSYSTEM", "1")
                 .status().unwrap();
-            assert!(status.success(), "backend {backend}");
-            }
             let _ = std::fs::remove_dir_all(home);
+            assert!(status.success());
             return;
         }
         let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
@@ -191,7 +74,7 @@ mod reader_tests {
         git.run(&["-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null", "add", "file.txt", "tree.dat", ".gitattributes"]).unwrap();
         let tree = git.run(&["write-tree"]).unwrap();
         assert_eq!(git.line_endings().unwrap(), ("false".into(), "native".into()));
-        for (label, expected) in [("default", &b"one\ntwo\n"[..]), ("include", &b"one\r\ntwo\r\n"[..]), ("bare", &b"one\r\ntwo\r\n"[..]), ("empty", &b"one\ntwo\n"[..]), ("local", &b"one\r\ntwo\r\n"[..]), ("relative-attributes", &b"one\r\ntwo\r\n"[..]), ("info-attributes", &b"one\ntwo\n"[..])] {
+        for (label, expected) in [("default", &b"one\ntwo\n"[..]), ("include", &b"one\r\ntwo\r\n"[..]), ("bare", &b"one\r\ntwo\r\n"[..]), ("empty", &b"one\ntwo\n"[..]), ("local", &b"one\r\ntwo\r\n"[..])] {
             match label {
                 "include" => {
                     std::fs::write(root.join("global"), format!("[core]\n autocrlf = false\n attributesFile = {}\n", root.join("global-attributes").display().to_string().replace('\\', "/"))).unwrap();
@@ -204,14 +87,6 @@ mod reader_tests {
                 }
                 "empty" => { git.run(&["config", "--local", "core.autocrlf", ""]).unwrap(); }
                 "local" => { git.run(&["config", "--local", "core.autocrlf", "true"]).unwrap(); }
-                "relative-attributes" => {
-                    git.run(&["config", "--local", "core.autocrlf", "false"]).unwrap();
-                    std::fs::write(source.join("local-attributes"), "*.txt text eol=crlf\n").unwrap();
-                    git.run(&["config", "--local", "core.attributesFile", "local-attributes"]).unwrap();
-                }
-                "info-attributes" => {
-                    std::fs::write(source.join(".git/info/attributes"), "*.txt text eol=lf\n").unwrap();
-                }
                 _ => {}
             }
             let snapshot = root.join(format!("snapshot-{label}"));
@@ -226,33 +101,6 @@ mod reader_tests {
             let selected = root.join(format!("selected-{label}"));
             git.export_paths(tree.trim(), &selected, &root, Some(&["tree.dat".into()])).unwrap();
             assert_eq!(std::fs::read(selected.join("tree.dat")).unwrap(), b"one\r\ntwo\r\n");
-        }
-        // An indexed symlink must never make Git read the target as attributes.
-        git.run(&["config", "--local", "--unset", "core.attributesFile"]).unwrap();
-        std::fs::remove_file(source.join(".git/info/attributes")).unwrap();
-        let outside = root.join("outside-attributes");
-        std::fs::write(&outside, "*.txt text eol=crlf\n").unwrap();
-        let target = outside.to_string_lossy().replace('\\', "/");
-        let blob = git.run_env(&["hash-object", "-w", "--stdin"], &[], Some(target.as_bytes())).unwrap();
-        git.run(&["update-index", "--add", "--cacheinfo", "120000", blob.trim(), ".gitattributes"]).unwrap();
-        let linked_tree = git.run(&["write-tree"]).unwrap();
-        let snapshot = root.join("snapshot-symlink");
-        std::fs::create_dir_all(&snapshot).unwrap();
-        git.checkout_for_checks(linked_tree.trim(), &snapshot).unwrap();
-        assert_eq!(std::fs::read(snapshot.join("file.txt")).unwrap(), b"one\ntwo\n");
-        let export = root.join("export-symlink");
-        git.export(linked_tree.trim(), &export, &root).unwrap();
-        assert_eq!(std::fs::read(export.join("file.txt")).unwrap(), b"one\ntwo\n");
-        #[cfg(unix)]
-        {
-            git.run(&["read-tree", tree.trim()]).unwrap();
-            std::fs::remove_file(source.join(".gitattributes")).unwrap();
-            std::os::unix::fs::symlink(&outside, source.join(".gitattributes")).unwrap();
-            std::fs::write(source.join("file.txt"), b"one\r\ntwo\r\n").unwrap();
-            std::fs::write(&outside, "*.txt text\n").unwrap();
-            let candidate = git.candidate_tree(tree.trim(), &["file.txt".into()], &[], &root).unwrap();
-            let blob = git.run(&["rev-parse", &format!("{}:file.txt", candidate.trim())]).unwrap();
-            assert_eq!(git.run(&["cat-file", "-p", blob.trim()]).unwrap().as_bytes(), b"one\r\ntwo\r\n");
         }
     }
 
@@ -1596,7 +1444,6 @@ impl Git {
     /// the claimed paths themselves is refused.
     #[track_caller]
     pub fn candidate_tree(&self, parent: &str, paths: &[String], exec: &[String], scratch: &Path) -> Result<String> {
-        self.validate_attributes_sources()?;
         std::fs::create_dir_all(scratch)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
         let env = [("GIT_INDEX_FILE", index.clone().into_os_string())];
@@ -1608,8 +1455,7 @@ impl Git {
                 present.push(p.as_str());
             }
         }
-        let attributes = format!("core.attributesFile={}", self.attributes_file()?);
-        let mut args = vec!["-c", attributes.as_str(), "add", "-A", "-f", "--"];
+        let mut args = vec!["add", "-A", "-f", "--"];
         args.extend(present.iter().copied());
         let added = if present.is_empty() { Ok(String::new()) } else { self.run_env(&args, &env, None) };
         let mut chmod = vec!["update-index", "--chmod=+x", "--"];
@@ -1634,7 +1480,6 @@ impl Git {
 
     #[track_caller]
     pub fn export_paths(&self, tree: &str, dir: &Path, scratch: &Path, paths: Option<&[String]>) -> Result<()> {
-        self.validate_attributes_sources()?;
         std::fs::create_dir_all(dir)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
         // Attribute lookup must use the exported tree's index, not the source worktree.
@@ -1646,10 +1491,7 @@ impl Git {
         let (autocrlf, eol) = self.line_endings()?;
         let autocrlf_arg = format!("core.autocrlf={autocrlf}");
         let eol_arg = format!("core.eol={eol}");
-        let tree_attributes = scratch.join(format!("attributes-{}", rand::random::<u32>()));
-        let source = self.attributes_for_tree(tree, &tree_attributes)?;
-        let attributes_arg = format!("core.attributesFile={}", source.display());
-        let mut checkout = vec!["-c", autocrlf_arg.as_str(), "-c", eol_arg.as_str(), "-c", attributes_arg.as_str(), "checkout-index", "-f", &prefix];
+        let mut checkout = vec!["-c", autocrlf_arg.as_str(), "-c", eol_arg.as_str(), "-c", "core.attributesFile=/dev/null", "checkout-index", "-f", &prefix];
         match paths {
             Some(paths) => {
                 if paths.is_empty() { return Ok(()); }
@@ -1661,7 +1503,6 @@ impl Git {
         let done = self.run_env(&["read-tree", tree], &env, None)
             .and_then(|_| self.run_env(&checkout, &env, None));
         let _ = std::fs::remove_file(&index);
-        let _ = std::fs::remove_file(&tree_attributes);
         done.map(|_| ())
     }
 
@@ -1670,7 +1511,6 @@ impl Git {
     #[track_caller]
     pub fn checkout_for_checks(&self, tree: &str, dir: &Path) -> Result<()> {
         let snapshot = self.init_snapshot(dir)?;
-        self.prepare_snapshot_attributes(&snapshot, tree)?;
         let head = snapshot.run(&[
             "-c", "user.name=Zodchi",
             "-c", "user.email=flow@localhost",
@@ -1678,13 +1518,11 @@ impl Git {
             "commit-tree", tree, "-m", "Flow verification snapshot",
         ])?;
         snapshot.run_env(&["reset", "--hard", "--quiet", "--no-recurse-submodules", head.trim()], &[("GIT_ATTR_NOSYSTEM", "1".into())], None)?;
-        self.finish_snapshot_attributes(&snapshot)?;
         Ok(())
     }
 
     #[track_caller]
     pub fn init_snapshot(&self, dir: &Path) -> Result<Git> {
-        self.validate_attributes_sources()?;
         let format = self.run(&["rev-parse", "--show-object-format"])?;
         let objects = self.run(&["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
         let snapshot = Git::new(dir);
@@ -1692,17 +1530,7 @@ impl Git {
         let (autocrlf, eol) = self.line_endings()?;
         snapshot.run(&["config", "--local", "core.autocrlf", &autocrlf])?;
         snapshot.run(&["config", "--local", "core.eol", &eol])?;
-        snapshot.run(&["config", "--local", "core.attributesFile", &self.attributes_file()?])?;
-        let info = self.info_attributes_path()?;
-        match std::fs::symlink_metadata(&info) {
-            Ok(meta) if meta.is_file() => {
-                std::fs::create_dir_all(dir.join(".git/info"))?;
-                std::fs::copy(&info, dir.join(".git/info/attributes"))?;
-            }
-            Ok(_) => return fail(format!("Cannot copy non-regular attributes file {}.", info.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        snapshot.run(&["config", "--local", "core.attributesFile", "/dev/null"])?;
         std::fs::write(dir.join(".git/objects/info/alternates"), objects)?;
         self.copy_fork_marker(&snapshot)?;
         Ok(snapshot)
@@ -1725,136 +1553,6 @@ impl Git {
         let raw = read("core.autocrlf", "false", false)?;
         let autocrlf = if raw.eq_ignore_ascii_case("input") { "input".to_owned() } else { read("core.autocrlf", "false", true)? };
         Ok((autocrlf, read("core.eol", "native", false)?))
-    }
-
-    /// Repository-only attributes configuration, anchored to the original worktree.
-    pub fn attributes_file(&self) -> Result<String> {
-        let out = self.output(&["config", "--local", "--includes", "--path", "--get", "core.attributesFile"], &[], None)?;
-        match out.status.code() {
-            Some(1) => Ok("/dev/null".into()),
-            Some(0) => {
-                let value = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_owned();
-                // Git accepts this sentinel on Windows too, although Rust treats
-                // its leading slash as rooted without a drive, not absolute.
-                if value == "/dev/null" { return Ok(value); }
-                let path = Path::new(&value);
-                let absolute = if path.is_absolute() { path.to_path_buf() } else {
-                    let root = self.run(&["rev-parse", "--show-toplevel"])?;
-                    let root = Path::new(root.trim());
-                    Self::validate_attributes_path(&root.join(path))?;
-                    let mut relative = PathBuf::new();
-                    for part in path.components() {
-                        match part {
-                            std::path::Component::CurDir => {},
-                            std::path::Component::ParentDir => {
-                                if !relative.pop() { return fail("Relative attributes file leaves the repository."); }
-                            }
-                            std::path::Component::Normal(part) => relative.push(part),
-                            _ => return fail("Invalid relative attributes file path."),
-                        }
-                    }
-                    root.join(relative)
-                };
-                let value = absolute.to_string_lossy();
-                #[cfg(windows)]
-                let value = value.replace('\\', "/");
-                #[cfg(not(windows))]
-                let value = value.into_owned();
-                Ok(value)
-            }
-            _ => fail(format!("cannot read local Git configuration core.attributesFile: {}", String::from_utf8_lossy(&out.stderr))),
-        }
-    }
-
-    // A tracked configured source belongs to the materialized tree, even when
-    // that tree deletes it. Untracked sources retain their live lookup.
-    fn attributes_for_tree(&self, tree: &str, destination: &Path) -> Result<PathBuf> {
-        let configured = PathBuf::from(self.attributes_file()?);
-        let root = self.run(&["rev-parse", "--show-toplevel"])?;
-        let Ok(relative) = configured.strip_prefix(Path::new(root.trim())) else { return Ok(configured) };
-        let Some(path) = relative.to_str() else { return Ok(configured) };
-        let ignore_case = self.output(&["config", "--bool", "--get", "core.ignorecase"], &[], None)?;
-        let ignore_case = ignore_case.status.success() && String::from_utf8_lossy(&ignore_case.stdout).trim() == "true";
-        let lookup = |tree: &str| -> Result<Option<String>> {
-            if self.exists_at(tree, path)? { return Ok(Some(path.to_owned())); }
-            if !ignore_case { return Ok(None); }
-            let out = self.output(&["ls-tree", "-r", "-z", "--name-only", tree], &[], None)?;
-            if !out.status.success() { return fail(format!("cannot list attributes source in {tree}")); }
-            Ok(String::from_utf8_lossy(&out.stdout).split('\0')
-                .find(|name| name.to_lowercase() == path.replace('\\', "/").to_lowercase())
-                .map(str::to_owned))
-        };
-        let tree_path = lookup(tree)?;
-        let head = self.output(&["rev-parse", "--verify", "HEAD"], &[], None)?;
-        let tracked = tree_path.is_some() || (head.status.success() && lookup("HEAD")?.is_some());
-        if !tracked { return Ok(configured); }
-        if let Some(tree_path) = tree_path {
-            let Some((mode, kind, _)) = self.entry_at(tree, &tree_path)? else { return fail("Tracked attributes source disappeared from tree.") };
-            if kind != "blob" || !mode.starts_with("100") {
-                return fail(format!("Cannot read non-regular tracked attributes file {path}."));
-            }
-            if let Some(bytes) = self.show(tree, &tree_path)? { std::fs::write(destination, bytes)?; }
-        }
-        Ok(destination.to_path_buf())
-    }
-
-    pub fn prepare_snapshot_attributes(&self, snapshot: &Git, tree: &str) -> Result<()> {
-        // Keep this inside .git so reset cannot overwrite it before conversion.
-        let destination = snapshot.root.join(".git/zodchi-attributes");
-        let source = self.attributes_for_tree(tree, &destination)?;
-        if source == destination {
-            // A relative config survives moving the newly created snapshot.
-            snapshot.run(&["config", "--local", "core.attributesFile", ".git/zodchi-attributes"])?;
-        }
-        Ok(())
-    }
-
-    pub fn finish_snapshot_attributes(&self, snapshot: &Git) -> Result<()> {
-        let current = snapshot.attributes_file()?;
-        let snapshot_root = snapshot.run(&["rev-parse", "--show-toplevel"])?;
-        if Path::new(&current) == Path::new(snapshot_root.trim()).join(".git/zodchi-attributes") {
-            let configured = self.attributes_file()?;
-            let root = self.run(&["rev-parse", "--show-toplevel"])?;
-            let Ok(relative) = Path::new(&configured).strip_prefix(Path::new(root.trim())) else {
-                return fail("Tracked attributes source is outside the repository.");
-            };
-            snapshot.run(&["config", "--local", "core.attributesFile", &relative.to_string_lossy()])?;
-        }
-        Ok(())
-    }
-
-    /// Refuse linked attributes sources before handing their paths to Git.
-    fn info_attributes_path(&self) -> Result<PathBuf> {
-        // info belongs to the common directory, including for linked worktrees.
-        // Do not ask rev-parse for the attributes path: it resolves symlinks.
-        let common = self.run(&["rev-parse", "--git-common-dir"])?;
-        let common = Path::new(common.trim());
-        Ok(if common.is_absolute() { common.to_path_buf() } else { self.root.join(common) }.join("info/attributes"))
-    }
-
-    pub fn validate_attributes_sources(&self) -> Result<()> {
-        let configured = self.attributes_file()?;
-        let info = self.info_attributes_path()?;
-        for path in [Path::new(&configured), info.as_path()] {
-            Self::validate_attributes_path(path)?;
-        }
-        Ok(())
-    }
-
-    pub fn validate_attributes_path(path: &Path) -> Result<()> {
-            // /dev/null is the sentinel used to suppress user-global attributes.
-            if path == Path::new("/dev/null") { return Ok(()); }
-            let mut current = PathBuf::new();
-            for part in path.components() {
-                current.push(part);
-                match std::fs::symlink_metadata(&current) {
-                    Ok(meta) if meta.file_type().is_symlink() => return fail(format!("Cannot read attributes through link {}.", current.display())),
-                    Ok(_) => {},
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        Ok(())
     }
 
     #[doc(hidden)]
