@@ -1747,7 +1747,7 @@ impl Run {
         };
         if protected {
             self.out.insert("protectedChanged".into(), json!(paths));
-            self.out.insert("stoppedAt".into(), json!(format!("protected change at {step}")));
+            self.out.insert("stoppedAt".into(), json!(format!("protected checks changed at {step}")));
         } else {
             self.out.insert("outsideClaim".into(), json!(paths));
             self.out.insert("stoppedAt".into(), json!(format!("patch outside the claim at {step}")));

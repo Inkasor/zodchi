@@ -702,8 +702,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       f.answer("review 1", f.review("approved"));
       const waiting = await f.flow(["--args", f.args({ mode: "agent", files: ["src/math.mjs", check] })]);
       t.eq([waiting.code, waiting.json?.status, waiting.json?.protectedChanged], [2, "waiting", [check]], "the protected change requires a decision");
-      t.eq(waiting.json?.outsideClaim, undefined, "claimed protected files are not reported outside the claim");
-      t.ok(waiting.json?.stoppedAt?.includes("protected change"), "the stop identifies the protected change");
+      t.ok(waiting.json && !("outsideClaim" in waiting.json), "claimed protected files are not reported outside the claim");
+      t.ok(waiting.json?.stoppedAt?.includes("protected checks changed"), "the stop identifies the protected change");
       const status = await zodchi(t, f.w, ["flow", "status", waiting.json.runId], { cwd: f.r, env: f.w.env });
       t.eq([status.json?.protectedChanged, status.json?.outsideClaim], [[check], undefined], "status identifies the protected change");
       const events = fs.readFileSync(path.join(waiting.json.journal, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);

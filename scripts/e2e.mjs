@@ -1327,8 +1327,19 @@ scenario("flow-protected", "a patch that edits an existing test stops the packag
   f.answer("write", f.patch([f.modify("src/math.mjs", STUB, FIXED), f.modify("test/math.test.mjs", test, 'console.log("clamp ok");\n')]));
   const res = await f.flow(["--args", f.args({ files: ["src/math.mjs", "test/math.test.mjs"] })]);
   t.eq([res.code, res.json.stoppedAt, res.json.protectedChanged], [2, "protected checks changed at apply write", ["test/math.test.mjs"]], "stopped before review with the protected file");
+  t.eq(res.json.status, "waiting", "the refused patch waits for a decision");
   t.eq(fs.readFileSync(path.join(f.r, "test", "math.test.mjs"), "utf8"), test, "the test is unchanged");
+  t.eq(fs.readFileSync(path.join(f.r, "src", "math.mjs"), "utf8"), STUB, "the source change is not applied either");
   t.eq([f.commits().length, f.steps()], [0, ["write"]], "no commit, no review");
+  const approved = path.join(f.w.dir, "approve-protected.json");
+  fs.writeFileSync(approved, JSON.stringify(["test/math.test.mjs"]));
+  const reply = await zodchi(t, f.w, ["flow", "reply", res.json.runId, "--allow-files", approved], { cwd: f.w.dir, env: f.w.env });
+  t.eq(reply.code, 0, "the owner approves the protected change");
+  f.answer("review 1", f.review("approved"));
+  const final = await f.flow(["--resume", res.json.runId]);
+  t.eq([final.code, final.json.runId, f.steps()], [0, res.json.runId, ["write", "review 1"]], "the kept patch resumes without another writer call");
+  t.eq([fs.readFileSync(path.join(f.r, "src", "math.mjs"), "utf8"), fs.readFileSync(path.join(f.r, "test", "math.test.mjs"), "utf8")],
+    [FIXED, 'console.log("clamp ok");\n'], "the original refused changes were retained");
 });
 
 scenario("flow-protected-worktree", "a claimed test edited in the work tree while the run is cut is caught on the candidate tree: the package stops before the checks run, nothing committed", async (t) => {
