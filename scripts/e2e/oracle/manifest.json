@@ -133,7 +133,8 @@
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
     "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
-   }
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "flow-candidate-acceptance",
@@ -561,7 +562,8 @@
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/flow_isolated.rs",
     "parity": "2026-11-29 Windows x64 Node/Rust paired run; checked fixture and receipt references; commit dd1cee50d121; flow verify 20261129-124221-329588"
-   }
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "flow-isolated-stops",
@@ -754,7 +756,8 @@
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_batch.rs",
     "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
-   }
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "gateway-wait-many",
@@ -762,7 +765,8 @@
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_batch.rs",
     "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
-   }
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "cli-submit-pipe",
@@ -770,7 +774,8 @@
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
     "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
-   }
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "cli-status",
@@ -778,7 +783,8 @@
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
     "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
-   }
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "gateway-wait-keys-first-missing",
@@ -786,7 +792,8 @@
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_wait_keys.rs",
     "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
-   }
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "oracle-compare",
@@ -909,7 +916,8 @@
     "file": "rust/crates/zodchi-e2e/src/scenarios/flow_wave.rs",
     "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
    },
-   "added": "2026-11-28"
+   "added": "2026-11-28",
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "cli-expert",
