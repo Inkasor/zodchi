@@ -46,6 +46,22 @@ An interrupted integration resumes from its persisted intent. The checked receip
 
 For a change to the tip, use `wave amend <id> --args <file>` after a settled final failure, then resume. The wave snapshots the fix arguments and brief and starts a numbered generation based on the current checked tip, retaining its integrated dependencies. It starts the isolated fix package on that tip and integrates its approved result on the new generation's ref using the normal checks and node budgets. The changed tip must pass final verification and branch review before landing. A fix node can be inspected, retried or skipped using the normal node commands; retries consume its work budget.
 
+### Local branch queue
+
+`zodchi flow integrate --enqueue <run-id> --onto refs/heads/<branch>` adds an approved package to the local branch FIFO. `zodchi flow integrate --drain refs/heads/<branch>` checks the next package on the private epoch ref using the policy at the recorded target base. Inspect the queue with `zodchi flow integrate --queue-status refs/heads/<branch>`.
+
+From the clean checkout of the target branch, run:
+
+```text
+zodchi flow land <queue-ref> --onto refs/heads/<branch> --tip <green-commit>
+```
+
+Use `queue.batch.reference` and `tip` from the drain or queue status result. The command checks the epoch ref, exact commit and check receipts against the policy at `queue.batch.base`. The target must still be at that base. A queued tail or a settled red or conflict hold can follow the green prefix. An unresolved check or private ref update blocks publication until it is reconciled.
+
+Landing records an intent before running `git merge --ff-only`. That invocation uses its own Git hooks directory to verify the original target tip during the ref transaction and writes a unique reflog action. If interrupted, repeat the exact command. A clean target at the base can still fast-forward. A target already at the green tip needs the matching reflog entry before the command records success. If Git stopped with a dirty checkout or the branch moved independently, inspect the checkout and ref history before proceeding.
+
+Publication saves the receipt and removes the checked prefix in one queue update. The remaining packages keep their positions relative to one another, including arrivals before publication finishes. The next epoch uses the landed tip as its base and carries forward any settled hold and its check evidence. Use the existing `integrate --skip` or `integrate --replace` owner commands for those holds. The queue retains both owner decisions and landing receipts. An exact retry of a completed landing returns the recorded result while the target is still at that commit.
+
 ## Program-enforced rules
 
 - the plan is acyclic; every `args` exists and names the wave's repository; every package is `isolated: true`;

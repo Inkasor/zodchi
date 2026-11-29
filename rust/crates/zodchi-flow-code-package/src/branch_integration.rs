@@ -1,9 +1,11 @@
 //! Admission and durable FIFO storage for local branch integration.
 
+mod land;
 mod recovery;
 mod runner;
+pub(crate) use land::land;
 pub(crate) use recovery::resolve_head;
-pub(crate) use runner::drain;
+pub(crate) use runner::{drain, PRIVATE_PREFIX};
 
 use crate::candidate::{approved_candidate, latest};
 use serde_json::{json, Value};
@@ -68,8 +70,12 @@ pub(crate) fn enqueue(git: &Git, home: &Path, id: &str, target: &str) -> Result<
     let locked = queue.lock()?;
     let _run_lock = journal.lock()?;
     let (entry, tip) = approved_entry(git, home, id, target, &journal, &repo)?;
-    if let Some(reason) = runner::target_drift(&queue.read()?, &tip) {
-        return fail(reason);
+    let state = queue.read()?;
+    if let Some(reason) = runner::base_drift(&state, &tip) {
+        // The branch may already have moved while publication was interrupted.
+        if state["landIntent"]["commit"] != tip {
+            return fail(reason);
+        }
     }
     locked.append(entry)
 }
@@ -205,6 +211,7 @@ impl<'a> Queue<'a> {
             || state["target"] != self.target
             || !state["entries"].is_array()
             || state.get("ownerDecisions").is_some_and(|decisions| !decisions.is_array())
+            || state.get("landed").is_some_and(|receipts| !receipts.is_array())
         {
             return fail(format!(
                 "Invalid branch integration queue {}.",
@@ -216,9 +223,14 @@ impl<'a> Queue<'a> {
 }
 
 fn recorded_decision<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
+    // Published admissions and owner resolutions are both terminal for a run.
     state["ownerDecisions"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(state["landed"].as_array().into_iter().flatten().flat_map(|receipt| {
+            receipt["batch"]["integrated"].as_array().into_iter().flatten()
+        }))
         .find(|decision| decision["entry"]["runId"] == id)
 }
 
@@ -231,7 +243,7 @@ impl LockedQueue<'_, '_> {
     fn append(&self, entry: Value) -> Result<Value> {
         let mut state = self.queue.read()?;
         if entry["runId"].as_str().is_some_and(|id| recorded_decision(&state, id).is_some()) {
-            return fail("An owner decision already removed this run from the queue.");
+            return fail("This run already landed or an owner decision removed it from the queue.");
         }
         let entries = state["entries"]
             .as_array_mut()

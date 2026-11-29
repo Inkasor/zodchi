@@ -14,14 +14,19 @@ use zodchi_flow_engine::{
     verify::{self, levels},
 };
 
-const PRIVATE_PREFIX: &str = "refs/zodchi/branch-integration/";
+pub(crate) const PRIVATE_PREFIX: &str = "refs/zodchi/branch-integration/";
 
 pub(super) fn report(state: &Value, target_tip: &str) -> Value {
     let batch = &state["batch"];
+    let green = batch["integrated"].as_array().and_then(|done| done.last());
     let status = if let Some(reason) = target_drift(state, target_tip) {
         return json!({ "status": "blocked", "reason": reason, "queue": state });
     } else if let Some(status) = batch["hold"]["status"].as_str() {
-        return json!({ "status": status, "reason": batch["hold"]["reason"], "queue": state });
+        let mut value = json!({ "status": status, "reason": batch["hold"]["reason"], "queue": state });
+        if let Some(last) = green.filter(|_| settled_suffix(batch)) {
+            value["tip"] = last["commit"].clone();
+        }
+        return value;
     } else if !batch["pending"].is_null() {
         "pending"
     } else if state["entries"].as_array().is_some_and(Vec::is_empty) {
@@ -31,18 +36,25 @@ pub(super) fn report(state: &Value, target_tip: &str) -> Value {
         .zip(state["entries"].as_array())
         .is_some_and(|(done, entries)| done.len() == entries.len())
     {
-        let tip = batch["integrated"]
-            .as_array()
-            .and_then(|done| done.last())
-            .map(|last| &last["commit"]);
-        return json!({ "status": "green", "tip": tip, "queue": state });
+        "green"
     } else {
         "queued"
     };
-    json!({ "status": status, "queue": state })
+    let mut value = json!({ "status": status, "queue": state });
+    if let Some(last) = green.filter(|_| batch["pending"].is_null()) {
+        value["tip"] = last["commit"].clone();
+    }
+    value
 }
 
 pub(super) fn target_drift(state: &Value, tip: &str) -> Option<String> {
+    if !state["landIntent"].is_null() {
+        return Some("A branch landing is in progress. Retry the same flow land command.".to_owned());
+    }
+    base_drift(state, tip)
+}
+
+pub(super) fn base_drift(state: &Value, tip: &str) -> Option<String> {
     let base = state["batch"]["base"].as_str()?;
     (base != tip).then(|| {
         format!(
@@ -50,6 +62,24 @@ pub(super) fn target_drift(state: &Value, tip: &str) -> Option<String> {
             state["target"].as_str().unwrap_or_default(),
         )
     })
+}
+
+pub(super) fn new_batch(base: &str) -> Value {
+    json!({
+        "base": base,
+        "reference": format!("{PRIVATE_PREFIX}{:032x}", rand::random::<u128>()),
+        "integrated": [], "pending": null, "hold": null,
+    })
+}
+
+pub(super) fn settled_suffix(batch: &Value) -> bool {
+    let pending = &batch["pending"];
+    match batch["hold"]["status"].as_str() {
+        None => batch["hold"].is_null() && pending.is_null(),
+        Some("red") => pending["receipt"]["ok"] == false,
+        Some("blocked") => pending.is_null() && batch["hold"]["entry"].is_object(),
+        _ => false,
+    }
 }
 
 pub(super) struct Epoch<'a> {
@@ -64,11 +94,7 @@ impl<'a> Epoch<'a> {
         let batch = &state["batch"];
         let base = field(batch, "base")?;
         let reference = field(batch, "reference")?;
-        if !reference
-            .strip_prefix(PRIVATE_PREFIX)
-            .is_some_and(|suffix| hex(suffix, 32))
-            || !oid(base)
-        {
+        if !epoch_ref(reference) || !oid(base) {
             return fail("Invalid branch integration epoch.");
         }
         let done = batch["integrated"]
@@ -103,11 +129,7 @@ pub(crate) fn drain(git: &Git, home: &Path, target: &str) -> Result<Value> {
         return Ok(report(&state, &tip));
     }
     if state["batch"].is_null() {
-        state["batch"] = json!({
-            "base": tip,
-            "reference": format!("{PRIVATE_PREFIX}{:032x}", rand::random::<u128>()),
-            "integrated": [], "pending": null, "hold": null,
-        });
+        state["batch"] = new_batch(&tip);
     }
     let batch = &state["batch"];
     let epoch = Epoch::read(&state)?;
@@ -164,7 +186,7 @@ pub(crate) fn drain(git: &Git, home: &Path, target: &str) -> Result<Value> {
         state["batch"]["pending"] = json!({
             "entry": entry, "parent": parent, "commit": commit, "tree": tree,
             "step": format!("branch-integration-check-{:032x}", rand::random::<u128>()),
-            "plan": plan.pin(), "receipt": null,
+            "plan": plan.pin(), "checkRepo": git.root, "receipt": null,
         });
         locked.save(&state)?;
         cut("branch integration intent");
@@ -210,9 +232,7 @@ fn consume(
         journal.load()?;
         let paths = ProjectPaths::new(home, git)?;
         let plan = QueueChecks::load(git, &paths, &run, &base, &tree)?;
-        if pending["plan"] != plan.pin() {
-            return fail("The pinned branch integration check plan no longer matches the trusted target policy.");
-        }
+        require_plan(&pending, &plan)?;
         let checks = TreeChecks {
             paths: &paths,
             plan: &plan.settings,
@@ -309,7 +329,11 @@ fn hex(value: &str, len: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn oid(value: &str) -> bool {
+pub(super) fn epoch_ref(reference: &str) -> bool {
+    reference.strip_prefix(PRIVATE_PREFIX).is_some_and(|suffix| hex(suffix, 32))
+}
+
+pub(super) fn oid(value: &str) -> bool {
     hex(value, 40) || hex(value, 64)
 }
 
@@ -394,6 +418,57 @@ struct QueueChecks {
     timeout: f64,
 }
 
+fn require_plan(intent: &Value, plan: &QueueChecks) -> Result<()> {
+    if intent["plan"] != plan.pin() {
+        return fail("The pinned branch integration check plan no longer matches the trusted target policy.");
+    }
+    Ok(())
+}
+
+pub(super) fn validate_green(
+    git: &Git, home: &Path, state: &Value, epoch: &Epoch<'_>,
+) -> Result<()> {
+    let mut parent = epoch.base;
+    let batch = &state["batch"];
+    for intent in batch["integrated"].as_array().expect("validated history") {
+        let entry = &intent["entry"];
+        let tree = field(intent, "tree")?;
+        validate_pending(git, intent, entry, parent)?;
+        if intent["receipt"]["ok"] != true || !receipt_matches(intent, tree) {
+            return fail("The green prefix contains an invalid check receipt.");
+        }
+        let (_, run) = Journal::open(home, field(entry, "runId")?)?;
+        let origin = intent["checkRepo"].as_str().map(|path| Git::new(Path::new(path)));
+        let origin = origin.as_ref().unwrap_or(git);
+        if origin.root != git.root && common_dir(origin)? != common_dir(git)? {
+            return fail("The integration checks belong to a different repository.");
+        }
+        let paths = ProjectPaths::new(home, origin)?;
+        let plan = QueueChecks::load(git, &paths, &run, epoch.base, tree)?;
+        require_plan(intent, &plan)?;
+        parent = field(intent, "commit")?;
+    }
+    if !settled_suffix(batch) {
+        return fail("The queue has an unresolved integration check or ref update.");
+    }
+    if !batch["hold"].is_null() {
+        let entry = state["entries"].get(epoch.head)
+            .ok_or_else(|| GatewayError("The held suffix has no matching queue entry.".into()))?;
+        let pending = &batch["pending"];
+        if pending.is_null() {
+            if batch["hold"]["entry"] != *entry || batch["hold"]["parent"] != parent {
+                return fail("The conflict hold differs from the queued head and parent.");
+            }
+        } else {
+            validate_pending(git, pending, entry, parent)?;
+            if !receipt_matches(pending, field(pending, "tree")?) {
+                return fail("The failed suffix receipt does not match its pinned checks.");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl QueueChecks {
     fn load(git: &Git, paths: &ProjectPaths, run: &Value, base: &str, tree: &str) -> Result<Self> {
         let mut raw = run["inputs"]["args"].clone();
@@ -460,7 +535,7 @@ pub(super) fn receipt_matches(intent: &Value, tree: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrate::{integrate_request, parse};
+    use crate::integrate::{integrate_request, land_request, parse, parse_land};
     use std::{fs, path::PathBuf};
     use zodchi_core::util::sha256_hex;
     use zodchi_flow_engine::boundary::WORKFLOW;
@@ -995,5 +1070,186 @@ mod tests {
         assert!(f.replace("head", "fix").is_err());
         assert_eq!(f.status(), unknown);
         assert_eq!((f.starts("head"), f.starts("later"), f.starts("fix")), (2, 0, 0));
+    }
+
+    const LAND_FIXTURE: &str = "ZODCHI_BRANCH_LAND_FIXTURE";
+
+    fn land_prefix(git: &Git, home: &Path, target: &str, green: &Value) -> Result<Value> {
+        let reference = field(&green["queue"]["batch"], "reference")?;
+        let tip = field(green, "tip")?;
+        let input = [reference, "--onto", target, "--tip", tip].map(String::from);
+        land_request(git, home, parse_land(&input)?)
+    }
+
+    impl Fixture {
+        fn clean_target(&self) {
+            self.git.run(&["config", "user.name", "Flow"]).unwrap();
+            self.git.run(&["config", "user.email", "flow@localhost"]).unwrap();
+            self.git.run(&["restore", "--staged", "--worktree", "--source=HEAD", "--", "code.txt"]).unwrap();
+        }
+
+        fn land(&self, green: &Value) -> Result<Value> {
+            land_prefix(&self.git, &self.root, TARGET, green)
+        }
+
+        fn cut_land(&self, point: &str) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", concat!(module_path!(), "::branch_landing_cut_fixture")
+                    .split_once("::").unwrap().1, "--nocapture"])
+                .env(LAND_FIXTURE, &self.root)
+                .env("ZODCHI_FLOW_CUT", point)
+                .output().unwrap();
+            assert_eq!(output.status.code(), Some(zodchi_flow_engine::boundary::CUT_EXIT), "{}\n{}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    #[test]
+    fn branch_landing_cut_fixture() {
+        let Some(root) = std::env::var_os(LAND_FIXTURE).map(PathBuf::from) else { return };
+        let git = Git::new(&root.join("repo"));
+        let green = super::super::status(&git, &root, TARGET).unwrap();
+        land_prefix(&git, &root, TARGET, &green).unwrap();
+        panic!("Expected the landing cut to exit.");
+    }
+
+    #[test]
+    fn branch_landing_keeps_a_queued_tail_and_retries_only_the_same_epoch_and_commit() {
+        if ran_in_child() { return; }
+        let f = Fixture::new("true");
+        f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
+        let green = f.drain();
+        let tail = f.enqueue("tail", &ORIGINAL.replace("bottom", "BOTTOM"));
+        f.clean_target();
+        let queued = f.status();
+        assert_eq!(queued["tip"], green["tip"]);
+        let landed = f.land(&queued).unwrap();
+        assert_eq!(landed["commit"], green["tip"]);
+        assert_eq!(landed["count"], 1);
+        assert_eq!(f.git.rev(TARGET).unwrap(), landed["commit"].as_str().unwrap());
+        assert_eq!(fs::read_to_string(f.git.root.join("code.txt")).unwrap().lines().next(), Some("TOP"));
+        assert!(f.git.dirty().unwrap().is_empty());
+        let next = f.status();
+        assert_eq!(next["queue"]["entries"], json!([tail["entry"]]));
+        assert_eq!(next["queue"]["batch"]["base"], landed["commit"]);
+        assert_eq!(next["queue"]["landed"][0]["result"], landed);
+        assert_eq!(f.land(&green).unwrap(), landed);
+        assert_eq!(f.status(), next);
+        assert!(super::super::enqueue(&f.git, &f.root, "prefix", TARGET).is_err());
+
+        let second = f.drain();
+        assert_eq!(second["status"], "green");
+        let mut mismatch = green.clone();
+        mismatch["tip"] = second["tip"].clone();
+        assert!(f.land(&mismatch).is_err());
+        assert_eq!(f.land(&green).unwrap(), landed);
+        assert_eq!(f.status(), second);
+        assert_eq!(f.land(&second).unwrap()["commit"], second["tip"]);
+        assert_eq!(f.status()["status"], "empty");
+        assert_eq!((f.starts("prefix"), f.starts("tail")), (1, 1));
+    }
+
+    #[test]
+    fn branch_landing_recovers_intent_and_movement_with_later_admissions() {
+        if ran_in_child() { return; }
+        for point in ["branch landing intent", "branch landing ref"] {
+            let f = Fixture::new("true");
+            f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
+            let green = f.drain();
+            f.clean_target();
+            f.cut_land(point);
+            let before = f.status();
+            let intent = &before["queue"]["landIntent"];
+            assert_eq!(intent["commit"], green["tip"]);
+            let expected = if point.ends_with("intent") { &f.base } else { green["tip"].as_str().unwrap() };
+            assert_eq!(f.git.rev(TARGET).unwrap(), expected);
+            let a = f.enqueue("arrived-a", &ORIGINAL.replace("bottom", "BOTTOM"));
+            let b = f.enqueue("arrived-b", &ORIGINAL.replace("4", "four"));
+            f.clean_target();
+            assert_eq!(f.drain()["status"], "blocked");
+            let result = f.land(&green).unwrap();
+            assert_eq!(f.land(&green).unwrap(), result);
+            let state = f.status();
+            assert_eq!(state["queue"]["landed"][0]["intent"], *intent);
+            assert_eq!(state["queue"]["entries"], json!([a["entry"], b["entry"]]));
+            let log = f.git.run(&["reflog", "show", "--format=%gs", TARGET]).unwrap();
+            assert_eq!(log.matches("zodchi: land ").count(), 1);
+            assert_eq!(f.starts("prefix"), 1);
+            assert!(f.git.dirty().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn branch_landing_keeps_settled_failures_and_holds_unknown_checks() {
+        if ran_in_child() { return; }
+        let f = Fixture::new("! grep -q '^FAIL' code.txt");
+        f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
+        f.enqueue("conflict", &ORIGINAL.replace("top", "OTHER"));
+        f.enqueue("red", &ORIGINAL.replace("bottom", "FAIL"));
+        f.drain();
+        let conflict = f.drain();
+        assert_eq!(conflict["status"], "blocked");
+        f.clean_target();
+        let landed = f.land(&conflict).unwrap();
+        let next = f.status();
+        assert_eq!(next["queue"]["batch"]["hold"], conflict["queue"]["batch"]["hold"]);
+        assert_eq!(next["queue"]["batch"]["base"], landed["commit"]);
+        let decision = f.skip("conflict", "Settled conflict").unwrap();
+        let red = f.drain();
+        assert_eq!(red["status"], "red");
+        assert!(red["tip"].is_null());
+        let head = red["queue"]["batch"]["reference"].as_str().unwrap();
+        let input = [head, "--onto", TARGET, "--tip", landed["commit"].as_str().unwrap()].map(String::from);
+        assert!(land_request(&f.git, &f.root, parse_land(&input).unwrap()).is_err());
+        assert_eq!(f.skip("conflict", "Settled conflict").unwrap(), decision);
+
+        let f = Fixture::new("! grep -q '^FAIL' code.txt");
+        f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
+        f.enqueue("red", &ORIGINAL.replace("bottom", "FAIL"));
+        let green = f.drain();
+        let red = f.drain();
+        f.clean_target();
+        let mut unknown = red["queue"].clone();
+        unknown["batch"]["pending"]["receipt"] = Value::Null;
+        unknown["batch"]["hold"] = json!({ "status": "blocked", "reason": "Check outcome is unknown" });
+        f.save(&unknown);
+        assert!(f.land(&green).is_err());
+        assert_eq!(f.git.rev(TARGET).unwrap(), f.base);
+        assert_eq!(f.status()["queue"], unknown);
+        f.save(&red["queue"]);
+        f.land(&green).unwrap();
+        assert_eq!(f.status()["queue"]["batch"]["pending"], red["queue"]["batch"]["pending"]);
+        f.skip("red", "Settled red receipt").unwrap();
+        assert_eq!(f.status()["status"], "empty");
+    }
+
+    #[test]
+    fn branch_landing_rejects_wrong_dirty_or_independently_moved_targets() {
+        if ran_in_child() { return; }
+        let f = Fixture::new("true");
+        f.enqueue("prefix", &ORIGINAL.replace("top", "TOP"));
+        let green = f.drain();
+        assert!(f.land(&green).is_err());
+        f.clean_target();
+        f.git.run(&["switch", "-c", "other"]).unwrap();
+        assert!(f.land(&green).is_err());
+        f.git.run(&["switch", "main"]).unwrap();
+        assert!(land_prefix(&f.git, &f.root, "refs/heads/other", &green).is_err());
+
+        let mut wrong_policy = green["queue"].clone();
+        wrong_policy["batch"]["integrated"][0]["plan"]["settings"]["fullInCi"] = json!("different policy");
+        f.save(&wrong_policy);
+        assert!(f.land(&green).is_err());
+        assert_eq!(f.git.rev(TARGET).unwrap(), f.base);
+        f.save(&green["queue"]);
+
+        f.cut_land("branch landing intent");
+        let tip = green["tip"].as_str().unwrap();
+        f.git.run(&["merge", "--ff-only", tip]).unwrap();
+        let independent = f.status();
+        assert!(f.land(&green).is_err());
+        assert_eq!(f.status(), independent);
+        assert!(independent["queue"]["landed"].is_null());
+        assert_eq!(f.git.rev(TARGET).unwrap(), tip);
     }
 }

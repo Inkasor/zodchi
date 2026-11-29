@@ -27,15 +27,22 @@ pub(crate) struct LandRequest<'a> {
     pub(crate) expect: Option<&'a str>,
     /// The exact tip a caller reviewed; landing refuses any other tip.
     pub(crate) tip: Option<&'a str>,
+    queue_target: Option<&'a str>,
 }
 
 pub(crate) fn parse_land(args: &[String]) -> Result<LandRequest<'_>> {
     match args {
-        [reference] if !reference.starts_with('-') => Ok(LandRequest { reference, expect: None, tip: None }),
+        [reference] if !reference.starts_with('-') => Ok(LandRequest { reference, expect: None, tip: None, queue_target: None }),
         [reference, flag, expect] if !reference.starts_with('-') && flag == "--expect" && !expect.is_empty() => {
-            Ok(LandRequest { reference, expect: Some(expect), tip: None })
+            Ok(LandRequest { reference, expect: Some(expect), tip: None, queue_target: None })
         }
-        _ => fail("Expected land <ref> [--expect <commit>]."),
+        [reference, onto, target, flag, tip]
+            if reference.starts_with(branch_integration::PRIVATE_PREFIX) && onto == "--onto"
+                && target.starts_with("refs/heads/") && flag == "--tip" && !tip.is_empty() =>
+        {
+            Ok(LandRequest { reference, expect: None, tip: Some(tip), queue_target: Some(target) })
+        }
+        _ => fail("Expected land <ref> [--expect <commit>] or land <queue-ref> --onto refs/heads/<branch> --tip <commit>."),
     }
 }
 
@@ -468,10 +475,13 @@ fn land_inner(args: &[String]) -> Result<Value> {
 
 /// Land a finished wave: the same fast-forward as `flow land`, in the wave's repository.
 pub(crate) fn land_run(home: &Path, repo: &Path, reference: &str, expect: &str, tip: &str) -> Result<Value> {
-    land_request(&Git::new(repo), home, LandRequest { reference, expect: Some(expect), tip: Some(tip) })
+    land_request(&Git::new(repo), home, LandRequest { reference, expect: Some(expect), tip: Some(tip), queue_target: None })
 }
 
-fn land_request(git: &Git, home: &Path, request: LandRequest<'_>) -> Result<Value> {
+pub(crate) fn land_request(git: &Git, home: &Path, request: LandRequest<'_>) -> Result<Value> {
+    if let (Some(target), Some(tip)) = (request.queue_target, request.tip) {
+        return branch_integration::land(git, home, target, request.reference, tip);
+    }
     validate_ref(git, request.reference)?;
     let dir = state_dir(home, git, request.reference)?;
     let _lock = Journal::lock_directory(dir.join("lock"))?;
