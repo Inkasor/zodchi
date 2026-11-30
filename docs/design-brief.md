@@ -33,6 +33,19 @@ zodchi flow reply <run-id> --file <answer.txt>
 zodchi flow design-brief --resume <run-id> --detach
 ```
 
+When the review leaves clarifications or the review of the fixed brief still requests changes, status shows the
+review findings and three choices. Accept the candidate as it is with `accept` (the existing `Accept with
+clarifications` also works), stop with `stop`, or request one further revision using an answer file containing:
+
+```text
+revise
+answer: <one sentence of owner instruction>
+```
+
+Reply and resume using the commands above. The writer receives the latest reviewed candidate, its findings and
+your instruction; an independent review follows in the same run. At most one such extra revision and review are
+offered per run. Status displays the applicable answer-file limits, including whitespace and line endings.
+
 Use `--answered 1,3` on `flow reply` to mark the first and third displayed questions as answered. Use
 `--answered all` if the reply covers every displayed question. Flow keeps unmarked questions pending and removes
 repeated answered questions from later drafts. A reply exactly matching an option in a single-question round
@@ -70,7 +83,7 @@ generated file, attach a focused extract in `context` and name the source and re
 from the extract cite its alias and visible lines.
 
 If a research question has no readable input, Flow waits before calling the researcher. Use `flow reply <run-id>
---file <extract.txt>` with a screened extract of up to 2,000 characters and resume the same run. The reply is cited
+--file <extract.txt>` with a screened extract within the limits displayed in status and resume the same run. The reply is cited
 as `owner-source.md`. The assembled goal and screened context must fit within half of the gateway prompt limit
 before a model call. Local expert jobs and the run journal live under the Zodchi home directory.
 

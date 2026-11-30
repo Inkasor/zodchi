@@ -41,6 +41,7 @@ const REPHRASE_TASK: &str = "Stop to rephrase";
 const ALLOW_TASK_WORDS: &str = "Allow these words for this run";
 const REVIEW_DECISION_STEP: &str = "review clarifications";
 const ACCEPT_CLARIFICATIONS: &str = "Accept with clarifications";
+const REVISE_CLARIFICATIONS: &str = "revise";
 
 pub fn start(raw: &Value, launch: Option<Launch>, require_workflow: ProjectGate) -> Result<Exit> {
     match prepare(raw, require_workflow) {
@@ -281,7 +282,7 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
         .events()
         .iter()
         .any(|event| event["step"] == "draft");
-    for name in ["draft", "fix"] {
+    for name in ["draft", "fix", "fix 2"] {
         if let Some(draft) = steps.get_mut(name) {
             owner.reconcile(name, draft);
         }
@@ -294,6 +295,8 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
             research_started,
             draft_started,
             evidence_reply,
+            owner_reply(&journal, REVIEW_DECISION_STEP)
+                .is_some_and(|answer| answer.lines().next() == Some(REVISE_CLARIFICATIONS)),
         )? {
             Next::Call(call) => call,
             Next::Wait(step) => {
@@ -329,8 +332,8 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
             }
             Next::ReviewClarifications(mut outcome) => {
                 match owner_reply(&journal, REVIEW_DECISION_STEP) {
-                    Some(ACCEPT_CLARIFICATIONS) => outcome.approved = true,
-                    Some(STOP) => {
+                    Some(ACCEPT_CLARIFICATIONS | "accept") => outcome.approved = true,
+                    Some(STOP | "stop") => {
                         outcome.approved = false;
                         context["stoppedAt"] = json!("owner stopped at review clarifications");
                     }
@@ -342,8 +345,8 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                             &mut journal,
                             REVIEW_DECISION_STEP,
                             &json!([{
-                                "question": "Only non-blocking findings remain. How should the brief proceed?",
-                                "options": [ACCEPT_CLARIFICATIONS, STOP],
+                                "question": "Review findings remain. How should the brief proceed?",
+                                "options": [ACCEPT_CLARIFICATIONS, "Revise with the owner's answer", STOP],
                                 "default": STOP,
                             }]),
                             Some(&path),
@@ -362,6 +365,9 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
             Ok(data) => {
                 research_started |= step.starts_with("facts ");
                 draft_started |= step == "draft";
+                if step == "fix 2" {
+                    engine::boundary::cut("complete fix 2");
+                }
                 steps.insert(step, data);
             }
             Err(error) => {
@@ -527,8 +533,10 @@ enum ModelStep<'a> {
     Facts { name: String, question: &'a Value },
     Draft,
     Fix,
+    Fix2,
     Review,
     ReviewFix,
+    ReviewFix2,
 }
 
 impl ModelStep<'_> {
@@ -539,16 +547,18 @@ impl ModelStep<'_> {
             Self::Facts { name, .. } => name,
             Self::Draft => "draft",
             Self::Fix => "fix",
+            Self::Fix2 => "fix 2",
             Self::Review => "review",
             Self::ReviewFix => "review fix",
+            Self::ReviewFix2 => "review fix 2",
         }
     }
 
     fn role(&self) -> &'static str {
         match self {
             Self::Plan { .. } | Self::Facts { .. } => "researcher",
-            Self::Draft | Self::Fix => "writer",
-            Self::Review | Self::ReviewFix => "architect",
+            Self::Draft | Self::Fix | Self::Fix2 => "writer",
+            Self::Review | Self::ReviewFix | Self::ReviewFix2 => "architect",
         }
     }
 }
@@ -753,6 +763,7 @@ fn next_step<'a>(
     research_started: bool,
     draft_started: bool,
     evidence_reply: Option<EvidenceReply>,
+    revise: bool,
 ) -> Result<Next<'a>> {
     let questions = if material["needsPlan"] == true {
         let Some(plan) = steps.get("plan") else {
@@ -815,12 +826,35 @@ fn next_step<'a>(
             review: review_name,
             approved: verdict["verdict"] == "approved" && clear,
         };
-        if verdict["verdict"] != "blocked"
-            && clear
-            && verdict["findings"]
+        let clarification = verdict["verdict"] != "blocked"
+            && ((clear
+                && verdict["findings"]
+                    .as_array()
+                    .is_some_and(|findings| !findings.is_empty()))
+                || (draft_name == "fix" && verdict["verdict"] == "changes_requested"));
+        if clarification && revise {
+            let Some(revised) = steps.get("fix 2") else {
+                return Ok(Next::Call(ModelStep::Fix2));
+            };
+            if revised["ownerDecisions"]
                 .as_array()
-                .is_some_and(|findings| !findings.is_empty())
-        {
+                .is_some_and(|decisions| !decisions.is_empty())
+            {
+                return Ok(Next::Wait("fix 2"));
+            }
+            let Some(final_review) = steps.get("review fix 2") else {
+                return Ok(Next::Call(ModelStep::ReviewFix2));
+            };
+            return Ok(Next::Finish(Outcome {
+                draft: "fix 2",
+                review: "review fix 2",
+                approved: final_review["verdict"] == "approved"
+                    && review_contract::blocking_findings(final_review)
+                        .next()
+                        .is_none(),
+            }));
+        }
+        if clarification {
             return Ok(Next::ReviewClarifications(outcome));
         }
         if outcome.approved || verdict["verdict"] == "blocked" || draft_name == "fix" {
@@ -988,7 +1022,7 @@ fn model_step(
                 attachments.push((file.clone(), numbered.into_bytes()));
             }
         }
-        ModelStep::Draft | ModelStep::Fix => {
+        ModelStep::Draft | ModelStep::Fix | ModelStep::Fix2 => {
             preamble.push_str(&format!(
                 "Draft one implementable code package. Start the `markdown` field with a `# <title>` line. Use the exact English standalone headings `{}` and `{}` even when the brief is written in another language. Return the Markdown body. Flow supplies the file marker. Include the goal, repo files, concrete steps, and limits. Describe checks that measure behavior. Cite the verified facts and note evidence gaps. Put settled owner decisions in the brief. Only include unresolved questions in ownerDecisions, and return an empty array when none remain. For each open choice give at least two options and copy one option verbatim into default, without an explanation. Refer to people by role.",
                 REQUIRED_HEADINGS[0], REQUIRED_HEADINGS[1],
@@ -1004,25 +1038,49 @@ fn model_step(
                     decisions.to_string().into_bytes(),
                 ));
             }
-            if matches!(call, ModelStep::Fix) {
+            if matches!(call, ModelStep::Fix | ModelStep::Fix2) {
+                let (draft_name, review_name) = if matches!(call, ModelStep::Fix2) {
+                    if steps.contains_key("fix") {
+                        ("fix", "review fix")
+                    } else {
+                        ("draft", "review")
+                    }
+                } else {
+                    ("draft", "review")
+                };
                 attachments.push((
                     "draft.md".into(),
-                    draft_markdown(&steps["draft"]).into_bytes(),
+                    draft_markdown(&steps[draft_name]).into_bytes(),
                 ));
-                let feedback = cleaned_values(&steps["review"], &clean);
+                let feedback = cleaned_values(&steps[review_name], &clean);
                 attachments.push(("review.json".into(), feedback.to_string().into_bytes()));
+                if matches!(call, ModelStep::Fix2) {
+                    let answer = owner_reply(journal, REVIEW_DECISION_STEP).unwrap_or_default();
+                    attachments.push(("owner-answer.txt".into(), answer.to_string().into_bytes()));
+                    preamble.push_str(" Apply the owner's instruction in owner-answer.txt to the reviewed candidate.");
+                }
             }
         }
-        ModelStep::Review | ModelStep::ReviewFix => {
+        ModelStep::Review | ModelStep::ReviewFix | ModelStep::ReviewFix2 => {
             schema = review_contract::REVIEW_SCHEMA;
             gateway_role = ROLES[1];
             preamble.push_str("Independently review this brief against the goal and pinned evidence. Flag unsupported facts, ambiguous outcomes, broad scope, and checks that miss the intended behavior.");
-            let name = if matches!(call, ModelStep::ReviewFix) {
+            let name = if matches!(call, ModelStep::ReviewFix | ModelStep::ReviewFix2) {
                 preamble.push_str("\n\n");
                 preamble.push_str(FOLLOW_UP_REVIEW.trim());
-                let previous = cleaned_values(&steps["review"], &clean);
+                let previous_name =
+                    if matches!(call, ModelStep::ReviewFix2) && steps.contains_key("review fix") {
+                        "review fix"
+                    } else {
+                        "review"
+                    };
+                let previous = cleaned_values(&steps[previous_name], &clean);
                 attachments.push(("review.json".into(), previous.to_string().into_bytes()));
-                "fix"
+                if matches!(call, ModelStep::ReviewFix2) {
+                    "fix 2"
+                } else {
+                    "fix"
+                }
             } else {
                 "draft"
             };

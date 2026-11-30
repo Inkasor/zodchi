@@ -312,14 +312,23 @@ pub fn flow_design_brief_decision(
         let published = observed_exists(w, observations, "briefBeforeAcceptance", &output)?;
         equal(
             w,
-            "the owner can accept a brief with only nits or stop before publication",
+            "the owner can accept, revise, or stop before publication",
             json!([
                 code,
                 review_choice["status"],
                 review_choice["ownerDecisions"][0]["options"],
                 published
             ]),
-            json!([2, "waiting", ["Accept with clarifications", "Stop"], false]),
+            json!([
+                2,
+                "waiting",
+                [
+                    "Accept with clarifications",
+                    "Revise with the owner's answer",
+                    "Stop"
+                ],
+                false
+            ]),
         )?;
         equal(
             w,
