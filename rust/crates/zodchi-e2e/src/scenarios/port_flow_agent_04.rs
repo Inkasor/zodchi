@@ -87,9 +87,9 @@ pub fn flow_agent_scope(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::R
         let continued = turn(&turns, 1)?;
         equal(
             w,
-            "the owner reply opens a new ephemeral thread",
-            json!([continued["ephemeral"], continued["resumed"]]),
-            json!([true, null]),
+            "the writer starts a kept thread, the owner reply resumes it, and review is ephemeral",
+            json!([turns[0]["ephemeral"], turns[0]["resumed"], continued["ephemeral"], continued["resumed"], turns[2]["ephemeral"], turns[2]["resumed"]]),
+            json!([false, null, null, "thread-1", true, null]),
         )?;
         check(
             w,
@@ -98,7 +98,7 @@ pub fn flow_agent_scope(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::R
         )?;
         check(
             w,
-            "the new thread receives the prior summary and the owner's reply",
+            "the continued thread receives the prior summary and the owner's reply",
             contains(&continued["prompt"], summary)
                 && contains(&continued["prompt"], "Drop the extra file"),
         )?;
@@ -153,9 +153,9 @@ pub fn flow_agent_timeout(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
             .collect();
         equal(
             w,
-            "the Flow overrides a role requesting a kept thread and opens ephemeral threads throughout",
+            "the timed-out writer restarts a kept thread and review is ephemeral",
             json!(threads),
-            json!([["write", true, null], ["write continue 1", true, null], ["review 1", true, null]]),
+            json!([["write", false, null], ["write continue 1", false, null], ["review 1", true, null]]),
         )?;
         let continued = turn(&turns, 1)?;
         check(

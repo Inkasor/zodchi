@@ -58,7 +58,7 @@ impl Fixture {
             .env("USERPROFILE", self.root.join("home"))
             .env("ZODCHI_HOME", self.root.join("zodchi"))
             .env("CODEX_HOME", self.root.join("codex"))
-            .env("ZODCHI_ROLES", checkout().join("roles"))
+            .env("ZODCHI_ROLES", if self.root.join("roles").is_dir() { self.root.join("roles") } else { checkout().join("roles") })
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Fixture")
             .env("GIT_COMMITTER_NAME", "Fixture")
@@ -686,4 +686,178 @@ fn review_fix_starts_a_new_conversation_for_its_round() {
     assert!(request(writer[2])["resume"].is_null());
     assert_eq!(request(writer[3])["resume"], writer[2]["key"]);
     assert_ne!(writer[1]["round"], writer[2]["round"]);
+}
+
+fn question_answer(f: &Fixture, step: &str, status: &str) {
+    fs::write(
+        f.root.join("codex/fake-flow").join(format!("{}.json", step.replace(' ', "-"))),
+        json!({"status":status, "summary":"Need a choice", "criteria":[],
+            "questions":[{"id":"choice", "text":"Which choice?", "options":[]}],
+            "changedFiles":[], "checks":[], "flowWrites":{"code.txt":"question edit\n"}}).to_string(),
+    ).unwrap();
+}
+
+fn answer_owner(f: &Fixture, id: &str) {
+    let file = f.root.join("owner-answer.txt");
+    fs::write(&file, "Use the blue choice.").unwrap();
+    f.flow(&["reply", id, "--file", file.to_str().unwrap()], 0, None);
+}
+
+fn approve_review(f: &Fixture, round: u32) {
+    fs::write(f.root.join(format!("codex/fake-flow/review-{round}.json")), json!({
+        "verdict":"approved", "summary":"Approved", "findings":[], "notVerified":[], "gaps":[]
+    }).to_string()).unwrap();
+}
+
+#[test]
+fn continuation_questions_keep_edits_and_deliver_the_answer_once() {
+    for status in ["question", "blocked"] {
+        let f = Fixture::new();
+        let id = f.start_waiting();
+        question_answer(&f, "write continue 1", status);
+        f.grant(&id);
+        let waiting = f.flow(&["code-package", "--resume", &id], 2, None);
+        assert!(waiting.to_string().contains("Which choice?"));
+        assert_eq!(fs::read_to_string(f.workspace(&id).join("code.txt")).unwrap(), "question edit\n");
+        assert!(f.events(&id).iter().any(|event| event["kind"] == "writer progress"
+            && event["step"] == "write continue 1" && event["readySnapshot"].is_object()));
+        answer_owner(&f, &id);
+        f.answer("write continue 1", "done", "finished\n");
+        approve_review(&f, 1);
+        f.flow(&["code-package", "--resume", &id], 0, None);
+        let turns = f.turns();
+        let writers: Vec<_> = turns.iter().filter(|turn| turn["step"].as_str().unwrap_or("").starts_with("write")).collect();
+        assert_eq!(writers.len(), 3);
+        assert_eq!(writers[1]["resumed"], writers[2]["resumed"]);
+        assert!(writers[2]["resumed"].is_string());
+        assert!(writers[2]["prompt"].as_str().unwrap().contains("Use the blue choice."));
+        assert_eq!(writers.iter().filter(|turn| turn["prompt"].as_str().unwrap_or("").contains("Use the blue choice.")).count(), 1);
+        assert_eq!(writers[2]["prompt"].as_str().unwrap().matches("Use the blue choice.").count(), 1);
+        assert_eq!(fs::read_to_string(f.repo.join("code.txt")).unwrap(), "finished\n");
+        f.flow(&["code-package", "--resume", &id], 0, None);
+        assert_eq!(f.turns().len(), turns.len());
+    }
+}
+
+#[test]
+fn answered_continuation_requires_its_own_unchanged_snapshot() {
+    for missing in [false, true] {
+        let f = Fixture::new();
+        let id = f.start_waiting();
+        question_answer(&f, "write continue 1", "question");
+        f.grant(&id);
+        f.flow(&["code-package", "--resume", &id], 2, None);
+        answer_owner(&f, &id);
+        if missing {
+            let file = f.root.join("zodchi/flows").join(&id).join("events.jsonl");
+            let events = f.events(&id);
+            let rows: Vec<_> = events.iter().filter(|event| !(event["kind"] == "writer progress" && event["step"] == "write continue 1"))
+                .map(Value::to_string).collect();
+            fs::write(file, format!("{}\n", rows.join("\n"))).unwrap();
+        } else {
+            fs::write(f.workspace(&id).join("code.txt"), "external edit\n").unwrap();
+        }
+        let stopped = f.flow(&["code-package", "--resume", &id], 2, None);
+        let message = stopped["infra"].as_str().unwrap();
+        if missing {
+            assert!(message.contains("snapshot for write continue 1 is unavailable"), "{message}");
+        } else {
+            assert!(message.contains("no longer matches the recorded end of the preceding turn"), "{message}");
+        }
+        assert_eq!(f.turns().len(), 2);
+    }
+}
+
+#[test]
+fn review_fix_question_on_second_continuation_resumes_its_attempt() {
+    for status in ["question", "blocked"] {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    f.answer("write continue 1", "done", "initial fix\n");
+    f.answer("close 1", "more", "close first\n");
+    f.answer("close 1 continue 1", "more", "close second\n");
+    question_answer(&f, "close 1 continue 2", status);
+    fs::write(f.root.join("codex/fake-flow/review-1.json"), json!({
+        "verdict":"changes_requested", "summary":"Fix the file", "notVerified":[], "gaps":[],
+        "findings":[{"id":"F1", "severity":"important", "location":"code.txt:1", "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null}]
+    }).to_string()).unwrap();
+    approve_review(&f, 2);
+    f.grant(&id);
+    f.flow(&["code-package", "--resume", &id], 2, None);
+    f.grant(&id);
+    f.flow(&["code-package", "--resume", &id], 2, None);
+    f.grant(&id);
+    let waiting = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert!(waiting.to_string().contains("Which choice?"));
+    answer_owner(&f, &id);
+    f.answer("close 1 continue 2", "done", "review fixed\n");
+    f.flow(&["code-package", "--resume", &id], 0, None);
+    let turns = f.turns();
+    let close: Vec<_> = turns.iter().filter(|turn| turn["step"] == "close 1 continue 2").collect();
+    assert_eq!(close.len(), 2);
+    assert!(close[0]["resumed"].is_string());
+    assert_eq!(close[0]["resumed"], close[1]["resumed"]);
+    assert!(close[1]["prompt"].as_str().unwrap().contains("Use the blue choice."));
+    }
+}
+
+#[test]
+fn first_turn_question_delivers_the_owner_answer() {
+    let f = Fixture::new();
+    let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
+    let args = json!({"label":"writer-first-question", "repo":f.repo, "brief":f.root.join("brief.md"),
+        "files":["code.txt"], "mode":"agent", "continuations":1, "checks":[], "verify":[],
+        "models":{"writer":{"candidates":[model("fake-writer")]}, "reviewer":{"candidates":[model("fake-reviewer")]}}});
+    let file = f.root.join("args.json");
+    fs::write(&file, args.to_string()).unwrap();
+    question_answer(&f, "write", "question");
+    let waiting = f.flow(&["code-package", "--args", file.to_str().unwrap()], 2, None);
+    let id = waiting["runId"].as_str().unwrap();
+    answer_owner(&f, id);
+    f.answer("write", "done", "first answer\n");
+    approve_review(&f, 1);
+    f.flow(&["code-package", "--resume", id], 0, None);
+    let turns = f.turns();
+    assert_eq!(turns[1]["resumed"], "thread-1");
+    assert!(turns[1]["prompt"].as_str().unwrap().contains("Use the blue choice."));
+}
+
+#[test]
+fn timed_out_turn_starts_a_new_conversation_with_the_task_and_summary() {
+    let f = Fixture::new();
+    let roles = f.root.join("roles");
+    fs::create_dir(&roles).unwrap();
+    for entry in fs::read_dir(checkout().join("roles")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), roles.join(entry.file_name())).unwrap();
+        }
+    }
+    let role_file = roles.join("flow-work.json");
+    let mut role: Value = serde_json::from_slice(&fs::read(&role_file).unwrap()).unwrap();
+    role["timeoutMin"] = json!(0.025);
+    fs::write(role_file, role.to_string()).unwrap();
+    let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
+    let args = json!({"label":"writer-timeout", "repo":f.repo, "brief":f.root.join("brief.md"),
+        "files":["code.txt"], "mode":"agent", "continuations":1, "checks":[], "verify":[],
+        "models":{"writer":{"candidates":[model("fake-writer")]}, "reviewer":{"candidates":[model("fake-reviewer")]}}});
+    let file = f.root.join("args.json");
+    fs::write(&file, args.to_string()).unwrap();
+    fs::write(f.root.join("codex/fake-flow/write.json"), json!({"status":"more", "summary":"ignored",
+        "criteria":[], "questions":[], "changedFiles":[], "checks":[],
+        "flowWrites":{"code.txt":"before timeout\n"}, "flowHang":true}).to_string()).unwrap();
+    f.answer("write continue 1", "done", "after timeout\n");
+    approve_review(&f, 1);
+    let finished = f.flow(&["code-package", "--args", file.to_str().unwrap()], 0, None);
+    let id = finished["runId"].as_str().unwrap();
+    let turns = f.turns();
+    assert_eq!(turns[0]["ephemeral"], false);
+    assert_eq!(turns[1]["ephemeral"], false);
+    assert!(turns[1]["resumed"].is_null());
+    let prompt = turns[1]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("Unique snapshot marker"));
+    assert!(prompt.contains("writer's turn timed out"));
+    assert!(f.events(id).iter().any(|event| event["kind"] == "writer conversation restarted"
+        && event["step"] == "write continue 1" && event["reason"].as_str().unwrap().contains("timeout")));
+    assert_eq!(fs::read_to_string(f.repo.join("code.txt")).unwrap(), "after timeout\n");
 }

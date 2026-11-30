@@ -3755,6 +3755,7 @@ impl Run {
             .rfind(|event| event["kind"] == "done" && event["step"] == turn)
     }
 
+    /// `writer progress` carries the end-of-turn snapshots for open answers; `writer turn ended` carries them for a completed proposal.
     fn writer_progress(
         &mut self,
         step: &str,
@@ -3765,7 +3766,15 @@ impl Run {
         continuation: bool,
     ) -> Step<u64> {
         let attempt = self.attempt(turn);
-        if let Some(event) = self.journal.last("writer progress", turn, attempt) {
+        let kind = if self.journal.last("done", turn, attempt).is_some_and(|done| {
+            done["result"]["status"] == "done"
+                && done["result"]["questions"].as_array().is_some_and(Vec::is_empty)
+        }) {
+            "writer turn ended"
+        } else {
+            "writer progress"
+        };
+        if let Some(event) = self.journal.last(kind, turn, attempt) {
             return Ok(event["noProgress"].as_u64().unwrap_or(0));
         }
         // An earlier engine may have submitted a turn without its starting snapshot. Its work is still replayable.
@@ -3803,7 +3812,7 @@ impl Run {
                 .unwrap_or(0)
         };
         let recorded = self.journal.append(json!({
-            "kind": "writer progress", "step": turn, "writerStep": step, "round": round, "attempt": attempt,
+            "kind": kind, "step": turn, "writerStep": step, "round": round, "attempt": attempt,
             "snapshot": snapshot, "readySnapshot": ready_snapshot, "sourceSnapshot": source_snapshot, "noProgress": no_progress, "changed": changed,
         }));
         self.infra(turn, recorded)?;
@@ -3871,22 +3880,9 @@ impl Run {
             {
                 String::new()
             } else {
-                if n > 0
-                    || (attempt > 1
-                        && self.last_writer_answer(&turn).is_some_and(|event| {
-                            event["result"]["status"] == "more"
-                                && event["result"]["questions"]
-                                    .as_array()
-                                    .is_some_and(Vec::is_empty)
-                        }))
-                {
-                    let previous = if attempt > 1
-                        && self.last_writer_answer(&turn).is_some_and(|event| {
-                            event["result"]["status"] == "more"
-                                && event["result"]["questions"]
-                                    .as_array()
-                                    .is_some_and(Vec::is_empty)
-                        }) {
+                let same_turn = attempt > 1 && self.last_writer_answer(&turn).is_some();
+                let continuation_prompt = if n > 0 || same_turn {
+                    let previous = if same_turn {
                         turn.clone()
                     } else if n == 1 {
                         step.to_string()
@@ -3907,10 +3903,10 @@ impl Run {
                     let prior = self.infra(&turn, prior.ok_or_else(|| GatewayError(
                         "The preceding writer answer is unavailable; cannot continue its conversation.".into(),
                     )))?;
-                    if prior["result"]["status"] != "more"
+                    if !same_turn && (prior["result"]["status"] != "more"
                         || prior["result"]["questions"]
                             .as_array()
-                            .is_none_or(|q| !q.is_empty())
+                            .is_none_or(|q| !q.is_empty()))
                     {
                         return self.infra(
                             &turn,
@@ -3923,18 +3919,21 @@ impl Run {
                         .iter()
                         .rev()
                         .find(|event| {
-                            event["kind"] == "writer progress"
+                            (event["kind"] == "writer progress" || event["kind"] == "writer turn ended")
                                 && event["step"] == previous
                                 && event["round"] == round
                                 && event["attempt"] == prior["attempt"]
                         })
                         .cloned();
                     let progress = self.infra(&turn, progress.ok_or_else(|| GatewayError(
-                        "The preceding writer workspace snapshot is unavailable; cannot continue.".into(),
+                        format!("The recorded end-of-turn workspace snapshot for {previous} is unavailable; cannot continue.")
                     )))?;
                     let captured = continuation_snapshot(&root, &allowed);
                     let current = self.infra(&turn, captured)?;
-                    if progress["readySnapshot"].is_null() || current != progress["readySnapshot"] {
+                    if progress["readySnapshot"].is_null() {
+                        return self.infra(&turn, fail(format!("The recorded end-of-turn workspace snapshot for {previous} is unavailable; cannot continue.")));
+                    }
+                    if current != progress["readySnapshot"] {
                         return self.infra(&turn, fail("The writer workspace no longer matches the recorded end of the preceding turn; cannot continue."));
                     }
                     let source = continuation_snapshot(&self.git.root, &allowed);
@@ -3964,13 +3963,14 @@ impl Run {
                             .into_iter()
                             .filter(|path| self.scope_allows(&approval, path)),
                     );
-                    match Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &scope))
-                    {
-                        Ok(agent::Changes::Scoped(_)) => {}
-                        Ok(agent::Changes::Outside(paths)) => {
-                            return self.scope_decision(&apply_step, &turn, round, &paths);
+                    if !(same_turn && prior["result"]["status"] == "done") {
+                        match Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &scope)) {
+                            Ok(agent::Changes::Scoped(_)) => {}
+                            Ok(agent::Changes::Outside(paths)) => {
+                                return self.scope_decision(&apply_step, &turn, round, &paths);
+                            }
+                            Err(error) => return self.infra(&turn, Err(error)),
                         }
-                        Err(error) => return self.infra(&turn, Err(error)),
                     }
                     let key = self.infra(
                         &turn,
@@ -3981,29 +3981,50 @@ impl Run {
                             )
                         }),
                     )?;
-                    if self
-                        .journal
-                        .last("writer continuation", &turn, attempt)
-                        .is_none()
-                    {
-                        let recorded = self.journal.append(json!({
-                            "kind": "writer continuation", "step": turn, "writerStep": step,
-                            "round": round, "attempt": attempt, "jobKey": key,
-                        }));
-                        self.infra(&turn, recorded)?;
+                    let mut job_cfg = self.cfg.clone();
+                    job_cfg.root = Some(root.clone());
+                    job_cfg.jobs_dir = Some(root.join(".agent-tmp/gateway"));
+                    let job = self.infra(&turn, zodchi_core::job::job(&job_cfg, &key))?;
+                    let job_status = job["status"].as_str().unwrap_or("");
+                    if !matches!(job_status, "succeeded" | "suspect") {
+                        if self.journal.last("writer conversation restarted", &turn, attempt).is_none() {
+                            let recorded = self.journal.append(json!({
+                                "kind": "writer conversation restarted", "step": turn, "writerStep": step,
+                                "round": round, "attempt": attempt, "jobKey": key, "reason": format!("preceding job status: {job_status}"),
+                            }));
+                            self.infra(&turn, recorded)?;
+                        }
+                        previous_summary = prior["result"]["summary"].as_str().map(str::to_owned);
+                        None
+                    } else {
+                        if self
+                            .journal
+                            .last("writer continuation", &turn, attempt)
+                            .is_none()
+                        {
+                            let recorded = self.journal.append(json!({
+                                "kind": "writer continuation", "step": turn, "writerStep": step,
+                                "round": round, "attempt": attempt, "jobKey": key,
+                            }));
+                            self.infra(&turn, recorded)?;
+                        }
+                        let scrubber = Scrubber::new(&self.cfg);
+                        let scrubber = self.infra(&turn, scrubber)?;
+                        let summary = prior["result"]["summary"].as_str()
+                            .or(previous_summary.as_deref())
+                            .unwrap_or("");
+                        let prompt = format!(
+                            "Step: {turn} (code-package v1, run {})\n\nContinue the assigned writer task in the same conversation. Workspace root: {}. Files changed outside the writer since the last turn: {}. Preserve completed work and report the remaining work.\n\nPrevious summary: {}",
+                            self.id, root.display(), scrubber.text(&if outside.is_empty() { "none".into() } else { outside.join(", ") }, &self.private_places()),
+                            scrubber.text(summary, &self.private_places())
+                        );
+                        self.record_writer_start(step, &turn, round, &root, &allowed)?;
+                        Some(prompt)
                     }
-                    let scrubber = Scrubber::new(&self.cfg);
-                    let scrubber = self.infra(&turn, scrubber)?;
-                    let summary = previous_summary
-                        .as_deref()
-                        .or_else(|| prior["result"]["summary"].as_str())
-                        .unwrap_or("");
-                    let prompt = format!(
-                        "Step: {turn} (code-package v1, run {})\n\nContinue the assigned writer task in the same conversation. Workspace root: {}. Files changed outside the writer since the last turn: {}. Preserve completed work and report the remaining work.\n\nPrevious summary: {}",
-                        self.id, root.display(), scrubber.text(&if outside.is_empty() { "none".into() } else { outside.join(", ") }, &self.private_places()),
-                        scrubber.text(summary, &self.private_places())
-                    );
-                    self.record_writer_start(step, &turn, round, &root, &allowed)?;
+                } else {
+                    None
+                };
+                if let Some(prompt) = continuation_prompt {
                     prompt
                 } else {
                     if attempt > 1 {
@@ -4076,6 +4097,9 @@ impl Run {
                 .collect();
             let summary = data["summary"].as_str().unwrap_or("").to_string();
             let status = data["status"].as_str().unwrap_or("");
+            if !planned && (status != "more" || !questions.is_empty()) {
+                self.writer_progress(step, &turn, round, &root, &allowed, false)?;
+            }
             if status == "more" && questions.is_empty() {
                 if !planned {
                     let stalled =
@@ -4099,6 +4123,11 @@ impl Run {
                                     && event["attempt"] == progress["attempt"]
                             });
                             let Some(done) = done else { continue };
+                            if done["result"]["status"] != "more"
+                                || done["result"]["questions"].as_array().is_none_or(|questions| !questions.is_empty())
+                            {
+                                break;
+                            }
                             let key = &done["key"];
                             let actual = self
                                 .journal
@@ -4146,7 +4175,15 @@ impl Run {
                         .journal
                         .events()
                         .iter()
-                        .filter(|event| event["kind"] == "writer progress" && event["step"] == turn)
+                        .filter(|event| {
+                            event["kind"] == "writer progress" && event["step"] == turn
+                                && self.journal.events().iter().any(|done| {
+                                    done["kind"] == "done" && done["step"] == turn
+                                        && done["attempt"] == event["attempt"]
+                                        && done["result"]["status"] == "more"
+                                        && done["result"]["questions"].as_array().is_some_and(Vec::is_empty)
+                                })
+                        })
                         .count()
                         .max(1);
                     used = used.saturating_add(attempts as u32);
