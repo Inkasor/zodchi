@@ -175,6 +175,43 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn accepted_job_reclamation_and_unconfirmed_missing_job_are_distinct() {
+    for confirmed in [true, false] {
+        let f = Fixture::new();
+        let id = f.start_waiting();
+        f.answer("write continue 1", "done", "finished\n");
+        approve_review(&f, 1);
+        f.grant(&id);
+        f.flow(&["code-package", "--resume", &id], 75, Some("submit review 1"));
+        let events = f.events(&id);
+        let key = events.iter().find(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+            .unwrap()["key"].as_str().unwrap().to_owned();
+        let cfg = zodchi_core::config::Config::new(Some(&f.workspace(&id))).unwrap();
+        let dir = zodchi_core::job::job_dir(&cfg, &key).unwrap();
+        assert!(dir.join("accepted.json").exists());
+        let receipt = f.root.join("zodchi/flows").join(&id).join(format!("writer-acceptance-{key}.json"));
+        let receipt_bytes = fs::read(&receipt).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        if confirmed {
+            let result = f.flow(&["code-package", "--resume", &id], 0, None);
+            assert_eq!(result["approved"], true);
+            assert!(f.events(&id).iter().any(|event| event["kind"] == "finished"));
+            f.flow(&["code-package", "--resume", &id], 0, None);
+            assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+            assert!(!dir.exists());
+        } else {
+            fs::remove_file(receipt).unwrap();
+            let bins = fixture_binaries::binaries();
+            let output = f.command(&bins.cli).args(["flow", "code-package", "--resume", &id])
+                .env("ZODCHI_CODEX_BIN", &bins.flow_codex).output().unwrap();
+            assert!(!output.status.success());
+            let message = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(message.contains(&format!("No job {key}")), "{message}");
+        }
+    }
+}
+
+#[test]
 fn writer_continuations_share_thread_and_replay_receipts() {
     let f = Fixture::new();
     let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});

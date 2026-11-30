@@ -92,8 +92,8 @@ fn writer_effort_label(actual: Option<&str>, selected: Option<&str>) -> String {
 }
 
 /// Accept only jobs belonging to prepared writer workspaces, after every job is terminal.
-fn accept_writer_jobs(cfg: &Config, events: &[Value], filter: Option<(&str, u32)>) -> Result<()> {
-    let mut jobs = Vec::new();
+fn accept_writer_jobs(cfg: &Config, journal: &Journal, events: &[Value], filter: Option<(&str, u32)>) -> Result<()> {
+    let mut jobs: Vec<(Config, String)> = Vec::new();
     for prepared in events
         .iter()
         .filter(|event| event["kind"] == "writer prepared")
@@ -128,9 +128,16 @@ fn accept_writer_jobs(cfg: &Config, events: &[Value], filter: Option<(&str, u32)
                 let key = intent["key"]
                     .as_str()
                     .ok_or_else(|| GatewayError("Writer intent has no job key.".into()))?;
+                let dir = zodchi_core::job::job_dir(&local, key)?;
+                let receipt = format!("writer-acceptance-{key}.json");
+                if journal.file(&receipt).try_exists()? {
+                    if journal.read_value(&receipt).is_some_and(|value| value["jobKey"] == key && value["accepted"] == true) {
+                        continue;
+                    }
+                    return fail(format!("Writer acceptance record for {key} is invalid."));
+                }
                 // A rejected submission can leave an intent but no job to accept.
                 // A recorded submission without a surviving job remains unknown.
-                let dir = zodchi_core::job::job_dir(&local, key)?;
                 if !dir.join("job.json").exists()
                     && !dir.join("final.json").exists()
                     && !events
@@ -145,12 +152,17 @@ fn accept_writer_jobs(cfg: &Config, events: &[Value], filter: Option<(&str, u32)
                         "Writer job {key} is still active; acceptance must wait."
                     ));
                 }
-                jobs.push((local.clone(), key.to_string()));
+                if !jobs.iter().any(|(_, existing)| existing == key) {
+                    jobs.push((local.clone(), key.to_string()));
+                }
             }
         }
     }
     for (local, key) in jobs {
         zodchi_core::job::accept(&local, &key)?;
+        // A separate durable journal receipt does not change the run's state or the sequence
+        // of a control command holding its own Journal instance while closing the claim.
+        journal.write_value(&format!("writer-acceptance-{key}.json"), &json!({ "jobKey": key, "accepted": true }))?;
     }
     Ok(())
 }
@@ -239,7 +251,7 @@ impl<'a> PinnedClaim<'a> {
     pub fn close(&self, id: &str) -> Result<()> {
         let cfg = Config::new(None)?;
         let (journal, _) = Journal::open(&cfg.home, id)?;
-        accept_writer_jobs(&cfg, &journal.snapshot()?, None)?;
+        accept_writer_jobs(&cfg, &journal, &journal.snapshot()?, None)?;
         if self.dir.try_exists()? {
             claims::close(&self.dir, self.label, id, "closed")?;
         }
@@ -2607,7 +2619,7 @@ impl Run {
     /// the claim, instead of reading its own closed claim as a conflict.
     fn finish(mut self, close: bool) -> Result<Exit> {
         if !self.keep_claim {
-            accept_writer_jobs(&self.cfg, self.journal.events(), None)?;
+            accept_writer_jobs(&self.cfg, &self.journal, self.journal.events(), None)?;
         }
         let receipts: Vec<_> = self
             .journal
@@ -4641,7 +4653,7 @@ impl Run {
             }
             let done = status == "done" && questions.is_empty();
             let accepted =
-                accept_writer_jobs(&self.cfg, self.journal.events(), Some((step, round)));
+                accept_writer_jobs(&self.cfg, &self.journal, self.journal.events(), Some((step, round)));
             self.infra(&turn, accepted)?;
             return Ok(Patch {
                 status: if done { "done" } else { "blocked" }.into(),

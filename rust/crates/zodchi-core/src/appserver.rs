@@ -862,6 +862,7 @@ mod thread_identity_tests {
                 &root,
                 &[],
                 None,
+                None,
                 true,
                 Duration::from_secs(1),
                 TurnHooks {
@@ -1046,6 +1047,7 @@ mod thread_identity_tests {
             steer: bool,
             events: usize,
             fail_steer: bool,
+            original: Option<&str>,
         ) -> (bool, Vec<Value>, Vec<Value>, Option<String>) {
             let root = std::env::temp_dir().join(format!(
                 "gateway-turn-{}-{}",
@@ -1112,13 +1114,15 @@ mod thread_identity_tests {
                 note = value.map(str::to_owned);
                 Ok(())
             };
+            let original_input = original.map(|text| turn_input(text, &[]));
             let result = server.run_turn(
-                "task and attachment",
+                if original.is_some() { "short continuation" } else { "task and attachment" },
                 &json!({ "mode": "work" }),
                 "model",
                 "medium",
                 &root,
                 &[],
+                original_input.as_deref(),
                 Some("thread"),
                 true,
                 Duration::from_secs(1),
@@ -1144,7 +1148,7 @@ mod thread_identity_tests {
             fs::remove_dir_all(root).unwrap();
             (succeeded, calls, receipts, note)
         }
-        let (ok, calls, receipts, note) = scenario(true, true, 2, false);
+        let (ok, calls, receipts, note) = scenario(true, true, 2, false, None);
         assert!(ok);
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|call| call["threadId"] == "thread"
@@ -1154,15 +1158,18 @@ mod thread_identity_tests {
         assert_eq!(receipts.last().unwrap()["endReason"], "completed");
         assert!(receipts.last().unwrap()["requestCount"].is_null());
         assert_eq!(note, None);
-        let (ok, calls, receipts, _) = scenario(true, true, 1, true);
+        let (ok, calls, _, _) = scenario(true, true, 1, false, Some("original task and screened attachment"));
+        assert!(ok);
+        assert_eq!(calls[0]["input"][0]["text"], "original task and screened attachment");
+        let (ok, calls, receipts, _) = scenario(true, true, 1, true, None);
         assert!(!ok);
         assert_eq!(calls.len(), 1);
         assert_eq!(receipts.last().unwrap()["endReason"], "failed");
-        let (ok, calls, receipts, note) = scenario(false, false, 1, false);
+        let (ok, calls, receipts, note) = scenario(false, false, 1, false, None);
         assert!(ok && calls.is_empty());
         assert!(receipts.last().unwrap()["compactions"].is_null());
         assert_eq!(note.as_deref(), Some("compaction_signal_undeclared"));
-        let (ok, _, receipts, _) = scenario(true, true, 0, false);
+        let (ok, _, receipts, _) = scenario(true, true, 0, false, None);
         assert!(ok);
         assert_eq!(receipts.last().unwrap()["compactions"], 0);
     }
@@ -1697,6 +1704,7 @@ impl AppServer {
         effort: &str,
         cwd: &Path,
         image_paths: &[PathBuf],
+        recovery_input: Option<&[Value]>,
         resume_thread_id: Option<&str>,
         keep_thread: bool,
         timeout: Duration,
@@ -1733,6 +1741,7 @@ impl AppServer {
                 (hooks.on_compaction_recovery)(recovery.note())?;
             }
             let input = turn_input(prompt, image_paths);
+            let restatement = recovery_input.unwrap_or(&input);
             let mut params = json!({ "threadId": thread_id, "input": input.clone(), "model": model, "effort": effort });
             if let Some(schema) = role.get("outputSchema").filter(|s| !s.is_null()) {
                 params["outputSchema"] = schema.clone();
@@ -1807,7 +1816,7 @@ impl AppServer {
                                 let observed = recovery.observe(&message, &turn_id, || {
                                     let response = self.send(
                                         "turn/steer",
-                                        steer_params(&thread_id, &turn_id, &input),
+                                        steer_params(&thread_id, &turn_id, restatement),
                                         deadline
                                             .saturating_duration_since(Instant::now())
                                             .min(Duration::from_secs(60)),

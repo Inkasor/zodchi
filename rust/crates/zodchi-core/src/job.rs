@@ -64,6 +64,38 @@ mod suspect_tests {
     use super::*;
 
     #[test]
+    fn continuation_copies_the_original_recovery_input_across_jobs() {
+        let root = std::env::temp_dir().join(format!("recovery-input-{}-{}", std::process::id(), rand::random::<u64>()));
+        let jobs = root.join("jobs");
+        let first = jobs.join("first");
+        fs::create_dir_all(&first).unwrap();
+        let cfg = Config { root: None, jobs_dir: Some(jobs.clone()), home: root.clone(),
+            roles_dir: root.clone(), codex_bin: root.join("unused"), accounts: vec![],
+            max_parallel_jobs: 1, standalone: true };
+        let role = json!({ "name": "worker", "mode": "work", "kind": "text", "model": "model", "effort": "medium", "sandbox": "read-only" });
+        let completed = json!({ "status": "succeeded", "mode": "work", "keepThread": true,
+            "threadId": "thread", "account": "account", "executionSettings": { "role": role } });
+        fs::write(first.join("final.json"), pretty(&completed)).unwrap();
+        fs::write(first.join("request.json"), pretty(&json!({ "prompt": "original task\n<attachment>screened</attachment>", "images": [{ "index": 0, "ext": "png" }] }))).unwrap();
+        fs::write(first.join("in-0.png"), b"original image").unwrap();
+        let request = |key: &str, previous: &str| Request { key: key.into(), role: role.clone(),
+            prompt: "short follow-up".into(), images: vec![], credits: false, paid: false,
+            resume: Some(previous.into()), keep_thread: None, fingerprint: None };
+        submit(&cfg, &request("second", "first"), false).unwrap();
+        fs::write(jobs.join("second/final.json"), pretty(&completed)).unwrap();
+        submit(&cfg, &request("third", "second"), false).unwrap();
+        let recovery = read_stored(&jobs.join("third/recovery.json")).unwrap();
+        assert_eq!(recovery["prompt"], "original task\n<attachment>screened</attachment>");
+        assert_eq!(fs::read(jobs.join("third/recovery-0.png")).unwrap().as_slice(), b"original image");
+        assert_eq!(read_stored(&jobs.join("third/request.json")).unwrap()["prompt"], "short follow-up");
+        fs::remove_file(jobs.join("second/recovery.json")).unwrap();
+        submit(&cfg, &request("legacy-continuation", "second"), false).unwrap();
+        let legacy = read_stored(&jobs.join("legacy-continuation/recovery.json")).unwrap();
+        assert_eq!(legacy["prompt"], "original task\n<attachment>screened</attachment>");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn repository_job_index_is_local_first_and_cleans_up() {
         let base = std::env::temp_dir().join(format!("gateway-index-{}-{}", std::process::id(), rand::random::<u64>()));
         let home = base.join("home");
@@ -1184,6 +1216,40 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             let ext = inputs[index]["ext"].as_str().unwrap();
             fs::write(dir.join(format!("in-{index}.{ext}")), bytes)?;
         }
+        if let Some(predecessor) = &req.resume {
+            // Older jobs have no recovery receipt. Walk their retained requests to the
+            // beginning of the conversation, or to the first newer recovery receipt.
+            let mut next = Some(predecessor.to_string());
+            let mut visited = BTreeSet::new();
+            let mut original = None;
+            while let Some(key) = next {
+                if !visited.insert(key.clone()) { break; }
+                let previous_dir = job_dir(cfg, &key)?;
+                if let Some(saved) = read_stored(&previous_dir.join("recovery.json")) {
+                    original = Some((previous_dir, saved, true));
+                    break;
+                }
+                let Some(previous) = read_stored(&previous_dir.join("request.json")) else { break; };
+                next = previous["resume"]["key"].as_str().map(str::to_owned);
+                original = Some((previous_dir, previous, false));
+            }
+            if let Some((previous_dir, source, saved)) = original {
+                if let Some(prompt) = source["prompt"].as_str() {
+                    let mut images = Vec::new();
+                    if let Some(items) = source["images"].as_array() {
+                        for (index, item) in items.iter().enumerate() {
+                            let ext = item["ext"].as_str().unwrap_or("png");
+                            let old_index = item["index"].as_u64().unwrap_or(index as u64);
+                            let prefix = if saved { "recovery" } else { "in" };
+                            let name = format!("recovery-{index}.{ext}");
+                            fs::copy(previous_dir.join(format!("{prefix}-{old_index}.{ext}")), dir.join(&name))?;
+                            images.push(json!({ "index": index, "ext": ext }));
+                        }
+                    }
+                    fs::write(dir.join("recovery.json"), pretty(&json!({ "prompt": prompt, "images": images })))?;
+                }
+            }
+        }
         let timeout_ms = role
             .get("timeoutMin")
             .and_then(Value::as_f64)
@@ -2059,6 +2125,18 @@ impl Call {
             })
             .collect();
         let model = self.role["model"].as_str().unwrap_or("").to_string();
+        let recovery = read_stored(&self.dir.join("recovery.json")).and_then(|saved| {
+            let prompt = saved["prompt"].as_str()?;
+            let mut input = vec![json!({ "type": "text", "text": prompt })];
+            for item in saved["images"].as_array()? {
+                let index = item["index"].as_u64()?;
+                let ext = item["ext"].as_str()?;
+                let path = self.dir.join(format!("recovery-{index}.{ext}"));
+                let full = std::path::absolute(&path).unwrap_or(path);
+                input.push(json!({ "type": "localImage", "path": full.display().to_string() }));
+            }
+            Some(input)
+        });
         let effort = self.role["effort"].as_str().unwrap_or("medium").to_string();
         let resume = self
             .request
@@ -2108,6 +2186,7 @@ impl Call {
                 &effort,
                 &cwd,
                 &images,
+                recovery.as_deref(),
                 resume.as_deref(),
                 keep_thread,
                 Duration::from_millis(self.timeout_ms),
