@@ -6,7 +6,7 @@
 use crate::process::kill_tree;
 use base64::Engine;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -261,6 +261,101 @@ fn launcher(codex_bin: &Path) -> Command {
     } else {
         Command::new(codex_bin)
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProtocolCapabilities {
+    compaction: bool,
+    steer: bool,
+}
+
+fn schema_contains(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(s) => s == needle,
+        Value::Array(values) => values.iter().any(|v| schema_contains(v, needle)),
+        Value::Object(values) => values.values().any(|v| schema_contains(v, needle)),
+        _ => false,
+    }
+}
+
+/// Probe the actual executable's generated protocol, not a version number or a guessed capability.
+/// An unavailable schema is treated as undeclared. The helper is registered like the feature probe.
+fn protocol_capabilities(
+    codex_bin: &Path,
+    codex_home: &Path,
+    cancelled: &dyn Fn() -> bool,
+    before_spawn: &mut dyn FnMut() -> TurnResult<()>,
+    on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>,
+) -> TurnResult<ProtocolCapabilities> {
+    let directory = std::env::temp_dir().join(format!(
+        "zodchi-protocol-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    if fs::create_dir(&directory).is_err() {
+        return Ok(ProtocolCapabilities::default());
+    }
+    let result = (|| {
+        let mut command = launcher(codex_bin);
+        command
+            .args(["app-server", "generate-json-schema", "--out"])
+            .arg(&directory)
+            .env_clear()
+            .envs(environment(codex_home))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        no_window(&mut command);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        before_spawn()?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                on_spawn(None)?;
+                return Ok(ProtocolCapabilities::default());
+            }
+        };
+        if let Err(error) = on_spawn(Some(child.id())) {
+            kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let success = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break status.success();
+            }
+            if cancelled() || Instant::now() >= deadline {
+                kill_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        if !success {
+            return Ok(ProtocolCapabilities::default());
+        }
+        let read = |name: &str| -> Value {
+            fs::read(directory.join(name))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or(Value::Null)
+        };
+        let items = read("v2/ItemCompletedNotification.json");
+        let requests = read("ClientRequest.json");
+        Ok(ProtocolCapabilities {
+            compaction: schema_contains(&items, "contextCompaction"),
+            steer: schema_contains(&requests, "turn/steer"),
+        })
+    })();
+    let _ = fs::remove_dir_all(&directory);
+    result
 }
 
 /// Codex rejects unknown feature flags at startup and the set changes between versions. The probe gets 30 seconds in
@@ -580,11 +675,507 @@ pub struct OpenedThread {
     pub instruction_sources: Value,
 }
 
+fn opened_thread_id(opened: &Value, requested: Option<&str>) -> TurnResult<String> {
+    let id = opened
+        .get("thread")
+        .and_then(|thread| thread.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            TurnFailed::new(
+                "failed",
+                "Codex opened a thread without an identifier; the model was not called.",
+            )
+        })?;
+    if requested.is_some_and(|expected| expected != id) {
+        return Err(TurnFailed::new(
+            "failed",
+            "Codex returned a different thread when resuming; the model was not called.",
+        ));
+    }
+    Ok(id.to_string())
+}
+
+/// Receipt measurements and compaction recovery require explicit turn attribution.
+fn belongs_to_turn(message: &Value, turn_id: &str) -> bool {
+    let params = &message["params"];
+    params.get("turnId").and_then(Value::as_str) == Some(turn_id)
+        || params
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            == Some(turn_id)
+}
+
+/// Older clients omit turn IDs on item and error notifications. Preserve their delivery
+/// on the already thread-scoped channel, while rejecting an explicitly different turn.
+fn conflicts_with_turn(message: &Value, turn_id: &str) -> bool {
+    let params = &message["params"];
+    params
+        .get("turnId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != turn_id)
+        || params
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != turn_id)
+}
+
+/// A reroute is an observed model, unlike the model requested in turn/start.
+fn record_model_reroute(receipt: &mut Value, message: &Value, turn_id: &str) {
+    if belongs_to_turn(message, turn_id) {
+        if let Some(model) = message["params"]["toModel"]
+            .as_str()
+            .filter(|model| !model.is_empty())
+        {
+            receipt["model"] = json!(model);
+        }
+    }
+}
+
+/// Tracks only completed compaction items attributed to the active turn. The protocol schema
+/// does not establish that an instruction field survives compaction, so no such field is used.
+/// A caller without a declared signal or steering capability must record the machine-readable
+/// `compactionRecovery` note in the job and leave the outcome unchanged.
+struct CompactionRecovery {
+    signal_declared: bool,
+    steer_declared: bool,
+    seen: HashSet<String>,
+    count: Option<u64>,
+}
+
+fn turn_input(prompt: &str, image_paths: &[PathBuf]) -> Vec<Value> {
+    let mut input = vec![json!({ "type": "text", "text": prompt })];
+    for file in image_paths {
+        let full = std::path::absolute(file).unwrap_or_else(|_| file.clone());
+        input.push(json!({ "type": "localImage", "path": full.display().to_string() }));
+    }
+    input
+}
+
+fn steer_params(thread_id: &str, turn_id: &str, input: &[Value]) -> Value {
+    json!({ "threadId": thread_id, "expectedTurnId": turn_id, "input": input })
+}
+
+impl CompactionRecovery {
+    fn new(signal_declared: bool, steer_declared: bool) -> Self {
+        Self {
+            signal_declared,
+            steer_declared,
+            seen: HashSet::new(),
+            count: signal_declared.then_some(0),
+        }
+    }
+
+    fn note(&self) -> Option<&'static str> {
+        if !self.signal_declared {
+            Some("compaction_signal_undeclared")
+        } else if !self.steer_declared {
+            Some("turn_steer_undeclared")
+        } else {
+            None
+        }
+    }
+
+    fn observe<F>(&mut self, message: &Value, turn_id: &str, mut steer: F) -> TurnResult<()>
+    where
+        F: FnMut() -> TurnResult<()>,
+    {
+        if !self.signal_declared
+            || message["method"] != "item/completed"
+            || !belongs_to_turn(message, turn_id)
+            || message["params"]["item"]["type"] != "contextCompaction"
+        {
+            return Ok(());
+        }
+        let Some(id) = message["params"]["item"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        else {
+            // The declared item schema requires an id. An invalid notification cannot be
+            // deduplicated and must not be mistaken for a second observed compaction.
+            return Ok(());
+        };
+        if !self.seen.insert(id.to_string()) {
+            return Ok(());
+        }
+        self.count = self.count.map(|count| count.saturating_add(1));
+        if self.steer_declared {
+            steer().map_err(|error| {
+                TurnFailed::new(
+                    "failed",
+                    format!(
+                        "Compaction in turn {turn_id}: turn/steer failed: {}",
+                        error.message
+                    ),
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod thread_identity_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_unscoped_notifications_preserve_the_answer() {
+        let root = std::env::temp_dir();
+        let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+        let shared = Arc::clone(&server.shared);
+        *server.fake_send.lock().unwrap() = Some(Box::new(move |method, _| match method {
+            "config/read" => Ok(json!({ "config": {} })),
+            "thread/start" => Ok(json!({ "thread": { "id": "thread" } })),
+            "mcpServerStatus/list" => Ok(json!({ "data": [], "nextCursor": null })),
+            "turn/start" => {
+                shared.dispatch(json!({ "method": "item/completed", "params": {
+                    "threadId": "thread", "item": { "type": "agentMessage", "text": "{\"status\":\"done\"}" }
+                }}));
+                shared.dispatch(json!({ "method": "turn/completed", "params": {
+                    "threadId": "thread", "turn": { "id": "turn", "status": "completed" }
+                }}));
+                Ok(json!({ "turn": { "id": "turn" } }))
+            }
+            _ => panic!("unexpected fake request {method}"),
+        }));
+        let mut receipts = Vec::new();
+        let mut note = None;
+        let mut on_thread = |_: &str, _: &Value| {};
+        let mut on_request = || Ok(());
+        let mut on_start = || {};
+        let mut on_receipt = |receipt: &Value| {
+            receipts.push(receipt.clone());
+            Ok(())
+        };
+        let mut on_recovery = |value: Option<&str>| {
+            note = value.map(str::to_owned);
+            Ok(())
+        };
+        let output = server
+            .run_turn(
+                "task",
+                &json!({ "mode": "work", "outputSchema": { "type": "object" } }),
+                "model",
+                "medium",
+                &root,
+                &[],
+                None,
+                true,
+                Duration::from_secs(1),
+                TurnHooks {
+                    on_thread: &mut on_thread,
+                    on_turn_request: &mut on_request,
+                    on_turn_start: &mut on_start,
+                    on_turn_receipt: &mut on_receipt,
+                    on_compaction_recovery: &mut on_recovery,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.text).unwrap()["status"],
+            "done"
+        );
+        assert!(receipts.last().unwrap()["compactions"].is_null());
+        assert!(receipts.last().unwrap()["requestCount"].is_null());
+        assert_eq!(receipts.last().unwrap()["endReason"], "completed");
+        assert_eq!(note.as_deref(), Some("compaction_signal_undeclared"));
+        assert!(conflicts_with_turn(
+            &json!({ "params": { "turnId": "other" } }),
+            "turn"
+        ));
+        assert!(!conflicts_with_turn(&json!({ "params": {} }), "turn"));
+    }
+
+    #[test]
+    fn resume_requires_the_requested_thread() {
+        assert_eq!(
+            opened_thread_id(&json!({ "thread": { "id": "same" } }), Some("same")).unwrap(),
+            "same"
+        );
+        assert!(opened_thread_id(&json!({ "thread": { "id": "other" } }), Some("same")).is_err());
+        assert!(opened_thread_id(&json!({ "thread": { "id": "" } }), Some("same")).is_err());
+        assert!(opened_thread_id(&json!({}), None).is_err());
+    }
+
+    #[test]
+    fn notifications_are_attributed_to_the_active_turn() {
+        assert!(belongs_to_turn(
+            &json!({ "params": { "turnId": "one" } }),
+            "one"
+        ));
+        assert!(belongs_to_turn(
+            &json!({ "params": { "turn": { "id": "one" } } }),
+            "one"
+        ));
+        assert!(!belongs_to_turn(
+            &json!({ "params": { "turnId": "other" } }),
+            "one"
+        ));
+        assert!(!belongs_to_turn(&json!({ "params": {} }), "one"));
+    }
+
+    #[test]
+    fn rerouted_model_is_scoped_to_the_reported_turn() {
+        let mut receipt = json!({ "model": null });
+        let event = json!({ "params": { "turnId": "other", "toModel": "observed" } });
+        record_model_reroute(&mut receipt, &event, "one");
+        assert!(receipt["model"].is_null());
+        record_model_reroute(&mut receipt, &event, "other");
+        assert_eq!(receipt["model"], "observed");
+        record_model_reroute(
+            &mut receipt,
+            &json!({ "params": { "turnId": "other" } }),
+            "other",
+        );
+        assert_eq!(receipt["model"], "observed");
+    }
+
+    #[test]
+    fn compactions_are_counted_once_and_steered_once() {
+        let mut recovery = CompactionRecovery::new(true, true);
+        let input = turn_input(
+            "task\n<attachment>details</attachment>",
+            &[PathBuf::from("image.png")],
+        );
+        let mut calls = Vec::new();
+        for id in ["one", "one", "two"] {
+            let event = json!({ "method": "item/completed", "params": {
+                "turnId": "turn", "item": { "type": "contextCompaction", "id": id }
+            }});
+            recovery
+                .observe(&event, "turn", || {
+                    calls.push(steer_params("thread", "turn", &input));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(recovery.count, Some(2));
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call["threadId"] == "thread"
+            && call["expectedTurnId"] == "turn"
+            && call["input"] == json!(input)));
+        assert_eq!(recovery.note(), None);
+    }
+
+    #[test]
+    fn dispatched_fake_turn_events_keep_restatements_in_the_same_thread() {
+        let server = AppServer::new(
+            Path::new("unused"),
+            Path::new("unused"),
+            Path::new("."),
+            None,
+            None,
+        );
+        let (tx, rx) = channel();
+        server
+            .shared
+            .threads
+            .lock()
+            .unwrap()
+            .insert("thread".into(), tx);
+        let mut recovery = CompactionRecovery::new(true, true);
+        let input = turn_input("task and screened attachment", &[]);
+        let mut calls = Vec::new();
+        for (thread, turn, id) in [
+            ("thread", "turn", "one"),
+            ("other", "turn", "ignored"),
+            ("thread", "other", "ignored"),
+            ("thread", "turn", "one"),
+            ("thread", "turn", "two"),
+        ] {
+            server.shared.dispatch(json!({ "method": "item/completed", "params": {
+                "threadId": thread, "turnId": turn, "item": { "type": "contextCompaction", "id": id }
+            }}));
+        }
+        while let Ok(event) = rx.try_recv() {
+            recovery
+                .observe(&event, "turn", || {
+                    calls.push(steer_params("thread", "turn", &input));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(recovery.count, Some(2));
+        assert_eq!(calls, vec![steer_params("thread", "turn", &input); 2]);
+    }
+
+    #[test]
+    fn compaction_capabilities_and_failed_steering_are_explicit() {
+        let event = json!({ "method": "item/completed", "params": {
+            "turnId": "turn", "item": { "type": "contextCompaction", "id": "one" }
+        }});
+        let mut absent = CompactionRecovery::new(false, false);
+        absent
+            .observe(&event, "turn", || panic!("undeclared signal"))
+            .unwrap();
+        assert_eq!(absent.count, None);
+        assert_eq!(absent.note(), Some("compaction_signal_undeclared"));
+        let mut no_steer = CompactionRecovery::new(true, false);
+        assert_eq!(no_steer.count, Some(0));
+        no_steer
+            .observe(&event, "turn", || panic!("undeclared steering"))
+            .unwrap();
+        assert_eq!(no_steer.count, Some(1));
+        assert_eq!(no_steer.note(), Some("turn_steer_undeclared"));
+        let mut failed = CompactionRecovery::new(true, true);
+        let error = failed
+            .observe(&event, "turn", || Err(TurnFailed::new("failed", "refused")))
+            .unwrap_err();
+        assert_eq!(error.code, "failed");
+        assert!(error.message.contains("turn/steer"));
+        assert!(error.message.contains("turn"));
+    }
+
+    #[test]
+    fn capability_detection_requires_schema_values() {
+        let schema = json!({ "properties": { "type": { "enum": ["contextCompaction"] } } });
+        assert!(schema_contains(&schema, "contextCompaction"));
+        assert!(!schema_contains(&schema, "turn/steer"));
+        assert!(!schema_contains(
+            &json!({ "description": "turn/steer exists" }),
+            "turn/steer"
+        ));
+    }
+
+    #[test]
+    fn fake_turn_exercises_recovery_and_receipt_through_run_turn() {
+        fn scenario(
+            signal: bool,
+            steer: bool,
+            events: usize,
+            fail_steer: bool,
+        ) -> (bool, Vec<Value>, Vec<Value>, Option<String>) {
+            let root = std::env::temp_dir().join(format!(
+                "gateway-turn-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            assert!(Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success());
+            let server =
+                AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+            *server.capabilities.lock().unwrap() = ProtocolCapabilities {
+                compaction: signal,
+                steer,
+            };
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&calls);
+            let shared = Arc::clone(&server.shared);
+            *server.fake_send.lock().unwrap() =
+                Some(Box::new(move |method, params| match method {
+                    "config/read" => Ok(json!({ "config": {} })),
+                    "thread/resume" => Ok(json!({ "thread": { "id": "thread" } })),
+                    "mcpServerStatus/list" => Ok(json!({ "data": [], "nextCursor": null })),
+                    "turn/start" => {
+                        for id in 0..events {
+                            shared.dispatch(json!({ "method": "item/completed", "params": {
+                                "threadId": "thread", "turnId": "turn",
+                                "item": { "type": "contextCompaction", "id": id.to_string() }
+                            }}));
+                        }
+                        shared.dispatch(json!({ "method": "item/completed", "params": {
+                            "threadId": "thread", "turnId": "turn",
+                            "item": { "type": "agentMessage", "text": "Finished." }
+                        }}));
+                        shared.dispatch(json!({ "method": "turn/completed", "params": {
+                            "threadId": "thread", "turn": { "id": "turn", "status": "completed" }
+                        }}));
+                        Ok(json!({ "turn": { "id": "turn" } }))
+                    }
+                    "turn/steer" => {
+                        recorded.lock().unwrap().push(params);
+                        if fail_steer {
+                            Err(TurnFailed::new("failed", "refused"))
+                        } else {
+                            Ok(json!({ "turnId": "turn" }))
+                        }
+                    }
+                    _ => panic!("unexpected fake request {method}"),
+                }));
+            let mut receipts = Vec::new();
+            let mut note = None;
+            let mut on_thread = |_: &str, _: &Value| {};
+            let mut on_request = || Ok(());
+            let mut on_start = || {};
+            let mut on_receipt = |receipt: &Value| {
+                receipts.push(receipt.clone());
+                Ok(())
+            };
+            let mut on_recovery = |value: Option<&str>| {
+                note = value.map(str::to_owned);
+                Ok(())
+            };
+            let result = server.run_turn(
+                "task and attachment",
+                &json!({ "mode": "work" }),
+                "model",
+                "medium",
+                &root,
+                &[],
+                Some("thread"),
+                true,
+                Duration::from_secs(1),
+                TurnHooks {
+                    on_thread: &mut on_thread,
+                    on_turn_request: &mut on_request,
+                    on_turn_start: &mut on_start,
+                    on_turn_receipt: &mut on_receipt,
+                    on_compaction_recovery: &mut on_recovery,
+                },
+            );
+            let succeeded = match result {
+                Ok(output) => {
+                    assert_eq!(output.text, "Finished.");
+                    true
+                }
+                Err(error) => {
+                    assert!(error.message.contains("turn/steer") && error.message.contains("turn"));
+                    false
+                }
+            };
+            let calls = calls.lock().unwrap().clone();
+            fs::remove_dir_all(root).unwrap();
+            (succeeded, calls, receipts, note)
+        }
+        let (ok, calls, receipts, note) = scenario(true, true, 2, false);
+        assert!(ok);
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call["threadId"] == "thread"
+            && call["expectedTurnId"] == "turn"
+            && call["input"][0]["text"] == "task and attachment"));
+        assert_eq!(receipts.last().unwrap()["compactions"], 2);
+        assert_eq!(receipts.last().unwrap()["endReason"], "completed");
+        assert!(receipts.last().unwrap()["requestCount"].is_null());
+        assert_eq!(note, None);
+        let (ok, calls, receipts, _) = scenario(true, true, 1, true);
+        assert!(!ok);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(receipts.last().unwrap()["endReason"], "failed");
+        let (ok, calls, receipts, note) = scenario(false, false, 1, false);
+        assert!(ok && calls.is_empty());
+        assert!(receipts.last().unwrap()["compactions"].is_null());
+        assert_eq!(note.as_deref(), Some("compaction_signal_undeclared"));
+        let (ok, _, receipts, _) = scenario(true, true, 0, false);
+        assert!(ok);
+        assert_eq!(receipts.last().unwrap()["compactions"], 0);
+    }
+}
+
 /// Callbacks of a turn: before the request for the turn (an error stops it), once it is accepted, once the thread is open.
 pub struct TurnHooks<'a> {
     pub on_thread: &'a mut dyn FnMut(&str, &Value),
     pub on_turn_request: &'a mut dyn FnMut() -> TurnResult<()>,
     pub on_turn_start: &'a mut dyn FnMut(),
+    /// Persist the receipt as soon as a turn is accepted and again when it ends.
+    pub on_turn_receipt: &'a mut dyn FnMut(&Value) -> TurnResult<()>,
+    pub on_compaction_recovery: &'a mut dyn FnMut(Option<&str>) -> TurnResult<()>,
 }
 
 /// One AppServer is one Codex process. It is started once and is not started again after it exited or was stopped.
@@ -598,6 +1189,9 @@ pub struct AppServer {
     shared: Arc<Shared>,
     next_id: AtomicU64,
     started: Mutex<Option<TurnResult<()>>>,
+    capabilities: Mutex<ProtocolCapabilities>,
+    #[cfg(test)]
+    fake_send: Mutex<Option<Box<dyn FnMut(&str, Value) -> TurnResult<Value> + Send>>>,
     /// Shutdown: begun (no start after it) and finished (every stop() caller waits for it).
     life: Mutex<Life>,
     life_done: Condvar,
@@ -635,6 +1229,9 @@ impl AppServer {
             }),
             next_id: AtomicU64::new(0),
             started: Mutex::new(None),
+            capabilities: Mutex::new(ProtocolCapabilities::default()),
+            #[cfg(test)]
+            fake_send: Mutex::new(None),
             life: Mutex::new(Life::default()),
             life_done: Condvar::new(),
         }
@@ -735,6 +1332,13 @@ impl AppServer {
             return Err(cancelled());
         }
         let args = self.arguments(before_spawn, on_spawn)?;
+        *self.capabilities.lock().unwrap() = protocol_capabilities(
+            &self.codex_bin,
+            &self.codex_home,
+            &|| self.life.lock().unwrap().stopping,
+            before_spawn,
+            on_spawn,
+        )?;
         let mut command = launcher(&self.codex_bin);
         command
             .args(&args)
@@ -874,6 +1478,10 @@ impl AppServer {
 
     /// A request after the process is started (starting it without hooks when needed).
     pub fn send(&self, method: &str, params: Value, timeout: Duration) -> TurnResult<Value> {
+        #[cfg(test)]
+        if let Some(fake) = self.fake_send.lock().unwrap().as_mut() {
+            return fake(method, params);
+        }
         self.start(&mut || Ok(()), &mut |_| Ok(()))?;
         self.request(method, params, timeout)
     }
@@ -1014,12 +1622,7 @@ impl AppServer {
                 self.send("thread/start", params, Duration::from_secs(60))?
             }
         };
-        let id = opened
-            .get("thread")
-            .and_then(|t| t.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let id = opened_thread_id(&opened, thread_id)?;
         let mut servers = Map::new();
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
@@ -1119,14 +1722,18 @@ impl AppServer {
                 .get(&thread_id)
                 .map(|t| t.send(json!({ "method": "__gone__" })));
         }
+        let mut receipt: Option<Value> = None;
+        let mut provider_status: Option<String> = None;
+        let mut started_at: Option<Instant> = None;
+        let capabilities = *self.capabilities.lock().unwrap();
+        let mut recovery =
+            CompactionRecovery::new(work && capabilities.compaction, work && capabilities.steer);
         let result = (|| {
-            let mut input = vec![json!({ "type": "text", "text": prompt })];
-            for file in image_paths {
-                let full = std::path::absolute(file).unwrap_or_else(|_| file.clone());
-                input.push(json!({ "type": "localImage", "path": full.display().to_string() }));
+            if work {
+                (hooks.on_compaction_recovery)(recovery.note())?;
             }
-            let mut params =
-                json!({ "threadId": thread_id, "input": input, "model": model, "effort": effort });
+            let input = turn_input(prompt, image_paths);
+            let mut params = json!({ "threadId": thread_id, "input": input.clone(), "model": model, "effort": effort });
             if let Some(schema) = role.get("outputSchema").filter(|s| !s.is_null()) {
                 params["outputSchema"] = schema.clone();
             }
@@ -1157,6 +1764,20 @@ impl AppServer {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if turn_id.is_empty() {
+                return Err(TurnFailed::new(
+                    "unknown",
+                    "The turn was accepted without an identifier; its outcome is unknown.",
+                ));
+            }
+            started_at = Some(Instant::now());
+            receipt = Some(
+                json!({ "turnId": turn_id, "model": null, "actualEffort": null,
+                "elapsedMs": null, "requestCount": null, "inputUnits": null, "outputUnits": null,
+                "reasoningUnits": null, "compactions": recovery.count, "toolRouterFailures": null,
+                "endReason": "unknown", "providerEndReason": null, "usageSource": null, "unitKind": null }),
+            );
+            (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
             let deadline = Instant::now() + timeout;
             let (mut items, mut error, mut turn, mut tokens, mut gone) =
                 (Vec::new(), Value::Null, Value::Null, Value::Null, false);
@@ -1165,8 +1786,43 @@ impl AppServer {
                 match rx.recv_timeout(left) {
                     Ok(message) => {
                         let params = message.get("params").cloned().unwrap_or(json!({}));
-                        match message.get("method").and_then(Value::as_str).unwrap_or("") {
+                        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+                        if matches!(
+                            method,
+                            "item/completed"
+                                | "thread/tokenUsage/updated"
+                                | "turn/completed"
+                                | "error"
+                                | "model/rerouted"
+                        ) && conflicts_with_turn(&message, &turn_id)
+                        {
+                            continue;
+                        }
+                        match method {
+                            "model/rerouted" => {
+                                record_model_reroute(receipt.as_mut().unwrap(), &message, &turn_id);
+                                (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
+                            }
                             "item/completed" => {
+                                let observed = recovery.observe(&message, &turn_id, || {
+                                    let response = self.send(
+                                        "turn/steer",
+                                        steer_params(&thread_id, &turn_id, &input),
+                                        deadline
+                                            .saturating_duration_since(Instant::now())
+                                            .min(Duration::from_secs(60)),
+                                    )?;
+                                    if response["turnId"].as_str() != Some(turn_id.as_str()) {
+                                        return Err(TurnFailed::new(
+                                            "failed",
+                                            "turn/steer returned a different or missing turnId",
+                                        ));
+                                    }
+                                    Ok(())
+                                });
+                                receipt.as_mut().unwrap()["compactions"] = json!(recovery.count);
+                                (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
+                                observed?;
                                 items.push(params.get("item").cloned().unwrap_or(json!({})))
                             }
                             "thread/tokenUsage/updated" => {
@@ -1186,6 +1842,8 @@ impl AppServer {
                             }
                             "turn/completed" => {
                                 turn = params.get("turn").cloned().unwrap_or(json!({}));
+                                provider_status =
+                                    turn.get("status").and_then(Value::as_str).map(String::from);
                                 break;
                             }
                             "__gone__" => {
@@ -1290,6 +1948,24 @@ impl AppServer {
             })
         })();
         self.shared.threads.lock().unwrap().remove(&thread_id);
+        if let Some(mut receipt) = receipt {
+            receipt["elapsedMs"] = json!(started_at
+                .map(|start| { start.elapsed().as_millis().min(u64::MAX as u128) as u64 }));
+            let end_reason = match provider_status.as_deref() {
+                Some("completed") => "completed",
+                Some("interrupted") => "interrupted",
+                Some("yielded") => "yielded",
+                Some("failed") => "failed",
+                _ => match &result {
+                    Err(error) if error.code == "timeout" => "timed_out",
+                    Err(error) if error.code != "unknown" => "failed",
+                    _ => "unknown",
+                },
+            };
+            receipt["providerEndReason"] = json!(provider_status);
+            receipt["endReason"] = json!(end_reason);
+            (hooks.on_turn_receipt)(&receipt)?;
+        }
         result
     }
 
