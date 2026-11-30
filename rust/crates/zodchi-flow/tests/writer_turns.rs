@@ -262,6 +262,15 @@ fn writer_continuations_share_thread_and_replay_receipts() {
         })
         .collect();
     assert_eq!(writers.len(), 3);
+    assert!(writers[0]["prompt"].as_str().unwrap().contains(
+        "This is the last allowed turn; no continuation turn follows."
+    ));
+    assert!(writers[1]["prompt"].as_str().unwrap().contains(
+        "1 continuation turn remains after this one."
+    ));
+    assert!(writers[2]["prompt"].as_str().unwrap().contains(
+        "This is the last allowed turn; no continuation turn follows."
+    ));
     assert!(writers[1]["resumed"].is_string() && writers[1]["resumed"] == writers[2]["resumed"]);
     for turn in &writers[1..] {
         let prompt = turn["prompt"].as_str().unwrap();
@@ -290,6 +299,48 @@ fn writer_continuations_share_thread_and_replay_receipts() {
             .count(),
         3
     );
+}
+
+#[test]
+fn writer_prompts_report_the_remaining_turns_or_pinned_budget() {
+    for (continuations, pinned, last) in [(0, false, 0), (3, false, 3), (0, true, 1)] {
+        let f = Fixture::new();
+        let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
+        let mut args = json!({"label":"writer-budget-prompt", "repo":f.repo, "brief":f.root.join("brief.md"),
+            "files":["code.txt"], "mode":"agent", "continuations":continuations, "checks":[], "verify":[],
+            "models":{"writer":{"candidates":[model("fake-writer")]}, "reviewer":{"candidates":[model("fake-reviewer")]}}});
+        if pinned {
+            args["budget"] = json!({"calls": 8});
+        }
+        let args_file = f.root.join("args.json");
+        fs::write(&args_file, args.to_string()).unwrap();
+        for n in 0..=last {
+            let step = if n == 0 { "write".to_string() } else { format!("write continue {n}") };
+            let status = if n == last { "done" } else { "more" };
+            f.answer(&step, status, &format!("edit {n}\n"));
+        }
+        fs::write(f.root.join("codex/fake-flow/review-1.json"), json!({"verdict":"approved", "summary":"Approved", "findings":[], "notVerified":[], "gaps":[]}).to_string()).unwrap();
+        f.flow(&["code-package", "--args", args_file.to_str().unwrap()], 75, Some("submit review 1"));
+        let turns = f.turns();
+        let writers: Vec<_> = turns.iter().filter(|turn| turn["step"].as_str().is_some_and(|step| step.starts_with("write"))).collect();
+        assert_eq!(writers.len(), last + 1);
+        if pinned {
+            for turn in writers {
+                assert!(turn["prompt"].as_str().unwrap().contains("This step has a pinned budget and no continuation turn limit."));
+            }
+        } else if continuations == 0 {
+            assert!(writers[0]["prompt"].as_str().unwrap().contains("This is the last allowed turn; no continuation turn follows."));
+        } else {
+            for (index, expected) in [
+                "3 continuation turns remain after this one.",
+                "2 continuation turns remain after this one.",
+                "1 continuation turn remains after this one.",
+                "This is the last allowed turn; no continuation turn follows.",
+            ].iter().enumerate() {
+                assert!(writers[index]["prompt"].as_str().unwrap().contains(*expected));
+            }
+        }
+    }
 }
 
 #[test]

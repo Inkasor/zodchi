@@ -1480,6 +1480,18 @@ fn agent_boundary(files: &[String]) -> String {
         .join("\n")
 }
 
+fn writer_turn_budget(pinned: bool, remaining: u32) -> String {
+    if pinned {
+        "This step has a pinned budget and no continuation turn limit.".to_string()
+    } else {
+        match remaining {
+            0 => "This is the last allowed turn; no continuation turn follows.".to_string(),
+            1 => "1 continuation turn remains after this one.".to_string(),
+            count => format!("{count} continuation turns remain after this one."),
+        }
+    }
+}
+
 fn agent_preamble(
     turn: &str,
     id: &str,
@@ -1586,7 +1598,12 @@ fn preview_writer_prompt(
     let checks = check_rules(args, plan);
     let (preamble, files, rules) = if args.agent {
         let files = agent_boundary(&args.files);
-        let text = agent_preamble("write", id, &files, "", browser, args, plan);
+        let mut text = agent_preamble("write", id, &files, "", browser, args, plan);
+        text.push_str("\n\n");
+        text.push_str(&writer_turn_budget(
+            args.budget().is_some(),
+            args.continuations,
+        ));
         (text, files.len(), agent_rules(args.wave).len())
     } else {
         let files = expert_file_sizes(git, seed, args, &mut attachments)?;
@@ -3881,6 +3898,29 @@ impl Run {
                 String::new()
             } else {
                 let same_turn = attempt > 1 && self.last_writer_answer(&turn).is_some();
+                let turn_budget = if self.args.budget().is_some() {
+                    writer_turn_budget(true, 0)
+                } else {
+                    // Attempts already recorded for this continuation will be counted by
+                    // the limit check below when this turn finishes or is replayed.
+                    let previous_attempts = if n > 0 {
+                        self.journal.events().iter().filter(|event| {
+                            event["kind"] == "writer progress" && event["step"] == turn
+                                && self.journal.events().iter().any(|done| {
+                                    done["kind"] == "done" && done["step"] == turn
+                                        && done["attempt"] == event["attempt"]
+                                        && done["result"]["status"] == "more"
+                                        && done["result"]["questions"].as_array().is_some_and(Vec::is_empty)
+                                })
+                        }).count() as u32
+                    } else {
+                        0
+                    };
+                    let consumed = used
+                        .saturating_add(previous_attempts)
+                        .saturating_add(if n > 0 { 1 } else { 0 });
+                    writer_turn_budget(false, continuations.saturating_sub(consumed))
+                };
                 let continuation_prompt = if n > 0 || same_turn {
                     let previous = if same_turn {
                         turn.clone()
@@ -4014,7 +4054,7 @@ impl Run {
                             .or(previous_summary.as_deref())
                             .unwrap_or("");
                         let prompt = format!(
-                            "Step: {turn} (code-package v1, run {})\n\nContinue the assigned writer task in the same conversation. Workspace root: {}. Files changed outside the writer since the last turn: {}. Preserve completed work and report the remaining work.\n\nPrevious summary: {}",
+                            "Step: {turn} (code-package v1, run {})\n\nContinue the assigned writer task in the same conversation. Workspace root: {}. Files changed outside the writer since the last turn: {}. Preserve completed work and report the remaining work.\n\n{turn_budget}\n\nPrevious summary: {}",
                             self.id, root.display(), scrubber.text(&if outside.is_empty() { "none".into() } else { outside.join(", ") }, &self.private_places()),
                             scrubber.text(summary, &self.private_places())
                         );
@@ -4044,6 +4084,8 @@ impl Run {
                         &self.args,
                         &self.verify_plan,
                     );
+                    preamble.push_str("\n\n");
+                    preamble.push_str(&turn_budget);
                     if n > 0 || attempt > 1 {
                         preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
                     }
