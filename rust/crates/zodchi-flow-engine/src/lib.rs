@@ -23,6 +23,7 @@ pub mod cleanup;
 pub mod executor;
 pub mod external_wait;
 pub mod gateway;
+pub(crate) mod github_actions;
 pub mod git;
 pub mod input_common;
 pub mod journal;
