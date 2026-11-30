@@ -46,6 +46,8 @@ An interrupted integration resumes from its persisted intent. The checked receip
 
 For a change to the tip, use `wave amend <id> --args <file>` after a settled final failure, then resume. The wave snapshots the fix arguments and brief and starts a numbered generation based on the current checked tip, retaining its integrated dependencies. It starts the isolated fix package on that tip and integrates its approved result on the new generation's ref using the normal checks and node budgets. The changed tip must pass final verification and branch review before landing. A fix node can be inspected, retried or skipped using the normal node commands; retries consume its work budget.
 
+Three settled final reviews that do not approve stop ordinary final retries and amendments across all generations. The owner may use `wave amend <id> --args <file.json> --expert` once at that limit, choosing the stronger writer through `models.hardWriter`; the expert amendment uses `kind: "analysis"`. After its final review no further final retry or amendment is allowed. At any settled review failure with passing final verification, `wave accept <id> --reason <text>` records the owner's acceptance and open important findings; the accepted tip can then be landed, and is never described as approved. Failed verification cannot be accepted.
+
 ### Local branch queue
 
 `zodchi flow integrate --enqueue <run-id> --onto refs/heads/<branch>` adds an approved package to the local branch FIFO. `zodchi flow integrate --drain refs/heads/<branch>` checks the next package on the private epoch ref using the policy at the recorded target base. Inspect the queue with `zodchi flow integrate --queue-status refs/heads/<branch>`.
@@ -87,7 +89,7 @@ What we take: from Orca the separation of the graph from attempts, compare-and-s
 
 ## Commands
 
-`zodchi flow wave validate <plan>`, `wave run <plan> [--detach]`, `wave resume <id> [--detach]`, `wave status <id> [--json]`, `wave wait <id> [--timeout-min <minutes>]`, `wave retry <id> <node> --reason <text>`, `wave retry <id> --final`, `wave amend <id> --args <file>`, `wave skip <id> <node> --reason <text>`, and `wave land <id>`.
+`zodchi flow wave validate <plan>`, `wave run <plan> [--detach]`, `wave resume <id> [--detach]`, `wave status <id> [--json]`, `wave wait <id> [--timeout-min <minutes>]`, `wave retry <id> <node> --reason <text>`, `wave retry <id> --final`, `wave amend <id> --args <file>`, `wave amend <id> --args <file.json> --expert`, `wave accept <id> --reason <text>`, `wave skip <id> <node> --reason <text>`, and `wave land <id>`.
 
 ## Build order in 1.0.8
 

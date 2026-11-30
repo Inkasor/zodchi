@@ -147,6 +147,8 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow wave retry <wave-id> <node> --reason <text>
        zodchi flow wave retry <wave-id> --final
        zodchi flow wave amend <wave-id> --args <file.json>
+       zodchi flow wave amend <wave-id> --args <file.json> --expert
+       zodchi flow wave accept <wave-id> --reason <text>
        zodchi flow wave skip <wave-id> <node> --reason <text>
        zodchi flow wave land <wave-id>
        zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]
@@ -450,6 +452,8 @@ fn wave(args: &[String]) -> Result<Exit> {
         ["retry", id, node, "--reason", reason] => wave::retry(id, node, reason),
         ["retry", id, "--final"] => wave::retry_final(id),
         ["amend", id, "--args", path] => wave::amend(id, path),
+        ["amend", id, "--args", path, "--expert"] => wave::amend_expert(id, path),
+        ["accept", id, "--reason", reason] => wave::accept(id, reason),
         ["skip", id, node, "--reason", reason] => wave::skip(id, node, reason),
         ["land", id] => wave::land(id),
         _ => fail(USAGE),

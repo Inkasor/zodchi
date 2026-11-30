@@ -7,7 +7,7 @@ pub mod plan;
 mod run;
 pub mod state;
 pub use run::{
-    amend, land, prepare_resume, reconcile_locked, retry, retry_final, skip, start, status, wait,
+    accept, amend, amend_expert, land, prepare_resume, reconcile_locked, retry, retry_final, skip, start, status, wait,
     Hooks,
 };
 

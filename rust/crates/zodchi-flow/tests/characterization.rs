@@ -629,6 +629,8 @@ fn cli_catalog_controls_and_invalid_calls() {
 ",
             "       zodchi flow wave retry <wave-id> --final\n",
             "       zodchi flow wave amend <wave-id> --args <file.json>\n",
+            "       zodchi flow wave amend <wave-id> --args <file.json> --expert\n",
+            "       zodchi flow wave accept <wave-id> --reason <text>\n",
             "       zodchi flow wave skip <wave-id> <node> --reason <text>
 ",
             "       zodchi flow wave land <wave-id>

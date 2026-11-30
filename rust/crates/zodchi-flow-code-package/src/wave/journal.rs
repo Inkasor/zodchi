@@ -117,14 +117,17 @@ fn read(path: &Path) -> Result<String> {
 
 /// Capture a fix package before recording an amend decision. The caller must
 /// journal this value and use it on every subsequent reconciliation.
-pub(crate) fn freeze_fix(path: &Path, repo: &str) -> Result<Value> {
+pub(crate) fn freeze_fix(path: &Path, repo: &str, expert: bool) -> Result<Value> {
     let raw = read(path)?;
     let mut value: Value = serde_json::from_str(&raw)
         .map_err(|error| GatewayError(format!("Cannot parse {}: {error}", path.display())))?;
-    value
+    let object = value
         .as_object_mut()
-        .ok_or_else(|| GatewayError(format!("{} is not an object", path.display())))?
-        .insert("isolated".into(), Value::Bool(true));
+        .ok_or_else(|| GatewayError(format!("{} is not an object", path.display())))?;
+    object.insert("isolated".into(), Value::Bool(true));
+    if expert {
+        object.insert("kind".into(), json!("analysis"));
+    }
     let parsed = args::parse(&value).map_err(GatewayError)?;
     let expected = fs::canonicalize(repo)?;
     if fs::canonicalize(&parsed.repo)? != expected {
@@ -498,12 +501,15 @@ mod tests {
             json!({"label":"fix", "brief":brief, "repo":dir, "files":["src"]}).to_string(),
         )
         .unwrap();
-        let snapshot = freeze_fix(&args_path, dir.to_str().unwrap()).unwrap();
+        let snapshot = freeze_fix(&args_path, dir.to_str().unwrap(), false).unwrap();
+        let expert = freeze_fix(&args_path, dir.to_str().unwrap(), true).unwrap();
+        assert_eq!(expert["args"]["kind"], "analysis");
+        assert_eq!(expert["args"]["isolated"], true);
         fs::write(&brief, "changed").unwrap();
         assert_eq!(snapshot["brief"], "original");
         assert_eq!(snapshot["args"]["isolated"], true);
         assert_eq!(snapshot["briefSha256"], sha256_hex(b"original"));
-        assert!(freeze_fix(&args_path, std::env::temp_dir().to_str().unwrap()).is_err());
+        assert!(freeze_fix(&args_path, std::env::temp_dir().to_str().unwrap(), false).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
