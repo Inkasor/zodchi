@@ -196,6 +196,45 @@ fn closure_preserves_the_wait_stop_reason() {
 }
 
 #[test]
+fn closure_without_a_wait_refuses_entry_without_writing_or_probing() {
+    for kind in ["finished", "closed"] {
+        let (home, mut journal, _) = fixture();
+        let lock = journal.lock().unwrap();
+        journal.append(json!({"kind": kind})).unwrap();
+        let events = journal.events().to_vec();
+        let bytes = fs::read(journal.dir.join("events.jsonl")).unwrap();
+        let mut clock = FakeClock { now: 0, sleeps: vec![] };
+        let mut probe = FakeProbe { observations: VecDeque::new(), timeouts: vec![] };
+        let error = external_wait::run(&mut journal, &spec(), &mut probe, &mut clock).unwrap_err().to_string();
+        assert!(error.contains("provider wait entered"), "{kind}: {error}");
+        assert_eq!(journal.events(), events);
+        assert_eq!(fs::read(journal.dir.join("events.jsonl")).unwrap(), bytes);
+        assert!(probe.timeouts.is_empty());
+        assert!(clock.sleeps.is_empty());
+        let error = external_wait::checked_checkpoint(&[json!({"kind": kind}), entry_record()]).unwrap_err().to_string();
+        assert!(error.contains("provider wait entered"), "{kind}: {error}");
+        drop(lock);
+        drop(journal);
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn provider_wait_stop_without_payload_is_rejected_during_recovery() {
+    let stop = json!({"kind": "stop", "stoppedAt": "provider wait", "what": "timed_out", "next": "resume"});
+    for events in [vec![stop.clone()], vec![entry_record(), stop.clone()]] {
+        let error = external_wait::checked_checkpoint(&events).unwrap_err().to_string();
+        assert!(error.contains("stop"), "{error}");
+        assert!(error.contains(&stop.to_string()), "{error}");
+        let mut state = external_wait::Checkpoint::default();
+        for event in &events[..events.len() - 1] { state.advance(event).unwrap(); }
+        let error = state.advance(events.last().unwrap()).unwrap_err().to_string();
+        assert!(error.contains("stop") && error.contains(&stop.to_string()), "{error}");
+    }
+    assert!(external_wait::checked_checkpoint(&[entry_record(), json!({"kind": "stop", "stoppedAt": "another step"})]).is_ok());
+}
+
+#[test]
 fn recovery_transition_table_covers_every_state_and_record_kind() {
     let entry = entry_record();
     let mut next = entry.clone();

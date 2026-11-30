@@ -163,9 +163,13 @@ pub fn checkpoint(events: &[Value]) -> Option<Value> {
 
 /// Reject unrecognized provider-wait records rather than reconstructing incomplete state.
 pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
+    Ok(recover(events)?.wait)
+}
+
+fn recover(events: &[Value]) -> Result<Checkpoint<'_>> {
     let mut state = Checkpoint::default();
     for event in events { state.advance(event)?; }
-    Ok(state.wait)
+    Ok(state)
 }
 
 /// Incremental validated provider-wait state for journal projections.
@@ -210,7 +214,7 @@ impl<'a> Checkpoint<'a> {
                     wait["stopReason"] = record["stopReason"].clone();
                 }
             }
-            Some("stop") if event.get("providerWait").is_some() && validate_stop(self, event) => {
+            Some("stop") if is_wait_stop(event) && validate_stop(self, event) => {
                 if let Some(wait) = self.wait.as_mut() {
                     for field in ["evidence", "observation"] {
                         if let Some(value) = event["providerWait"].get(field) {
@@ -221,18 +225,23 @@ impl<'a> Checkpoint<'a> {
                 }
             }
             Some(ENTRY | CHANGE | EXTENSION | EXIT) => return fail(format!("Unrecognized {} record: {event}", kind.unwrap())),
-            Some("stop") if event.get("providerWait").is_some() => return fail(format!("Unrecognized stop record: {event}")),
+            Some("stop") if is_wait_stop(event) => return fail(format!("Unrecognized stop record: {event}")),
             _ => {}
         }
         Ok(())
     }
 }
 
-fn append_wait(journal: &mut Journal, current: &mut Option<Value>, event: Value) -> Result<()> {
-    let mut state = Checkpoint { wait: current.clone(), closed: false, stage: None };
+fn is_wait_stop(event: &Value) -> bool {
+    event.get("providerWait").is_some() || event["stoppedAt"] == "provider wait"
+}
+
+fn append_wait(journal: &mut Journal, current: &mut Checkpoint<'_>, event: Value) -> Result<()> {
+    let mut state = Checkpoint { wait: current.wait.clone(), closed: current.closed, stage: None };
     state.advance(&event)?;
     journal.append(event.clone())?;
-    *current = state.wait;
+    current.wait = state.wait;
+    current.closed = state.closed;
     Ok(())
 }
 
@@ -263,7 +272,7 @@ pub fn approve_extension(
     }
     let record = json!({ "kind": EXTENSION, "step": wait["stage"], "key": extension["waitKey"],
         "previousDeadline": previous, "newDeadline": new, "approvalSha256": digest });
-    let state = Checkpoint { wait: Some(wait.clone()), closed: wait["closed"] == true, stage: None };
+    let mut state = Checkpoint { wait: Some(wait.clone()), closed: wait["closed"] == true, stage: None };
     match validate_extension(&state, &record) {
         Ok(()) => {}
         Err(ExtensionError::Key) => return fail("The wait extension names another run or wait."),
@@ -274,7 +283,7 @@ pub fn approve_extension(
     if timestamp(new).is_some_and(|new_ms| new_ms <= now) {
         return fail("The new wait deadline is expired, not later, or exceeds the enclosing cap.");
     }
-    append_wait(journal, &mut Some(wait), record)?;
+    append_wait(journal, &mut state, record)?;
     Ok(true)
 }
 
@@ -287,11 +296,12 @@ pub fn run<P: Probe, C: Clock>(
         || spec.cap.is_some_and(|cap| parse_iso_ms(cap).is_none_or(|cap| initial_deadline > cap)) {
         return fail("Invalid provider wait checkpoint.");
     }
-    let prior = checked_checkpoint(journal.events())?;
+    let recovered = recover(journal.events())?;
+    let mut persisted = Checkpoint { wait: recovered.wait, closed: recovered.closed, stage: None };
+    let prior = persisted.wait.clone();
     if prior.as_ref().is_some_and(|wait| wait["closed"] == true) {
         return fail("The provider wait checkpoint is closed.");
     }
-    let mut persisted = prior.clone();
     let prior = prior.filter(|prior| {
         prior["key"] == spec.key || prior["stopReason"].is_null() || prior["stopReason"] == "timed_out"
     });
