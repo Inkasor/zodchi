@@ -750,6 +750,12 @@ fn integrate_node(
                     done["commit"] = record["commit"].clone();
                     done["tree"] = record["tree"].clone();
                     done["receipt"] = json!({"ok": true, "tree": record["receipt"]["tree"]});
+                    // Persist only command results, never the check logs or checkout path.
+                    if let Some(evidence) = record["receipt"]["evidence"].as_array() {
+                        done["checks"] = json!(evidence.iter().map(|item|
+                            json!({"command": item["command"], "exitCode": item["exitCode"]})
+                        ).collect::<Vec<_>>());
+                    }
                 } else {
                     done["outcome"] = json!("blocked");
                     done["reason"] = json!("The integration record has no green receipt on its exact tree at the ref tip.");
@@ -1020,6 +1026,100 @@ fn final_view(done: &Value) -> Value {
     json!({"runId": done["runId"], "verdict": done["verdict"], "approved": done.get("approved"), "cause": done["cause"]})
 }
 
+const REVIEW_ANSWER_CHARS: usize = 2_000;
+const REVIEW_DECISIONS_CHARS: usize = 24_000;
+const REVIEW_TRUNCATED: &str = "\n[truncated]";
+
+fn truncate_review_text(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let keep = limit.saturating_sub(REVIEW_TRUNCATED.chars().count());
+    format!("{}{}", text.chars().take(keep).collect::<String>(), REVIEW_TRUNCATED)
+}
+
+/// Use only a green integration whose committed tip and receipt agree.
+fn integration_section(events: &[Value], tip: &str) -> String {
+    let mut text = String::from("\n## Integration check\n\n");
+    let event = events.iter().rev().find(|e| {
+        e["kind"] == "wave-integrate-done" && e["outcome"] == "green"
+            && e["commit"] == tip && e["tree"].is_string()
+            && e["receipt"]["ok"] == true && e["receipt"]["tree"] == e["tree"]
+    });
+    let Some(event) = event else {
+        text.push_str("No green integration receipt for this tip was recorded.\n");
+        return text;
+    };
+    let tree = event["tree"].as_str().unwrap_or("");
+    let at = event["at"].as_str().unwrap_or("time not recorded");
+    if let Some(checks) = event["checks"].as_array() {
+        text.push_str(&format!("The following commands ran on exactly tree {tree}, the tree of the tip under review. Integration recorded at {at}.\n"));
+        for check in checks {
+            if let (Some(command), Some(code)) = (check["command"].as_str(), check["exitCode"].as_i64()) {
+                // JSON quoting preserves multiline commands while keeping each entry on one line.
+                text.push_str(&format!("- {} (exit code {code})\n", json!(command)));
+            }
+        }
+    } else {
+        text.push_str(&format!("A green integration of exactly tree {tree} was recorded at {at}; its command results were not recorded in the wave journal.\n"));
+    }
+    text
+}
+
+/// Package journals must belong to the currently integrated attempts only.
+fn decisions_section(wave_events: &[Value], packages: &[(String, Vec<Value>)]) -> String {
+    let mut body = String::new();
+    for (node, events) in packages {
+        let mut entries = String::new();
+        for (index, event) in events.iter().enumerate() {
+            if matches!(event["kind"].as_str(), Some("rerun" | "writer grant")) {
+                if let Some(answer) = event.get("ownerAnswer").filter(|v| !v.is_null()) {
+                    let question = events[..index].iter().rev().find(|wait| {
+                        wait["kind"] == "waiting" && (wait["step"] == event["step"]
+                            || (wait["writerStep"].is_string() && wait["writerStep"] == event["step"]))
+                    }).and_then(|wait| wait["question"].as_str()).unwrap_or("Question not recorded");
+                    let answer = answer.as_str().map(str::to_owned).unwrap_or_else(|| answer.to_string());
+                    entries.push_str(&format!("- Question: {}\n  Answer: {}\n", question.split_whitespace().collect::<Vec<_>>().join(" "), truncate_review_text(&answer, REVIEW_ANSWER_CHARS)));
+                    for field in ["writerDirection", "fixDirection", "expertDirection"] {
+                        if let Some(direction) = event[field].as_str() {
+                            entries.push_str(&format!("  Direction: {}\n", truncate_review_text(direction, REVIEW_ANSWER_CHARS)));
+                        }
+                    }
+                }
+            }
+        }
+        for approval in journal::scope_approvals(events) {
+            for file in approval["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                entries.push_str(&format!("- Approved extra file: {file}\n"));
+            }
+        }
+        if !entries.is_empty() {
+            body.push_str(&format!("\n### Package {node}\n{entries}"));
+        }
+    }
+    let mut wave = String::new();
+    for event in wave_events {
+        let kind = match event["kind"].as_str() {
+            Some("wave-retry") => "Retry",
+            Some("wave-final-retry") => "Final retry",
+            Some("wave-skip") => "Skip",
+            Some("wave-amend") => "Amendment",
+            _ => continue,
+        };
+        let node = event["node"].as_str().map(|n| format!(" {n}")).unwrap_or_default();
+        let reason = event["reason"].as_str().unwrap_or("reason not recorded");
+        wave.push_str(&format!("- {kind}{node}: {}\n", truncate_review_text(reason, REVIEW_ANSWER_CHARS)));
+    }
+    if !wave.is_empty() {
+        body.push_str(&format!("\n### Wave\n{wave}"));
+    }
+    if body.is_empty() {
+        return String::new();
+    }
+    let text = format!("\n## Decisions recorded during the wave\n\nThese are settled decisions of the owner and approved scope. Report disagreement as a note, not a finding.\n{body}");
+    truncate_review_text(&text, REVIEW_DECISIONS_CHARS)
+}
+
 /// The final review compares the tip with the target base. Its authors are
 /// the writers of every integrated attempt, so the reviewer differs from them.
 fn review_args(
@@ -1033,6 +1133,7 @@ fn review_args(
 ) -> Result<Value> {
     let repo = Path::new(&plan.repo);
     let mut authors: Vec<String> = Vec::new();
+    let mut package_events = Vec::new();
     let mut brief = format!("# Wave {}: final review\n\nThe integration tip combines these packages. Review the whole change against the base.\n", plan.label);
     for node in &plan.packages {
         let Some((run, _)) = projection.integrated.get(&node.id) else {
@@ -1045,6 +1146,8 @@ fn review_args(
                 authors.push(writer);
             }
         }
+        let (package_journal, _) = Journal::open(home, run)?;
+        package_events.push((node.id.clone(), package_journal.snapshot()?));
         let text = frozen["packages"]
             .as_array()
             .into_iter()
@@ -1058,6 +1161,8 @@ fn review_args(
             text.trim_end()
         ));
     }
+    brief.push_str(&integration_section(journal.events(), &projection.tip));
+    brief.push_str(&decisions_section(journal.events(), &package_events));
     let name = format!("wave-final-brief-g{}.md", projection.generation.number);
     let path = std::path::absolute(journal.write_text(&name, &brief)?)?;
     let target_base = journal
@@ -2250,6 +2355,104 @@ fn has_open_intent(events: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn green_integration(commit: &str, tree: &str) -> Value {
+        json!({"kind":"wave-integrate-done", "outcome":"green", "commit":commit,
+            "tree":tree, "receipt":{"ok":true,"tree":tree}, "at":"2026-11-30T12:00:00Z",
+            "checks":[{"command":"check one", "exitCode":0, "log":"PRIVATE LOG"},
+                      {"command":"check two", "exitCode":0}]})
+    }
+
+    #[test]
+    fn final_integration_section_uses_only_the_last_green_tip_receipt() {
+        let events = vec![green_integration("tip", "tree-a"), green_integration("other", "tree-b"),
+            green_integration("tip", "tree-c"),
+            json!({"kind":"wave-integrate-done", "outcome":"red", "commit":"tip", "tree":"bad"})];
+        let section = integration_section(&events, "tip");
+        assert!(section.contains("exactly tree tree-c"));
+        assert!(section.contains("2026-11-30T12:00:00Z"));
+        assert!(section.contains("\"check one\" (exit code 0)"));
+        assert!(section.contains("\"check two\" (exit code 0)"));
+        assert!(!section.contains("tree-a") && !section.contains("tree-b") && !section.contains("PRIVATE LOG"));
+        assert!(integration_section(&events, "missing").contains("No green integration receipt"));
+        let old = json!({"kind":"wave-integrate-done", "outcome":"green", "commit":"old",
+            "tree":"old-tree", "receipt":{"ok":true,"tree":"old-tree"}});
+        assert!(integration_section(&[old], "old").contains("command results were not recorded"));
+    }
+
+    #[test]
+    fn final_decisions_include_answers_scope_and_wave_reasons() {
+        assert!(decisions_section(&[], &[("empty".into(), vec![])]).is_empty());
+        let packages = vec![("a".into(), vec![
+            json!({"kind":"waiting", "step":"write", "question":"Which\noption?"}),
+            json!({"kind":"rerun", "step":"write", "ownerAnswer":"[scrubbed]",
+                "scopeApproval":{"files":["combined.rs"]}}),
+            json!({"kind":"scope allowed", "files":["extra.rs"]}),
+            json!({"kind":"waiting", "step":"fix", "question":"Direction?"}),
+            json!({"kind":"writer grant", "step":"fix", "ownerAnswer":"continue", "writerDirection":"Use the approved approach"}),
+        ]), ("empty".into(), vec![])];
+        let wave = vec![json!({"kind":"wave-retry", "node":"a", "reason":"transient failure"}),
+            json!({"kind":"wave-skip", "node":"b", "reason":"not needed"}),
+            json!({"kind":"wave-amend", "node":"amend-1"})];
+        let section = decisions_section(&wave, &packages);
+        for expected in ["### Package a", "Question: Which option?", "Answer: [scrubbed]",
+            "Approved extra file: extra.rs", "Approved extra file: combined.rs", "Use the approved approach", "Retry a: transient failure",
+            "Skip b: not needed", "Amendment amend-1: reason not recorded", "note, not a finding"] {
+            assert!(section.contains(expected), "missing {expected}: {section}");
+        }
+        assert!(!section.contains("### Package empty"));
+    }
+
+    #[test]
+    fn final_decisions_cut_each_answer_and_the_whole_section_on_character_boundaries() {
+        let long = "я".repeat(REVIEW_ANSWER_CHARS + 200);
+        let events = vec![json!({"kind":"rerun", "step":"write", "ownerAnswer":long})];
+        let section = decisions_section(&[], &[("a".into(), events.clone())]);
+        assert!(section.contains(REVIEW_TRUNCATED));
+        assert!(!section.contains(&"я".repeat(REVIEW_ANSWER_CHARS)));
+        let many: Vec<_> = (0..30).map(|i| (format!("p{i}"), events.clone())).collect();
+        let section = decisions_section(&[], &many);
+        assert_eq!(section.chars().count(), REVIEW_DECISIONS_CHARS);
+        assert!(section.ends_with(REVIEW_TRUNCATED));
+    }
+
+    #[test]
+    fn review_args_writes_integration_and_current_package_decisions() {
+        let home = std::env::temp_dir().join(format!("wave-review-args-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let id = "20261128-181615-000031";
+        let brief = "Package brief";
+        let mut package = Journal::create(&home, id, &json!({"runId":id, "workflow":"code-package", "repo":repo,
+            "pair":{"expertWriter":{"provider":"codex", "model":"writer"}},
+            "inputs":{"briefSha256":zodchi_core::util::sha256_hex(brief),
+                "args":{"label":"package", "brief":"brief.md", "files":["code.rs"]}}})).unwrap();
+        package.write_text("brief.md", brief).unwrap();
+        package.append(json!({"kind":"waiting", "step":"write", "question":"Which option?"})).unwrap();
+        package.append(json!({"kind":"rerun", "step":"write", "ownerAnswer":"approved"})).unwrap();
+        package.append(json!({"kind":"scope allowed", "files":["extra.rs"]})).unwrap();
+        package.append(json!({"kind":"finished", "verdict":"approved"})).unwrap();
+        package.write_value("result.json", &json!({"runId":id, "verdict":"approved"})).unwrap();
+        let mut wave = Journal::create(&home, "wave-review", &json!({"workflow":"wave"})).unwrap();
+        wave.append(green_integration("tip", "tree")).unwrap();
+        let mut plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 1);
+        plan.repo = repo.display().to_string();
+        let mut projection = projection(&plan, HashMap::new());
+        projection.tip = "tip".into();
+        projection.integrated.insert("a".into(), (id.into(), "tip".into()));
+        let frozen = json!({"baseCommit":"base", "packages":[{"id":"a", "brief":brief}]});
+        let args = review_args(&home, &wave, &frozen, &plan, &projection, "final", Some("verify-id")).unwrap();
+        let written = std::fs::read_to_string(args["brief"].as_str().unwrap()).unwrap();
+        assert!(written.contains("## Integration check") && written.contains("\"check one\" (exit code 0)"));
+        assert!(written.contains("## Decisions recorded during the wave") && written.contains("Answer: approved"));
+        assert!(written.contains("Approved extra file: extra.rs"));
+        assert_eq!(args["base"], "base");
+        assert_eq!(args["head"], "tip");
+        assert_eq!(args["author"], json!(["codex/writer"]));
+        assert_eq!(args["verificationRun"], "verify-id");
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     fn failed_review(generation: u64, tip: &str, run: &str, verdict: &str) -> Value {
         json!({"kind":"wave-review-done", "generation":generation, "tip":tip,
