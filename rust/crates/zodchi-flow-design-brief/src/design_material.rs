@@ -367,13 +367,6 @@ impl<'a> TaskScreening<'a> {
             .enumerate()
         {
             let location = index + 1;
-            // Apply the existing task line rule even when a line also matches a private word.
-            let reason = match reason {
-                None | Some(Withholding::PrivateWord) if checks::credential_line(line) => {
-                    Some(Withholding::Value)
-                }
-                reason => reason,
-            };
             let (visible, allowed) =
                 match (reason, line != path_screened, path_screened == PRIVATE_PATH) {
                     (Some(Withholding::PrivateWord), true, _) | (None, true, true) => {
@@ -586,8 +579,6 @@ impl AnswerScreening<'_> {
                 if self.is_supplied(line) {
                     return None;
                 }
-                let reason =
-                    reason.or_else(|| checks::credential_line(line).then_some(Withholding::Value));
                 reason
                     .map(|reason| reason.reason())
                     .or_else(|| (line != path_screened).then_some("private-path"))
@@ -598,7 +589,9 @@ impl AnswerScreening<'_> {
 
     pub fn keep_lines(&mut self, field: &str, text: &str) -> String {
         let mut omitted = self.withholdings(text).into_iter().peekable();
-        text.split_inclusive('\n')
+        let first_reason = omitted.peek().map(|(_, reason)| *reason);
+        let kept: String = text
+            .split_inclusive('\n')
             .enumerate()
             .filter_map(|(index, line)| {
                 let number = index + 1;
@@ -610,7 +603,11 @@ impl AnswerScreening<'_> {
                     Some(line)
                 }
             })
-            .collect()
+            .collect();
+        match (kept.is_empty(), first_reason) {
+            (true, Some(reason)) => format!("[removed by screening: {reason}]"),
+            _ => kept,
+        }
     }
 
     fn reason(&self, text: &Value) -> Option<&'static str> {
@@ -822,5 +819,157 @@ fn cited_line<'a>(
         Ok((line, source.origin))
     } else {
         Err("quote does not match the stated line")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_scrubber() -> Scrubber {
+        let config = Config {
+            root: None,
+            jobs_dir: None,
+            home: std::env::temp_dir().join(format!(
+                "zodchi-design-material-no-denylist-{}",
+                std::process::id()
+            )),
+            roles_dir: PathBuf::new(),
+            codex_bin: PathBuf::new(),
+            accounts: Vec::new(),
+            max_parallel_jobs: 1,
+            standalone: false,
+        };
+        Scrubber::new(&config).expect("create screening fixture")
+    }
+
+    #[test]
+    fn marker_words_alone_remain_in_task_and_answer() {
+        let scrubber = test_scrubber();
+        let supplied = BTreeSet::new();
+        let mut task = TaskScreening::new(&scrubber, &[], false);
+        let mut answer = AnswerScreening {
+            scrubber: &scrubber,
+            places: &[],
+            public: false,
+            supplied: &supplied,
+            rejected: Vec::new(),
+        };
+        for word in [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "api_key",
+            "apikey",
+            "api-key",
+            "authorization",
+            "bearer",
+            "private key",
+            "credential",
+            "cookie",
+        ] {
+            let line = format!("Review the {word} handling.");
+            let screened = task.screen("goal", &line);
+            assert_eq!(screened.screened, line);
+            assert!(!screened.affected);
+            assert_eq!(answer.keep_lines("summary", &line), line);
+        }
+        assert!(task.locations.is_empty());
+        assert!(answer.rejected.is_empty());
+    }
+
+    #[test]
+    fn sensitive_lines_are_withheld_and_empty_answers_are_explained() {
+        let scrubber = test_scrubber();
+        let supplied = BTreeSet::new();
+        let mut task = TaskScreening::new(&scrubber, &[], false);
+        let mut answer = AnswerScreening {
+            scrubber: &scrubber,
+            places: &[],
+            public: false,
+            supplied: &supplied,
+            rejected: Vec::new(),
+        };
+        let assignment = concat!(
+            "api_key",
+            " = ",
+            "\"fixture-value\""
+        );
+        let url = concat!(
+            "https://",
+            "fixture-user:fixture-pass@",
+            "example.invalid/path"
+        );
+        for (index, line) in [assignment, url].into_iter().enumerate() {
+            let name = format!("field{}", index + 1);
+            let screened = task.screen(&name, line);
+            assert!(screened.affected);
+            assert_ne!(screened.screened, line);
+            assert_eq!(
+                answer.keep_lines(&name, line),
+                "[removed by screening: credential]"
+            );
+        }
+        assert_eq!(
+            task.locations,
+            ["field1:1 (credential)", "field2:1 (credential)"]
+        );
+        assert_eq!(
+            answer.rejected,
+            vec![
+                json!({"field": "field1", "line": 1, "reason": "credential"}),
+                json!({"field": "field2", "line": 1, "reason": "credential"}),
+            ]
+        );
+
+        let mixed = format!("Keep the first line.\n{assignment}\nKeep the last line.");
+        assert_eq!(
+            answer.keep_lines("mixed", &mixed),
+            "Keep the first line.\nKeep the last line."
+        );
+        assert_eq!(
+            answer.rejected.last(),
+            Some(&json!({"field": "mixed", "line": 2, "reason": "credential"}))
+        );
+        assert_eq!(answer.keep_lines("empty", ""), "");
+    }
+
+    #[test]
+    fn literal_comparison_shape_and_private_path_still_get_screened() {
+        let scrubber = test_scrubber();
+        let supplied = BTreeSet::new();
+        let places = [(String::from("/fixture/workspace"), "<repo>")];
+        let mut task = TaskScreening::new(&scrubber, &places, true);
+        let mut answer = AnswerScreening {
+            scrubber: &scrubber,
+            places: &places,
+            public: true,
+            supplied: &supplied,
+            rejected: Vec::new(),
+        };
+        let comparison = concat!(
+            "if token",
+            " == ",
+            "\"fixture-value\""
+        );
+        let shape = format!("{}{}", "sk-", "a".repeat(24));
+        for line in [comparison, shape.as_str()] {
+            assert!(task.screen("context", line).affected);
+            assert_eq!(
+                answer.keep_lines("detail", line),
+                "[removed by screening: credential]"
+            );
+        }
+        let path = ["Review ", "/Users/", "fixture/private.txt."].concat();
+        assert_eq!(task.screen("context", &path).screened, PRIVATE_PATH);
+        assert_eq!(
+            answer.keep_lines("detail", &path),
+            "[removed by screening: private-path]"
+        );
+        assert_eq!(
+            answer.rejected.last(),
+            Some(&json!({"field": "detail", "line": 1, "reason": "private-path"}))
+        );
     }
 }
