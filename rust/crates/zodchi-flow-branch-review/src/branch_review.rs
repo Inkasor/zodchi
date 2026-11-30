@@ -103,7 +103,7 @@ fn preview_models(
     cfg: &Config,
 ) -> Result<Map<String, Value>> {
     let mut pair = Map::new();
-    let mut used = authors.to_vec();
+    let mut earlier: Vec<(&str, Vec<String>)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut unconfirmed: Vec<String> = Vec::new();
     for review in review_steps(architecture) {
@@ -123,6 +123,7 @@ fn preview_models(
         }
         let first = skipped.len();
         let mut chosen = None;
+        let mut possible = Vec::new();
         for pick in candidates {
             let reason = if !matches!(pick.provider.as_str(), "codex" | "claude") {
                 Some(
@@ -130,7 +131,11 @@ fn preview_models(
                 )
             } else if pick.model.is_empty() {
                 Some("candidate is missing a model name".to_string())
-            } else if used.contains(&pick.name()) {
+            } else if authors.contains(&pick.name())
+                || earlier
+                    .iter()
+                    .any(|(_, names)| names.iter().all(|name| name == &pick.name()))
+            {
                 Some("requires a model distinct from the authors and earlier reviewers".to_string())
             } else if let Err(error) = load_role(cfg, review.gateway_role, &Overrides::default()) {
                 Some(error.0)
@@ -152,24 +157,36 @@ fn preview_models(
                 None
             };
             if let Some(reason) = reason {
-                skipped.push(format!(
-                    "{role} {}: {reason} (role source: {source})",
-                    pick.name()
-                ));
+                if chosen.is_none() {
+                    skipped.push(format!(
+                        "{role} {}: {reason} (role source: {source})",
+                        pick.name()
+                    ));
+                }
             } else {
-                chosen = Some(pick);
-                break;
+                let name = pick.name();
+                let conditional = earlier
+                    .iter()
+                    .find(|(_, names)| names.contains(&name))
+                    .map(|(earlier_role, _)| format!("{role} is conditional: {name} conflicts with the unconfirmed {earlier_role} candidate {name}; the live launch decides."));
+                possible.push(name);
+                if chosen.is_none() {
+                    chosen = Some((pick, conditional));
+                }
             }
         }
-        let pick = chosen.ok_or_else(|| GatewayError(format!("No available candidate for {role}. {}. For a different candidate, configure args.models.{role}.candidates. {}", skipped[first..].join("; "), unconfirmed.join(" ")).trim_end().to_string()))?;
-        used.push(pick.name());
+        let (pick, conditional) = chosen.ok_or_else(|| GatewayError(format!("No available candidate for {role}. {}. For a different candidate, configure args.models.{role}.candidates. {}", skipped[first..].join("; "), unconfirmed.join(" ")).trim_end().to_string()))?;
         let mut value = pick.to_json();
         // Both providers require an availability check at launch, including the local Codex
         // account check. Preview deliberately makes no provider request.
         let note = format!("{role} is unconfirmed; the live launch confirms it.");
         value["confirmation"] = json!(note);
+        if let Some(conditional) = conditional {
+            value["conditional"] = json!(conditional);
+        }
         unconfirmed.push(note);
         pair.insert(role.into(), value);
+        earlier.push((role, possible));
     }
     pair.insert("skipped".into(), json!(skipped));
     Ok(pair)
@@ -1011,6 +1028,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
                 _ => unsupported.push(scrubber.text(file, &places)),
             }
         }
+        all_receipts.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
         for file in &included {
             if n > 1 && context.contains(file) {
                 unsupported.push(scrubber.text(file, &places));
@@ -1020,49 +1038,39 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
             split = Some(json!([]));
             Some(format!("Review material needs {needed} bytes with its reserve (gateway limit {LIMIT_PROMPT} bytes). Largest contributions are {largest}. No split can use args.exclude for these paths: {}. Use a smaller committed range or remove optional context.", unsupported.join(", ")))
         } else {
-            // Start with all blob receipts, then exchange each included file's receipt for its
-            // measured diff. This gives a conservative packing estimate without repeated Git
-            // commands or screening every possible range.
-            let mut visible_receipts = json!(all_receipts);
-            scrubber.value(&mut visible_receipts, &places);
-            let receipt_bytes = visible_receipts.to_string().len();
-            let old_receipt_bytes = if excluded_diff.is_empty() {
-                0
-            } else {
-                attachments[1].1.len()
-            };
-            let fixed = needed
-                .saturating_sub(attachments[0].1.len())
-                .saturating_sub(old_receipt_bytes)
-                + receipt_bytes
-                // Allow for the receipt attachment, its instruction and screening count changes.
-                + if excluded_diff.is_empty() { 512 } else { 32 };
-            let mut estimates = Vec::with_capacity(n);
-            for file in &included {
-                let diff_size = clean(file_diffs[file].as_bytes()).len();
-                let receipt_size = all_receipts
-                    .iter()
-                    .position(|receipt| receipt["path"].as_str() == Some(file.as_str()))
-                    .and_then(|index| visible_receipts.as_array()?.get(index))
-                    .map_or(0, |receipt| receipt.to_string().len() + 1);
-                estimates.push(diff_size.saturating_sub(receipt_size));
+            // A longer part can shrink by replacing receipts with diffs. Bound that
+            // possible saving by the serialized, scrubbed receipts still to its right
+            // (including a comma per receipt), and stop only when it cannot fit even
+            // after all of them disappear. The whole original diff is already known to
+            // exceed the limit, including the special no-exclusions/rename case.
+            // There are at most n*(n+1)/2 exact measurements and O(n) retained
+            // choices. Each measurement still screens/composes its material and scans
+            // O(n) paths and receipts (expected hash-set cost), so the worst case is
+            // O(n^2 * (material + n)), plus the one-time receipt sort. If receipts
+            // dominate, pruning may not reduce the quadratic measurement count.
+            let receipt_bytes: std::collections::HashMap<_, _> = all_receipts
+                .iter()
+                .map(|receipt| {
+                    let path = receipt["path"].as_str().unwrap();
+                    let mut visible = receipt.clone();
+                    scrubber.value(&mut visible, &places);
+                    (path, visible.to_string().len() + 1)
+                })
+                .collect();
+            let mut remaining_receipts = vec![0usize; n + 1];
+            for index in (0..n).rev() {
+                remaining_receipts[index] = remaining_receipts[index + 1]
+                    .saturating_add(receipt_bytes[included[index].as_str()]);
             }
-            let mut parts = Vec::new();
-            let mut oversized = Vec::new();
-            let mut start = 0;
-            while start < n {
-                let mut end = start;
-                let mut estimate = fixed;
-                while end < n && (end == start || estimate.saturating_add(estimates[end]) <= LIMIT_PROMPT) {
-                    estimate = estimate.saturating_add(estimates[end]);
-                    end += 1;
-                }
-                let mut shrinking = false;
-                let mut accepted = None;
-                let (end, chosen_size) = loop {
+            let mut best: Vec<Option<(usize, usize, usize, usize)>> = vec![None; n + 1];
+            best[n] = Some((0, 0, n, 0));
+            for start in (0..n).rev() {
+                for end in start + 1..=n {
+                    let part_files: std::collections::HashSet<_> =
+                        included[start..end].iter().collect();
                     let omit: Vec<_> = files
                         .iter()
-                        .filter(|file| !included[start..end].contains(file))
+                        .filter(|file| !part_files.contains(file))
                         .cloned()
                         .collect();
                     let part_diff: String = if omit.is_empty() {
@@ -1100,18 +1108,21 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
                     } else if !part_omissions.is_empty() {
                         part_instruction.push_str(&format!(" Screening omitted material from {} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.", part_omissions.len()));
                     }
-                    let mut part_attachments = attachments.clone();
-                    part_attachments[0].1 = part_screened.into_bytes();
+                    let mut part_attachments = Vec::with_capacity(attachments.len() + 1);
+                    part_attachments.push((attachments[0].0.clone(), part_screened.into_bytes()));
+                    part_attachments.extend_from_slice(&attachments[1..]);
                     if !omit.is_empty() {
-                        let mut receipts: Vec<_> = all_receipts
+                        let omitted: std::collections::HashSet<_> =
+                            omit.iter().map(String::as_str).collect();
+                        let receipts: Vec<_> = all_receipts
                             .iter()
                             .filter(|receipt| {
-                                omit.iter()
-                                    .any(|file| receipt["path"].as_str() == Some(file.as_str()))
+                                receipt["path"]
+                                    .as_str()
+                                    .is_some_and(|path| omitted.contains(path))
                             })
                             .cloned()
                             .collect();
-                        receipts.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
                         let mut visible = json!(receipts);
                         scrubber.value(&mut visible, &places);
                         let receipt = (
@@ -1127,24 +1138,34 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
                     }
                     let size = compose_prompt(&part_instruction, &part_attachments)?.len()
                         + PROMPT_RESERVE;
-                    if size > LIMIT_PROMPT {
-                        if let Some(part) = accepted {
-                            break part;
+                    // Oversized single files remain actionable when no all-fitting partition
+                    // exists. Prefer fewer such files, then fewer parts, then the longest
+                    // first part, matching the previous greedy choice on ties.
+                    if size <= LIMIT_PROMPT || end == start + 1 {
+                        let (oversized, count, _, _) = best[end].unwrap();
+                        let candidate = (
+                            oversized + if size > LIMIT_PROMPT { 1 } else { 0 },
+                            count + 1,
+                            end,
+                            size,
+                        );
+                        if best[start].map_or(true, |current| {
+                            (candidate.0, candidate.1, std::cmp::Reverse(candidate.2))
+                                < (current.0, current.1, std::cmp::Reverse(current.2))
+                        }) {
+                            best[start] = Some(candidate);
                         }
-                        if end == start + 1 {
-                            break (end, size);
-                        }
-                        shrinking = true;
-                        end -= 1;
-                    } else if shrinking || end == n {
-                        break (end, size);
-                    } else {
-                        // The estimate is conservative. Try the next file so that a small
-                        // amount of padding does not create an unnecessary extra part.
-                        accepted = Some((end, size));
-                        end += 1;
                     }
-                };
+                    if size.saturating_sub(remaining_receipts[end]) > LIMIT_PROMPT {
+                        break;
+                    }
+                }
+            }
+            let mut parts = Vec::new();
+            let mut oversized = Vec::new();
+            let mut start = 0;
+            while start < n {
+                let (_, _, end, chosen_size) = best[start].unwrap();
                 let paths: Vec<_> = included[start..end]
                     .iter()
                     .map(|path| scrubber.text(path, &places))

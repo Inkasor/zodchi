@@ -327,6 +327,77 @@ fn preview_resolves_both_roles_and_reports_a_conflict() {
 }
 
 #[test]
+fn preview_distinguishes_conditional_and_unavoidable_conflicts() {
+    let fixture = Fixture::new();
+    let mut args = fixture.args();
+    args["architecture"] = json!(true);
+    args["models"]["reviewer"] = json!({"candidates": [
+        {"provider":"codex", "model":"first"},
+        {"provider":"codex", "model":"fallback"}
+    ]});
+    args["models"]["architect"] = json!({"candidates": [
+        {"provider":"codex", "model":"first"}
+    ]});
+    let missing = fixture.root.join("missing-codex");
+    let (code, preview) = fixture.call_using(&args, true, Some(&missing));
+    assert_eq!(code, 0, "{preview}");
+    assert_eq!(preview["models"]["architect"]["model"], "first");
+    let conditional = preview["models"]["architect"]["conditional"].as_str().unwrap();
+    assert!(conditional.contains("reviewer") && conditional.contains("codex/first")
+        && conditional.contains("live launch decides"), "{conditional}");
+    assert!(!fixture.root.join("codex").exists());
+
+    // The only other reviewer is an author, so it cannot resolve the conflict.
+    args["author"] = json!(["codex/writer", "codex/fallback"]);
+    let (code, refused) = fixture.call_using(&args, true, Some(&missing));
+    assert_eq!(code, 2, "{refused}");
+    assert!(refused["refused"].as_str().unwrap().contains("architect codex/first: requires a model distinct"), "{refused}");
+    assert!(!fixture.root.join("codex").exists());
+}
+
+#[test]
+fn split_can_fit_after_replacing_a_receipt_with_a_short_diff() {
+    let mut fixture = Fixture::new();
+    let mut length = LIMIT_PROMPT - 20_000;
+    fs::write(fixture.repo.join("a.txt"), format!("{}\n", "x".repeat(length))).unwrap();
+    // A modification has receipts for both old and new blobs, but a tiny diff.
+    fs::write(fixture.repo.join("guide.md"), "x\n").unwrap();
+    fs::write(fixture.repo.join("z.txt"), format!("{}\n", "y".repeat(30_000))).unwrap();
+    fixture.commit_candidate();
+    let mut args = fixture.args();
+    args["exclude"] = json!(["change.txt", "data.txt", "guide.md", "z.txt"]);
+    let (_, one) = fixture.call(&args, true);
+    args["exclude"] = json!(["change.txt", "data.txt", "z.txt"]);
+    let (_, two) = fixture.call(&args, true);
+    let one_size = one["prompt"]["requiredBytesWithReserve"].as_u64().unwrap() as usize;
+    let two_size = two["prompt"]["requiredBytesWithReserve"].as_u64().unwrap() as usize;
+    assert!(two_size < one_size, "one={one_size}, two={two_size}");
+
+    // Tune the large diff to put the limit strictly between the two measured sizes.
+    let target = LIMIT_PROMPT + (one_size - two_size).div_ceil(2);
+    length += target - one_size;
+    fs::write(fixture.repo.join("a.txt"), format!("{}\n", "x".repeat(length))).unwrap();
+    fixture.commit_candidate();
+    args = fixture.args();
+    args["exclude"] = json!(["change.txt", "data.txt", "guide.md", "z.txt"]);
+    let (_, one) = fixture.call(&args, true);
+    args["exclude"] = json!(["change.txt", "data.txt", "z.txt"]);
+    let (_, two) = fixture.call(&args, true);
+    assert!(one["prompt"]["requiredBytesWithReserve"].as_u64().unwrap() > LIMIT_PROMPT as u64, "{one}");
+    assert!(two["prompt"]["requiredBytesWithReserve"].as_u64().unwrap() <= LIMIT_PROMPT as u64, "{two}");
+
+    args["exclude"] = json!(["change.txt", "data.txt"]);
+    let (code, preview) = fixture.call(&args, true);
+    assert_eq!(code, 2, "{preview}");
+    let parts = preview["split"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{preview}");
+    assert_eq!(parts[0]["files"], json!(["a.txt", "guide.md"]));
+    assert_eq!(parts[0]["sizeBytes"], two["prompt"]["requiredBytesWithReserve"]);
+    assert_eq!(parts[1]["files"], json!(["z.txt"]));
+    assert!(parts.iter().all(|part| part["oversized"] == false), "{preview}");
+}
+
+#[test]
 fn codex_availability_is_unconfirmed_without_a_provider_probe() {
     let fixture = Fixture::new();
     let mut args = fixture.args();
