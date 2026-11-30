@@ -737,7 +737,24 @@ fn run_call(
             json!({ "role": request_role, "prompt": prompt })
         };
         if stored["role"]["mode"] == "work" {
-            stored["keepThread"] = json!(false);
+            stored["keepThread"] = json!(agent_writer);
+        }
+        if agent_writer {
+            if let Some(continuation) = journal.last("writer continuation", step, attempt) {
+                if continuation["round"] != round {
+                    return Err(stop(
+                        "writer continuation",
+                        "The preceding writer job belongs to a different round.".into(),
+                    ));
+                }
+                let predecessor = continuation["jobKey"].as_str().ok_or_else(|| {
+                    stop(
+                        "writer continuation",
+                        "The preceding writer job is missing.".into(),
+                    )
+                })?;
+                stored["resume"] = json!(predecessor);
+            }
         }
         allow_credits(exec.as_ref(), cfg, &mut stored);
         let guard = if let Some(writer) = writer
@@ -852,6 +869,39 @@ fn run_call(
                 exec.name()
             )));
         }
+        if agent_writer {
+            let turns = fin["turns"]
+                .as_array()
+                .or_else(|| fin["result"]["turns"].as_array());
+            for turn in turns.into_iter().flatten() {
+                if !journal.events().iter().any(|event| {
+                    event["kind"] == "writer turn receipt"
+                        && event["jobKey"] == key
+                        && event["turn"]["turnId"] == turn["turnId"]
+                }) {
+                    journal
+                        .append(json!({
+                            "kind": "writer turn receipt", "step": step, "round": round,
+                            "attempt": attempt, "jobKey": key, "turn": turn,
+                        }))
+                        .map_err(infra)?;
+                }
+            }
+            if let Some(reason) = fin["compactionRecovery"].as_str() {
+                if !journal
+                    .events()
+                    .iter()
+                    .any(|event| event["kind"] == "writer turn warning" && event["jobKey"] == key)
+                {
+                    journal
+                        .append(json!({
+                            "kind": "writer turn warning", "step": step, "round": round,
+                            "attempt": attempt, "jobKey": key, "compactionRecovery": reason,
+                        }))
+                        .map_err(infra)?;
+                }
+            }
+        }
         if guard["mode"] == "native" {
             crate::boundary::cut(&format!("writer guard completed {step}"));
             writer_guard::collect(journal).map_err(guard_error)?;
@@ -887,6 +937,16 @@ fn run_call(
         if status == SAFETY_BLOCKED {
             record_safety_block(journal, step, attempt, &key, &pick.provider).map_err(infra)?;
             return Err(stop("provider safety", SAFETY_MESSAGE.into()));
+        }
+        if status == "suspect" {
+            return Err(stop(
+                "gateway suspect",
+                format!(
+                    "job {key} returned a suspect answer: {}. Reason: {}",
+                    fin["result"]["text"].as_str().unwrap_or("<unavailable>"),
+                    fin["suspectReason"]
+                ),
+            ));
         }
         if status == "limited" {
             let executor = exec.name();

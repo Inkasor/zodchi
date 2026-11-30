@@ -1,0 +1,689 @@
+//! Writer conversations and their durable turn receipts through the local fake provider.
+
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use zodchi_flow_engine::checks;
+
+#[path = "support/fixture_binaries.rs"]
+mod fixture_binaries;
+
+fn checkout() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+}
+
+struct Fixture {
+    root: PathBuf,
+    repo: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = checks::temp_dir("test", "writer-turns").unwrap();
+        let repo = root.join("repo");
+        for dir in [
+            &repo,
+            &root.join("home"),
+            &root.join("zodchi"),
+            &root.join("codex/fake-flow"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let f = Self { root, repo };
+        fs::write(f.root.join("codex/fake-auth.json"), "{}").unwrap();
+        f.git(&["init", "-q", "-b", "main"]);
+        fs::write(f.repo.join(".gitignore"), ".agent-tmp/\n").unwrap();
+        fs::write(f.repo.join("code.txt"), "base\n").unwrap();
+        f.git(&["add", ".gitignore", "code.txt"]);
+        f.git(&["commit", "-qm", "Fixture"]);
+        fs::write(
+            f.root.join("brief.md"),
+            "Edit code.txt. Unique snapshot marker.\n",
+        )
+        .unwrap();
+        f
+    }
+
+    fn command(&self, program: impl AsRef<Path>) -> Command {
+        let mut command = Command::new(program.as_ref());
+        command
+            .current_dir(&self.repo)
+            .env("HOME", self.root.join("home"))
+            .env("USERPROFILE", self.root.join("home"))
+            .env("ZODCHI_HOME", self.root.join("zodchi"))
+            .env("CODEX_HOME", self.root.join("codex"))
+            .env("ZODCHI_ROLES", checkout().join("roles"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@localhost")
+            .env("GIT_COMMITTER_EMAIL", "fixture@localhost");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_CONFIG_GLOBAL",
+            "ZODCHI_FLOW_CUT",
+            "ZODCHI_DENYLIST",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ] {
+            command.env_remove(key);
+        }
+        command
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = self.command("git").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn flow(&self, args: &[&str], code: i32, cut: Option<&str>) -> Value {
+        let bins = fixture_binaries::binaries();
+        let mut command = self.command(&bins.cli);
+        command
+            .arg("flow")
+            .args(args)
+            .env("ZODCHI_CODEX_BIN", &bins.flow_codex);
+        if let Some(cut) = cut {
+            command.env("ZODCHI_FLOW_CUT", cut);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str(&stdout).unwrap_or(Value::Null)
+    }
+
+    fn answer(&self, step: &str, status: &str, text: &str) {
+        let answer = json!({"status": status, "summary": status, "questions": [], "criteria": [],
+            "changedFiles": [], "checks": [], "flowWrites": {"code.txt": text}});
+        fs::write(
+            self.root
+                .join("codex/fake-flow")
+                .join(format!("{}.json", step.replace(' ', "-"))),
+            answer.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn events(&self, id: &str) -> Vec<Value> {
+        fs::read_to_string(self.root.join("zodchi/flows").join(id).join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn turns(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.join("codex/fake-turns.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn start_waiting(&self) -> String {
+        let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
+        let args = json!({"label":"writer-turns", "repo":self.repo, "brief":self.root.join("brief.md"),
+            "files":["code.txt"], "mode":"agent", "continuations":0, "checks":[], "verify":[],
+            "models":{"writer":{"candidates":[model("fake-writer")]}, "reviewer":{"candidates":[model("fake-reviewer")]}}});
+        let file = self.root.join("args.json");
+        fs::write(&file, args.to_string()).unwrap();
+        self.answer("write", "more", "first\n");
+        let result = self.flow(&["code-package", "--args", file.to_str().unwrap()], 2, None);
+        assert_eq!(result["status"], "waiting");
+        result["runId"].as_str().unwrap().to_string()
+    }
+
+    fn grant(&self, id: &str) {
+        let answer = self.root.join("grant.txt");
+        fs::write(&answer, "continue 1").unwrap();
+        self.flow(&["reply", id, "--file", answer.to_str().unwrap()], 0, None);
+    }
+
+    fn workspace(&self, id: &str) -> PathBuf {
+        let events = self.events(id);
+        PathBuf::from(
+            events
+                .iter()
+                .find(|event| event["kind"] == "writer prepared")
+                .unwrap()["snapshot"]["workspace"]
+                .as_str()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        checks::remove(&self.root);
+    }
+}
+
+#[test]
+fn writer_continuations_share_thread_and_replay_receipts() {
+    let f = Fixture::new();
+    let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
+    let args = json!({"label":"writer-turns", "repo":f.repo, "brief":f.root.join("brief.md"),
+        "files":["code.txt"], "mode":"agent", "continuations":0, "checks":[], "verify":[],
+        "models":{"writer":{"candidates":[model("fake-writer")]}, "reviewer":{"candidates":[model("fake-reviewer")]}}});
+    let args_file = f.root.join("args.json");
+    fs::write(&args_file, args.to_string()).unwrap();
+    f.answer("write", "more", "first\n");
+    f.answer("write continue 1", "more", "second\n");
+    f.answer("write continue 2", "done", "third\n");
+    fs::write(f.root.join("codex/fake-flow/review-1.json"), json!({"verdict":"approved", "summary":"Approved", "findings":[], "notVerified":[], "gaps":[]}).to_string()).unwrap();
+    let waiting = f.flow(
+        &["code-package", "--args", args_file.to_str().unwrap()],
+        2,
+        None,
+    );
+    let id = waiting["runId"].as_str().unwrap();
+    assert_eq!(waiting["status"], "waiting");
+    let answer = f.root.join("reply.txt");
+    fs::write(
+        &answer,
+        "continue 2\ndirection: Preserve the existing edit.",
+    )
+    .unwrap();
+    f.flow(&["reply", id, "--file", answer.to_str().unwrap()], 0, None);
+    f.flow(
+        &["code-package", "--resume", id],
+        75,
+        Some("submit review 1"),
+    );
+    let events = f.events(id);
+    let intents: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+        .collect();
+    let receipts: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn receipt")
+        .collect();
+    assert_eq!(intents.len(), 3, "{events:?}");
+    assert_eq!(receipts.len(), 3, "{events:?}");
+    let workspace = Path::new(
+        events
+            .iter()
+            .find(|event| event["kind"] == "writer prepared")
+            .unwrap()["snapshot"]["workspace"]
+            .as_str()
+            .unwrap(),
+    );
+    for (index, intent) in intents.iter().enumerate() {
+        let key = intent["key"].as_str().unwrap();
+        assert_eq!(receipts[index]["jobKey"], key);
+        assert!(workspace
+            .join(".agent-tmp/gateway")
+            .join(key)
+            .join("accepted.json")
+            .exists());
+        if index > 0 {
+            assert_ne!(key, intents[index - 1]["key"].as_str().unwrap());
+        }
+    }
+    let reviewer = events
+        .iter()
+        .find(|event| event["kind"] == "intent" && event["step"] == "review 1")
+        .unwrap();
+    let request: Value = serde_json::from_slice(
+        &fs::read(
+            f.root
+                .join("zodchi/flows")
+                .join(id)
+                .join(reviewer["request"].as_str().unwrap()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(request["keepThread"], true);
+    let before = f.turns();
+    let writers: Vec<_> = before
+        .iter()
+        .filter(|turn| {
+            turn["step"]
+                .as_str()
+                .is_some_and(|step| step.starts_with("write"))
+        })
+        .collect();
+    assert_eq!(writers.len(), 3);
+    assert!(writers[1]["resumed"].is_string() && writers[1]["resumed"] == writers[2]["resumed"]);
+    for turn in &writers[1..] {
+        let prompt = turn["prompt"].as_str().unwrap();
+        assert!(!prompt.contains("Unique snapshot marker"));
+        assert!(prompt.contains(&workspace.display().to_string()));
+    }
+    assert!(writers[1]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Preserve the existing edit."));
+    f.flow(&["code-package", "--resume", id], 0, None);
+    let after = f.events(id);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| event["kind"] == "writer turn receipt")
+            .count(),
+        3
+    );
+    assert_eq!(
+        f.turns()
+            .iter()
+            .filter(|turn| turn["step"]
+                .as_str()
+                .is_some_and(|step| step.starts_with("write")))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn recreated_workspace_must_match_before_resuming_the_same_thread() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    let workspace = f.workspace(&id);
+    let held = workspace.with_extension("held");
+    fs::rename(&workspace, &held).unwrap();
+    let output = f
+        .command("git")
+        .arg("clone")
+        .arg("-q")
+        .arg(&held)
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::write(workspace.join("code.txt"), "first\n").unwrap();
+    fs::rename(held.join(".agent-tmp"), workspace.join(".agent-tmp")).unwrap();
+    f.answer("write continue 1", "done", "second\n");
+    fs::write(f.root.join("codex/fake-flow/review-1.json"), json!({"verdict":"approved", "summary":"Approved", "findings":[], "notVerified":[], "gaps":[]}).to_string()).unwrap();
+    f.grant(&id);
+    f.flow(&["code-package", "--resume", &id], 0, None);
+    let turns = f.turns();
+    let writers: Vec<_> = turns
+        .iter()
+        .filter(|turn| {
+            turn["step"]
+                .as_str()
+                .is_some_and(|step| step.starts_with("write"))
+        })
+        .collect();
+    assert_eq!(writers.len(), 2);
+    assert!(writers[1]["resumed"].is_string());
+    assert!(writers[1]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains(&workspace.display().to_string()));
+}
+
+#[test]
+fn changed_workspace_stops_before_another_model_call() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    let workspace = f.workspace(&id);
+    fs::write(workspace.join("code.txt"), "unexpected\n").unwrap();
+    f.grant(&id);
+    let stopped = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert!(stopped["infra"]
+        .as_str()
+        .unwrap()
+        .contains("no longer matches"));
+    assert_eq!(f.turns().len(), 1);
+    assert_eq!(
+        f.events(&id)
+            .iter()
+            .filter(|event| event["kind"] == "writer turn receipt")
+            .count(),
+        1
+    );
+    let key = f
+        .events(&id)
+        .into_iter()
+        .find(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!workspace
+        .join(".agent-tmp/gateway")
+        .join(key)
+        .join("accepted.json")
+        .exists());
+}
+
+#[test]
+fn missing_thread_or_account_never_starts_a_cold_turn() {
+    for field in ["threadId", "account"] {
+        let f = Fixture::new();
+        let id = f.start_waiting();
+        let events = f.events(&id);
+        let key = events
+            .iter()
+            .find(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+            .unwrap()["key"]
+            .as_str()
+            .unwrap();
+        let file = f
+            .workspace(&id)
+            .join(".agent-tmp/gateway")
+            .join(key)
+            .join("final.json");
+        let mut job: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        job[field] = Value::Null;
+        fs::write(file, job.to_string()).unwrap();
+        f.grant(&id);
+        let stopped = f.flow(&["code-package", "--resume", &id], 2, None);
+        let message = stopped["infra"].as_str().unwrap();
+        assert!(
+            message.contains(if field == "threadId" {
+                "thread"
+            } else {
+                "account"
+            }),
+            "{message}"
+        );
+        assert_eq!(f.turns().len(), 1);
+        assert_eq!(
+            f.events(&id)
+                .iter()
+                .filter(|event| event["kind"] == "writer turn receipt")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn blocked_writer_is_accepted_and_receipts_are_visible() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    f.answer("write continue 1", "blocked", "first\n");
+    f.grant(&id);
+    let result = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert_eq!(result["writerTurns"].as_array().unwrap().len(), 2);
+    let events = f.events(&id);
+    for intent in events
+        .iter()
+        .filter(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+    {
+        assert!(f
+            .workspace(&id)
+            .join(".agent-tmp/gateway")
+            .join(intent["key"].as_str().unwrap())
+            .join("accepted.json")
+            .exists());
+    }
+    let status = f.flow(&["status", &id], 0, None);
+    assert_eq!(status["writerTurns"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn writer_question_stops_without_an_automatic_continuation() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    fs::write(
+        f.root.join("codex/fake-flow/write-continue-1.json"),
+        json!({
+            "status":"question", "summary":"Need a choice", "criteria":[],
+            "questions":[{"id":"choice", "text":"Which choice?", "options":[]}],
+            "changedFiles":[], "checks":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.grant(&id);
+    let result = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert!(result.to_string().contains("Which choice?"));
+    assert_eq!(f.turns().len(), 2);
+}
+
+#[test]
+fn unchanged_continuations_report_effort_and_remain_unaccepted() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    f.answer("write continue 1", "more", "first\n");
+    f.answer("write continue 2", "more", "first\n");
+    let reply = f.root.join("grant-two.txt");
+    fs::write(&reply, "continue 2").unwrap();
+    f.flow(&["reply", &id, "--file", reply.to_str().unwrap()], 0, None);
+    let result = f.flow(&["code-package", "--resume", &id], 2, None);
+    let question = result["question"].as_str().unwrap();
+    assert!(question.contains("Effort by unchanged turn"), "{question}");
+    let events = f.events(&id);
+    let intents: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+        .collect();
+    assert_eq!(intents.len(), 3);
+    for intent in &intents[1..] {
+        let key = intent["key"].as_str().unwrap();
+        assert!(question.contains(key));
+    }
+    for intent in &intents {
+        let key = intent["key"].as_str().unwrap();
+        assert!(!f
+            .workspace(&id)
+            .join(".agent-tmp/gateway")
+            .join(key)
+            .join("accepted.json")
+            .exists());
+    }
+    assert!(question.contains("selected, not verified actual") || question.contains("actual "));
+    f.flow(
+        &["close", &id, "--reason", "Owner stopped the run"],
+        75,
+        Some("flow close claim"),
+    );
+    for intent in intents {
+        let key = intent["key"].as_str().unwrap();
+        assert!(f
+            .workspace(&id)
+            .join(".agent-tmp/gateway")
+            .join(key)
+            .join("accepted.json")
+            .exists());
+    }
+    f.flow(&["code-package", "--resume", &id], 0, None);
+    assert_eq!(f.turns().len(), 3);
+}
+
+#[test]
+fn failed_turn_is_journaled_once_without_resubmission() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    fs::write(
+        f.root.join("codex/fake-flow/write-continue-1.json"),
+        json!({"flowError":{"message":"fixture turn failed"}}).to_string(),
+    )
+    .unwrap();
+    f.grant(&id);
+    let first = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert!(first["infra"]
+        .as_str()
+        .unwrap()
+        .contains("fixture turn failed"));
+    let before = f.turns();
+    assert_eq!(before.len(), 2);
+    assert_eq!(
+        f.events(&id)
+            .iter()
+            .filter(|event| event["kind"] == "writer turn receipt")
+            .count(),
+        2
+    );
+    f.flow(&["code-package", "--resume", &id], 2, None);
+    assert_eq!(f.turns().len(), before.len());
+    assert_eq!(
+        f.events(&id)
+            .iter()
+            .filter(|event| event["kind"] == "writer turn receipt")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn edit_resets_unchanged_turn_counter() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    f.answer("write continue 1", "more", "first\n");
+    f.answer("write continue 2", "more", "second\n");
+    f.answer("write continue 3", "more", "second\n");
+    f.answer("write continue 4", "done", "third\n");
+    fs::write(f.root.join("codex/fake-flow/review-1.json"), json!({"verdict":"approved", "summary":"Approved", "findings":[], "notVerified":[], "gaps":[]}).to_string()).unwrap();
+    let reply = f.root.join("grant-four.txt");
+    fs::write(&reply, "continue 4").unwrap();
+    f.flow(&["reply", &id, "--file", reply.to_str().unwrap()], 0, None);
+    f.flow(&["code-package", "--resume", &id], 0, None);
+    let events = f.events(&id);
+    let progress: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "writer progress")
+        .collect();
+    assert_eq!(progress.len(), 4);
+    assert_eq!(progress[1]["noProgress"], 1);
+    assert_eq!(progress[2]["noProgress"], 0);
+    assert_eq!(progress[3]["noProgress"], 1);
+}
+
+#[test]
+fn outside_scope_stops_before_the_next_continuation() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    fs::write(f.root.join("codex/fake-flow/write-continue-1.json"), json!({
+        "status":"more", "summary":"more", "questions":[], "criteria":[], "changedFiles":[], "checks":[],
+        "flowWrites":{"outside.txt":"out of scope\n"}
+    }).to_string()).unwrap();
+    let reply = f.root.join("grant-two.txt");
+    fs::write(&reply, "continue 2").unwrap();
+    f.flow(&["reply", &id, "--file", reply.to_str().unwrap()], 0, None);
+    let result = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert_eq!(result["status"], "waiting");
+    assert!(result.to_string().contains("outside.txt"));
+    assert_eq!(f.turns().len(), 2);
+}
+
+#[test]
+fn suspect_receipt_and_warning_are_visible_without_retry() {
+    let f = Fixture::new();
+    let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
+    let args = json!({"label":"writer-turns", "repo":f.repo, "brief":f.root.join("brief.md"),
+        "files":["code.txt"], "mode":"agent", "continuations":0, "checks":[], "verify":[],
+        "models":{"writer":{"candidates":[model("fake-writer")]}, "reviewer":{"candidates":[model("fake-reviewer")]}}});
+    let args_file = f.root.join("args.json");
+    fs::write(&args_file, args.to_string()).unwrap();
+    f.answer("write", "done", "first\n");
+    f.flow(
+        &["code-package", "--args", args_file.to_str().unwrap()],
+        75,
+        Some("submit write"),
+    );
+    let id = fs::read_dir(f.root.join("zodchi/flows"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .next()
+        .unwrap();
+    let events = f.events(&id);
+    let key = events
+        .iter()
+        .find(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap();
+    let job = f
+        .workspace(&id)
+        .join(".agent-tmp/gateway")
+        .join(key)
+        .join("final.json");
+    assert!(!job.parent().unwrap().join("accepted.json").exists());
+    for _ in 0..150 {
+        if job.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let mut result: Value = serde_json::from_slice(&fs::read(&job).unwrap()).unwrap();
+    result["status"] = json!("suspect");
+    result["result"]["text"] = json!("What task should I do?");
+    result["suspectReason"] = json!({"rule":"fixture", "commandCount":20});
+    result["compactionRecovery"] = json!("compaction_signal_undeclared");
+    fs::write(&job, result.to_string()).unwrap();
+    let stopped = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert!(stopped["infra"]
+        .as_str()
+        .unwrap()
+        .contains("What task should I do?"));
+    assert_eq!(stopped["writerTurns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        stopped["writerTurnWarnings"][0]["compactionRecovery"],
+        "compaction_signal_undeclared"
+    );
+    f.flow(&["code-package", "--resume", &id], 2, None);
+    assert_eq!(f.turns().len(), 1);
+    assert_eq!(
+        f.events(&id)
+            .iter()
+            .filter(|event| event["kind"] == "writer turn receipt")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn review_fix_starts_a_new_conversation_for_its_round() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    f.answer("write continue 1", "done", "second\n");
+    f.answer("close 1", "more", "third\n");
+    f.answer("close 1 continue 1", "done", "fourth\n");
+    fs::write(f.root.join("codex/fake-flow/review-1.json"), json!({
+        "verdict":"changes_requested", "summary":"Fix the file", "notVerified":[], "gaps":[],
+        "findings":[{"id":"F1", "severity":"important", "location":"code.txt:1", "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null}]
+    }).to_string()).unwrap();
+    fs::write(f.root.join("codex/fake-flow/review-2.json"), json!({"verdict":"approved", "summary":"Approved", "findings":[], "notVerified":[], "gaps":[]}).to_string()).unwrap();
+    f.grant(&id);
+    let waiting = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert_eq!(waiting["status"], "waiting");
+    f.grant(&id);
+    f.flow(&["code-package", "--resume", &id], 0, None);
+    let events = f.events(&id);
+    let writer: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+        .collect();
+    assert_eq!(writer.len(), 4);
+    let request = |intent: &Value| -> Value {
+        serde_json::from_slice(
+            &fs::read(
+                f.root
+                    .join("zodchi/flows")
+                    .join(&id)
+                    .join(intent["request"].as_str().unwrap()),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(request(writer[2])["resume"].is_null());
+    assert_eq!(request(writer[3])["resume"], writer[2]["key"]);
+    assert_ne!(writer[1]["round"], writer[2]["round"]);
+}

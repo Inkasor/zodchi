@@ -68,6 +68,92 @@ fn exit_of(result: Value) -> Exit {
     Exit { result, code }
 }
 
+// Include clean tracked files as well as dirty and claimed paths. A recreated
+// workspace can have a different Git baseline even when its dirty list is empty.
+fn continuation_snapshot(root: &Path, allowed: &[String]) -> Result<Value> {
+    let tracked = Git::new(root).run(&["ls-files", "-z"])?;
+    let mut paths = allowed.to_vec();
+    paths.extend(
+        tracked
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from),
+    );
+    agent::workspace_snapshot(root, &paths)
+}
+
+fn writer_effort_label(actual: Option<&str>, selected: Option<&str>) -> String {
+    match (actual, selected) {
+        (Some(actual), _) => format!("actual {actual}"),
+        (None, Some(selected)) => format!("{selected} (selected, not verified actual)"),
+        (None, None) => "unavailable".into(),
+    }
+}
+
+/// Accept only jobs belonging to prepared writer workspaces, after every job is terminal.
+fn accept_writer_jobs(cfg: &Config, events: &[Value], filter: Option<(&str, u32)>) -> Result<()> {
+    let mut jobs = Vec::new();
+    for prepared in events
+        .iter()
+        .filter(|event| event["kind"] == "writer prepared")
+    {
+        let Some(step) = prepared["step"].as_str() else {
+            continue;
+        };
+        let Some(round) = prepared["round"].as_u64() else {
+            continue;
+        };
+        if filter.is_some_and(|(wanted, n)| wanted != step || u64::from(n) != round) {
+            continue;
+        }
+        let Some(root) = prepared["snapshot"]["workspace"].as_str() else {
+            return fail("The writer workspace location is missing; acceptance cannot be settled.");
+        };
+        let mut local = cfg.clone();
+        local.root = Some(PathBuf::from(root));
+        local.jobs_dir = Some(Path::new(root).join(".agent-tmp/gateway"));
+        for start in events.iter().filter(|event| {
+            event["kind"] == "writer turn started"
+                && event["writerStep"] == step
+                && event["round"].as_u64() == Some(round)
+        }) {
+            for intent in events.iter().filter(|event| {
+                event["kind"] == "intent"
+                    && event["step"] == start["step"]
+                    && event["attempt"] == start["attempt"]
+                    && event["round"].as_u64() == Some(round)
+                    && event["role"] == agent::ROLE
+            }) {
+                let key = intent["key"]
+                    .as_str()
+                    .ok_or_else(|| GatewayError("Writer intent has no job key.".into()))?;
+                // A rejected submission can leave an intent but no job to accept.
+                // A recorded submission without a surviving job remains unknown.
+                let dir = zodchi_core::job::job_dir(&local, key)?;
+                if !dir.join("job.json").exists()
+                    && !dir.join("final.json").exists()
+                    && !events
+                        .iter()
+                        .any(|event| event["kind"] == "submitted" && event["key"] == key)
+                {
+                    continue;
+                }
+                let job = zodchi_core::job::job(&local, key)?;
+                if !zodchi_core::job::is_terminal(job["status"].as_str().unwrap_or("")) {
+                    return fail(format!(
+                        "Writer job {key} is still active; acceptance must wait."
+                    ));
+                }
+                jobs.push((local.clone(), key.to_string()));
+            }
+        }
+    }
+    for (local, key) in jobs {
+        zodchi_core::job::accept(&local, &key)?;
+    }
+    Ok(())
+}
+
 pub fn credits(
     run: &Value,
     events: &[Value],
@@ -77,6 +163,22 @@ pub fn credits(
 ) {
     if let Some(credits) = gateway::credits_report(events, None) {
         result["credits"] = credits;
+    }
+    let receipts: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn receipt")
+        .cloned()
+        .collect();
+    if !receipts.is_empty() {
+        result["writerTurns"] = json!(receipts);
+    }
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn warning")
+        .cloned()
+        .collect();
+    if !warnings.is_empty() {
+        result["writerTurnWarnings"] = json!(warnings);
     }
     if events
         .iter()
@@ -134,6 +236,9 @@ impl<'a> PinnedClaim<'a> {
     }
 
     pub fn close(&self, id: &str) -> Result<()> {
+        let cfg = Config::new(None)?;
+        let (journal, _) = Journal::open(&cfg.home, id)?;
+        accept_writer_jobs(&cfg, &journal.snapshot()?, None)?;
         if self.dir.try_exists()? {
             claims::close(&self.dir, self.label, id, "closed")?;
         }
@@ -2346,6 +2451,30 @@ impl Run {
     /// close are in the journal before the claim changes, so a resume after a cut there returns the result and closes
     /// the claim, instead of reading its own closed claim as a conflict.
     fn finish(mut self, close: bool) -> Result<Exit> {
+        if !self.keep_claim {
+            accept_writer_jobs(&self.cfg, self.journal.events(), None)?;
+        }
+        let receipts: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer turn receipt")
+            .cloned()
+            .collect();
+        if !receipts.is_empty() {
+            self.out.insert("writerTurns".into(), json!(receipts));
+        }
+        let warnings: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer turn warning")
+            .cloned()
+            .collect();
+        if !warnings.is_empty() {
+            self.out
+                .insert("writerTurnWarnings".into(), json!(warnings));
+        }
         if let Some(budget) = self.args.budget() {
             self.out
                 .insert("budget".into(), budget.report(self.journal.events()));
@@ -3649,6 +3778,10 @@ impl Run {
         }
         let captured = agent::workspace_snapshot(root, allowed);
         let snapshot = self.infra(turn, captured)?;
+        let captured_ready = continuation_snapshot(root, allowed);
+        let ready_snapshot = self.infra(turn, captured_ready)?;
+        let captured_source = continuation_snapshot(&self.git.root, allowed);
+        let source_snapshot = self.infra(turn, captured_source)?;
         let prior: Vec<_> = self
             .journal
             .events()
@@ -3671,7 +3804,7 @@ impl Run {
         };
         let recorded = self.journal.append(json!({
             "kind": "writer progress", "step": turn, "writerStep": step, "round": round, "attempt": attempt,
-            "snapshot": snapshot, "noProgress": no_progress, "changed": changed,
+            "snapshot": snapshot, "readySnapshot": ready_snapshot, "sourceSnapshot": source_snapshot, "noProgress": no_progress, "changed": changed,
         }));
         self.infra(turn, recorded)?;
         Ok(no_progress)
@@ -3738,48 +3871,184 @@ impl Run {
             {
                 String::new()
             } else {
-                if attempt > 1 {
-                    if let Some(summary) = self
-                        .last_writer_answer(&turn)
-                        .and_then(|done| done["result"]["summary"].as_str())
+                if n > 0
+                    || (attempt > 1
+                        && self.last_writer_answer(&turn).is_some_and(|event| {
+                            event["result"]["status"] == "more"
+                                && event["result"]["questions"]
+                                    .as_array()
+                                    .is_some_and(Vec::is_empty)
+                        }))
+                {
+                    let previous = if attempt > 1
+                        && self.last_writer_answer(&turn).is_some_and(|event| {
+                            event["result"]["status"] == "more"
+                                && event["result"]["questions"]
+                                    .as_array()
+                                    .is_some_and(Vec::is_empty)
+                        }) {
+                        turn.clone()
+                    } else if n == 1 {
+                        step.to_string()
+                    } else {
+                        format!("{step} continue {}", n - 1)
+                    };
+                    let prior = self
+                        .journal
+                        .events()
+                        .iter()
+                        .rev()
+                        .find(|event| {
+                            event["kind"] == "done"
+                                && event["step"] == previous
+                                && event["round"] == round
+                        })
+                        .cloned();
+                    let prior = self.infra(&turn, prior.ok_or_else(|| GatewayError(
+                        "The preceding writer answer is unavailable; cannot continue its conversation.".into(),
+                    )))?;
+                    if prior["result"]["status"] != "more"
+                        || prior["result"]["questions"]
+                            .as_array()
+                            .is_none_or(|q| !q.is_empty())
                     {
-                        previous_summary = Some(summary.to_string());
+                        return self.infra(
+                            &turn,
+                            fail("The preceding writer answer is not eligible for continuation."),
+                        );
                     }
-                }
-                let mut preamble = agent_preamble(
-                    &turn,
-                    &self.id,
-                    &boundary,
-                    &notes,
-                    &self.browser,
-                    &self.args,
-                    &self.verify_plan,
-                );
-                if n > 0 || attempt > 1 {
-                    preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
-                }
-                let scrubber = Scrubber::new(&self.cfg);
-                let scrubber = self.infra(&turn, scrubber)?;
-                let places = self.private_places();
-                if let Some(summary) = &previous_summary {
-                    preamble.push_str("\n\nPrevious writer summary (work status):\n");
-                    preamble.push_str(&scrubber.text(summary, &places));
-                }
-                let omissions = self.withheld_brief(&scrubber);
-                if !omissions.is_empty() {
-                    return self.stop_screening(
+                    let progress = self
+                        .journal
+                        .events()
+                        .iter()
+                        .rev()
+                        .find(|event| {
+                            event["kind"] == "writer progress"
+                                && event["step"] == previous
+                                && event["round"] == round
+                                && event["attempt"] == prior["attempt"]
+                        })
+                        .cloned();
+                    let progress = self.infra(&turn, progress.ok_or_else(|| GatewayError(
+                        "The preceding writer workspace snapshot is unavailable; cannot continue.".into(),
+                    )))?;
+                    let captured = continuation_snapshot(&root, &allowed);
+                    let current = self.infra(&turn, captured)?;
+                    if progress["readySnapshot"].is_null() || current != progress["readySnapshot"] {
+                        return self.infra(&turn, fail("The writer workspace no longer matches the recorded end of the preceding turn; cannot continue."));
+                    }
+                    let source = continuation_snapshot(&self.git.root, &allowed);
+                    let source = self.infra(&turn, source)?;
+                    let before_source = self.infra(&turn, progress["sourceSnapshot"].as_object().cloned().ok_or_else(|| GatewayError(
+                        "The preceding source snapshot is unavailable; cannot describe outside changes.".into(),
+                    )))?;
+                    let after_source = self.infra(
                         &turn,
-                        "The brief contains material that would be withheld",
-                        &omissions,
+                        source.as_object().cloned().ok_or_else(|| {
+                            GatewayError("The current source snapshot is unavailable.".into())
+                        }),
+                    )?;
+                    let mut outside: Vec<_> = before_source
+                        .keys()
+                        .chain(after_source.keys())
+                        .filter(|path| before_source.get(*path) != after_source.get(*path))
+                        .cloned()
+                        .collect();
+                    outside.sort();
+                    outside.dedup();
+                    let approval = self.approved_paths(round);
+                    let mut scope = self.claimed.clone();
+                    let dirty = self.infra(&turn, Git::new(&root).dirty())?;
+                    scope.extend(
+                        dirty
+                            .into_iter()
+                            .filter(|path| self.scope_allows(&approval, path)),
                     );
+                    match Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &scope))
+                    {
+                        Ok(agent::Changes::Scoped(_)) => {}
+                        Ok(agent::Changes::Outside(paths)) => {
+                            return self.scope_decision(&apply_step, &turn, round, &paths);
+                        }
+                        Err(error) => return self.infra(&turn, Err(error)),
+                    }
+                    let key = self.infra(
+                        &turn,
+                        prior["key"].as_str().map(str::to_owned).ok_or_else(|| {
+                            GatewayError(
+                                "The preceding writer job key is unavailable; cannot continue."
+                                    .into(),
+                            )
+                        }),
+                    )?;
+                    if self
+                        .journal
+                        .last("writer continuation", &turn, attempt)
+                        .is_none()
+                    {
+                        let recorded = self.journal.append(json!({
+                            "kind": "writer continuation", "step": turn, "writerStep": step,
+                            "round": round, "attempt": attempt, "jobKey": key,
+                        }));
+                        self.infra(&turn, recorded)?;
+                    }
+                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = self.infra(&turn, scrubber)?;
+                    let summary = previous_summary
+                        .as_deref()
+                        .or_else(|| prior["result"]["summary"].as_str())
+                        .unwrap_or("");
+                    let prompt = format!(
+                        "Step: {turn} (code-package v1, run {})\n\nContinue the assigned writer task in the same conversation. Workspace root: {}. Files changed outside the writer since the last turn: {}. Preserve completed work and report the remaining work.\n\nPrevious summary: {}",
+                        self.id, root.display(), scrubber.text(&if outside.is_empty() { "none".into() } else { outside.join(", ") }, &self.private_places()),
+                        scrubber.text(summary, &self.private_places())
+                    );
+                    self.record_writer_start(step, &turn, round, &root, &allowed)?;
+                    prompt
+                } else {
+                    if attempt > 1 {
+                        if let Some(summary) = self
+                            .last_writer_answer(&turn)
+                            .and_then(|done| done["result"]["summary"].as_str())
+                        {
+                            previous_summary = Some(summary.to_string());
+                        }
+                    }
+                    let mut preamble = agent_preamble(
+                        &turn,
+                        &self.id,
+                        &boundary,
+                        &notes,
+                        &self.browser,
+                        &self.args,
+                        &self.verify_plan,
+                    );
+                    if n > 0 || attempt > 1 {
+                        preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
+                    }
+                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = self.infra(&turn, scrubber)?;
+                    let places = self.private_places();
+                    if let Some(summary) = &previous_summary {
+                        preamble.push_str("\n\nPrevious writer summary (work status):\n");
+                        preamble.push_str(&scrubber.text(summary, &places));
+                    }
+                    let omissions = self.withheld_brief(&scrubber);
+                    if !omissions.is_empty() {
+                        return self.stop_screening(
+                            &turn,
+                            "The brief contains material that would be withheld",
+                            &omissions,
+                        );
+                    }
+                    let brief = input_attachment(&self.brief, &places);
+                    let mut attachments = vec![("brief".into(), brief)];
+                    attachments.extend(extra.iter().cloned());
+                    let prompt = compose_prompt(&preamble, &attachments);
+                    let prompt = self.infra(&turn, prompt)?;
+                    self.record_writer_start(step, &turn, round, &root, &allowed)?;
+                    prompt
                 }
-                let brief = input_attachment(&self.brief, &places);
-                let mut attachments = vec![("brief".into(), brief)];
-                attachments.extend(extra.iter().cloned());
-                let prompt = compose_prompt(&preamble, &attachments);
-                let prompt = self.infra(&turn, prompt)?;
-                self.record_writer_start(step, &turn, round, &root, &allowed)?;
-                prompt
             };
             let data = self.ask(
                 &turn,
@@ -3815,7 +4084,49 @@ impl Run {
                         used = used.saturating_add(1);
                     }
                     if stalled >= MAX_STALLED_TURNS {
-                        return self.wait_for_writer_progress(&turn, round, Some(&summary));
+                        let mut efforts = Vec::new();
+                        for progress in self.journal.events().iter().rev().filter(|event| {
+                            event["kind"] == "writer progress"
+                                && event["writerStep"] == step
+                                && event["round"] == round
+                        }) {
+                            if progress["changed"] != false {
+                                break;
+                            }
+                            let done = self.journal.events().iter().rev().find(|event| {
+                                event["kind"] == "done"
+                                    && event["step"] == progress["step"]
+                                    && event["attempt"] == progress["attempt"]
+                            });
+                            let Some(done) = done else { continue };
+                            let key = &done["key"];
+                            let actual = self
+                                .journal
+                                .events()
+                                .iter()
+                                .find(|event| {
+                                    event["kind"] == "writer turn receipt"
+                                        && event["jobKey"] == *key
+                                })
+                                .and_then(|event| event["turn"]["actualEffort"].as_str());
+                            let selected = self
+                                .journal
+                                .events()
+                                .iter()
+                                .find(|event| event["kind"] == "intent" && event["key"] == *key)
+                                .and_then(|event| event["effort"].as_str());
+                            let effort = writer_effort_label(actual, selected);
+                            efforts.push(format!(
+                                "{}: {effort}",
+                                key.as_str().unwrap_or("unknown job")
+                            ));
+                        }
+                        efforts.reverse();
+                        let note = format!(
+                            "{summary} Effort by unchanged turn: {}.",
+                            efforts.join(", ")
+                        );
+                        return self.wait_for_writer_progress(&turn, round, Some(&note));
                     }
                 } else if self.args.budget().is_some() && n > 0 {
                     // Preserve the original budgeted replay accounting.
@@ -3952,6 +4263,9 @@ impl Run {
                 self.out.insert("questions".into(), json!(self.questions));
             }
             let done = status == "done" && questions.is_empty();
+            let accepted =
+                accept_writer_jobs(&self.cfg, self.journal.events(), Some((step, round)));
+            self.infra(&turn, accepted)?;
             return Ok(Patch {
                 status: if done { "done" } else { "blocked" }.into(),
                 summary,
@@ -6029,10 +6343,24 @@ fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> Value {
 mod tests {
     use super::{
         advance_findings_ledger, changed_line_in_diff, finding_location, findings_ledger,
-        not_converging, open_important, package_review_schema, preview_server, Pick,
+        not_converging, open_important, package_review_schema, preview_server, writer_effort_label,
+        Pick,
     };
     use serde_json::{json, Value};
     use zodchi_core::claude::conforms;
+
+    #[test]
+    fn writer_effort_distinguishes_measured_and_selected() {
+        assert_eq!(
+            writer_effort_label(Some("high"), Some("medium")),
+            "actual high"
+        );
+        assert_eq!(
+            writer_effort_label(None, Some("medium")),
+            "medium (selected, not verified actual)"
+        );
+        assert_eq!(writer_effort_label(None, None), "unavailable");
+    }
 
     #[test]
     fn ledger_tracks_open_closed_and_deferred_findings() {
