@@ -101,6 +101,7 @@ mod tests {
             json!({"reason": "check fix limit", "question": "grant fixes"}),
             json!({"reason": "writer no progress", "question": "progress"}),
             json!({"reason": "not-converging", "question": "convergence"}),
+            json!({"reason": "review round limit", "question": "round limit"}),
             json!({"reason": "review gaps", "question": "gaps", "gaps": [{"id": "g1-1"}]}),
             json!({"reason": "scope", "question": "scope", "scope": ["extra.txt"]}),
             json!({"reason": "protected change", "question": "protected", "scope": ["tests/x"]}),

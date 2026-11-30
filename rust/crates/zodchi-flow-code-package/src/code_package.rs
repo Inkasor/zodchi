@@ -371,6 +371,44 @@ fn advance_findings_ledger(
 
 const REVIEW_GAPS: &str = "review gaps";
 const NOT_CONVERGING: &str = "not-converging";
+const REVIEW_ROUND_LIMIT: &str = "review round limit";
+
+// Resolve the expert against the reviewer already pinned for this run. This is
+// the same candidate gate used at launch, including provider preflight.
+fn expert_pick(
+    cfg: &Config,
+    run: &Value,
+    requested: Option<&str>,
+) -> std::result::Result<Pick, String> {
+    let args = args::parse(&run["inputs"]["args"])?;
+    let mut table = models::table(cfg, Path::new(&args.repo), &args.models)?;
+    let reviewer = &run["pair"][models::REVIEWER_ROLE];
+    table.insert(
+        models::REVIEWER_ROLE.into(),
+        json!({ "candidates": [reviewer] }),
+    );
+    if let Some(requested) = requested {
+        let parts: Vec<_> = requested.split_whitespace().collect();
+        if parts.len() != 3 {
+            return Err("model needs <provider> <model> <effort>".into());
+        }
+        if reviewer["provider"] == parts[0] && reviewer["model"] == parts[1] {
+            return Err("the expert model is the same model as the reviewer".into());
+        }
+        table.insert(
+            "hardWriter".into(),
+            json!({ "candidates": [{
+            "provider": parts[0], "model": parts[1], "effort": parts[2]
+        }] }),
+        );
+    }
+    let codex = if executor::flow_server(cfg).is_some() {
+        Ok(())
+    } else {
+        models::local_codex_usable(cfg)
+    };
+    models::resolve(&table, &codex, "hardWriter", args.agent, &[]).map(|(writer, _, _)| writer)
+}
 
 fn open_important(ledger: &[Value]) -> Vec<Value> {
     ledger
@@ -509,7 +547,24 @@ fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
                 } else {
                     None
                 },
-                fields: if direction {
+                fields: if waiting["reason"] == REVIEW_ROUND_LIMIT && name == "expert" {
+                    vec![
+                        Field {
+                            name: "model".into(),
+                            description: "provider model effort".into(),
+                            kind: FieldType::Text,
+                            required: false,
+                            repeated: false,
+                        },
+                        Field {
+                            name: "direction".into(),
+                            description: "one sentence".into(),
+                            kind: FieldType::Text,
+                            required: false,
+                            repeated: false,
+                        },
+                    ]
+                } else if direction {
                     vec![Field {
                         name: "direction".into(),
                         description: "one sentence".into(),
@@ -613,6 +668,16 @@ fn word_reply_options(run: &Value, waiting: &Value) -> Option<&'static [&'static
             Some(&["accept", "continue", "close"])
         }
         NOT_CONVERGING => Some(&["continue", "close"]),
+        REVIEW_ROUND_LIMIT
+            if waiting["expertUsed"] == true && run["inputs"]["args"]["isolated"] == true =>
+        {
+            Some(&["accept"])
+        }
+        REVIEW_ROUND_LIMIT if waiting["expertUsed"] == true => Some(&[]),
+        REVIEW_ROUND_LIMIT if run["inputs"]["args"]["isolated"] == true => {
+            Some(&["expert", "accept"])
+        }
+        REVIEW_ROUND_LIMIT => Some(&["expert"]),
         WRITER_NO_PROGRESS => Some(&WRITER_PROGRESS_REPLIES),
         _ => None,
     }
@@ -849,7 +914,7 @@ pub fn handle_reply(
                 input.max_bytes,
             )
             .map_err(|error| {
-                if waiting["reason"] == CHECK_FIX_LIMIT {
+                if waiting["reason"] == CHECK_FIX_LIMIT || waiting["reason"] == REVIEW_ROUND_LIMIT {
                     let rendered = form.render(input.max_chars, input.max_bytes);
                     GatewayError(format!("Reply needs a valid answer. {}\n\n{}", error.0, rendered["template"].as_str().unwrap_or("")))
                 } else {
@@ -857,6 +922,31 @@ pub fn handle_reply(
                 }
             })?;
         let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT || waiting["reason"] == CHECK_FIX_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
+        if waiting["reason"] == REVIEW_ROUND_LIMIT {
+            event["answerType"] = json!(REVIEW_ROUND_LIMIT);
+            event["round"] = waiting["round"].clone();
+            if parsed.choice == "expert" {
+                let requested = parsed
+                    .fields
+                    .get("model")
+                    .and_then(|v| v.first())
+                    .and_then(Value::as_str);
+                let pick = if requested.is_none() && waiting["expertModel"].is_object() {
+                    Ok(Pick::from_json(&waiting["expertModel"]))
+                } else {
+                    expert_pick(config, run, requested)
+                }
+                .map_err(|why| {
+                    GatewayError(format!(
+                        "Reply needs an available expert model: {why}\n\n{}",
+                        form.render(input.max_chars, input.max_bytes)["template"]
+                            .as_str()
+                            .unwrap_or("")
+                    ))
+                })?;
+                event["expertModel"] = pick.to_json();
+            }
+        }
         if waiting["reason"] == CHECK_FIX_LIMIT {
             event["grantType"] = json!("check fixes");
             event["round"] = waiting["round"].clone();
@@ -869,9 +959,14 @@ pub fn handle_reply(
             .and_then(Value::as_str)
         {
             let scrubber = Scrubber::new(config)?;
-            let field = if waiting["reason"] == CHECK_FIX_LIMIT { "fixDirection" } else { "writerDirection" };
-            event[field] =
-                json!(scrubber.text(direction, &(input.private_places)(config, run)));
+            let field = if waiting["reason"] == CHECK_FIX_LIMIT {
+                "fixDirection"
+            } else if waiting["reason"] == REVIEW_ROUND_LIMIT {
+                "expertDirection"
+            } else {
+                "writerDirection"
+            };
+            event[field] = json!(scrubber.text(direction, &(input.private_places)(config, run)));
         }
         if waiting["reason"] == NOT_CONVERGING {
             event["attempt"] = waiting["attempt"].clone();
@@ -2651,7 +2746,7 @@ impl Run {
         self.set_changed();
         let mut summary = patch.summary.clone();
         let mut unverified = patch.unverified.clone();
-        for n in 1..=self.args.rounds {
+        for n in 1..=self.args.rounds.saturating_add(1) {
             let checks = self.checked(n)?;
             if let Some(integration) = checks.get("integration") {
                 self.out
@@ -2753,6 +2848,21 @@ impl Run {
                 commit: &receipt,
             })?;
             let word = review["verdict"].as_str().unwrap_or("");
+            // The extra pass succeeds only on an approving review. Ordinary
+            // rounds retain their existing treatment of deferred findings.
+            if n > self.args.rounds && word == "changes_requested" && verdict == "approved" {
+                verdict = "changes_requested";
+                self.out
+                    .insert("verdict".into(), json!("changes_requested"));
+                if let Some(round) = self
+                    .out
+                    .get_mut("rounds")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|rounds| rounds.last_mut())
+                {
+                    round["verdict"] = json!("changes_requested");
+                }
+            }
             let mut accepted_open = false;
             if self.gaps.iter().all(|gap| gap.state != GapState::Open)
                 && (word != "blocked" || self.gaps.iter().all(|gap| gap.state != GapState::Finding))
@@ -2774,6 +2884,22 @@ impl Run {
                         return Err(Halt);
                     }
                     _ => {}
+                }
+            }
+            let mut expert_answer = None;
+            if n >= self.args.rounds && verdict == "changes_requested" {
+                let answer = self.round_limit_reply(n)?;
+                if answer["ownerAnswer"] == "accept" {
+                    verdict = "approved";
+                    accepted_open = true;
+                    self.out.insert("verdict".into(), json!("approved"));
+                    self.out.insert("ownerDecision".into(), json!("accept"));
+                    self.out.insert(
+                        "acceptedFindings".into(),
+                        json!(open_important(&findings_ledger(self.journal.events()))),
+                    );
+                } else {
+                    expert_answer = Some(answer);
                 }
             }
             if verdict == "approved" {
@@ -2820,20 +2946,13 @@ impl Run {
                 self.out.insert("question".into(), json!(format!("The reviewer could not approve or name what to change ({word}): {} See {}.", review["summary"].as_str().unwrap_or(""), review["reviewFile"].as_str().unwrap_or(""))));
                 return Err(Halt);
             }
-            if n == self.args.rounds {
-                self.out.insert(
-                    "stoppedAt".into(),
-                    json!(format!(
-                        "stop rule: {} review rounds without approval",
-                        self.args.rounds
-                    )),
-                );
-                self.out.insert("question".into(), json!(format!("The package has important findings after {} rounds: {}. Decide: accept as is, change the brief, or start again with another writer.", self.args.rounds, important.join(" | "))));
-                return Err(Halt);
-            }
-            let step = format!("close {n}");
+            let step = if expert_answer.is_some() {
+                "expert round".to_string()
+            } else {
+                format!("close {n}")
+            };
             let review_number = self.review_number;
-            let vars = vec![
+            let mut vars = vec![
                 ("round", review_number.to_string()),
                 (
                     "findings",
@@ -2846,14 +2965,57 @@ impl Run {
             ];
             let review_file =
                 std::fs::read(review["reviewFile"].as_str().unwrap_or("")).unwrap_or_default();
-            let fix = self.writer_turn(
-                &step,
-                n,
-                CLOSE,
-                vars,
-                vec![(format!("review-{review_number}.json"), review_file)],
-                None,
-            )?;
+            let mut attachments = vec![(format!("review-{review_number}.json"), review_file)];
+            let original_writer = self.writer.clone();
+            if let Some(answer) = &expert_answer {
+                let pick = Pick::from_json(&answer["expertModel"]);
+                self.out.insert(
+                    "expertRound".into(),
+                    json!({ "used": true, "role": "hardWriter", "model": pick.to_json() }),
+                );
+                self.writer = pick;
+                let open = open_important(&findings_ledger(self.journal.events()));
+                let mut context =
+                    format!("Open important findings and their history: {}", json!(open));
+                if let Some(direction) = answer["expertDirection"].as_str() {
+                    context.push_str(&format!("\nOwner direction: {direction}"));
+                }
+                if let Some((_, findings)) = vars.iter_mut().find(|(key, _)| *key == "findings") {
+                    findings.push_str("\n\n");
+                    findings.push_str(&context);
+                }
+                let scrubber = Scrubber::new(&self.cfg);
+                let scrubber = self.infra(&step, scrubber)?;
+                let material = self.review_material(&reviewed, &scrubber, &self.private_places());
+                let (diff, _, omissions) = self.infra(&step, material)?;
+                if !omissions.is_empty() {
+                    return self.stop_screening(
+                        &step,
+                        "The candidate diff contains material that would be withheld",
+                        &omissions,
+                    );
+                }
+                attachments.push(("change.diff".into(), diff.into_bytes()));
+            }
+            let fix_result = self.writer_turn(&step, n, CLOSE, vars, attachments, None);
+            self.writer = original_writer;
+            let fix = fix_result?;
+            if expert_answer.is_some() {
+                let mut writers = vec![self.out["expertRound"]["model"].clone()];
+                for resumed in self.journal.events().iter().filter(|event| {
+                    event["kind"] == "writer resumed" && event["writerStep"] == step
+                }) {
+                    if !writers.contains(&resumed["writer"]) {
+                        writers.push(resumed["writer"].clone());
+                    }
+                }
+                if writers.len() > 1 {
+                    self.out.get_mut("expertRound").expect("expert round")["model"] =
+                        writers.last().expect("expert writer").clone();
+                    self.out.get_mut("expertRound").expect("expert round")["models"] =
+                        json!(writers);
+                }
+            }
             if fix.status != "done" {
                 return self.stop_blocked(&step, n, &fix);
             }
@@ -2869,6 +3031,88 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    fn round_limit_reply(&mut self, round: u32) -> Step<Value> {
+        let step = format!(
+            "stop rule: {} review rounds without approval",
+            self.args.rounds
+        );
+        if let Some(answer) = self
+            .journal
+            .events()
+            .iter()
+            .rev()
+            .find(|event| {
+                event["kind"] == "rerun"
+                    && event["answerType"] == REVIEW_ROUND_LIMIT
+                    && event["round"] == round
+            })
+            .cloned()
+        {
+            return Ok(answer);
+        }
+        let used = round > self.args.rounds;
+        let open = open_important(&findings_ledger(self.journal.events()));
+        let prior = self
+            .journal
+            .events()
+            .iter()
+            .rev()
+            .find(|event| {
+                event["kind"] == "waiting"
+                    && event["reason"] == REVIEW_ROUND_LIMIT
+                    && event["round"] == round
+            })
+            .cloned();
+        let (model, model_note) = if used {
+            (Value::Null, "The expert round was used.".to_string())
+        } else if let Some(waiting) = &prior {
+            (
+                waiting["expertModel"].clone(),
+                waiting["modelNote"].as_str().unwrap_or("").to_string(),
+            )
+        } else {
+            let run = self.journal.read_value("run.json").unwrap_or(Value::Null);
+            match expert_pick(&self.cfg, &run, None) {
+                Ok(pick) => (pick.to_json(), format!("Proposed expert: hardWriter {} {} {}.", pick.provider, pick.model, pick.effort)),
+                Err(why) => (Value::Null, format!("No proposed hardWriter model is available: {why}. Specify model in the answer.")),
+            }
+        };
+        let choices = if self.args.isolated {
+            "accept or the close command"
+        } else {
+            "the close command"
+        };
+        let question = if used {
+            format!("After {} ordinary rounds, {model_note} Open important findings and history: {}. Choose {choices}.", self.args.rounds, json!(open))
+        } else {
+            format!("After {} review rounds, open important findings and history: {}. {model_note} Choose expert, {choices}.", self.args.rounds, json!(open))
+        };
+        if !self.journal.last_event().is_some_and(|event| {
+            event["kind"] == "waiting"
+                && event["reason"] == REVIEW_ROUND_LIMIT
+                && event["round"] == round
+        }) {
+            let attempt = self.attempt(&step);
+            let record = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round,
+                "attempt": attempt, "reason": REVIEW_ROUND_LIMIT, "question": question,
+                "findings": open, "expertUsed": used, "expertModel": model, "modelNote": model_note }));
+            self.infra(&step, record)?;
+        }
+        self.out.insert("status".into(), json!("waiting"));
+        self.out
+            .insert("stoppedAt".into(), json!(REVIEW_ROUND_LIMIT));
+        self.out.insert("question".into(), json!(question));
+        self.out.insert(
+            "next".into(),
+            json!(format!(
+                "Use zodchi flow reply {} --file <text>, then resume, or close the run.",
+                self.id
+            )),
+        );
+        self.keep_claim = true;
+        Err(Halt)
     }
 
     fn convergence_reply(&mut self, round: u32) -> Step<String> {
@@ -3398,7 +3642,7 @@ impl Run {
         failed_tree: Option<&str>,
     ) -> Step<Patch> {
         self.step = step.to_string();
-        if step == "write" && self.history.is_object() {
+        if matches!(step, "write" | "expert round") && self.history.is_object() {
             extra.push((
                 "previous-package.json".into(),
                 self.history.to_string().into_bytes(),
@@ -3737,7 +3981,7 @@ impl Run {
         let choice = match answer.as_deref() {
             Some("continue") => "continue",
             Some("rerun") => {
-                match self.replacement_writer(writer) {
+                match self.replacement_writer(step, writer) {
                     Ok(next) => *writer = next,
                     Err(why) => return self.wait_for_writer_progress(turn, round, Some(&why)),
                 }
@@ -3763,9 +4007,14 @@ impl Run {
         self.infra(turn, recorded)
     }
 
-    fn replacement_writer(&self, current: &Pick) -> std::result::Result<Pick, String> {
+    fn replacement_writer(&self, step: &str, current: &Pick) -> std::result::Result<Pick, String> {
         let table = models::table(&self.cfg, Path::new(&self.args.repo), &self.args.models)?;
-        models::candidates(&table, self.args.writer_role())?
+        let role = if step == "expert round" {
+            "hardWriter"
+        } else {
+            self.args.writer_role()
+        };
+        models::candidates(&table, role)?
             .into_iter()
             .find(|pick| {
                 pick.provider == "codex"
