@@ -152,6 +152,94 @@ fn unrecognized_wait_record_is_reported() {
     assert!(error.contains("12"));
 }
 
+fn entry_record() -> Value {
+    json!({"kind": "provider wait entered", "step": "checks", "providerWait": {
+        "key": "ci", "target": {"repository": "owner/repo"}, "stage": "checks",
+        "deadline": "1970-01-01T00:05:00Z", "initialDeadline": "1970-01-01T00:05:00Z",
+        "cap": "1970-01-01T00:10:00Z", "evidence": null, "observation": null, "stopReason": null
+    }})
+}
+
+#[test]
+fn closure_preserves_the_wait_stop_reason() {
+    for reason in ["satisfied", "negative", "fatal"] {
+        let exit = json!({"kind": "provider wait exited", "providerWait": {
+            "key": "ci", "observation": reason, "stopReason": reason, "evidence": {"result": reason}}});
+        let snapshot = external_wait::checked_checkpoint(&[entry_record(), exit, json!({"kind": "finished"})]).unwrap().unwrap();
+        assert_eq!(snapshot["stopReason"], reason);
+        assert_eq!(snapshot["closed"], true);
+    }
+    let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
+    let snapshot = external_wait::checked_checkpoint(&[entry_record(), stop, json!({"kind": "closed"})]).unwrap().unwrap();
+    assert_eq!(snapshot["stopReason"], "timed_out");
+    assert_eq!(snapshot["closed"], true);
+    let snapshot = external_wait::checked_checkpoint(&[entry_record(), json!({"kind": "closed"})]).unwrap().unwrap();
+    assert!(snapshot["stopReason"].is_null());
+    assert_eq!(snapshot["closed"], true);
+    let mut next = entry_record();
+    next["providerWait"]["key"] = json!("next");
+    let snapshot = external_wait::checked_checkpoint(&[entry_record(), json!({"kind": "closed"}), next]).unwrap().unwrap();
+    assert_eq!(snapshot["key"], "next");
+    assert_eq!(snapshot["closed"], false);
+}
+
+#[test]
+fn closed_wait_rejects_extension_and_continuation() {
+    let (home, mut journal, run) = fixture();
+    let lock = journal.lock().unwrap();
+    let mut clock = FakeClock { now: 300_000, sleeps: vec![] };
+    let mut probe = FakeProbe { observations: VecDeque::new(), timeouts: vec![] };
+    external_wait::run(&mut journal, &spec(), &mut probe, &mut clock).unwrap();
+    journal.append(json!({"kind": "closed"})).unwrap();
+    let approval = json!({"waitExtension": {"runId": "run", "waitKey": "ci",
+        "previousDeadline": "1970-01-01T00:05:00Z", "newDeadline": "1970-01-01T00:07:00Z"}});
+    let error = external_wait::approve_extension(&mut journal, &run, "run", &approval, clock.now).unwrap_err().to_string();
+    assert!(error.contains("The checkpoint is closed or its previous deadline is stale."));
+    let error = external_wait::run(&mut journal, &spec(), &mut probe, &mut clock).unwrap_err().to_string();
+    assert!(error.contains("The provider wait checkpoint is closed."));
+    assert!(probe.timeouts.is_empty());
+    drop(lock);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn invalid_wait_records_are_rejected_with_the_offending_kind_and_json() {
+    let change = json!({"kind": "provider wait changed", "providerWait": {
+        "key": "ci", "observation": "pending", "evidence": {}}});
+    let exit = json!({"kind": "provider wait exited", "providerWait": {
+        "key": "ci", "observation": "satisfied", "stopReason": "satisfied", "evidence": {}}});
+    let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
+    let extension = json!({"kind": "provider wait extended", "key": "ci",
+        "previousDeadline": "1970-01-01T00:05:00Z", "newDeadline": "1970-01-01T00:07:00Z"});
+    let mut cases: Vec<Vec<Value>> = vec![];
+    for record in [&change, &exit, &stop, &extension] {
+        cases.push(vec![record.clone()]);
+        let mut foreign = record.clone();
+        if foreign["kind"] == "provider wait extended" { foreign["key"] = json!("other"); }
+        else { foreign["providerWait"]["key"] = json!("other"); }
+        if foreign["kind"] == "provider wait extended" {
+            cases.push(vec![entry_record(), stop.clone(), foreign]);
+        } else {
+            cases.push(vec![entry_record(), foreign]);
+        }
+    }
+    let mut stale = extension.clone();
+    stale["previousDeadline"] = json!("1970-01-01T00:04:00Z");
+    cases.push(vec![entry_record(), stop.clone(), stale]);
+    cases.push(vec![entry_record(), extension.clone()]);
+    cases.push(vec![entry_record(), stop.clone(), json!({"kind": "closed"}), extension]);
+    let mut malformed = entry_record();
+    malformed["providerWait"]["deadline"] = json!({});
+    cases.push(vec![malformed]);
+    for events in cases {
+        let offending = events.last().unwrap();
+        let error = external_wait::checked_checkpoint(&events).unwrap_err().to_string();
+        assert!(error.contains(offending["kind"].as_str().unwrap()), "{error}");
+        assert!(error.contains(&offending.to_string()), "{error}");
+        assert!(external_wait::checkpoint(&events).is_none());
+    }
+}
+
 #[test]
 fn expiry_clips_retry_delay_and_extension_is_checked_and_durable() {
     let (home, mut journal, run) = fixture();

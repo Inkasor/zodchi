@@ -1416,6 +1416,9 @@ fn stage_batch(
         };
         let mut row = public_record(id, run, state, last_seq, outcome, point, as_of_ms);
         control::describe_run(&mut row, run, records, finish.and(result), worker);
+        if let Some(wait) = zodchi_flow_engine::external_wait::checked_checkpoint(records)? {
+            row["providerWait"] = wait;
+        }
         batch.current = row;
     } else if let Some(receipt) = worker.filter(|_| {
         last["kind"] != "stop"
@@ -1630,13 +1633,14 @@ mod stage_wait_tests {
         let mut records = journal(vec![
             json!({"kind": "provider wait entered", "step": "checks", "providerWait": {
                 "key": "ci", "target": "repo", "stage": "checks", "deadline": "2026-11-28T01:00:00Z",
+                "initialDeadline": "2026-11-28T01:00:00Z", "cap": null,
                 "evidence": null, "observation": null, "stopReason": null}}),
             json!({"kind": "provider wait changed", "step": "checks", "providerWait": {
-                "stage": "checks", "evidence": {"job": "queued"}, "observation": "pending"}}),
+                "key": "ci", "stage": "checks", "evidence": {"job": "queued"}, "observation": "pending"}}),
             json!({"kind": "provider wait changed", "step": "checks", "providerWait": {
-                "stage": "checks", "evidence": {"job": "running"}, "observation": "pending"}}),
+                "key": "ci", "stage": "checks", "evidence": {"job": "running"}, "observation": "pending"}}),
             json!({"kind": "stop", "step": "checks", "stoppedAt": "provider wait", "providerWait": {
-                "stage": "checks", "stopReason": "timed_out"}}),
+                "key": "ci", "stage": "checks", "stopReason": "timed_out"}}),
         ]);
         records[1]["at"] = json!("2026-11-28T00:01:00.000Z");
         records[2]["at"] = json!("2026-11-28T00:02:00.000Z");
@@ -1660,7 +1664,7 @@ mod stage_wait_tests {
         {
             let mut completed = records[..3].to_vec();
             completed.push(json!({"kind": "provider wait exited", "step": "checks", "providerWait": {
-                "stage": "checks", "evidence": {"job": "green"}, "observation": "satisfied", "stopReason": "satisfied"}}));
+                "key": "ci", "stage": "checks", "evidence": {"job": "green"}, "observation": "satisfied", "stopReason": "satisfied"}}));
             completed.push(json!({"kind": "finished", "verdict": "approved"}));
             let mut completed = journal(completed);
             for (index, event) in completed.iter_mut().enumerate().skip(1) {
@@ -1679,6 +1683,9 @@ mod stage_wait_tests {
             assert_eq!(exit["providerWait"]["evidence"], json!({"job": "green"}));
             assert_eq!(exit["stageSince"], completed[0]["at"]);
             assert_eq!(tail.events.last().unwrap()["kind"], "finished");
+            let snapshot = stage_batch("run", &run, StageSnapshot { records: &completed, result: Some(&result), view: StageView::Snapshot, ..StageSnapshot::default() }, None).unwrap().current;
+            assert_eq!(snapshot["providerWait"]["stopReason"], "satisfied");
+            assert_eq!(snapshot["providerWait"]["closed"], true);
             assert!(scan("run", &run, &completed, Some(&result), Some(tail.position)).unwrap().events.is_empty());
         }
     }

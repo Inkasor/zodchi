@@ -64,9 +64,27 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
     let mut state: Option<Value> = None;
     for event in events {
         match event["kind"].as_str() {
-            Some(ENTRY) => state = Some(event["providerWait"].clone()),
+            Some(ENTRY) => {
+                let record = &event["providerWait"];
+                if record["key"].as_str().is_none_or(str::is_empty)
+                    || record["stage"].as_str().is_none_or(str::is_empty)
+                    || timestamp(&record["deadline"]).is_none()
+                    || record["initialDeadline"] != record["deadline"]
+                    || record["target"].is_null() || record.get("cap").is_none()
+                    || (!record["cap"].is_null() && timestamp(&record["cap"]).is_none())
+                    || record.get("evidence") != Some(&Value::Null)
+                    || record.get("observation") != Some(&Value::Null)
+                    || record.get("stopReason") != Some(&Value::Null)
+                    || state.as_ref().is_some_and(|wait| wait["stopReason"].is_null() && wait["closed"] != true) {
+                    return fail(format!("Unrecognized provider wait entered record: {event}"));
+                }
+                let mut wait = record.clone();
+                wait["closed"] = json!(false);
+                state = Some(wait);
+            }
             Some(CHANGE) => {
-                if !matches!(event["providerWait"]["observation"].as_str(), Some("pending" | "retryable"))
+                if state.as_ref().is_none_or(|wait| event["providerWait"]["key"] != wait["key"])
+                    || !matches!(event["providerWait"]["observation"].as_str(), Some("pending" | "retryable"))
                     || event["providerWait"].get("evidence").is_none() {
                     return fail(format!("Unrecognized provider wait changed record: {event}"));
                 }
@@ -76,14 +94,19 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
                 }
             }
             Some(EXTENSION) => {
-                if let Some(wait) = state.as_mut() {
-                    wait["deadline"] = event["newDeadline"].clone();
-                    wait["stopReason"] = Value::Null;
+                let Some(wait) = state.as_mut() else { return fail(format!("Unrecognized provider wait extended record: {event}")); };
+                if event["key"] != wait["key"] || event["previousDeadline"] != wait["deadline"]
+                    || timestamp(&event["newDeadline"]).is_none() || wait["stopReason"] != "timed_out"
+                    || wait["closed"] == true {
+                    return fail(format!("Unrecognized provider wait extended record: {event}"));
                 }
+                wait["deadline"] = event["newDeadline"].clone();
+                wait["stopReason"] = Value::Null;
             }
             Some(EXIT) => {
                 let record = &event["providerWait"];
-                if !matches!(record["stopReason"].as_str(), Some("satisfied" | "negative" | "fatal"))
+                if state.as_ref().is_none_or(|wait| record["key"] != wait["key"])
+                    || !matches!(record["stopReason"].as_str(), Some("satisfied" | "negative" | "fatal"))
                     || record["observation"] != record["stopReason"] || record.get("evidence").is_none() {
                     return fail(format!("Unrecognized provider wait exited record: {event}"));
                 }
@@ -93,7 +116,12 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
                     wait["stopReason"] = record["stopReason"].clone();
                 }
             }
-            Some("stop") if event["providerWait"].is_object() => {
+            Some("stop") if event.get("providerWait").is_some() => {
+                if !event["providerWait"].is_object()
+                    || state.as_ref().is_none_or(|wait| event["providerWait"]["key"] != wait["key"])
+                    || event["providerWait"]["stopReason"] != "timed_out" {
+                    return fail(format!("Unrecognized stop record: {event}"));
+                }
                 if let Some(wait) = state.as_mut() {
                     for field in ["evidence", "observation"] {
                         if let Some(value) = event["providerWait"].get(field) {
@@ -105,7 +133,7 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
             }
             Some("finished" | "closed") => {
                 if let Some(wait) = state.as_mut() {
-                    wait["stopReason"] = json!("closed");
+                    wait["closed"] = json!(true);
                 }
             }
             _ => {}
@@ -130,6 +158,9 @@ pub fn approve_extension(
     let new = &extension["newDeadline"];
     if extension["runId"] != run_id || extension["waitKey"] != wait["key"] {
         return fail("The wait extension names another run or wait.");
+    }
+    if wait["closed"] == true {
+        return fail("The checkpoint is closed or its previous deadline is stale.");
     }
     if let Some(last) = journal.events().iter().rev().find(|event| event["kind"] == EXTENSION) {
         if last["approvalSha256"] == digest && last["previousDeadline"] == *previous
@@ -162,6 +193,9 @@ pub fn run<P: Probe, C: Clock>(
         return fail("Invalid provider wait checkpoint.");
     }
     let prior = checked_checkpoint(journal.events())?;
+    if prior.as_ref().is_some_and(|wait| wait["closed"] == true) {
+        return fail("The provider wait checkpoint is closed.");
+    }
     let prior = prior.filter(|prior| {
         prior["key"] == spec.key || prior["stopReason"].is_null() || prior["stopReason"] == "timed_out"
     });
@@ -181,7 +215,7 @@ pub fn run<P: Probe, C: Clock>(
     } else {
         let wait = json!({ "key": spec.key, "target": spec.target, "stage": spec.stage,
             "deadline": spec.deadline, "initialDeadline": spec.deadline, "cap": spec.cap,
-            "evidence": null, "observation": null, "stopReason": null });
+            "evidence": null, "observation": null, "stopReason": null, "closed": false });
         journal.append(json!({ "kind": ENTRY, "step": spec.stage, "providerWait": wait }))?;
         wait
     };
