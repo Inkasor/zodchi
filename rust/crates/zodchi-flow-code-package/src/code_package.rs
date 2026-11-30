@@ -10,6 +10,7 @@
 use crate::{automatic_branch, candidate};
 use engine::{
     agent,
+    answer_form::{AnswerForm, Choice, Field, FieldType},
     args::{self, is_protected, Args},
     boundary::{cut, Launch},
     catalog::ProjectGate,
@@ -53,8 +54,10 @@ const WAVE_INTEGRATION: &str = "wave-integration";
 const WAVE_WRITER_RULE: &str =
     "The lead builds and runs end-to-end verification after wave integration.";
 const WRITER_NO_PROGRESS: &str = "writer no progress";
+const WRITER_LIMIT: &str = "writer continuation limit";
 const WRITER_PROGRESS_REPLIES: [&str; 2] = ["continue", "rerun"];
 const MAX_STALLED_TURNS: u64 = 2;
+const SCOPE_MAX_BYTES: usize = 32_768;
 
 fn exit_of(result: Value) -> Exit {
     let code = if result["approved"] == json!(true) {
@@ -65,7 +68,13 @@ fn exit_of(result: Value) -> Exit {
     Exit { result, code }
 }
 
-pub fn credits(run: &Value, events: &[Value], result: &mut Value) {
+pub fn credits(
+    run: &Value,
+    events: &[Value],
+    result: &mut Value,
+    max_chars: usize,
+    max_bytes: usize,
+) {
     if let Some(credits) = gateway::credits_report(events, None) {
         result["credits"] = credits;
     }
@@ -78,7 +87,7 @@ pub fn credits(run: &Value, events: &[Value], result: &mut Value) {
     if result["status"] == "waiting" {
         if let Some(waiting) = journal::last_state_event(events) {
             let id = result["runId"].as_str().expect("status has a run ID");
-            if let Some(form) = answer_form(id, run, waiting) {
+            if let Some(form) = answer_form(id, run, waiting, max_chars, max_bytes) {
                 result["answerForm"] = form;
             }
         }
@@ -369,11 +378,68 @@ fn resume_command(id: &str) -> String {
     format!("zodchi flow {WORKFLOW} --resume {id} --detach")
 }
 
-fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
+fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+    let options: Vec<&str> = if waiting["reason"] == WRITER_LIMIT {
+        vec!["continue"]
+    } else {
+        word_reply_options(run, waiting)?.to_vec()
+    };
+    let direction = matches!(
+        waiting["reason"].as_str(),
+        Some(WRITER_LIMIT | WRITER_NO_PROGRESS)
+    );
+    Some(AnswerForm {
+        choices: options
+            .into_iter()
+            .map(|name| Choice {
+                name: name.into(),
+                description: format!("Choose {name}"),
+                argument: (waiting["reason"] == WRITER_LIMIT).then_some((1, 32)),
+                fields: if direction {
+                    vec![Field {
+                        name: "direction".into(),
+                        description: "one sentence".into(),
+                        kind: FieldType::Text,
+                        required: false,
+                        repeated: false,
+                    }]
+                } else {
+                    vec![]
+                },
+            })
+            .collect(),
+        command: vec![
+            "zodchi".into(),
+            "flow".into(),
+            "reply".into(),
+            id.into(),
+            "--file".into(),
+            "<answer.txt>".into(),
+        ],
+        flags: vec!["--allow-files <file.json> (optional scope approval)".into()],
+        close_command: Some(vec![
+            "zodchi".into(),
+            "flow".into(),
+            "close".into(),
+            id.into(),
+            "--reason".into(),
+            "<text>".into(),
+        ]),
+    })
+}
+
+fn answer_form(
+    id: &str,
+    run: &Value,
+    waiting: &Value,
+    max_chars: usize,
+    max_bytes: usize,
+) -> Option<Value> {
     if is_apply_refusal(waiting) {
         return Some(json!({
             "kind": "resolve-and-resume", "command": resume_command(id),
             "instruction": waiting["next"].as_str().unwrap_or("Resolve the patch refusal before resuming, or close the run."),
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
         }));
     }
     let text_command = format!("zodchi flow reply {id} --file <answer.txt>");
@@ -382,7 +448,10 @@ fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
         return Some(json!({
             "kind": "review-gaps", "command": text_command,
             "gapIds": gap_ids(gaps).collect::<Vec<_>>(), "options": GapOption::ALL.map(GapOption::label),
-            "template": gap_template(gaps),
+            "template": format!("For every gap, write <gap id>: <option>, followed by optional explanation lines. Options: {}.\n{}\nAnswer file: at most {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings.", GapOption::ALL.map(GapOption::label).join(", "), gap_template(gaps)),
+            "flags": ["--allow-files <file.json> (optional scope approval)"],
+            "maxChars": max_chars, "maxBytes": max_bytes,
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
         }));
     }
     if waiting["scope"].is_array() {
@@ -390,16 +459,38 @@ fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
             "kind": "allow-files", "command": format!("zodchi flow reply {id} --allow-files <file.json>"),
             "options": ["--allow-files", "--file"], "paths": waiting["scope"],
             "template": scope_template(&waiting["scope"]), "textCommand": text_command,
+            "instruction": format!("The --allow-files argument names a JSON file containing exactly the listed distinct relative paths (at most {SCOPE_MAX_BYTES} bytes). An answer supplied with --file does not approve those paths. The answer file is limited to {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."),
+            "maxChars": max_chars, "maxBytes": max_bytes,
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
         });
         if waiting["reason"] == "protected change" {
             form["textTemplate"] = json!("drop");
+            form["instruction"] = json!(format!("Choose either --allow-files with a JSON file containing exactly the listed distinct relative paths (at most {SCOPE_MAX_BYTES} bytes), or --file with the single word drop to discard the protected changes. The answer file is limited to {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."));
         }
         return Some(form);
     }
-    let options = word_reply_options(run, waiting)?;
-    Some(
-        json!({ "kind": "choice", "command": text_command, "options": options, "template": "continue" }),
-    )
+    if let Some(form) = choice_form(id, run, waiting) {
+        let options: Vec<_> = form
+            .choices
+            .iter()
+            .map(|choice| choice.name.clone())
+            .collect();
+        let mut rendered = form.render(max_chars, max_bytes);
+        rendered["options"] = json!(options);
+        return Some(rendered);
+    }
+    if waiting["reason"] == "budget" {
+        return Some(
+            json!({ "kind": "budget", "command": format!("zodchi flow budget {id} --add-calls <n> or --add-minutes <n>"),
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"] }),
+        );
+    }
+    waiting["question"].as_str()?;
+    Some(json!({ "kind": "text", "command": text_command,
+        "template": format!("Write the owner's answer in the file. At most {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."),
+        "flags": ["--allow-files <file.json> (optional scope approval)"],
+        "maxChars": max_chars, "maxBytes": max_bytes,
+        "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"] }))
 }
 
 fn word_reply_options(run: &Value, waiting: &Value) -> Option<&'static [&'static str]> {
@@ -537,6 +628,8 @@ pub struct ReplyHooks {
     pub read_input: fn(&str, bool) -> Result<String>,
     pub private_places: fn(&Config, &Value) -> [(String, &'static str); 2],
     pub record_answer: fn(&mut Journal, &str, Value, Option<Value>) -> Result<Exit>,
+    pub max_chars: usize,
+    pub max_bytes: usize,
 }
 
 pub fn handle_reply(
@@ -618,18 +711,41 @@ pub fn handle_reply(
             code: 0,
         });
     }
-    if let (Some(waiting), Some(options)) = (wait, word_options) {
+    if let Some(waiting) = wait.filter(|waiting| choice_form(id, run, waiting).is_some()) {
         if reply.answered.is_some() || reply.no_new_decisions {
             return fail("--answered and --no-new-decisions apply only to design-brief.");
         }
-        let answer = reply_word(&(input.read_input)(file, false)?);
-        if !options.contains(&answer.as_str()) {
-            return fail(format!(
-                "Reply needs one of {}.\n\nAnswer file template:\ncontinue",
-                options.join(", ")
-            ));
+        let raw = (input.read_input)(file, false)?;
+        let form = choice_form(id, run, waiting).expect("choice form");
+        // Old word-only replies accepted surrounding whitespace. Keep that form
+        // while validating the complete file limits before trimming it.
+        let legacy_word = form.choices.iter().any(|choice| {
+            choice.argument.is_none() && choice.name.eq_ignore_ascii_case(raw.trim())
+        });
+        if raw.len() > input.max_bytes
+            || raw.chars().count() > input.max_chars
+            || raw.contains('\0')
+        {
+            return fail("Reply needs an answer within the input limits and without NUL.");
         }
-        let mut event = json!({ "kind": "rerun", "step": waiting["step"], "ownerAnswer": answer });
+        let parsed = form
+            .parse(
+                if legacy_word { raw.trim() } else { &raw }.as_bytes(),
+                input.max_chars,
+                input.max_bytes,
+            )
+            .map_err(|error| GatewayError(format!("Reply needs a valid answer. {}", error.0)))?;
+        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
+        if let Some(direction) = parsed
+            .fields
+            .get("direction")
+            .and_then(|values| values.first())
+            .and_then(Value::as_str)
+        {
+            let scrubber = Scrubber::new(config)?;
+            event["writerDirection"] =
+                json!(scrubber.text(direction, &(input.private_places)(config, run)));
+        }
         if waiting["reason"] == NOT_CONVERGING {
             event["attempt"] = waiting["attempt"].clone();
         }
@@ -676,12 +792,12 @@ pub fn handle_reply(
 fn scope_paths(run: &Value, wait: &Value, file: &str) -> Result<Value> {
     let mut raw = String::new();
     std::fs::File::open(file)?
-        .take(32769)
+        .take(SCOPE_MAX_BYTES as u64 + 1)
         .read_to_string(&mut raw)?;
     let mut keys = HashSet::new();
     let fold = |path: &str| claims::fold(run["repo"].as_str().unwrap_or(""), path);
     let names: Vec<String> = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .ok().filter(|names: &Vec<String>| raw.len() <= 32768 && !names.is_empty()
+        .ok().filter(|names: &Vec<String>| raw.len() <= SCOPE_MAX_BYTES && !names.is_empty()
             && names.iter().all(|path| patch::plain(path) && keys.insert(fold(path))))
         .ok_or_else(|| GatewayError("Reply needs a scope decision file containing a JSON array of distinct relative file paths.".into()))?;
     if let Some(pending) = wait["scope"].as_array() {
@@ -2961,7 +3077,13 @@ impl Run {
 
     // --------------------------------------------------------------------------------------------- model calls
 
-    fn attach_remarks(&mut self, step: &str, round: u32, prompt: &mut String) -> Result<()> {
+    fn attach_remarks(
+        &mut self,
+        step: &str,
+        round: u32,
+        role: &str,
+        prompt: &mut String,
+    ) -> Result<()> {
         let attempt = self.attempt(step);
         if ["intent", "done", "safety blocked"]
             .iter()
@@ -2969,7 +3091,9 @@ impl Run {
         {
             return Ok(());
         }
-        let pending = self.journal.pending_remarks(self.journal.events())?;
+        let pending = self
+            .journal
+            .pending_remarks_for_role(self.journal.events(), Some(role))?;
         if pending.is_empty() {
             return Ok(());
         }
@@ -3585,10 +3709,17 @@ impl Run {
             .collect::<Vec<_>>()
             .join("\n\n");
         let mut previous_summary: Option<String> = None;
+        let grants = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer grant" && event["writerStep"] == step)
+            .filter_map(|event| event["turns"].as_u64())
+            .fold(0u32, |total, turns| total.saturating_add(turns as u32));
         let continuations = if self.args.budget().is_some() {
             u32::MAX
         } else {
-            self.args.continuations
+            self.args.continuations.saturating_add(grants)
         };
         let mut n = 0u32;
         let mut used = 0u32;
@@ -3680,15 +3811,14 @@ impl Run {
                 if !planned {
                     let stalled =
                         self.writer_progress(step, &turn, round, &root, &allowed, n > 0)?;
-                    if n > 0 && stalled == 0 {
+                    if self.args.budget().is_some() && n > 0 && stalled == 0 {
                         used = used.saturating_add(1);
                     }
                     if stalled >= MAX_STALLED_TURNS {
                         return self.wait_for_writer_progress(&turn, round, Some(&summary));
                     }
-                } else if n > 0 {
-                    // Replay the same budget decisions after the patch has already been applied.
-                    // The workspace may have been removed, so use the recorded progress receipt.
+                } else if self.args.budget().is_some() && n > 0 {
+                    // Preserve the original budgeted replay accounting.
                     let progress = self.journal.last("writer progress", &turn, attempt);
                     if progress.is_none_or(|event| {
                         event["changed"]
@@ -3697,6 +3827,18 @@ impl Run {
                     }) {
                         used = used.saturating_add(1);
                     }
+                }
+                if self.args.budget().is_none() && n > 0 {
+                    // Each recorded attempt consumes a turn, even when it made no progress.
+                    // Count receipts on replay so a rerun cannot restore spent turns.
+                    let attempts = self
+                        .journal
+                        .events()
+                        .iter()
+                        .filter(|event| event["kind"] == "writer progress" && event["step"] == turn)
+                        .count()
+                        .max(1);
+                    used = used.saturating_add(attempts as u32);
                 }
                 if used < continuations {
                     previous_summary = Some(summary);
@@ -3783,7 +3925,23 @@ impl Run {
                 }
             }
             if status == "more" && questions.is_empty() {
-                questions.push("The writer reached its continuation limit. Decide whether to give it another turn.".into());
+                let question = "The writer reached its continuation limit. Grant 1 to 32 additional turns or close the run.";
+                self.out.insert("status".into(), json!("waiting"));
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(format!("{WRITER_LIMIT} at {turn}")),
+                );
+                self.out.insert("question".into(), json!(question));
+                self.keep_claim = true;
+                if !self.journal.last_event().is_some_and(|event| {
+                    event["kind"] == "waiting"
+                        && event["reason"] == WRITER_LIMIT
+                        && event["step"] == turn
+                }) {
+                    let recorded = self.journal.append(json!({ "kind": "waiting", "step": turn, "writerStep": step, "round": round, "attempt": attempt, "reason": WRITER_LIMIT, "question": question }));
+                    self.infra(&turn, recorded)?;
+                }
+                return Err(Halt);
             }
             for question in &questions {
                 if !self.questions.contains(question) {
@@ -3817,7 +3975,7 @@ impl Run {
         validate: impl Fn(&Value) -> std::result::Result<(), String>,
     ) -> Step<Value> {
         self.step = step.to_string();
-        let attached = self.attach_remarks(step, round, &mut prompt);
+        let attached = self.attach_remarks(step, round, role, &mut prompt);
         self.infra(step, attached)?;
         let call = gateway::Call {
             id: &self.id,
@@ -5183,7 +5341,7 @@ impl Run {
                     None
                 }
             } else {
-                self.attach_remarks(step, round, &mut prompt)
+                self.attach_remarks(step, round, REVIEWER_GATEWAY_ROLE, &mut prompt)
                     .map_err(infra)?;
                 prompt.push_str(
                     &gateway::owner_suffix(&self.journal, &self.cfg, &self.private_places())

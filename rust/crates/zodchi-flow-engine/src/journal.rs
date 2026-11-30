@@ -344,6 +344,7 @@ pub fn status_outcome(
     } else if last["kind"] == "scope allowed"
         || last["kind"] == "protected dropped"
         || last["kind"] == "budget extended"
+        || last["kind"] == "writer grant"
         || last["kind"] == "provider wait extended"
         || (last["kind"] == "rerun" && last.get("ownerAnswer").is_some())
     {
@@ -731,8 +732,8 @@ impl Journal {
 
     fn all_pending_remarks(&self, events: &[Value]) -> Result<Vec<PendingRemark>> {
         let files = match fs::read_dir(self.file(PENDING_REMARKS)) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
         let mut attached = HashMap::new();
@@ -752,7 +753,23 @@ impl Journal {
             }
         }
         let mut pending = Vec::new();
-        for entry in files {
+        for event in events {
+            let (Some(seq), Some(text)) =
+                (event["seq"].as_u64(), event["writerDirection"].as_str())
+            else {
+                continue;
+            };
+            let id = format!("answer-{seq}");
+            if !delivered.contains(id.as_str()) {
+                pending.push(PendingRemark {
+                    id,
+                    text: text.to_string(),
+                    after_step: event["step"].as_str().map(String::from),
+                    target_role: Some(crate::agent::ROLE.to_string()),
+                });
+            }
+        }
+        for entry in files.into_iter().flatten() {
             let name = entry?.file_name();
             let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
                 continue;
