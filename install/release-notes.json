@@ -2,7 +2,7 @@
   "highlights": [
     "The Claude Code plugin retires zodchi-core:coder, zodchi-core:applier and zodchi-core:researcher. Use the code-package workflow for implementation and review, research for investigations, and zodchi-core:runner to execute commands.",
     "Start with zodchi flow guide or zodchi flow guide --repo <dir>. Workflow help shows inputs, examples and how to resume. Use runs and attention with --repo to see work for one repository.",
-    "The native end-to-end suite runs through npm run e2e. It covers 189 scenarios and uses Rust fixtures for Codex. Release acceptance also checks a real Chromium browser.",
+    "Run all 189 native end-to-end scenarios with npm run e2e. The suite uses Rust fixtures for Codex. All applicable scenarios passed on Windows, Ubuntu and macOS. Independent comparisons with the historical Node suite cover 27 scenarios. The other 162 were accepted on the native results. Release acceptance also checks a real Chromium browser.",
     "Flow can queue approved packages for a branch, check their combined changes and keep a failed package in place for an owner decision. Use repo-audit to compare cited lines from two pinned repositories."
   ]
 }
