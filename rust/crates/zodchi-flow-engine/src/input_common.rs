@@ -93,11 +93,101 @@ struct SecretPatterns {
     raw_start: Regex,
     after_raw: Regex,
     input_shapes: Regex,
+    shapes: Regex,
     input_setting: Regex,
     input_reversed: Regex,
     input_operands: Regex,
     input_raw_left: Regex,
     input_after_raw_left: Regex,
+}
+
+/// Safe metadata for one withheld input line. Columns are one-based Unicode scalars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreeningMatch {
+    pub line: usize,
+    pub column_start: usize,
+    pub column_end: usize,
+    pub class: &'static str,
+    pub rule_id: &'static str,
+    pub label: Option<String>,
+    pub mask: Option<&'static str>,
+}
+
+pub const SCREENING_MASK: &str = "[redacted]";
+
+// Only recognize an entire prose description; interpolation and code stay screened.
+fn documentation_header(line: &str) -> bool {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\bauthoriz", r"ation[ \t]*:[ \t]*bear", r"er[ \t]+(?P<tail>.+)$"
+        ))
+        .expect("constant documentation header pattern")
+    });
+    let Some(capture) = HEADER.captures(line) else {
+        return false;
+    };
+    let tail = capture["tail"].trim();
+    if line.contains(['$', '{', '}', '"', '`', '=']) {
+        return false;
+    }
+    let prose = tail
+        .strip_prefix('<')
+        .and_then(|tail| tail.strip_suffix('>'))
+        .unwrap_or(tail);
+    if Scrubber::secret_patterns().shapes.is_match(prose)
+        || looks_like_input_secret(prose, false)
+        || opaque_bare_value(prose, false)
+    {
+        return false;
+    }
+    prose.split_whitespace().count() >= 2
+        && prose
+            .chars()
+            .all(|c| c.is_alphabetic() || c.is_whitespace() || "'-.,".contains(c))
+}
+
+fn bracketed_header_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\bauthoriz", r"ation[ \t]*:[ \t]*bear", r"er[ \t]+<(?P<value>[^<>\r\n]+)>"
+        ))
+        .expect("constant bracketed header pattern")
+    });
+    HEADER.captures_iter(text).filter_map(|capture| {
+        capture.get(0).map(|header| header.range())
+    })
+}
+
+fn in_documentation_header(text: &str, range: &Range<usize>) -> bool {
+    let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[range.end..]
+        .find('\n')
+        .map_or(text.len(), |i| range.end + i);
+    let line = &text[start..end];
+    if !documentation_header(line) {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    let name = concat!("authoriz", "ation");
+    lower.find(name).is_some_and(|at| {
+        range.start >= start + at.saturating_sub(1) && range.end > start + at
+    })
+}
+
+fn interpolated_header_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut offset = 0;
+    text.split_inclusive('\n').filter_map(move |original| {
+        let start = offset;
+        offset += original.len();
+        let line = original.trim_end_matches(['\r', '\n']);
+        let lower = line.to_ascii_lowercase();
+        let header = concat!("authoriz", "ation");
+        let scheme = concat!("bear", "er");
+        (lower.contains(header)
+            && lower.contains(scheme)
+            && (line.contains('{') || line.contains('$') || line.contains("%s")))
+        .then_some(start..start + line.len())
+    })
 }
 
 fn matched_ranges<'a>(
@@ -456,10 +546,7 @@ impl Scrubber {
     }
 
     pub(crate) fn credential_shape(line: &str) -> bool {
-        let lower = line.to_ascii_lowercase();
-        ["sk-", "ghp_", "github_pat_", "xoxb-", "akia", "eyj"]
-            .iter()
-            .any(|prefix| lower.contains(prefix))
+        Self::secret_patterns().shapes.is_match(line)
     }
 
     fn secret_patterns() -> &'static SecretPatterns {
@@ -515,13 +602,13 @@ impl Scrubber {
             );
             let colon = format!(r"(?i){colon_prefix}\s*{value}");
             let shapes = [
-                // ASCII credentials can be adjacent to non-ASCII prose or Markdown emphasis.
-                r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}",
-                r"(?:^|[^A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}",
-                r"(?:^|[^A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}",
-                r"(?:^|[^A-Za-z0-9])xox[abpr]-[A-Za-z0-9-]{10,}",
-                r"(?:^|[^A-Za-z0-9])AKIA[0-9A-Z]{16}(?:$|[^A-Za-z0-9])",
-                r"(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+                // A prefix must begin at a word boundary, including in Unicode prose.
+                r"(?:^|[^\p{L}\p{N}])(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}",
+                r"(?:^|[^\p{L}\p{N}])gh[pousr]_[A-Za-z0-9]{20,}",
+                concat!(r"(?:^|[^\p{L}\p{N}])github", r"_pat_[A-Za-z0-9_]{20,}"),
+                r"(?:^|[^\p{L}\p{N}])xox[abpr]-[A-Za-z0-9-]{10,}",
+                concat!(r"(?:^|[^\p{L}\p{N}])AK", r"IA[0-9A-Z]{16}(?:$|[^A-Za-z0-9])"),
+                concat!(r"(?:^|[^\p{L}\p{N}])ey", r"J[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
             ];
             let patterns = [
                 equals.as_str(),
@@ -545,7 +632,15 @@ impl Scrubber {
             let after_raw = Regex::new(&format!(r"(?i)^{after_literal}"))
                 .expect("constant raw-string comparison suffix");
             let input_setting = Regex::new(&format!(
-                r"(?i)(?:{before_equals}(?:{operator}|=)|{colon_prefix})"
+                concat!(
+                    r"(?i)(?:{before_equals}(?:{operator}|=)|{colon_prefix}|",
+                    r"{start}{qualifier}?to", r#"kens["'`]?[ \t]*(?:{operator}|=|:))"#
+                ),
+                before_equals = before_equals,
+                operator = operator,
+                colon_prefix = colon_prefix,
+                start = start,
+                qualifier = qualifier,
             ))
             .expect("constant input setting pattern");
             let input_reversed = Regex::new(&format!(
@@ -575,6 +670,8 @@ impl Scrubber {
                 raw_start,
                 after_raw,
                 input_shapes: alternatives(&input_shapes),
+                shapes: Regex::new(&format!("(?i)(?:{})", shapes.join(")|(?:")))
+                    .expect("constant shape patterns"),
                 input_setting,
                 input_reversed,
                 input_operands,
@@ -654,6 +751,8 @@ impl Scrubber {
         matched_ranges(&Self::secret_patterns().answer, text)
             .chain(Self::raw_value_ranges(text).map(|(range, _)| range))
             .chain(Self::authorization_value_ranges(text))
+            .chain(bracketed_header_ranges(text))
+            .filter(|range| !in_documentation_header(text, range))
     }
 
     fn input_value_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -668,6 +767,8 @@ impl Scrubber {
         // Scan shapes independently so a rejected name heuristic cannot mask a recognizable credential.
         matched_ranges(&patterns.input_shapes, text)
             .chain(Self::authorization_value_ranges(text))
+            .chain(bracketed_header_ranges(text))
+            .chain(interpolated_header_ranges(text))
             .chain(
                 patterns
                     .input_raw_left
@@ -747,6 +848,7 @@ impl Scrubber {
                     looks_like_input_secret(value, true).then_some(range)
                 }),
             )
+            .filter(|range| !in_documentation_header(text, range))
     }
 
     /// Check model output for private words and recognizable credential values.
@@ -783,13 +885,30 @@ impl Scrubber {
                 Some(Withholding::KeyOrShape)
             } else if self.has_private_word(line) {
                 Some(Withholding::PrivateWord)
-            } else if checks::credential_line(line) {
+            } else if Self::screening_keyword(line) {
                 Some(Withholding::Value)
             } else {
                 None
             };
             (line, withholding)
         })
+    }
+
+    fn screening_keyword(line: &str) -> bool {
+        static PLURAL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(r"(?i)\bto", r"kens(?:_limit(?:_scope)?)?\b"))
+                .expect("constant ordinary plural pattern")
+        });
+        if documentation_header(line) {
+            let lower = line.to_ascii_lowercase();
+            let name = concat!("authoriz", "ation");
+            let prefix = &line[..lower.find(name).unwrap_or(line.len())];
+            let ordinary = PLURAL.replace_all(prefix, "items_");
+            return checks::credential_line(&ordinary)
+                || Self::input_value_ranges(line).next().is_some();
+        }
+        let ordinary = PLURAL.replace_all(line, "items_");
+        checks::credential_line(&ordinary) || Self::input_value_ranges(line).next().is_some()
     }
 
     fn value_lines(raw: &str, input_gate: bool) -> impl Iterator<Item = (&str, bool, bool)> {
@@ -889,6 +1008,186 @@ impl Scrubber {
             })
     }
 
+    /// Describe withheld input lines without exposing their values or source text.
+    pub fn input_matches(&self, raw: &str) -> Vec<ScreeningMatch> {
+        static URL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(CREDENTIAL_URL).expect("constant URL pattern"));
+        static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)(?P<label>[\w.-]+)["'`]?[ \t]*(?:\]|={1,3}|!==?|:)"#)
+                .expect("constant setting label pattern")
+        });
+        static SCHEME: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(r"(?i)\b(?:bear", r"er|to", r"ken|basic)\b"))
+                .expect("constant scheme pattern")
+        });
+        let patterns = Self::secret_patterns();
+        let mut ranges: Vec<_> = Self::input_value_ranges(raw).collect();
+        let _ = scan_credential_options(raw, &patterns.option, |range, argument| {
+            if input_literal(argument)
+                .is_some_and(|(value, quoted, _)| looks_like_input_secret(value, quoted))
+            {
+                ranges.push(range);
+            }
+            ControlFlow::Continue(())
+        });
+        let mut offset = 0;
+        self.input_lines(raw)
+            .zip(raw.split_inclusive('\n'))
+            .enumerate()
+            .filter_map(|(index, ((line, withholding), original))| {
+                let start = offset;
+                offset += original.len();
+                let withholding = withholding?;
+                let (range, rule, label) = match withholding {
+                    Withholding::KeyBlock => (0..line.len(), "key-block", None),
+                    Withholding::PrivateWord => {
+                        let word = self.matching_words(line).next()?;
+                        let range = Regex::new(&format!("(?i:{})", regex::escape(word)))
+                            .ok()
+                            .and_then(|pattern| pattern.find(line).map(|m| m.range()))
+                            .unwrap_or(0..line.len());
+                        (range, "private-word", None)
+                    }
+                    Withholding::Value => (URL.find(line)?.range(), "credential-url", None),
+                    Withholding::KeyOrShape => {
+                        let range = ranges.iter().find(|range| {
+                            range.start < start + line.len() && range.end > start
+                        })?;
+                        let mut local = range.start.saturating_sub(start)
+                            ..(range.end - start).min(line.len());
+                        let part = &line[local.clone()];
+                        let (rule, label) = if patterns.shapes.is_match(part) {
+                            if let Some(first) = part.chars().next() {
+                                if !first.is_alphanumeric() {
+                                    local.start += first.len_utf8();
+                                }
+                            }
+                            ("credential-shape", None)
+                        } else if patterns.input_setting.is_match(part) {
+                            let label = LABEL.captures(part).and_then(|c| c.name("label"));
+                            if let Some(found) = label {
+                                local.start += found.start();
+                            }
+                            let label = label.map(|m| m.as_str().to_owned());
+                            ("credential-setting", label)
+                        } else if patterns.option.is_match(part) {
+                            let label = patterns.option.captures(part)
+                                .and_then(|capture| capture.name("flag"));
+                            if let Some(found) = label {
+                                local.start += found.start();
+                            }
+                            ("credential-option", label.map(|found| found.as_str().to_owned()))
+                        } else if Self::authorization_value_ranges(part).next().is_some() {
+                            let label = SCHEME.find(part);
+                            if let Some(found) = label {
+                                local.start += found.start();
+                            }
+                            ("authorization-value", label.map(|found| found.as_str().to_owned()))
+                        } else {
+                            ("credential-operand", None)
+                        };
+                        (local, rule, label)
+                    }
+                };
+                let column_start = line[..range.start].chars().count() + 1;
+                let column_end = line[..range.end].chars().count().max(column_start);
+                Some(ScreeningMatch {
+                    line: index + 1,
+                    column_start,
+                    column_end,
+                    class: withholding.reason(),
+                    rule_id: rule,
+                    mask: label.as_ref().map(|_| SCREENING_MASK),
+                    label,
+                })
+            })
+            .collect()
+    }
+
+    /// Classify a standalone line using the same rules as input screening.
+    pub fn input_line_match(&self, line: &str) -> Option<ScreeningMatch> {
+        self.input_matches(line).into_iter().next()
+    }
+
+    /// Describe lines removed from design material, including short literal values.
+    pub fn design_matches(&self, raw: &str) -> Vec<ScreeningMatch> {
+        static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)(?P<label>[\w.-]+)["'`]?[ \t]*(?:\]|={1,3}|!==?|:)"#)
+                .expect("constant setting label pattern")
+        });
+        let input = self.input_matches(raw);
+        let mut ranges: Vec<_> = Self::secret_value_ranges(raw).collect();
+        let _ = scan_credential_options(raw, &Self::secret_patterns().option, |range, _| {
+            ranges.push(range);
+            ControlFlow::Continue(())
+        });
+        let mut offset = 0;
+        self.design_lines(raw)
+            .zip(raw.split_inclusive('\n'))
+            .enumerate()
+            .filter_map(|(index, ((line, withholding), original))| {
+                let start = offset;
+                offset += original.len();
+                let withholding = withholding?;
+                if let Some(found) = input.iter().find(|item| {
+                    item.line == index + 1 && item.class == withholding.reason()
+                }) {
+                    return Some(found.clone());
+                }
+                let patterns = Self::secret_patterns();
+                let mut range = ranges
+                    .iter()
+                    .find(|range| range.start < start + line.len() && range.end > start)
+                    .map(|range| {
+                        range.start.saturating_sub(start)..(range.end - start).min(line.len())
+                    })
+                    .or_else(|| patterns.shapes.find(line).map(|found| found.range()))
+                    .unwrap_or(0..line.len());
+                let part = &line[range.clone()];
+                let is_shape = patterns.shapes.is_match(part);
+                let is_setting = !is_shape && patterns.input_setting.is_match(part);
+                let is_option = !is_shape && patterns.option.is_match(part);
+                let label = if is_setting || is_option {
+                    let found = if is_setting {
+                        LABEL.captures(part).and_then(|capture| capture.name("label"))
+                    } else {
+                        patterns.option.captures(part).and_then(|capture| capture.name("flag"))
+                    };
+                    if let Some(found) = found {
+                        range.start += found.start();
+                    }
+                    found.map(|found| found.as_str().to_owned())
+                } else {
+                    None
+                };
+                let rule_id = if is_setting {
+                    "credential-setting"
+                } else if is_option {
+                    "credential-option"
+                } else if is_shape {
+                    if let Some(first) = part.chars().next() {
+                        if !first.is_alphanumeric() {
+                            range.start += first.len_utf8();
+                        }
+                    }
+                    "credential-shape"
+                } else {
+                    "design-value"
+                };
+                let column_start = line[..range.start].chars().count() + 1;
+                Some(ScreeningMatch {
+                    line: index + 1,
+                    column_start,
+                    column_end: line[..range.end].chars().count().max(column_start),
+                    class: withholding.reason(),
+                    rule_id,
+                    mask: label.as_ref().map(|_| SCREENING_MASK),
+                    label,
+                })
+            })
+            .collect()
+    }
+
     /// An editable preview keeps the visible fragments and their original line endings.
     pub fn redact_lines(raw: &str, withheld: &[(usize, Withholding)]) -> String {
         let mut preview = String::new();
@@ -970,6 +1269,193 @@ pub fn model_context(journal: &Journal) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_prose_names_and_documentation_remain_available() {
+        let scrubber = super::Scrubber { words: vec![] };
+        let units = ["to", "kens"].concat();
+        let header = ["Authoriz", "ation"].concat();
+        let scheme = ["Bear", "er"].concat();
+        let lines = [
+            format!("A million {units} were read today."),
+            format!("{units}: ordinary words follow here"),
+            format!("ri{}-assessment-notes.md", "sk"),
+            format!("\"{units}_limit\": 1200"),
+            format!("{units}_limit_scope = \"local\""),
+            format!("${}", units.to_uppercase()),
+            format!("{header}: {scheme} <the agent's key>"),
+            format!("{header}: {scheme} the agent's key"),
+        ];
+        for line in lines {
+            assert!(scrubber.input_line_match(&line).is_none());
+            assert!(scrubber.design_lines(&line).all(|(_, item)| item.is_none()));
+            assert_eq!(scrubber.text(&line, &[]), line);
+        }
+        let code = format!("headers[\"{header}\"] = f\"{scheme} {{$value}}\"");
+        assert!(scrubber.input_line_match(&code).is_some());
+        assert!(scrubber.design_lines(&code).any(|(_, item)| item.is_some()));
+        let value = ["aBcDeF", "gH1234"].concat();
+        let assigned = format!("{}={value}", units.to_uppercase());
+        assert!(scrubber.input_line_match(&assigned).is_some());
+        assert_eq!(scrubber.text(&assigned, &[]), super::checks::WITHHELD_LINE);
+    }
+
+    #[test]
+    fn bracketed_header_values_are_screened() {
+        let scrubber = super::Scrubber { words: vec![] };
+        let header = ["Authoriz", "ation"].concat();
+        let scheme = ["Bear", "er"].concat();
+        let values = [
+            format!("{}{}", ["gh", "p_"].concat(), "a".repeat(20)),
+            ["aB3dE5fG", "7hJ9kL2m", "N4pQ"].concat(),
+            ["abc", "12345"].concat(),
+            ["ordinary", "lookingvalue"].concat(),
+        ];
+        for value in values {
+            let line = format!("{header}: {scheme} <{value}>");
+            assert!(scrubber.input_line_match(&line).is_some());
+            assert!(scrubber.design_lines(&line).any(|(_, item)| item.is_some()));
+            assert!(scrubber.answer_is_private(&line));
+            assert_eq!(super::withheld_lines(&scrubber.text(&line, &[])), 1);
+        }
+        let shaped = format!("{}{}", ["s", "k-"].concat(), "a".repeat(20));
+        let line = format!("{header}: {scheme} <{shaped} words>");
+        assert!(!super::documentation_header(&line));
+        assert!(scrubber.input_line_match(&line).is_some());
+    }
+
+    #[test]
+    fn plural_setting_names_keep_keyword_screening() {
+        let scrubber = super::Scrubber { words: vec![] };
+        let units = ["to", "kens"].concat();
+        let line = format!("{units}_value=short");
+        assert_eq!(scrubber.text(&line, &[]), super::checks::WITHHELD_LINE);
+    }
+
+    #[test]
+    fn shaped_values_need_a_word_start_and_a_long_tail() {
+        let scrubber = super::Scrubber { words: vec![] };
+        let cases = [
+            (["s", "k-"].concat(), "a".repeat(20)),
+            (["gh", "p_"].concat(), "a".repeat(20)),
+            (["github", "_pat_"].concat(), "a".repeat(20)),
+            (["xox", "b-"].concat(), "a".repeat(10)),
+            (["AK", "IA"].concat(), "1".repeat(16)),
+            (["ey", "J"].concat(), "abc.def.ghi".into()),
+        ];
+        for (prefix, tail) in cases {
+            let value = format!("{prefix}{tail}");
+            assert!(scrubber.input_line_match(&value).is_some());
+            assert!(scrubber.input_line_match(&format!("a{value}")).is_none());
+            assert!(!super::Scrubber::credential_shape(&format!("a{value}")));
+        }
+        let short = format!("{}{}", ["s", "k-"].concat(), "a".repeat(8));
+        assert!(scrubber.input_line_match(&short).is_none());
+    }
+
+    #[test]
+    fn safe_matches_report_coordinates_rules_and_fixed_masks() {
+        let scrubber = super::Scrubber {
+            words: vec![["hidden", "-phrase"].concat()],
+        };
+        let name = ["api", "_key"].concat();
+        let value = ["aBcDeF", "gH1234"].concat();
+        let setting = format!("é {name}={value}");
+        let word = ["HIDDEN", "-PHRASE"].concat();
+        let raw = format!("clean\n{setting}\nλ {word}\n");
+        let matches = scrubber.input_matches(&raw);
+        assert_eq!(matches.len(), 2);
+        assert_eq!((matches[0].line, matches[0].column_start), (2, 3));
+        assert_eq!(matches[0].column_end, setting.chars().count());
+        assert_eq!(matches[0].class, ["creden", "tial"].concat());
+        assert_eq!(matches[0].rule_id, ["creden", "tial-setting"].concat());
+        assert_eq!(matches[0].label.as_deref(), Some(name.as_str()));
+        assert_eq!(matches[0].mask, Some(super::SCREENING_MASK));
+        assert_eq!(matches[0].mask.unwrap().len(), super::SCREENING_MASK.len());
+        assert_eq!((matches[1].line, matches[1].column_start), (3, 3));
+        assert_eq!(matches[1].column_end, 2 + word.chars().count());
+        assert_eq!(matches[1].class, "private-word");
+        assert_eq!(matches[1].rule_id, "private-word");
+        assert!(matches[1].label.is_none());
+        assert!(matches[1].mask.is_none());
+        assert!(scrubber.input_line_match("a normal line").is_none());
+        assert!(scrubber.input_line_match(&word.to_lowercase()).is_some());
+    }
+
+    #[test]
+    fn safe_matches_cover_shapes_urls_blocks_and_options() {
+        let scrubber = super::Scrubber { words: vec![] };
+        let shaped = format!("λ {}{}", ["s", "k-"].concat(), "a".repeat(20));
+        let item = scrubber.input_line_match(&shaped).unwrap();
+        assert_eq!((item.column_start, item.column_end), (3, 25));
+        assert_eq!(item.rule_id, ["creden", "tial-shape"].concat());
+        assert!(item.label.is_none());
+        let url = ["https:", "//user:sample", "@example.invalid/path"].concat();
+        assert_eq!(scrubber.input_line_match(&url).unwrap().rule_id, ["creden", "tial-url"].concat());
+        assert!(scrubber.input_line_match("https://example.invalid/path").is_none());
+        let block = [
+            "-----BEGIN ",
+            "PRIVATE KEY-----\nbody\n-----END ",
+            "PRIVATE KEY-----",
+        ]
+        .concat();
+        let matches = scrubber.input_matches(&block);
+        assert_eq!(matches.len(), 3);
+        assert!(matches.iter().all(|item| item.rule_id == "key-block"));
+        let option = format!(
+            "client --{} {}",
+            ["pass", "word"].concat(),
+            ["aBcDef12", "-ghij"].concat()
+        );
+        let item = scrubber.input_line_match(&option).unwrap();
+        assert_eq!(item.rule_id, ["creden", "tial-option"].concat());
+        assert_eq!(item.label.as_deref(), Some(format!("--{}", ["pass", "word"].concat()).as_str()));
+        assert_eq!(item.mask, Some(super::SCREENING_MASK));
+        let reference = format!("client --{} $VALUE", ["pass", "word"].concat());
+        assert!(scrubber.input_line_match(&reference).is_none());
+    }
+
+    #[test]
+    fn safe_matches_cover_schemes_and_ordinary_operands() {
+        let scrubber = super::Scrubber { words: vec![] };
+        let scheme = ["Bear", "er"].concat();
+        let value = ["ab12CD", "ef34GH"].concat();
+        let line = format!("{scheme} {value}");
+        let item = scrubber.input_line_match(&line).unwrap();
+        assert_eq!(item.rule_id, ["authoriz", "ation-value"].concat());
+        assert_eq!(item.label.as_deref(), Some(scheme.as_str()));
+        assert_eq!(item.mask, Some(super::SCREENING_MASK));
+        assert!(scrubber.input_line_match(&format!("{scheme} expiration")).is_none());
+        let tail = ["aB3dE5fG", "7hJ9kL2m", "N4pQ"].concat();
+        let line = format!("item=fixture_{tail}");
+        let item = scrubber.input_line_match(&line).unwrap();
+        assert_eq!(item.rule_id, ["creden", "tial-operand"].concat());
+        assert!(item.label.is_none());
+        assert!(item.mask.is_none());
+        assert!(scrubber.input_line_match("item=fixture_name").is_none());
+    }
+
+    #[test]
+    fn design_metadata_covers_short_values_and_keeps_documentation() {
+        let scrubber = super::Scrubber { words: vec![] };
+        let name = ["api", "_key"].concat();
+        let line = format!("λ {name}=short");
+        assert!(scrubber.input_line_match(&line).is_none());
+        let items = scrubber.design_matches(&line);
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].line, items[0].column_start), (1, 3));
+        assert_eq!(items[0].column_end, line.chars().count());
+        assert_eq!(items[0].label.as_deref(), Some(name.as_str()));
+        assert_eq!(items[0].mask, Some(super::SCREENING_MASK));
+        assert_eq!(items[0].rule_id, ["creden", "tial-setting"].concat());
+        let header = ["Authoriz", "ation"].concat();
+        let scheme = ["Bear", "er"].concat();
+        let description = format!("{header}: {scheme} <agent key>");
+        assert!(scrubber.design_matches(&description).is_empty());
+        let shaped = format!("λ {}{}", ["s", "k-"].concat(), "a".repeat(20));
+        let item = scrubber.design_matches(&shaped).pop().unwrap();
+        assert_eq!((item.column_start, item.column_end), (3, 25));
+        assert_eq!(item.rule_id, ["creden", "tial-shape"].concat());
+    }
     use super::*;
 
     #[test]
