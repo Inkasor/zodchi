@@ -55,6 +55,7 @@ const WAVE_WRITER_RULE: &str =
     "The lead builds and runs end-to-end verification after wave integration.";
 const WRITER_NO_PROGRESS: &str = "writer no progress";
 const WRITER_LIMIT: &str = "writer continuation limit";
+const CHECK_FIX_LIMIT: &str = "check fix limit";
 const WRITER_PROGRESS_REPLIES: [&str; 2] = ["continue", "rerun"];
 const MAX_STALLED_TURNS: u64 = 2;
 const SCOPE_MAX_BYTES: usize = 32_768;
@@ -486,12 +487,14 @@ fn resume_command(id: &str) -> String {
 fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
     let options: Vec<&str> = if waiting["reason"] == WRITER_LIMIT {
         vec!["continue"]
+    } else if waiting["reason"] == CHECK_FIX_LIMIT {
+        vec!["fix"]
     } else {
         word_reply_options(run, waiting)?.to_vec()
     };
     let direction = matches!(
         waiting["reason"].as_str(),
-        Some(WRITER_LIMIT | WRITER_NO_PROGRESS)
+        Some(WRITER_LIMIT | WRITER_NO_PROGRESS | CHECK_FIX_LIMIT)
     );
     Some(AnswerForm {
         choices: options
@@ -499,7 +502,13 @@ fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
             .map(|name| Choice {
                 name: name.into(),
                 description: format!("Choose {name}"),
-                argument: (waiting["reason"] == WRITER_LIMIT).then_some((1, 32)),
+                argument: if waiting["reason"] == WRITER_LIMIT {
+                    Some((1, 32))
+                } else if waiting["reason"] == CHECK_FIX_LIMIT {
+                    Some((1, 5))
+                } else {
+                    None
+                },
                 fields: if direction {
                     vec![Field {
                         name: "direction".into(),
@@ -839,8 +848,20 @@ pub fn handle_reply(
                 input.max_chars,
                 input.max_bytes,
             )
-            .map_err(|error| GatewayError(format!("Reply needs a valid answer. {}", error.0)))?;
-        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
+            .map_err(|error| {
+                if waiting["reason"] == CHECK_FIX_LIMIT {
+                    let rendered = form.render(input.max_chars, input.max_bytes);
+                    GatewayError(format!("Reply needs a valid answer. {}\n\n{}", error.0, rendered["template"].as_str().unwrap_or("")))
+                } else {
+                    GatewayError(format!("Reply needs a valid answer. {}", error.0))
+                }
+            })?;
+        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT || waiting["reason"] == CHECK_FIX_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
+        if waiting["reason"] == CHECK_FIX_LIMIT {
+            event["grantType"] = json!("check fixes");
+            event["round"] = waiting["round"].clone();
+            event["fixesUsed"] = waiting["fixesUsed"].clone();
+        }
         if let Some(direction) = parsed
             .fields
             .get("direction")
@@ -848,7 +869,8 @@ pub fn handle_reply(
             .and_then(Value::as_str)
         {
             let scrubber = Scrubber::new(config)?;
-            event["writerDirection"] =
+            let field = if waiting["reason"] == CHECK_FIX_LIMIT { "fixDirection" } else { "writerDirection" };
+            event[field] =
                 json!(scrubber.text(direction, &(input.private_places)(config, run)));
         }
         if waiting["reason"] == NOT_CONVERGING {
@@ -940,9 +962,30 @@ pub fn unknown_shutdown_files<'a>(journal: &'a Journal, run: &Value) -> Option<(
 
 pub fn shutdown_candidate(run: &Value, id: &str) -> Option<Value> {
     let repo = run["repo"].as_str()?;
-    candidate::latest(&Git::new(Path::new(repo)), id)
-        .ok()
-        .flatten()
+    let project = Git::new(Path::new(repo));
+    let normal = candidate::latest(&project, id).ok().flatten();
+    // Waiting snapshots have their own refs so a later fix can still pin the
+    // reviewed tree under the ordinary round ref. Prefer that ordinary ref
+    // once it exists for the same round.
+    let prefix = format!("refs/zodchi/candidates/{id}/check-fixes/");
+    let Ok(refs) = project.run(&["for-each-ref", "--format=%(refname)", &prefix]) else {
+        return normal;
+    };
+    let waiting = refs
+        .lines()
+        .filter_map(|reference| {
+            let (round, fixes) = reference.strip_prefix(&prefix)?.split_once('/')?;
+            Some((round.parse::<u32>().ok()?, fixes.parse::<u32>().ok()?, reference))
+        })
+        .max_by_key(|(round, fixes, _)| (*round, *fixes));
+    if let Some((round, _, reference)) = waiting {
+        if normal.as_ref().and_then(|value| value["round"].as_u64()).unwrap_or(0) < u64::from(round) {
+            let commit = project.rev(reference).ok()?;
+            let tree = project.rev(&format!("{commit}^{{tree}}")).ok()?;
+            return Some(json!({ "commit": commit, "tree": tree, "ref": reference, "round": round }));
+        }
+    }
+    normal
 }
 
 /// A saved result provides the verdict after the claim can be closed. Keep it for a later resume if closure fails.
@@ -2655,7 +2698,13 @@ impl Run {
                         format!("checks ({failed})")
                     }),
                 );
-                self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed; the work stays in the work tree. Fix it, or decide that the check is flaky (args.allowCheckChanges).", failed)));
+                let repository = self.project.as_ref().unwrap_or(&self.git);
+                let recovery = if let Some(reference) = self.out.get("candidate").and_then(|candidate| candidate["ref"].as_str()) {
+                    format!("It is retained at ref {reference}.")
+                } else {
+                    "This tree is unreferenced; recover it promptly with git commit-tree before garbage collection.".to_string()
+                };
+                self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed. The last checked candidate is tree {} in the object store of repository {}. {recovery} Or decide that the check is flaky (args.allowCheckChanges).", failed, checks["tree"].as_str().unwrap_or("unknown"), repository.root.display())));
                 return Err(Halt);
             }
             let verification = verification(&checks, &self.verify_plan, self.args.wave);
@@ -4733,10 +4782,15 @@ impl Run {
 
     // --------------------------------------------------------------------------------------------- checks
 
-    /// The checks of round n, and up to args.fixes fixes by the writer when they fail.
+    /// The checks of round n, with the configured fixes and any additional owner grants.
     fn checked(&mut self, n: u32) -> Step<Value> {
         let mut res = self.run_checks(&format!("checks {n}"), n, None)?;
-        for f in 1..=self.args.fixes {
+        let grants: Vec<Value> = self.journal.events().iter()
+            .filter(|event| event["kind"] == "writer grant" && event["grantType"] == "check fixes" && event["round"] == n)
+            .cloned().collect();
+        let limit = grants.iter().filter_map(|event| event["turns"].as_u64())
+            .fold(self.args.fixes, |total, turns| total.saturating_add(turns as u32));
+        for f in 1..=limit {
             if res["ok"] == json!(true) {
                 break;
             }
@@ -4773,11 +4827,19 @@ impl Run {
                 })
                 .collect();
             let step = format!("fix {n}.{f}");
+            let direction = grants.iter().find(|event| event["fixesUsed"].as_u64() == Some(u64::from(f - 1)))
+                .and_then(|event| event["fixDirection"].as_str())
+                .map(|text| format!("Owner direction: {text}"));
+            let mut failure_text = failures.join("\n\n");
+            if let Some(direction) = direction {
+                failure_text.push_str("\n\n");
+                failure_text.push_str(&direction);
+            }
             let fix = self.writer_turn(
                 &step,
                 n,
                 FIX,
-                vec![("failures", failures.join("\n\n"))],
+                vec![("failures", failure_text)],
                 vec![],
                 res["tree"].as_str(),
             )?;
@@ -4820,6 +4882,35 @@ impl Run {
                 break;
             }
             res = next;
+        }
+        if res["ok"] != true && res["noProgress"] != true && !self.args.wave {
+            if let (Some(project), Some(tree)) = (&self.project, res["tree"].as_str()) {
+                // A grant can change this tree in the same round; keep each
+                // waiting snapshot separate from the final round ref.
+                let waiting_id = format!("{}/check-fixes/{n}", self.id);
+                let pin = candidate::pin(project, &self.git, &waiting_id, limit, &self.base, tree, &self.args.label);
+                let mut retained = self.infra("pin candidate", pin)?;
+                retained["round"] = json!(n);
+                self.out.insert("candidate".into(), retained);
+            }
+            let evidence = res["evidence"].as_array().cloned().unwrap_or_default();
+            let failures: Vec<String> = evidence.iter().enumerate()
+                .filter(|(_, e)| e["exitCode"] != 0)
+                .map(|(i, e)| format!("{} exit {}", checks::name(&evidence, i),
+                    if e["exitCode"].is_null() { "none".to_string() } else { e["exitCode"].to_string() }))
+                .collect();
+            let step = if limit == 0 { format!("checks {n}") } else { format!("checks {n}.{limit}") };
+            let fix_word = if limit == 1 { "fix" } else { "fixes" };
+            let question = format!("Checks are still failing after {limit} {fix_word}: {}. Reply fix 1 to fix 5 for additional fixes, optionally followed by direction: <one sentence>, or close the run.", failures.join("; "));
+            self.out.insert("status".into(), json!("waiting"));
+            self.out.insert("stoppedAt".into(), json!(format!("{CHECK_FIX_LIMIT} at {step}")));
+            self.out.insert("question".into(), json!(question));
+            self.keep_claim = true;
+            if !self.journal.last_event().is_some_and(|event| event["kind"] == "waiting" && event["reason"] == CHECK_FIX_LIMIT && event["step"] == step) {
+                let recorded = self.journal.append(json!({ "kind": "waiting", "step": step, "round": n, "reason": CHECK_FIX_LIMIT, "fixesUsed": limit, "question": question }));
+                self.infra(&step, recorded)?;
+            }
+            return Err(Halt);
         }
         Ok(res)
     }

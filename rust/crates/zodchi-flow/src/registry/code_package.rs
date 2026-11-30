@@ -98,6 +98,7 @@ mod tests {
         let run = json!({"workflow": "code-package", "inputs": {"args": {"isolated": true}}});
         for waiting in [
             json!({"reason": "writer continuation limit", "question": "grant"}),
+            json!({"reason": "check fix limit", "question": "grant fixes"}),
             json!({"reason": "writer no progress", "question": "progress"}),
             json!({"reason": "not-converging", "question": "convergence"}),
             json!({"reason": "review gaps", "question": "gaps", "gaps": [{"id": "g1-1"}]}),
