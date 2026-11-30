@@ -1921,8 +1921,8 @@ pub(crate) struct PackageFact {
     pub approved_at: Option<String>,
 }
 
-/// Project a single consistent event snapshot, sampling liveness before the
-/// completion receipt just as the engine's status reader does.
+/// Project a single event snapshot, sampling liveness before the completion
+/// receipt for interrupted runs and again before handing off an approval.
 pub(crate) fn package_fact(home: &Path, id: &str) -> Result<PackageFact> {
     let (journal, run) = Journal::open(home, id)?;
     if run["workflow"] != "code-package" {
@@ -1934,13 +1934,13 @@ pub(crate) fn package_fact(home: &Path, id: &str) -> Result<PackageFact> {
     let receipt = journal.read_value("worker-result.json");
     let events = journal.snapshot()?;
     let result = journal.read_value("result.json");
-    Ok(project_package(
-        id,
-        &events,
-        result.as_ref(),
-        active,
-        receipt.as_ref(),
-    ))
+    let mut fact = project_package(id, &events, result.as_ref(), active, receipt.as_ref());
+    // The worker can publish approval while it still holds the run lock, even
+    // if it had not started at the first sample. Keep the attempt running until ownership clears.
+    if fact.outcome == Outcome::Approved && journal.active() {
+        fact.outcome = Outcome::Running;
+    }
+    Ok(fact)
 }
 
 fn project_package(
@@ -2406,6 +2406,53 @@ mod tests {
                 .contains(&("a".into(), 2)),
             "only the last attempt is probed"
         );
+    }
+
+    #[test]
+    fn approved_package_waits_for_worker_to_release_run_lock() {
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 1);
+        let home = std::env::temp_dir().join(format!(
+            "wave-approval-handoff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let wave = "wave-id";
+        let id = "20261128-181615-000031";
+        let mut package = Journal::create(&home, id, &json!({"workflow": "code-package"})).unwrap();
+        let lock = package.lock().unwrap();
+        package
+            .write_value("result.json", &json!({"verdict": "approved"}))
+            .unwrap();
+        package
+            .append(json!({"kind": "finished", "verdict": "approved"}))
+            .unwrap();
+        let approved_at = package.events().last().unwrap()["at"].as_str().unwrap();
+        let events = [
+            intent("a", 1),
+            json!({"kind":"wave-launch-run", "wave":wave, "node":"a", "attempt":1, "runId":id}),
+        ];
+        let project = || project_wave(&home, wave, &frozen(), &plan, &events).unwrap();
+
+        let pending = project();
+        assert_eq!(pending.state.nodes["a"], NodeState::Running);
+        assert!(!pending.state.quiescent());
+        assert!(plan_tick(&plan, &pending).idle());
+
+        drop(lock);
+        let ready = project();
+        assert_eq!(ready.state.nodes["a"], NodeState::Approved);
+        assert_eq!(plan_tick(&plan, &ready).integrate.as_deref(), Some("a"));
+        assert_eq!(ready.details["a"].approved_at.as_deref(), Some(approved_at));
+        for projection in [&pending, &ready] {
+            let facts = &projection.facts["a"];
+            assert_eq!(facts.attempts.len(), 1);
+            assert_eq!(facts.attempts[0].run_id, id);
+            assert_eq!((facts.work_used, facts.infrastructure_used), (0, 0));
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
