@@ -993,6 +993,7 @@ fn stage_visit<'a>(
     step: &'a str,
     current: Option<StageVisit<'a>>,
     attempts: &HashMap<&str, StepAttempts>,
+    wait_stage: Option<&'a str>,
 ) -> Option<StageVisit<'a>> {
     let queued_setup =
         if workflow == "code-package" && event["kind"] == "waiting for the check slot" {
@@ -1000,7 +1001,7 @@ fn stage_visit<'a>(
         } else {
             None
         };
-    let explicit = event["providerWait"]["stage"].as_str();
+    let explicit = wait_stage;
     let mut definition = if let Some(name) = explicit {
         let existing = current.filter(|visit| visit.definition.name == name);
         Stage {
@@ -1144,7 +1145,11 @@ fn stage_batch(
         live,
         view,
     } = snapshot;
-    zodchi_flow_engine::external_wait::checked_checkpoint(records)?;
+    let has_wait = records.iter().any(|event| {
+        matches!(event["kind"].as_str(), Some("provider wait entered" | "provider wait changed" | "provider wait extended" | "provider wait exited"))
+            || (event["kind"] == "stop" && event.get("providerWait").is_some())
+    });
+    let mut checkpoint = has_wait.then(zodchi_flow_engine::external_wait::Checkpoint::default);
     let Some(workflow) = run["workflow"].as_str().filter(|name| !name.is_empty()) else {
         return fail(format!("The journal for {id} has no workflow in run.json."));
     };
@@ -1184,6 +1189,9 @@ fn stage_batch(
         current: Value::Null,
     };
     if position.finished {
+        if let Some(checkpoint) = checkpoint.as_mut() {
+            for event in records { checkpoint.advance(event)?; }
+        }
         return Ok(batch);
     }
     let mut current: Option<StageVisit> = None;
@@ -1193,6 +1201,8 @@ fn stage_batch(
     let mut attempts: HashMap<&str, StepAttempts> = HashMap::new();
     let mut last_seq = 0_u64;
     for (index, event) in records.iter().enumerate() {
+        // This is the only transition in the replay loop, before any early continue.
+        if let Some(checkpoint) = checkpoint.as_mut() { checkpoint.advance(event)?; }
         // Short status can read legacy events. Stage cursors still require explicit sequences.
         let seq = event["seq"].as_u64().or_else(|| {
             (view == StageView::Snapshot && event["seq"].is_null())
@@ -1205,8 +1215,11 @@ fn stage_batch(
             ));
         };
         last_seq = seq;
-        let step = event["checkStep"]
-            .as_str()
+        let wait_stage = if matches!(kind, "provider wait entered" | "provider wait changed" | "provider wait exited")
+            || (kind == "stop" && event.get("providerWait").is_some()) {
+            checkpoint.as_ref().and_then(|checkpoint| checkpoint.stage())
+        } else { None };
+        let step = wait_stage.or_else(|| event["checkStep"].as_str())
             .or_else(|| event["step"].as_str());
         let previous = current;
         let mut stage = current;
@@ -1219,7 +1232,7 @@ fn stage_batch(
             }
             "waiting" | "stop" => {
                 stage = step
-                    .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts))
+                    .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts, wait_stage))
                     .or(current);
                 if let Some((visit, before)) = stage
                     .zip(current)
@@ -1247,7 +1260,7 @@ fn stage_batch(
                 let visit = if kind == "provider wait extended" {
                     current
                 } else {
-                    step.and_then(|step| stage_visit(workflow, run, event, step, current, &attempts))
+                    step.and_then(|step| stage_visit(workflow, run, event, step, current, &attempts, wait_stage))
                 };
                 let Some(mut visit) = visit else { continue; };
                 if let Some(before) = current.filter(|before| visit.same_stage(*before)) {
@@ -1280,7 +1293,7 @@ fn stage_batch(
             | "youtube uploaded"
             | "youtube processing" => {
                 let Some(visit) = step
-                    .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts))
+                    .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts, None))
                 else {
                     continue;
                 };
@@ -1341,8 +1354,8 @@ fn stage_batch(
             point,
             event["at"].as_str().and_then(parse_iso_ms),
         );
-        if let Some(wait) = zodchi_flow_engine::external_wait::checked_checkpoint(&records[..=index])? {
-            row["providerWait"] = wait;
+        if let Some(wait) = checkpoint.as_ref().and_then(|checkpoint| checkpoint.wait()) {
+            row["providerWait"] = wait.clone();
         }
         if view != StageView::Text {
             row["at"] = event["at"].clone();
@@ -1399,7 +1412,7 @@ fn stage_batch(
             "waiting" | "stopped" => attention_stage.or(current),
             "ready" => last["step"]
                 .as_str()
-                .and_then(|step| stage_visit(workflow, run, last, step, current, &attempts))
+                .and_then(|step| stage_visit(workflow, run, last, step, current, &attempts, None))
                 .or(current),
             _ => current,
         };
@@ -1416,8 +1429,8 @@ fn stage_batch(
         };
         let mut row = public_record(id, run, state, last_seq, outcome, point, as_of_ms);
         control::describe_run(&mut row, run, records, finish.and(result), worker);
-        if let Some(wait) = zodchi_flow_engine::external_wait::checked_checkpoint(records)? {
-            row["providerWait"] = wait;
+        if let Some(wait) = checkpoint.as_ref().and_then(|checkpoint| checkpoint.wait()) {
+            row["providerWait"] = wait.clone();
         }
         batch.current = row;
     } else if let Some(receipt) = worker.filter(|_| {
@@ -1634,7 +1647,7 @@ mod stage_wait_tests {
             json!({"kind": "provider wait entered", "step": "checks", "providerWait": {
                 "key": "ci", "target": "repo", "stage": "checks", "deadline": "2026-11-28T01:00:00Z",
                 "initialDeadline": "2026-11-28T01:00:00Z", "cap": null,
-                "evidence": null, "observation": null, "stopReason": null}}),
+                "evidence": null, "observation": null, "stopReason": null, "closed": false}}),
             json!({"kind": "provider wait changed", "step": "checks", "providerWait": {
                 "key": "ci", "stage": "checks", "evidence": {"job": "queued"}, "observation": "pending"}}),
             json!({"kind": "provider wait changed", "step": "checks", "providerWait": {
@@ -1642,10 +1655,25 @@ mod stage_wait_tests {
             json!({"kind": "stop", "step": "checks", "stoppedAt": "provider wait", "providerWait": {
                 "key": "ci", "stage": "checks", "stopReason": "timed_out"}}),
         ]);
+        // The writer emits the whole checkpoint with every transition.
+        let initial = records[0]["providerWait"].clone();
+        for event in records.iter_mut().skip(1) {
+            let fields = event["providerWait"].as_object().unwrap().clone();
+            event["providerWait"] = initial.clone();
+            for (key, value) in fields { event["providerWait"][key.as_str()] = value; }
+            if event["kind"] == "stop" {
+                event["what"] = json!("timed_out");
+                event["next"] = json!("resume");
+            }
+        }
+        records[3]["providerWait"]["evidence"] = records[2]["providerWait"]["evidence"].clone();
+        records[3]["providerWait"]["observation"] = records[2]["providerWait"]["observation"].clone();
         records[1]["at"] = json!("2026-11-28T00:01:00.000Z");
         records[2]["at"] = json!("2026-11-28T00:02:00.000Z");
         records[3]["at"] = json!("2026-11-28T00:03:00.000Z");
         let batch = scan("run", &run, &records, None, START).unwrap();
+        assert_eq!(kinds(&batch), [("stage", Some("checks"), 1), ("stage", Some("checks"), 2),
+            ("stage", Some("checks"), 3), ("stopped", Some("checks"), 4)]);
         assert_eq!(batch.events.iter().map(|event| event["seq"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
         assert_eq!(batch.events[2]["providerWait"]["evidence"]["job"], "running");
         assert_eq!(batch.events[2]["stageSince"], records[0]["at"]);
@@ -1657,6 +1685,9 @@ mod stage_wait_tests {
         assert_eq!(snapshot["state"], "running");
         assert_eq!(snapshot["stageSince"], records[0]["at"]);
         assert!(!stale(true, Some(STALE_SECONDS + 1), snapshot.get("providerWait")));
+        let mut forged = records.clone();
+        forged[1]["providerWait"]["stage"] = json!("other");
+        assert!(scan("run", &run, &forged, None, START).err().unwrap().to_string().contains("provider wait changed"));
         assert!(stale(true, Some(STALE_SECONDS + 1), None));
         let last = last_state_event(&records[..3]).unwrap();
         assert_eq!(status_outcome(last, false, false, false), "interrupted");
@@ -1665,6 +1696,11 @@ mod stage_wait_tests {
             let mut completed = records[..3].to_vec();
             completed.push(json!({"kind": "provider wait exited", "step": "checks", "providerWait": {
                 "key": "ci", "stage": "checks", "evidence": {"job": "green"}, "observation": "satisfied", "stopReason": "satisfied"}}));
+            let exit = completed.last_mut().unwrap();
+            let fields = exit["providerWait"].as_object().unwrap().clone();
+            exit["providerWait"] = initial.clone();
+            for (key, value) in fields { exit["providerWait"][key.as_str()] = value; }
+            exit["reason"] = json!("satisfied");
             completed.push(json!({"kind": "finished", "verdict": "approved"}));
             let mut completed = journal(completed);
             for (index, event) in completed.iter_mut().enumerate().skip(1) {

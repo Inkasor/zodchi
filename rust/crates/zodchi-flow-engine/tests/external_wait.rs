@@ -156,20 +156,34 @@ fn entry_record() -> Value {
     json!({"kind": "provider wait entered", "step": "checks", "providerWait": {
         "key": "ci", "target": {"repository": "owner/repo"}, "stage": "checks",
         "deadline": "1970-01-01T00:05:00Z", "initialDeadline": "1970-01-01T00:05:00Z",
-        "cap": "1970-01-01T00:10:00Z", "evidence": null, "observation": null, "stopReason": null
+        "cap": "1970-01-01T00:10:00Z", "evidence": null, "observation": null, "stopReason": null, "closed": false
     }})
+}
+
+fn transition(kind: &str, observation: Value, evidence: Value, reason: Value) -> Value {
+    let mut wait = entry_record()["providerWait"].clone();
+    wait["observation"] = observation;
+    wait["evidence"] = evidence;
+    wait["stopReason"] = reason.clone();
+    let mut event = json!({"kind": kind, "step": "checks", "providerWait": wait});
+    if kind == "provider wait exited" { event["reason"] = reason; }
+    if kind == "stop" {
+        event["stoppedAt"] = json!("provider wait");
+        event["what"] = json!("timed_out");
+        event["next"] = json!("resume");
+    }
+    event
 }
 
 #[test]
 fn closure_preserves_the_wait_stop_reason() {
     for reason in ["satisfied", "negative", "fatal"] {
-        let exit = json!({"kind": "provider wait exited", "providerWait": {
-            "key": "ci", "observation": reason, "stopReason": reason, "evidence": {"result": reason}}});
+        let exit = transition("provider wait exited", json!(reason), json!({"result": reason}), json!(reason));
         let snapshot = external_wait::checked_checkpoint(&[entry_record(), exit, json!({"kind": "finished"})]).unwrap().unwrap();
         assert_eq!(snapshot["stopReason"], reason);
         assert_eq!(snapshot["closed"], true);
     }
-    let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
+    let stop = transition("stop", Value::Null, Value::Null, json!("timed_out"));
     let snapshot = external_wait::checked_checkpoint(&[entry_record(), stop, json!({"kind": "closed"})]).unwrap().unwrap();
     assert_eq!(snapshot["stopReason"], "timed_out");
     assert_eq!(snapshot["closed"], true);
@@ -186,12 +200,10 @@ fn recovery_transition_table_covers_every_state_and_record_kind() {
     let entry = entry_record();
     let mut next = entry.clone();
     next["providerWait"]["key"] = json!("next");
-    let change = json!({"kind": "provider wait changed", "providerWait": {
-        "key": "ci", "observation": "pending", "evidence": {"job": "running"}}});
-    let exit = json!({"kind": "provider wait exited", "providerWait": {
-        "key": "ci", "observation": "satisfied", "stopReason": "satisfied", "evidence": {}}});
-    let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
-    let extension = json!({"kind": "provider wait extended", "key": "ci",
+    let change = transition("provider wait changed", json!("pending"), json!({"job": "running"}), Value::Null);
+    let exit = transition("provider wait exited", json!("satisfied"), json!({}), json!("satisfied"));
+    let stop = transition("stop", Value::Null, Value::Null, json!("timed_out"));
+    let extension = json!({"kind": "provider wait extended", "step": "checks", "key": "ci",
         "previousDeadline": "1970-01-01T00:05:00Z", "newDeadline": "1970-01-01T00:07:00Z",
         "approvalSha256": "a".repeat(64)});
     let states = [
@@ -239,7 +251,7 @@ fn recovery_transition_table_covers_every_state_and_record_kind() {
 #[test]
 fn extension_approval_and_recovery_share_validation() {
     use zodchi_core::util::sha256_hex;
-    let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
+    let stop = transition("stop", Value::Null, Value::Null, json!("timed_out"));
     // Invalid previous timestamps also fail the current-deadline equality rule.
     let cases = [
         ("valid", "ci", "1970-01-01T00:05:00Z", "1970-01-01T00:07:00Z", "timed_out", true),
@@ -262,7 +274,7 @@ fn extension_approval_and_recovery_share_validation() {
         if phase == "closed" { journal.append(json!({"kind": "closed"})).unwrap(); }
         let approval = json!({"waitExtension": {"runId": "run", "waitKey": key,
             "previousDeadline": previous, "newDeadline": new}});
-        let record = json!({"kind": "provider wait extended", "key": key,
+        let record = json!({"kind": "provider wait extended", "step": "checks", "key": key,
             "previousDeadline": previous, "newDeadline": new, "approvalSha256": sha256_hex(approval.to_string())});
         let mut events = journal.events().to_vec();
         events.push(record);
@@ -277,12 +289,12 @@ fn extension_approval_and_recovery_share_validation() {
     }
     // The approval writer always computes this digest; recovery must reject shapes it cannot emit.
     for digest in [Value::Null, json!(""), json!("A".repeat(64)), json!("g".repeat(64)), json!("a".repeat(63))] {
-        let record = json!({"kind": "provider wait extended", "key": "ci", "previousDeadline": "1970-01-01T00:05:00Z",
+        let record = json!({"kind": "provider wait extended", "step": "checks", "key": "ci", "previousDeadline": "1970-01-01T00:05:00Z",
             "newDeadline": "1970-01-01T00:07:00Z", "approvalSha256": digest});
         let error = external_wait::checked_checkpoint(&[entry_record(), stop.clone(), record.clone()]).unwrap_err().to_string();
         assert!(error.contains("provider wait extended") && error.contains(&record.to_string()));
     }
-    let missing = json!({"kind": "provider wait extended", "key": "ci", "previousDeadline": "1970-01-01T00:05:00Z",
+    let missing = json!({"kind": "provider wait extended", "step": "checks", "key": "ci", "previousDeadline": "1970-01-01T00:05:00Z",
         "newDeadline": "1970-01-01T00:07:00Z"});
     assert!(external_wait::checked_checkpoint(&[entry_record(), stop, missing]).is_err());
 }
@@ -308,12 +320,10 @@ fn closed_wait_rejects_extension_and_continuation() {
 
 #[test]
 fn invalid_wait_records_are_rejected_with_the_offending_kind_and_json() {
-    let change = json!({"kind": "provider wait changed", "providerWait": {
-        "key": "ci", "observation": "pending", "evidence": {}}});
-    let exit = json!({"kind": "provider wait exited", "providerWait": {
-        "key": "ci", "observation": "satisfied", "stopReason": "satisfied", "evidence": {}}});
-    let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
-    let extension = json!({"kind": "provider wait extended", "key": "ci",
+    let change = transition("provider wait changed", json!("pending"), json!({}), Value::Null);
+    let exit = transition("provider wait exited", json!("satisfied"), json!({}), json!("satisfied"));
+    let stop = transition("stop", Value::Null, Value::Null, json!("timed_out"));
+    let extension = json!({"kind": "provider wait extended", "step": "checks", "key": "ci",
         "previousDeadline": "1970-01-01T00:05:00Z", "newDeadline": "1970-01-01T00:07:00Z",
         "approvalSha256": "a".repeat(64)});
     let mut cases: Vec<Vec<Value>> = vec![];
@@ -342,6 +352,32 @@ fn invalid_wait_records_are_rejected_with_the_offending_kind_and_json() {
         assert!(error.contains(offending["kind"].as_str().unwrap()), "{error}");
         assert!(error.contains(&offending.to_string()), "{error}");
         assert!(external_wait::checkpoint(&events).is_none());
+    }
+}
+
+#[test]
+fn recovery_rejects_deadline_and_stage_mismatches() {
+    let mut entry = entry_record();
+    entry["providerWait"]["deadline"] = json!("1970-01-01T00:11:00Z");
+    entry["providerWait"]["initialDeadline"] = entry["providerWait"]["deadline"].clone();
+    let mut cases = vec![vec![entry]];
+    for record in [
+        transition("provider wait changed", json!("pending"), json!({}), Value::Null),
+        transition("provider wait exited", json!("satisfied"), json!({}), json!("satisfied")),
+        transition("stop", Value::Null, Value::Null, json!("timed_out")),
+    ] {
+        let mut bad_stage = record.clone();
+        bad_stage["providerWait"]["stage"] = json!("other");
+        cases.push(vec![entry_record(), bad_stage]);
+        let mut bad_step = record;
+        bad_step["step"] = json!("other");
+        cases.push(vec![entry_record(), bad_step]);
+    }
+    for events in cases {
+        let record = events.last().unwrap();
+        let error = external_wait::checked_checkpoint(&events).unwrap_err().to_string();
+        assert!(error.contains(record["kind"].as_str().unwrap()), "{error}");
+        assert!(error.contains(&record.to_string()), "{error}");
     }
 }
 

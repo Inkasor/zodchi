@@ -69,10 +69,79 @@ fn wait_state(wait: Option<&Value>, closed: bool) -> WaitState {
 
 enum ExtensionError { Key, State, Timestamp, Deadline, Digest }
 
-// Used both before writing an approval and when replaying it, without a clock.
-fn validate_extension(wait: &Value, key: &Value, previous: &Value, new: &Value, digest: &Value) -> std::result::Result<(), ExtensionError> {
+// Writer and recovery both call these validators before appending/applying records:
+// Entry: missing or ended with a new key; nonempty key/stage, target, timestamps,
+// initial deadline equal to deadline and no later than the optional cap, null
+// evidence/observation/stop reason, open checkpoint, and step equal to stage.
+// Change: waiting, same checkpoint identity and step, pending/retryable evidence,
+// a changed observation or evidence, and no stop reason.
+// Exit: waiting, same identity and step, terminal observation/reason and evidence.
+// Stop: waiting, same identity and step, timed-out reason and stop metadata;
+// evidence/observation can include a probe that finished at the deadline.
+// Extension: timed out, same key and step, matching previous deadline, later
+// deadline within cap, and a lowercase SHA-256 approval digest.
+// All kinds omit projection-only checkStep, round, and attempt metadata.
+fn no_projection_metadata(event: &Value) -> bool {
+    ["checkStep", "round", "attempt"].iter().all(|field| event.get(*field).is_none())
+}
+
+fn validate_entry(state: &Checkpoint<'_>, event: &Value) -> bool {
+    let record = &event["providerWait"];
+    no_projection_metadata(event) && matches!(wait_state(state.wait.as_ref(), state.closed), WaitState::Missing | WaitState::Ended)
+        && record["key"].as_str().is_some_and(|s| !s.is_empty())
+        && record["stage"].as_str().is_some_and(|s| !s.is_empty())
+        && event["step"] == record["stage"]
+        && timestamp(&record["deadline"]).is_some()
+        && record["initialDeadline"] == record["deadline"]
+        && !record["target"].is_null() && record.get("cap").is_some()
+        && (record["cap"].is_null() || timestamp(&record["cap"]).zip(timestamp(&record["deadline"])).is_some_and(|(cap, deadline)| deadline <= cap))
+        && record.get("evidence") == Some(&Value::Null)
+        && record.get("observation") == Some(&Value::Null)
+        && record.get("stopReason") == Some(&Value::Null)
+        && record["closed"] == false
+        && state.wait.as_ref().is_none_or(|wait| wait["key"] != record["key"])
+}
+
+fn same_identity(state: &Checkpoint<'_>, event: &Value) -> bool {
+    let record = &event["providerWait"];
+    state.wait.as_ref().is_some_and(|wait| {
+        no_projection_metadata(event) && event["step"] == wait["stage"] && ["key", "target", "stage", "deadline", "initialDeadline", "cap", "closed"]
+            .iter().all(|field| record.get(*field).is_some() && record[*field] == wait[*field])
+    })
+}
+
+fn validate_change(state: &Checkpoint<'_>, event: &Value) -> bool {
+    let record = &event["providerWait"];
+    wait_state(state.wait.as_ref(), state.closed) == WaitState::Waiting && same_identity(state, event)
+        && record.get("evidence").is_some() && record["stopReason"].is_null() && record.get("stopReason").is_some()
+        && matches!(record["observation"].as_str(), Some("pending" | "retryable"))
+        && state.wait.as_ref().is_some_and(|wait| record["evidence"] != wait["evidence"] || record["observation"] != wait["observation"])
+}
+
+fn validate_exit(state: &Checkpoint<'_>, event: &Value) -> bool {
+    let record = &event["providerWait"];
+    wait_state(state.wait.as_ref(), state.closed) == WaitState::Waiting && same_identity(state, event)
+        && record.get("evidence").is_some()
+        && matches!(record["stopReason"].as_str(), Some("satisfied" | "negative" | "fatal"))
+        && record["observation"] == record["stopReason"] && event["reason"] == record["stopReason"]
+}
+
+fn validate_stop(state: &Checkpoint<'_>, event: &Value) -> bool {
+    let record = &event["providerWait"];
+    wait_state(state.wait.as_ref(), state.closed) == WaitState::Waiting && same_identity(state, event)
+        && record.get("evidence").is_some() && record.get("observation").is_some()
+        && (matches!(record["observation"].as_str(), Some("pending" | "retryable" | "satisfied" | "negative" | "fatal"))
+            || (record["observation"].is_null() && state.wait.as_ref().is_some_and(|wait|
+                wait["observation"].is_null() && record["evidence"] == wait["evidence"])))
+        && record["stopReason"] == "timed_out" && event["stoppedAt"] == "provider wait"
+        && event["what"] == "timed_out" && event["next"].is_string()
+}
+
+fn validate_extension(state: &Checkpoint<'_>, event: &Value) -> std::result::Result<(), ExtensionError> {
+    let Some(wait) = state.wait.as_ref() else { return Err(ExtensionError::State); };
+    let (key, previous, new, digest) = (&event["key"], &event["previousDeadline"], &event["newDeadline"], &event["approvalSha256"]);
     if key != &wait["key"] { return Err(ExtensionError::Key); }
-    if wait_state(Some(wait), wait["closed"] == true) != WaitState::TimedOut || previous != &wait["deadline"] {
+    if wait_state(Some(wait), state.closed) != WaitState::TimedOut || previous != &wait["deadline"] || event["step"] != wait["stage"] || !no_projection_metadata(event) {
         return Err(ExtensionError::State);
     }
     let (Some(old_ms), Some(new_ms)) = (timestamp(previous), timestamp(new)) else {
@@ -94,73 +163,55 @@ pub fn checkpoint(events: &[Value]) -> Option<Value> {
 
 /// Reject unrecognized provider-wait records rather than reconstructing incomplete state.
 pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
-    let mut state: Option<Value> = None;
-    let mut closed = false;
-    for event in events {
+    let mut state = Checkpoint::default();
+    for event in events { state.advance(event)?; }
+    Ok(state.wait)
+}
+
+/// Incremental validated provider-wait state for journal projections.
+#[derive(Default)]
+pub struct Checkpoint<'a> {
+    wait: Option<Value>,
+    closed: bool,
+    stage: Option<&'a str>,
+}
+
+impl<'a> Checkpoint<'a> {
+    pub fn wait(&self) -> Option<&Value> { self.wait.as_ref() }
+    pub fn stage(&self) -> Option<&'a str> { self.stage }
+    pub fn advance(&mut self, event: &'a Value) -> Result<()> {
         let kind = event["kind"].as_str();
-        let phase = wait_state(state.as_ref(), closed);
-        match (phase, kind) {
-            (_, Some("finished" | "closed")) => {
-                closed = true;
-                if let Some(wait) = state.as_mut() { wait["closed"] = json!(true); }
+        match kind {
+            Some("finished" | "closed") => {
+                self.closed = true;
+                if let Some(wait) = self.wait.as_mut() { wait["closed"] = json!(true); }
             }
-            (WaitState::Missing | WaitState::Ended, Some(ENTRY)) => {
+            Some(ENTRY) if validate_entry(self, event) => {
                 let record = &event["providerWait"];
-                if record["key"].as_str().is_none_or(str::is_empty)
-                    || record["stage"].as_str().is_none_or(str::is_empty)
-                    || timestamp(&record["deadline"]).is_none()
-                    || record["initialDeadline"] != record["deadline"]
-                    || record["target"].is_null() || record.get("cap").is_none()
-                    || (!record["cap"].is_null() && timestamp(&record["cap"]).is_none())
-                    || record.get("evidence") != Some(&Value::Null)
-                    || record.get("observation") != Some(&Value::Null)
-                    || record.get("stopReason") != Some(&Value::Null)
-                    || state.as_ref().is_some_and(|wait| wait["key"] == record["key"]) {
-                    return fail(format!("Unrecognized provider wait entered record: {event}"));
-                }
-                let mut wait = record.clone();
-                wait["closed"] = json!(false);
-                state = Some(wait);
+                self.stage = record["stage"].as_str();
+                self.wait = Some(record.clone());
             }
-            (WaitState::Waiting, Some(CHANGE)) => {
-                if state.as_ref().is_none_or(|wait| event["providerWait"]["key"] != wait["key"])
-                    || !matches!(event["providerWait"]["observation"].as_str(), Some("pending" | "retryable"))
-                    || event["providerWait"].get("evidence").is_none() {
-                    return fail(format!("Unrecognized provider wait changed record: {event}"));
-                }
-                if let Some(wait) = state.as_mut() {
+            Some(CHANGE) if validate_change(self, event) => {
+                if let Some(wait) = self.wait.as_mut() {
                     wait["evidence"] = event["providerWait"]["evidence"].clone();
                     wait["observation"] = event["providerWait"]["observation"].clone();
                 }
             }
-            (WaitState::TimedOut, Some(EXTENSION)) => {
-                let Some(wait) = state.as_mut() else { return fail(format!("Unrecognized provider wait extended record: {event}")); };
-                if validate_extension(wait, &event["key"], &event["previousDeadline"], &event["newDeadline"], &event["approvalSha256"]).is_err() {
-                    return fail(format!("Unrecognized provider wait extended record: {event}"));
-                }
+            Some(EXTENSION) if validate_extension(self, event).is_ok() => {
+                let wait = self.wait.as_mut().unwrap();
                 wait["deadline"] = event["newDeadline"].clone();
                 wait["stopReason"] = Value::Null;
             }
-            (WaitState::Waiting, Some(EXIT)) => {
+            Some(EXIT) if validate_exit(self, event) => {
                 let record = &event["providerWait"];
-                if state.as_ref().is_none_or(|wait| record["key"] != wait["key"])
-                    || !matches!(record["stopReason"].as_str(), Some("satisfied" | "negative" | "fatal"))
-                    || record["observation"] != record["stopReason"] || record.get("evidence").is_none() {
-                    return fail(format!("Unrecognized provider wait exited record: {event}"));
-                }
-                if let Some(wait) = state.as_mut() {
+                if let Some(wait) = self.wait.as_mut() {
                     wait["evidence"] = record["evidence"].clone();
                     wait["observation"] = record["observation"].clone();
                     wait["stopReason"] = record["stopReason"].clone();
                 }
             }
-            (WaitState::Waiting, Some("stop")) if event.get("providerWait").is_some() => {
-                if !event["providerWait"].is_object()
-                    || state.as_ref().is_none_or(|wait| event["providerWait"]["key"] != wait["key"])
-                    || event["providerWait"]["stopReason"] != "timed_out" {
-                    return fail(format!("Unrecognized stop record: {event}"));
-                }
-                if let Some(wait) = state.as_mut() {
+            Some("stop") if event.get("providerWait").is_some() && validate_stop(self, event) => {
+                if let Some(wait) = self.wait.as_mut() {
                     for field in ["evidence", "observation"] {
                         if let Some(value) = event["providerWait"].get(field) {
                             wait[field] = value.clone();
@@ -169,12 +220,20 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
                     wait["stopReason"] = event["providerWait"]["stopReason"].clone();
                 }
             }
-            (_, Some(ENTRY | CHANGE | EXTENSION | EXIT)) => return fail(format!("Unrecognized {} record: {event}", kind.unwrap())),
-            (_, Some("stop")) if event.get("providerWait").is_some() => return fail(format!("Unrecognized stop record: {event}")),
+            Some(ENTRY | CHANGE | EXTENSION | EXIT) => return fail(format!("Unrecognized {} record: {event}", kind.unwrap())),
+            Some("stop") if event.get("providerWait").is_some() => return fail(format!("Unrecognized stop record: {event}")),
             _ => {}
         }
+        Ok(())
     }
-    Ok(state)
+}
+
+fn append_wait(journal: &mut Journal, current: &mut Option<Value>, event: Value) -> Result<()> {
+    let mut state = Checkpoint { wait: current.clone(), closed: false, stage: None };
+    state.advance(&event)?;
+    journal.append(event.clone())?;
+    *current = state.wait;
+    Ok(())
 }
 
 /// Apply an operator-supplied extension under the run lock, after `journal.load()`.
@@ -202,7 +261,10 @@ pub fn approve_extension(
             return Ok(false);
         }
     }
-    match validate_extension(&wait, &extension["waitKey"], previous, new, &json!(digest)) {
+    let record = json!({ "kind": EXTENSION, "step": wait["stage"], "key": extension["waitKey"],
+        "previousDeadline": previous, "newDeadline": new, "approvalSha256": digest });
+    let state = Checkpoint { wait: Some(wait.clone()), closed: wait["closed"] == true, stage: None };
+    match validate_extension(&state, &record) {
         Ok(()) => {}
         Err(ExtensionError::Key) => return fail("The wait extension names another run or wait."),
         Err(ExtensionError::State) => return fail("The checkpoint is closed or its previous deadline is stale."),
@@ -212,8 +274,7 @@ pub fn approve_extension(
     if timestamp(new).is_some_and(|new_ms| new_ms <= now) {
         return fail("The new wait deadline is expired, not later, or exceeds the enclosing cap.");
     }
-    journal.append(json!({ "kind": EXTENSION, "step": wait["stage"], "key": wait["key"],
-        "previousDeadline": previous, "newDeadline": new, "approvalSha256": digest }))?;
+    append_wait(journal, &mut Some(wait), record)?;
     Ok(true)
 }
 
@@ -230,6 +291,7 @@ pub fn run<P: Probe, C: Clock>(
     if prior.as_ref().is_some_and(|wait| wait["closed"] == true) {
         return fail("The provider wait checkpoint is closed.");
     }
+    let mut persisted = prior.clone();
     let prior = prior.filter(|prior| {
         prior["key"] == spec.key || prior["stopReason"].is_null() || prior["stopReason"] == "timed_out"
     });
@@ -250,7 +312,7 @@ pub fn run<P: Probe, C: Clock>(
         let wait = json!({ "key": spec.key, "target": spec.target, "stage": spec.stage,
             "deadline": spec.deadline, "initialDeadline": spec.deadline, "cap": spec.cap,
             "evidence": null, "observation": null, "stopReason": null, "closed": false });
-        journal.append(json!({ "kind": ENTRY, "step": spec.stage, "providerWait": wait }))?;
+        append_wait(journal, &mut persisted, json!({ "kind": ENTRY, "step": spec.stage, "providerWait": wait }))?;
         wait
     };
     let Some(deadline) = timestamp(&wait["deadline"]) else { return fail("Invalid recorded wait deadline."); };
@@ -265,7 +327,7 @@ pub fn run<P: Probe, C: Clock>(
             let run = journal.read_value("run.json").unwrap_or(Value::Null);
             let workflow = run["workflow"].as_str().unwrap_or("<workflow>");
             let instruction = format!("zodchi flow {workflow} --resume {id} --resume-approval <file.json> [--detach]");
-            journal.append(json!({ "kind": "stop", "step": spec.stage, "stoppedAt": "provider wait",
+            append_wait(journal, &mut persisted, json!({ "kind": "stop", "step": spec.stage, "stoppedAt": "provider wait",
                 "what": "timed_out", "next": instruction, "providerWait": wait }))?;
             return Ok(wait);
         }
@@ -293,11 +355,11 @@ pub fn run<P: Probe, C: Clock>(
         }
         if let Some(reason) = exit {
             wait["stopReason"] = json!(reason);
-            journal.append(json!({ "kind": EXIT, "step": spec.stage, "reason": reason, "providerWait": wait }))?;
+            append_wait(journal, &mut persisted, json!({ "kind": EXIT, "step": spec.stage, "reason": reason, "providerWait": wait }))?;
             return Ok(wait);
         }
         if changed {
-            journal.append(json!({ "kind": CHANGE, "step": spec.stage, "providerWait": wait }))?;
+            append_wait(journal, &mut persisted, json!({ "kind": CHANGE, "step": spec.stage, "providerWait": wait }))?;
             if kind == "pending" { backoff = 20_000; }
         }
         let remaining = deadline.saturating_sub(clock.now_ms()).max(0);
