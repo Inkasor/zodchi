@@ -207,42 +207,12 @@ fn find_python() -> io::Result<&'static str> {
     ))
 }
 
-fn fake_bash(root: &Path) -> io::Result<PathBuf> {
-    let source = root.join("ops-fake-bash.rs");
-    let bash = root.join(if cfg!(windows) {
-        "ops-fake-bash.exe"
-    } else {
-        "ops-fake-bash"
-    });
-    let sha = root.join(if cfg!(windows) {
-        "sha256sum.exe"
-    } else {
-        "sha256sum"
-    });
-    // These two binaries only answer version probes. The Python fixtures never run a shell.
-    fs::write(&source, "fn main() { let exe = std::env::current_exe().unwrap(); if exe.file_name().unwrap().to_string_lossy().contains(\"sha256sum\") { println!(\"sha256sum (GNU coreutils) fixture\"); } else { println!(\"GNU bash, version fixture\"); } }\n")?;
-    let output = helper_command("rustc")
-        .arg(&source)
-        .arg("-o")
-        .arg(&bash)
-        .env("TMP", root)
-        .env("TEMP", root)
-        .env("TMPDIR", root)
-        .output()?;
-    check_startup("rustc", &output)?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "Cannot build fake Bash ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    fs::copy(&bash, &sha)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(sha, fs::Permissions::from_mode(0o755))?;
-    }
+pub(super) fn fake_bash(root: &Path) -> io::Result<PathBuf> {
+    let fixture = crate::harness::selected_codex_fixture(false)?;
+    let suffix = env::consts::EXE_SUFFIX;
+    let bash = root.join(format!("ops-fake-bash{suffix}"));
+    fs::copy(&fixture, &bash)?;
+    fs::copy(&fixture, root.join(format!("sha256sum{suffix}")))?;
     Ok(bash)
 }
 
@@ -253,7 +223,7 @@ fn elevated_windows() -> io::Result<bool> {
     let output = helper_command("powershell.exe").args([
         "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
         "$p = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()); $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
-    ]).output()?;
+    ]).output().map_err(|error| io::Error::new(error.kind(), format!("cannot run powershell.exe: {error}")))?;
     check_startup("powershell.exe", &output)?;
     match (
         output.status.success(),

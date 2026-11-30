@@ -146,7 +146,9 @@ fn probe(root: &Path, program: &str, argv: &[&str]) -> io::Result<Output> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let output = command.output()?;
+    let output = command
+        .output()
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot run {program}: {error}")))?;
     if output.status.code() == Some(-1073741502) {
         return Err(io::Error::other(format!(
             "{program} {argv:?}: STATUS_DLL_INIT_FAILED (exit -1073741502)"
@@ -194,10 +196,6 @@ fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn compile_fixture(root: &Path, source: &Path, binary: &Path) -> io::Result<Output> {
-    probe(root, "rustc", &[&path_arg(source), "-o", &path_arg(binary)])
-}
-
 struct Tools {
     bash: String,
     path: String,
@@ -205,33 +203,7 @@ struct Tools {
 
 impl Tools {
     fn build(root: &Path) -> io::Result<Self> {
-        let source = root.join("ops-fake-bash.rs");
-        let bash = root.join(executable("ops-fake-bash"));
-        let sum = root.join(executable("sha256sum"));
-        // Only the Bash and sha256sum version probes use this executable.
-        fs::write(
-            &source,
-            concat!(
-                "fn main() { let exe = std::env::current_exe().unwrap(); ",
-                "if exe.file_name().unwrap().to_string_lossy().contains(\"sha256sum\") ",
-                "{ println!(\"sha256sum (GNU coreutils) fixture\"); } ",
-                "else { println!(\"GNU bash, version fixture\"); } }\n"
-            ),
-        )?;
-        let output = compile_fixture(root, &source, &bash)?;
-        if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "Cannot build fake Bash ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        fs::copy(&bash, &sum)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&sum, fs::Permissions::from_mode(0o755))?;
-        }
+        let bash = super::port_flow_ops_script_01::fake_bash(root)?;
         let inherited = env::var_os("PATH").unwrap_or_default();
         Ok(Self {
             bash: path_arg(&bash),
@@ -742,31 +714,16 @@ fn no_repair_on_tools(
     let flows = flows(w);
     let broken = w.dir.join("python-without-compiler");
     fs::create_dir(&broken)?;
-    let source = broken.join("fixture.rs");
-    fs::write(
-        &source,
-        r#"fn main() {
-        if std::env::args().nth(1).as_deref() == Some("--version") {
-            println!("Python 3.0 fixture");
-            return;
-        }
-        eprintln!("No module named py_compile");
-        std::process::exit(1);
-    }
-"#,
+    let version_probe = broken.join(executable(interpreter));
+    fs::copy(
+        crate::harness::selected_codex_fixture(false)?,
+        &version_probe,
     )?;
-    let built = compile_fixture(&w.root, &source, &broken.join(executable(interpreter)))?;
+    let version = probe(&w.root, &path_arg(&version_probe), &["--version"])?;
     w.assertion(
-        "build the version-only Python fixture".into(),
-        built.status.success(),
-    )
-    .map_err(|error| {
-        io::Error::other(format!(
-            "{error} ({}): {}",
-            built.status,
-            String::from_utf8_lossy(&built.stderr)
-        ))
-    })?;
+        "the version-only Python fixture answers its version probe".into(),
+        version.status.success() && version.stdout == b"Python 3.0 fixture\n",
+    )?;
 
     let missing_bash = path_arg(&w.dir.join("missing-bash"));
     let broken_path = prepend_path(&broken, std::ffi::OsStr::new(&tools.path))?;
