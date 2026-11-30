@@ -185,6 +185,9 @@ pub fn preflight_tools(tools: &[String]) -> Result<()> {
     Ok(())
 }
 
+const CHECK_SLOT_DIR: &str = "ZODCHI_CHECK_SLOT_DIR";
+const NESTED_CHECK_SLOT: &str = "ZODCHI_CHECK_SLOT_NESTED";
+
 fn slot_directory(variable: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
         .filter(|path| !path.is_empty())
@@ -212,7 +215,7 @@ fn open_slot_in(dir: &Path) -> io::Result<SlotFiles> {
 }
 
 fn open_check_slot() -> Result<Vec<SlotFiles>> {
-    if let Some(dir) = slot_directory("ZODCHI_CHECK_SLOT_DIR") {
+    if let Some(dir) = slot_directory(CHECK_SLOT_DIR) {
         return Ok(vec![open_slot_in(&std::path::absolute(dir)?)?]);
     }
     open_default_check_slot()
@@ -346,13 +349,18 @@ pub struct CheckSlot {
     files: Vec<SlotFiles>,
     owner: Value,
     damaged_receipt: bool,
+    descendant_dir: Option<PathBuf>,
 }
 
 impl CheckSlot {
     pub fn acquire(home: &Path, journal: &mut Journal, step: &str, attempt: u32) -> Result<Self> {
-        Self::acquire_open(home, journal, step, attempt, open_check_slot()?)
+        let nested = std::env::var_os(NESTED_CHECK_SLOT).as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            && slot_directory(CHECK_SLOT_DIR).is_some();
+        Self::acquire_open_mode(home, journal, step, attempt, open_check_slot()?, nested)
     }
 
+    #[cfg(test)]
     fn acquire_open(
         home: &Path,
         journal: &mut Journal,
@@ -360,11 +368,25 @@ impl CheckSlot {
         attempt: u32,
         opened: Vec<SlotFiles>,
     ) -> Result<Self> {
+        Self::acquire_open_mode(home, journal, step, attempt, opened, false)
+    }
+
+    fn acquire_open_mode(
+        home: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        opened: Vec<SlotFiles>,
+        nested: bool,
+    ) -> Result<Self> {
         let home = std::path::absolute(home)?;
-        // A default directory or override can already select this home's original slot.
-        let legacy = open_slot_in(&home.join("locks"))?;
-        let legacy =
-            (!opened.iter().any(|files| files.receipt == legacy.receipt)).then_some(legacy);
+        // A descendant shares its ancestor's home, but must not wait for that ancestor's legacy lock.
+        let legacy = if nested {
+            None
+        } else {
+            let legacy = open_slot_in(&home.join("locks"))?;
+            (!opened.iter().any(|files| files.receipt == legacy.receipt)).then_some(legacy)
+        };
         let locks = opened
             .into_iter()
             .map(|files| (files, None))
@@ -416,12 +438,13 @@ impl CheckSlot {
             files: Vec::new(),
             owner,
             damaged_receipt: false,
+            descendant_dir: None,
         };
         let mut recover = Vec::new();
         // The home-local lock comes last. Name this run while it waits, keeping any unsettled child recoverable.
         for (files, legacy_home) in locks {
             take(&files.lock, &files.receipt, legacy_home, journal)?;
-            let mut previous = match read_slot_receipt(&files.receipt) {
+            let previous = match read_slot_receipt(&files.receipt) {
                 SlotReceipt::Owner(owner) => owner,
                 SlotReceipt::Missing => Value::Null,
                 SlotReceipt::Damaged => {
@@ -429,19 +452,23 @@ impl CheckSlot {
                     Value::Null
                 }
             };
-            if previous["child"].is_null() {
+            if previous["child"].is_null() && previous["descendantSlot"].is_null() {
                 slot.publish_acquired(files)?;
             } else {
-                recover.push((files, previous["child"].take()));
+                recover.push((files, previous));
             }
         }
         // Recover under all applicable locks. A prior engine may have mirrored one child to several receipts.
         let mut settled_children = Vec::new();
-        for (files, child) in recover {
-            if !settled_children.contains(&child) {
-                settle_process(&child, child["step"].as_str().unwrap_or(step))?;
-                settled_children.push(child);
+        for (_, previous) in &recover {
+            let child = &previous["child"];
+            if !child.is_null() && !settled_children.contains(child) {
+                settle_process(child, child["step"].as_str().unwrap_or(step))?;
+                settled_children.push(child.clone());
             }
+        }
+        for (files, previous) in recover {
+            reclaim_descendant_dir(&previous)?;
             slot.publish_acquired(files)?;
         }
         // A previous holder can finish before its receipt is observed.
@@ -480,6 +507,49 @@ impl CheckSlot {
             self.publish_owner()?;
         }
         Ok(())
+    }
+
+    fn descendant_dir(&mut self, root: &Path) -> Result<&Path> {
+        if self.descendant_dir.is_none() {
+            fs::create_dir_all(root)?;
+            loop {
+                let name = format!(".nested-slot-{:032x}", rand::random::<u128>());
+                let path = root.join(&name);
+                if path.try_exists()? {
+                    continue;
+                }
+                // Record the name before creation, so a cut at any later point is recoverable.
+                self.owner["descendantSlot"] = json!(name);
+                self.publish_owner()?;
+                match fs::create_dir(&path) {
+                    Ok(()) => {
+                        self.descendant_dir = Some(path);
+                        break;
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        self.owner["descendantSlot"] = Value::Null;
+                        self.publish_owner()?;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(self.descendant_dir.as_deref().expect("descendant slot"))
+    }
+
+    fn remove_descendant_dir(&mut self) -> bool {
+        if self.owner["child"].is_null() {
+            if let Some(path) = &self.descendant_dir {
+                if clear_export(path).is_err() {
+                    return false;
+                }
+                self.descendant_dir = None;
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn record_start(
@@ -550,8 +620,10 @@ impl CheckSlot {
         if !self.owner["child"].is_null() {
             return;
         }
-        for files in &self.files {
-            let _ = fs::remove_file(&files.receipt);
+        if self.remove_descendant_dir() {
+            for files in &self.files {
+                let _ = fs::remove_file(&files.receipt);
+            }
         }
         #[cfg(unix)]
         for files in &self.files {
@@ -606,6 +678,41 @@ impl CheckSlot {
     }
 }
 
+// A receipt names only a direct child of its recorded home's check root, never an arbitrary path.
+fn reclaim_descendant_dir(owner: &Value) -> Result<()> {
+    if owner["descendantSlot"].is_null() {
+        return Ok(());
+    }
+    let name = owner["descendantSlot"].as_str().unwrap_or("");
+    let valid = name.strip_prefix(".nested-slot-").is_some_and(|nonce| {
+        nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    let home = owner["home"]
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute());
+    if !valid || home.is_none() {
+        return fail("Invalid descendant check slot in the previous holder's receipt.");
+    }
+    let path = home.expect("validated home").join(CHECKS_DIR).join(name);
+    let lock_path = path.join("check-slot.lock");
+    match OpenOptions::new().read(true).write(true).open(lock_path) {
+        Ok(lock) => match lock.try_lock() {
+            Ok(()) => drop(lock),
+            Err(TryLockError::WouldBlock) => {
+                return fail(format!(
+                    "The descendant check slot is still in use: {}",
+                    path.display()
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    clear_export(&path)
+}
+
 fn record_slot_wait(
     journal: &mut Journal,
     step: &str,
@@ -632,7 +739,7 @@ fn is_current_holder(owner: &Value) -> bool {
 impl Drop for CheckSlot {
     fn drop(&mut self) {
         // Keep an unsettled child's identity for the next holder, even on a journal or process error.
-        if self.owner["child"].is_null() {
+        if self.remove_descendant_dir() {
             for files in &self.files {
                 let _ = fs::remove_file(&files.receipt);
             }
@@ -1241,8 +1348,12 @@ pub(crate) fn keep_environment(command: &mut Command) {
     }
 }
 
-fn check_environment(command: &mut Command) {
+fn check_environment(command: &mut Command, descendant_dir: Option<&Path>) {
     keep_environment(command);
+    if let Some(dir) = descendant_dir {
+        command.env(CHECK_SLOT_DIR, dir);
+        command.env(NESTED_CHECK_SLOT, "1");
+    }
     // The check job owns the lifetime of its descendants, including detached Flow workers.
     #[cfg(windows)]
     command.env("ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS", "1");
@@ -1327,6 +1438,7 @@ fn stopped_excerpt(mut log: File, cwd: &Path, repo: Option<&Path>) -> Option<Str
 
 /// Open the gate only once the child is contained and the journal has its identity.
 /// Return evidence only after the shell and anything it started have been stopped.
+#[allow(clippy::too_many_arguments)]
 fn run_one(
     bash: &Path,
     cmd: &str,
@@ -1334,6 +1446,7 @@ fn run_one(
     log: &Path,
     limit: Duration,
     environment: &CommandEnvironment<'_>,
+    descendant_dir: Option<&Path>,
     on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
 ) -> Result<CommandExit> {
     let started = Instant::now();
@@ -1365,7 +1478,7 @@ fn run_one(
         .arg("zodchi-check")
         .arg(cmd)
         .current_dir(cwd);
-    check_environment(&mut c);
+    check_environment(&mut c, descendant_dir);
     if let Some(log_dir) = log.parent() {
         c.env("LOG_DIR", log_dir);
     }
@@ -1538,9 +1651,16 @@ pub fn run_commands(
     let mut out = Vec::new();
     for (i, cmd) in cmds.iter().enumerate() {
         let log = command_log(logs, source, i + 1);
-        let exit = run_one(&bash, cmd, cwd, &log, limit, environment, |pid, job| {
-            on(Phase::Started, pid, job)
-        });
+        let exit = run_one(
+            &bash,
+            cmd,
+            cwd,
+            &log,
+            limit,
+            environment,
+            None,
+            |pid, job| on(Phase::Started, pid, job),
+        );
         let exit = match exit {
             Ok(exit) => exit,
             Err(error) => {
@@ -2135,6 +2255,7 @@ impl CheckBatch<'_> {
             }
             let bash = find_bash();
             let _ = fs::create_dir_all(self.logs);
+            let descendant_dir = slot.descendant_dir(paths.check_root())?.to_path_buf();
             while let Some((source, cmd, number)) = next_command(&groups, &evidence) {
                 let log = command_log(self.logs, source, number);
                 let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
@@ -2145,6 +2266,7 @@ impl CheckBatch<'_> {
                     &log,
                     self.limit,
                     &self.environment,
+                    Some(&descendant_dir),
                     |pid, job| slot.record_start(journal, event.clone(), pid, job),
                 )?;
                 let mut result = exit.evidence(cmd, source, &log);
@@ -2460,7 +2582,7 @@ mod tests {
         let mut command = Command::new("unused");
         // Model a caller without the variable without mutating the shared process environment.
         command.env_remove(NAME);
-        check_environment(&mut command);
+        check_environment(&mut command, None);
         let value = command
             .get_envs()
             .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(NAME))
@@ -2542,6 +2664,407 @@ mod tests {
         fn drop(&mut self) {
             let _ = clear_export(&self.0);
         }
+    }
+
+    #[test]
+    fn check_commands_receive_a_private_slot_unique_to_the_holder() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join(CHECKS_DIR);
+        let mut seen = Vec::new();
+        for id in ["first", "second"] {
+            let mut journal = fixture.journal(id);
+            let mut slot = fixture.acquire(&mut journal, "verify");
+            let dir = slot.descendant_dir(&root).unwrap().to_path_buf();
+            assert!(dir.starts_with(&root));
+            assert!(dir.is_dir());
+            let log = fixture.0.join(format!("{id}.log"));
+            let exit = run_one(
+                &find_bash(),
+                "printf '%s\\n%s\\n' \"$ZODCHI_CHECK_SLOT_DIR\" \"$ZODCHI_CHECK_SLOT_NESTED\"",
+                &fixture.0,
+                &log,
+                Duration::from_secs(15),
+                &CommandEnvironment::default(),
+                Some(&dir),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(exit.code, Some(0), "{}", exit.note);
+            let output = fs::read_to_string(log).unwrap();
+            let mut lines = output.lines();
+            assert_eq!(Path::new(lines.next().unwrap()), dir);
+            assert_eq!(lines.next(), Some("1"));
+            drop(slot);
+            assert!(!dir.exists());
+            seen.push(dir);
+        }
+        assert_ne!(seen[0], seen[1]);
+    }
+
+    #[test]
+    fn abandoned_descendant_slot_is_reclaimed_after_the_child_is_settled() {
+        let fixture = Fixture::new();
+        let mut first = fixture.journal("first");
+        let mut slot = fixture.acquire(&mut first, "verify");
+        let dir = slot
+            .descendant_dir(&fixture.0.join(CHECKS_DIR))
+            .unwrap()
+            .to_path_buf();
+        drop(open_slot_in(&dir).unwrap());
+        // Model a holder lost after its child was settled but before directory cleanup.
+        let previous = slot.owner.clone();
+        slot.descendant_dir = None;
+        drop(slot);
+        write_json_atomic(&fixture.0.join("locks/check-slot.json"), &previous).unwrap();
+        assert!(dir.exists());
+
+        let mut next = fixture.journal("next");
+        let mut slot = fixture.acquire(&mut next, "verify");
+        assert!(!dir.exists());
+        let fresh = slot.descendant_dir(&fixture.0.join(CHECKS_DIR)).unwrap();
+        assert_ne!(fresh, dir.as_path());
+    }
+
+    #[test]
+    fn recovery_keeps_an_abandoned_directory_while_its_nested_slot_is_busy() {
+        let fixture = Fixture::new();
+        let mut first = fixture.journal("first");
+        let mut slot = fixture.acquire(&mut first, "verify");
+        let dir = slot
+            .descendant_dir(&fixture.0.join(CHECKS_DIR))
+            .unwrap()
+            .to_path_buf();
+        let nested = open_slot_in(&dir).unwrap();
+        nested.lock.try_lock().unwrap();
+        let previous = slot.owner.clone();
+        slot.descendant_dir = None;
+        drop(slot);
+        write_json_atomic(&fixture.0.join("locks/check-slot.json"), &previous).unwrap();
+
+        let mut next = fixture.journal("next");
+        let files = open_slot_in(&fixture.0.join("locks")).unwrap();
+        let error = CheckSlot::acquire_open(&fixture.0, &mut next, "verify", 1, vec![files])
+            .err()
+            .unwrap();
+        assert!(error.0.contains("still in use"), "{error}");
+        assert!(dir.exists());
+        assert_eq!(
+            read_stored(&fixture.0.join("locks/check-slot.json")).unwrap()["runId"],
+            "first"
+        );
+        drop(nested);
+
+        let _slot = fixture.acquire(&mut next, "verify");
+        assert!(!dir.exists());
+    }
+
+    // This is also invoked in a separate test process so its environment can be set without racing other tests.
+    #[test]
+    fn nested_check_slot_process() {
+        let Some(role) = std::env::var_os("ZODCHI_TEST_NESTED_ROLE") else {
+            return;
+        };
+        let role = role.to_str().unwrap();
+        let root = PathBuf::from(std::env::var_os("ZODCHI_TEST_NESTED_ROOT").unwrap());
+        let home = root.join("home");
+        let mut journal = Journal::create(&home, role, &json!({})).unwrap();
+        let mut slot = CheckSlot::acquire(&home, &mut journal, "verify", 1).unwrap();
+        if role == "unrelated" {
+            assert!(journal
+                .events()
+                .iter()
+                .any(|event| event["kind"] == "waiting for the check slot"));
+            return;
+        }
+        assert!(!journal
+            .events()
+            .iter()
+            .any(|event| event["kind"] == "waiting for the check slot"));
+        if role.starts_with("outer") {
+            assert_eq!(std::env::var_os(NESTED_CHECK_SLOT), None);
+            if role == "outer-override" {
+                let chosen = fs::canonicalize(root.join("chosen-slot")).unwrap();
+                assert_eq!(slot.files[0].receipt.parent(), Some(chosen.as_path()));
+            } else {
+                assert!(std::env::var_os(CHECK_SLOT_DIR).is_none());
+                assert!(slot.files[0]
+                    .receipt
+                    .starts_with(fs::canonicalize(&root).unwrap()));
+            }
+        } else {
+            assert_eq!(
+                std::env::var_os(NESTED_CHECK_SLOT).as_deref(),
+                Some(std::ffi::OsStr::new("1"))
+            );
+            let chosen = PathBuf::from(std::env::var_os(CHECK_SLOT_DIR).unwrap());
+            assert_eq!(
+                slot.files[0].receipt.parent(),
+                Some(fs::canonicalize(&chosen).unwrap().as_path())
+            );
+            assert!(matches!(
+                open_slot_in(&chosen).unwrap().lock.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+            if role == "leaf" {
+                let outer = PathBuf::from(std::env::var_os("ZODCHI_TEST_OUTER_DIR").unwrap());
+                assert_ne!(chosen, outer);
+                return;
+            }
+        }
+        let child_role = if role.starts_with("outer") {
+            "middle"
+        } else {
+            "leaf"
+        };
+        let dir = slot
+            .descendant_dir(&home.join(CHECKS_DIR))
+            .unwrap()
+            .to_path_buf();
+        if role == "middle" {
+            assert_ne!(
+                dir,
+                PathBuf::from(std::env::var_os(CHECK_SLOT_DIR).unwrap())
+            );
+        }
+        let outer = if role.starts_with("outer") {
+            dir.clone()
+        } else {
+            PathBuf::from(std::env::var_os("ZODCHI_TEST_OUTER_DIR").unwrap())
+        };
+        let mut extra = BTreeMap::new();
+        extra.insert("ZODCHI_TEST_NESTED_ROLE".into(), child_role.into());
+        extra.insert(
+            "ZODCHI_TEST_NESTED_ROOT".into(),
+            root.to_string_lossy().into_owned(),
+        );
+        extra.insert(
+            "ZODCHI_TEST_OUTER_DIR".into(),
+            outer.to_string_lossy().into_owned(),
+        );
+        extra.insert(
+            "ZODCHI_TEST_HELPER".into(),
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let log = root.join(format!("{role}-{child_role}.log"));
+        let exit = run_one(
+            &find_bash(),
+            "\"$ZODCHI_TEST_HELPER\" --exact checks::tests::nested_check_slot_process --nocapture",
+            &root,
+            &log,
+            Duration::from_secs(15),
+            &CommandEnvironment {
+                repo: None,
+                extra: Some(&extra),
+            },
+            Some(&dir),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            exit.code,
+            Some(0),
+            "{}\n{}",
+            exit.note,
+            fs::read_to_string(log).unwrap()
+        );
+    }
+
+    #[test]
+    fn nested_commands_acquire_two_generations_under_default_and_overridden_slots() {
+        for role in ["outer-default", "outer-override"] {
+            let fixture = Fixture::new();
+            let tmp = fixture.0.join("tmp");
+            fs::create_dir(&tmp).unwrap();
+            let mut extra = BTreeMap::new();
+            extra.insert("ZODCHI_TEST_NESTED_ROLE".into(), role.into());
+            extra.insert(
+                "ZODCHI_TEST_NESTED_ROOT".into(),
+                fixture.0.to_string_lossy().into_owned(),
+            );
+            extra.insert(
+                "ZODCHI_TEST_HELPER".into(),
+                std::env::current_exe()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            extra.insert(
+                "ZODCHI_TEST_CHECK_SLOT_TMP".into(),
+                tmp.to_string_lossy().into_owned(),
+            );
+            extra.insert(
+                "LOCALAPPDATA".into(),
+                fixture.0.join("local").to_string_lossy().into_owned(),
+            );
+            extra.insert(
+                "PROGRAMDATA".into(),
+                fixture.0.join("machine").to_string_lossy().into_owned(),
+            );
+            if role == "outer-override" {
+                extra.insert(
+                    CHECK_SLOT_DIR.into(),
+                    fixture.0.join("chosen-slot").to_string_lossy().into_owned(),
+                );
+            }
+            let log = fixture.0.join("outer.log");
+            let exit = run_one(
+                &find_bash(),
+                "\"$ZODCHI_TEST_HELPER\" --exact checks::tests::nested_check_slot_process --nocapture",
+                &fixture.0,
+                &log,
+                Duration::from_secs(50),
+                &CommandEnvironment {
+                    repo: None,
+                    extra: Some(&extra),
+                },
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(
+                exit.code,
+                Some(0),
+                "{}\n{}",
+                exit.note,
+                fs::read_to_string(log).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unmarked_run_still_waits_for_an_unrelated_holder() {
+        let fixture = Fixture::new();
+        let home = fixture.0.join("home");
+        let shared = fixture.0.join("shared");
+        let mut journal = Journal::create(&home, "holder", &json!({})).unwrap();
+        let slot = CheckSlot::acquire_open(
+            &home,
+            &mut journal,
+            "verify",
+            1,
+            vec![open_slot_in(&shared).unwrap()],
+        )
+        .unwrap();
+        let mut command = command_without_window(std::env::current_exe().unwrap());
+        keep_environment(&mut command);
+        command
+            .args([
+                "--exact",
+                "checks::tests::nested_check_slot_process",
+                "--nocapture",
+            ])
+            .env(CHECK_SLOT_DIR, &shared)
+            .env("ZODCHI_TEST_NESTED_ROOT", &fixture.0)
+            .env("ZODCHI_TEST_NESTED_ROLE", "unrelated")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let waited = loop {
+            if Journal::open(&home, "unrelated")
+                .ok()
+                .is_some_and(|(journal, _)| {
+                    journal.snapshot().is_ok_and(|events| {
+                        events
+                            .iter()
+                            .any(|event| event["kind"] == "waiting for the check slot")
+                    })
+                })
+            {
+                break true;
+            }
+            if !matches!(child.try_wait(), Ok(None)) || Instant::now() >= deadline {
+                break false;
+            }
+            pause(25);
+        };
+        drop(slot);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if waited && Instant::now() < deadline => pause(25),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        assert!(waited, "the unmarked run did not record its wait");
+        assert!(status.is_some_and(|status| status.success()));
+    }
+
+    #[test]
+    fn all_check_batch_groups_receive_the_same_descendant_slot() {
+        let fixture = Fixture::new();
+        let repo = fixture.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "--quiet", "--template="]).unwrap();
+        fs::write(repo.join("input"), "fixture").unwrap();
+        git.run(&["add", "-A"]).unwrap();
+        git.run(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ])
+        .unwrap();
+        let tree = git.rev("HEAD^{tree}").unwrap();
+        let paths = ProjectPaths::new(&fixture.0, &git).unwrap();
+        let mut journal = fixture.journal("batch");
+        let mut slot = fixture.acquire(&mut journal, "verify");
+        let logs = journal.file("logs");
+        let commands = ["printf '%s' \"$ZODCHI_CHECK_SLOT_DIR\"".to_string()];
+        let batch = CheckBatch {
+            step: "verify",
+            round: 1,
+            attempt: 1,
+            tree: &tree,
+            head: None,
+            logs: &logs,
+            limit: Duration::from_secs(15),
+            environment: CommandEnvironment::default(),
+            checks: ("checks", &commands),
+            verify: ("verify", &commands),
+        };
+        let outcome = batch
+            .run_prepared(
+                &mut slot,
+                &mut journal,
+                &paths,
+                &[],
+                AdditionalChecks {
+                    setup: &commands,
+                    full: &commands,
+                },
+                |staging| git.checkout_for_checks(&tree, staging),
+            )
+            .unwrap();
+        let CheckOutcome::Finished { evidence, .. } = outcome else {
+            panic!("check batch did not finish");
+        };
+        assert_eq!(evidence.len(), 4);
+        let mut dirs = Vec::new();
+        for item in evidence {
+            assert_eq!(item["exitCode"], 0);
+            dirs.push(PathBuf::from(
+                fs::read_to_string(item["log"].as_str().unwrap()).unwrap(),
+            ));
+        }
+        assert!(dirs[0].starts_with(paths.check_root()));
+        assert!(dirs.iter().all(|dir| dir == &dirs[0]));
+        assert!(!dirs[0].exists());
     }
 
     #[test]

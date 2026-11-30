@@ -266,7 +266,11 @@ On Unix, all launches for a user share `/tmp/zodchi-<uid>/` with mode `0700`, wh
 `XDG_RUNTIME_DIR`.
 `ZODCHI_CHECK_SLOT_DIR` is a test and advanced override for the shared slot directory. Use the same override
 for runs and cleanup that share a slot.
-Flow also acquires the original lock in `<home>/locks/` and mirrors the holder receipt there so a run
+Check batches pass a private descendant slot directory and a marker to their setup, check and verify commands, so
+nested runs share that directory with each other without waiting for their ancestor's slot. Each nested
+holder provides a fresh descendant directory to its own commands, even when its own slot was selected by an override;
+agent-mode writer setup does not receive this descendant slot.
+For runs outside another check, Flow also acquires the original lock in `<home>/locks/` and mirrors the holder receipt there so a run
 resuming with an older pinned engine still shares the slot with new runs in that home.
 `zodchi flow status <run-id>` shows `waiting for the check slot` in `event` and the holder's run ID in
 `step`. The wait event also records the holder's home. Each command's time limit starts after the wait.
