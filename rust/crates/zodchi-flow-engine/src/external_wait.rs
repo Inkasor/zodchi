@@ -54,6 +54,39 @@ pub struct Wait<'a> {
 
 fn timestamp(value: &Value) -> Option<i128> { value.as_str().and_then(parse_iso_ms) }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitState { Missing, Waiting, TimedOut, Ended, Closed }
+
+fn wait_state(wait: Option<&Value>, closed: bool) -> WaitState {
+    if closed { return WaitState::Closed; }
+    match wait {
+        None => WaitState::Missing,
+        Some(wait) if wait["stopReason"].is_null() => WaitState::Waiting,
+        Some(wait) if wait["stopReason"] == "timed_out" => WaitState::TimedOut,
+        Some(_) => WaitState::Ended,
+    }
+}
+
+enum ExtensionError { Key, State, Timestamp, Deadline, Digest }
+
+// Used both before writing an approval and when replaying it, without a clock.
+fn validate_extension(wait: &Value, key: &Value, previous: &Value, new: &Value, digest: &Value) -> std::result::Result<(), ExtensionError> {
+    if key != &wait["key"] { return Err(ExtensionError::Key); }
+    if wait_state(Some(wait), wait["closed"] == true) != WaitState::TimedOut || previous != &wait["deadline"] {
+        return Err(ExtensionError::State);
+    }
+    let (Some(old_ms), Some(new_ms)) = (timestamp(previous), timestamp(new)) else {
+        return Err(ExtensionError::Timestamp);
+    };
+    if new_ms <= old_ms || timestamp(&wait["cap"]).is_some_and(|cap| new_ms > cap) {
+        return Err(ExtensionError::Deadline);
+    }
+    if digest.as_str().is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+        return Err(ExtensionError::Digest);
+    }
+    Ok(())
+}
+
 /// Recover the latest checkpoint, including its last normalized evidence.
 pub fn checkpoint(events: &[Value]) -> Option<Value> {
     checked_checkpoint(events).ok().flatten()
@@ -62,9 +95,16 @@ pub fn checkpoint(events: &[Value]) -> Option<Value> {
 /// Reject unrecognized provider-wait records rather than reconstructing incomplete state.
 pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
     let mut state: Option<Value> = None;
+    let mut closed = false;
     for event in events {
-        match event["kind"].as_str() {
-            Some(ENTRY) => {
+        let kind = event["kind"].as_str();
+        let phase = wait_state(state.as_ref(), closed);
+        match (phase, kind) {
+            (_, Some("finished" | "closed")) => {
+                closed = true;
+                if let Some(wait) = state.as_mut() { wait["closed"] = json!(true); }
+            }
+            (WaitState::Missing | WaitState::Ended, Some(ENTRY)) => {
                 let record = &event["providerWait"];
                 if record["key"].as_str().is_none_or(str::is_empty)
                     || record["stage"].as_str().is_none_or(str::is_empty)
@@ -75,14 +115,14 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
                     || record.get("evidence") != Some(&Value::Null)
                     || record.get("observation") != Some(&Value::Null)
                     || record.get("stopReason") != Some(&Value::Null)
-                    || state.as_ref().is_some_and(|wait| wait["stopReason"].is_null() && wait["closed"] != true) {
+                    || state.as_ref().is_some_and(|wait| wait["key"] == record["key"]) {
                     return fail(format!("Unrecognized provider wait entered record: {event}"));
                 }
                 let mut wait = record.clone();
                 wait["closed"] = json!(false);
                 state = Some(wait);
             }
-            Some(CHANGE) => {
+            (WaitState::Waiting, Some(CHANGE)) => {
                 if state.as_ref().is_none_or(|wait| event["providerWait"]["key"] != wait["key"])
                     || !matches!(event["providerWait"]["observation"].as_str(), Some("pending" | "retryable"))
                     || event["providerWait"].get("evidence").is_none() {
@@ -93,17 +133,15 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
                     wait["observation"] = event["providerWait"]["observation"].clone();
                 }
             }
-            Some(EXTENSION) => {
+            (WaitState::TimedOut, Some(EXTENSION)) => {
                 let Some(wait) = state.as_mut() else { return fail(format!("Unrecognized provider wait extended record: {event}")); };
-                if event["key"] != wait["key"] || event["previousDeadline"] != wait["deadline"]
-                    || timestamp(&event["newDeadline"]).is_none() || wait["stopReason"] != "timed_out"
-                    || wait["closed"] == true {
+                if validate_extension(wait, &event["key"], &event["previousDeadline"], &event["newDeadline"], &event["approvalSha256"]).is_err() {
                     return fail(format!("Unrecognized provider wait extended record: {event}"));
                 }
                 wait["deadline"] = event["newDeadline"].clone();
                 wait["stopReason"] = Value::Null;
             }
-            Some(EXIT) => {
+            (WaitState::Waiting, Some(EXIT)) => {
                 let record = &event["providerWait"];
                 if state.as_ref().is_none_or(|wait| record["key"] != wait["key"])
                     || !matches!(record["stopReason"].as_str(), Some("satisfied" | "negative" | "fatal"))
@@ -116,7 +154,7 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
                     wait["stopReason"] = record["stopReason"].clone();
                 }
             }
-            Some("stop") if event.get("providerWait").is_some() => {
+            (WaitState::Waiting, Some("stop")) if event.get("providerWait").is_some() => {
                 if !event["providerWait"].is_object()
                     || state.as_ref().is_none_or(|wait| event["providerWait"]["key"] != wait["key"])
                     || event["providerWait"]["stopReason"] != "timed_out" {
@@ -131,11 +169,8 @@ pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
                     wait["stopReason"] = event["providerWait"]["stopReason"].clone();
                 }
             }
-            Some("finished" | "closed") => {
-                if let Some(wait) = state.as_mut() {
-                    wait["closed"] = json!(true);
-                }
-            }
+            (_, Some(ENTRY | CHANGE | EXTENSION | EXIT)) => return fail(format!("Unrecognized {} record: {event}", kind.unwrap())),
+            (_, Some("stop")) if event.get("providerWait").is_some() => return fail(format!("Unrecognized stop record: {event}")),
             _ => {}
         }
     }
@@ -156,26 +191,25 @@ pub fn approve_extension(
     let digest = sha256_hex(approval.to_string());
     let previous = &extension["previousDeadline"];
     let new = &extension["newDeadline"];
-    if extension["runId"] != run_id || extension["waitKey"] != wait["key"] {
+    if extension["runId"] != run_id {
         return fail("The wait extension names another run or wait.");
     }
-    if wait["closed"] == true {
-        return fail("The checkpoint is closed or its previous deadline is stale.");
-    }
     if let Some(last) = journal.events().iter().rev().find(|event| event["kind"] == EXTENSION) {
-        if last["approvalSha256"] == digest && last["previousDeadline"] == *previous
+        if wait["closed"] != true && extension["waitKey"] == wait["key"]
+            && last["approvalSha256"] == digest && last["previousDeadline"] == *previous
             && last["newDeadline"] == *new && wait["deadline"] == *new
             && (wait["stopReason"].is_null() || wait["stopReason"] == "timed_out") {
             return Ok(false);
         }
     }
-    if wait["stopReason"] != "timed_out" || previous != &wait["deadline"] {
-        return fail("The checkpoint is closed or its previous deadline is stale.");
+    match validate_extension(&wait, &extension["waitKey"], previous, new, &json!(digest)) {
+        Ok(()) => {}
+        Err(ExtensionError::Key) => return fail("The wait extension names another run or wait."),
+        Err(ExtensionError::State) => return fail("The checkpoint is closed or its previous deadline is stale."),
+        Err(ExtensionError::Timestamp) => return fail("The wait extension deadlines must be RFC 3339 timestamps."),
+        Err(ExtensionError::Deadline | ExtensionError::Digest) => return fail("The new wait deadline is expired, not later, or exceeds the enclosing cap."),
     }
-    let (Some(old_ms), Some(new_ms)) = (timestamp(previous), timestamp(new)) else {
-        return fail("The wait extension deadlines must be RFC 3339 timestamps.");
-    };
-    if new_ms <= old_ms || new_ms <= now || timestamp(&wait["cap"]).is_some_and(|cap| new_ms > cap) {
+    if timestamp(new).is_some_and(|new_ms| new_ms <= now) {
         return fail("The new wait deadline is expired, not later, or exceeds the enclosing cap.");
     }
     journal.append(json!({ "kind": EXTENSION, "step": wait["stage"], "key": wait["key"],

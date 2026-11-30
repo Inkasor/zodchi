@@ -178,9 +178,113 @@ fn closure_preserves_the_wait_stop_reason() {
     assert_eq!(snapshot["closed"], true);
     let mut next = entry_record();
     next["providerWait"]["key"] = json!("next");
-    let snapshot = external_wait::checked_checkpoint(&[entry_record(), json!({"kind": "closed"}), next]).unwrap().unwrap();
-    assert_eq!(snapshot["key"], "next");
-    assert_eq!(snapshot["closed"], false);
+    assert!(external_wait::checked_checkpoint(&[entry_record(), json!({"kind": "closed"}), next]).is_err());
+}
+
+#[test]
+fn recovery_transition_table_covers_every_state_and_record_kind() {
+    let entry = entry_record();
+    let mut next = entry.clone();
+    next["providerWait"]["key"] = json!("next");
+    let change = json!({"kind": "provider wait changed", "providerWait": {
+        "key": "ci", "observation": "pending", "evidence": {"job": "running"}}});
+    let exit = json!({"kind": "provider wait exited", "providerWait": {
+        "key": "ci", "observation": "satisfied", "stopReason": "satisfied", "evidence": {}}});
+    let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
+    let extension = json!({"kind": "provider wait extended", "key": "ci",
+        "previousDeadline": "1970-01-01T00:05:00Z", "newDeadline": "1970-01-01T00:07:00Z",
+        "approvalSha256": "a".repeat(64)});
+    let states = [
+        ("missing", vec![], [true, false, false, false, false]),
+        ("waiting", vec![entry.clone()], [false, true, true, true, false]),
+        ("timed out", vec![entry.clone(), stop.clone()], [false, false, false, false, true]),
+        ("ended", vec![entry.clone(), exit.clone()], [true, false, false, false, false]),
+        ("closed", vec![entry.clone(), json!({"kind": "finished"})], [false, false, false, false, false]),
+    ];
+    for (name, prefix, accepted) in states {
+        for (index, record) in [&next, &change, &exit, &stop, &extension].into_iter().enumerate() {
+            let mut events = prefix.clone();
+            events.push(record.clone());
+            let result = external_wait::checked_checkpoint(&events);
+            if accepted[index] {
+                let wait = result.unwrap().unwrap();
+                match index {
+                    0 => assert_eq!(wait["key"], "next"),
+                    1 => assert_eq!(wait["observation"], "pending"),
+                    2 => assert_eq!(wait["stopReason"], "satisfied"),
+                    3 => assert_eq!(wait["stopReason"], "timed_out"),
+                    4 => { assert_eq!(wait["deadline"], "1970-01-01T00:07:00Z"); assert!(wait["stopReason"].is_null()); }
+                    _ => unreachable!(),
+                }
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(record["kind"].as_str().unwrap()), "{name}: {error}");
+                assert!(error.contains(&record.to_string()), "{name}: {error}");
+            }
+        }
+    }
+    // The same key resumes its terminal checkpoint; run never writes a new entry for it.
+    assert!(external_wait::checked_checkpoint(&[entry.clone(), exit, entry.clone()]).is_err());
+    for reason in ["satisfied", "negative", "fatal", "unknown"] {
+        let mut bad = stop.clone();
+        bad["providerWait"]["stopReason"] = json!(reason);
+        let error = external_wait::checked_checkpoint(&[entry.clone(), bad.clone()]).unwrap_err().to_string();
+        assert!(error.contains("stop") && error.contains(&bad.to_string()));
+    }
+    let mut retryable = change;
+    retryable["providerWait"]["observation"] = json!("retryable");
+    assert_eq!(external_wait::checked_checkpoint(&[entry, retryable]).unwrap().unwrap()["observation"], "retryable");
+}
+
+#[test]
+fn extension_approval_and_recovery_share_validation() {
+    use zodchi_core::util::sha256_hex;
+    let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
+    // Invalid previous timestamps also fail the current-deadline equality rule.
+    let cases = [
+        ("valid", "ci", "1970-01-01T00:05:00Z", "1970-01-01T00:07:00Z", "timed_out", true),
+        ("at cap", "ci", "1970-01-01T00:05:00Z", "1970-01-01T00:10:00Z", "timed_out", true),
+        ("key", "other", "1970-01-01T00:05:00Z", "1970-01-01T00:07:00Z", "timed_out", false),
+        ("waiting", "ci", "1970-01-01T00:05:00Z", "1970-01-01T00:07:00Z", "waiting", false),
+        ("closed", "ci", "1970-01-01T00:05:00Z", "1970-01-01T00:07:00Z", "closed", false),
+        ("stale", "ci", "1970-01-01T00:04:00Z", "1970-01-01T00:07:00Z", "timed_out", false),
+        ("bad previous", "ci", "invalid", "1970-01-01T00:07:00Z", "timed_out", false),
+        ("bad new", "ci", "1970-01-01T00:05:00Z", "invalid", "timed_out", false),
+        ("equal", "ci", "1970-01-01T00:05:00Z", "1970-01-01T00:05:00Z", "timed_out", false),
+        ("earlier", "ci", "1970-01-01T00:05:00Z", "1970-01-01T00:04:00Z", "timed_out", false),
+        ("cap", "ci", "1970-01-01T00:05:00Z", "1970-01-01T00:11:00Z", "timed_out", false),
+    ];
+    for (name, key, previous, new, phase, expected) in cases {
+        let (home, mut journal, run) = fixture();
+        let lock = journal.lock().unwrap();
+        journal.append(entry_record()).unwrap();
+        if phase != "waiting" { journal.append(stop.clone()).unwrap(); }
+        if phase == "closed" { journal.append(json!({"kind": "closed"})).unwrap(); }
+        let approval = json!({"waitExtension": {"runId": "run", "waitKey": key,
+            "previousDeadline": previous, "newDeadline": new}});
+        let record = json!({"kind": "provider wait extended", "key": key,
+            "previousDeadline": previous, "newDeadline": new, "approvalSha256": sha256_hex(approval.to_string())});
+        let mut events = journal.events().to_vec();
+        events.push(record);
+        let recovered = external_wait::checked_checkpoint(&events).is_ok();
+        let approved = external_wait::approve_extension(&mut journal, &run, "run", &approval, 0).is_ok();
+        assert_eq!(recovered, expected, "recovery: {name}");
+        assert_eq!(approved, expected, "approval: {name}");
+        if expected { assert_eq!(external_wait::checked_checkpoint(journal.events()).unwrap().unwrap()["deadline"], new); }
+        drop(lock);
+        drop(journal);
+        fs::remove_dir_all(home).unwrap();
+    }
+    // The approval writer always computes this digest; recovery must reject shapes it cannot emit.
+    for digest in [Value::Null, json!(""), json!("A".repeat(64)), json!("g".repeat(64)), json!("a".repeat(63))] {
+        let record = json!({"kind": "provider wait extended", "key": "ci", "previousDeadline": "1970-01-01T00:05:00Z",
+            "newDeadline": "1970-01-01T00:07:00Z", "approvalSha256": digest});
+        let error = external_wait::checked_checkpoint(&[entry_record(), stop.clone(), record.clone()]).unwrap_err().to_string();
+        assert!(error.contains("provider wait extended") && error.contains(&record.to_string()));
+    }
+    let missing = json!({"kind": "provider wait extended", "key": "ci", "previousDeadline": "1970-01-01T00:05:00Z",
+        "newDeadline": "1970-01-01T00:07:00Z"});
+    assert!(external_wait::checked_checkpoint(&[entry_record(), stop, missing]).is_err());
 }
 
 #[test]
@@ -210,7 +314,8 @@ fn invalid_wait_records_are_rejected_with_the_offending_kind_and_json() {
         "key": "ci", "observation": "satisfied", "stopReason": "satisfied", "evidence": {}}});
     let stop = json!({"kind": "stop", "providerWait": {"key": "ci", "stopReason": "timed_out"}});
     let extension = json!({"kind": "provider wait extended", "key": "ci",
-        "previousDeadline": "1970-01-01T00:05:00Z", "newDeadline": "1970-01-01T00:07:00Z"});
+        "previousDeadline": "1970-01-01T00:05:00Z", "newDeadline": "1970-01-01T00:07:00Z",
+        "approvalSha256": "a".repeat(64)});
     let mut cases: Vec<Vec<Value>> = vec![];
     for record in [&change, &exit, &stop, &extension] {
         cases.push(vec![record.clone()]);
