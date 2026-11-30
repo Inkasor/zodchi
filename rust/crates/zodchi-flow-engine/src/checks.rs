@@ -1241,6 +1241,13 @@ pub(crate) fn keep_environment(command: &mut Command) {
     }
 }
 
+fn check_environment(command: &mut Command) {
+    keep_environment(command);
+    // The check job owns the lifetime of its descendants, including detached Flow workers.
+    #[cfg(windows)]
+    command.env("ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS", "1");
+}
+
 #[derive(Default)]
 struct CommandExit {
     pid: Option<u32>,
@@ -1358,7 +1365,7 @@ fn run_one(
         .arg("zodchi-check")
         .arg(cmd)
         .current_dir(cwd);
-    keep_environment(&mut c);
+    check_environment(&mut c);
     if let Some(log_dir) = log.parent() {
         c.env("LOG_DIR", log_dir);
     }
@@ -2446,6 +2453,73 @@ pub fn result(evidence: &[Value]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_environment_owns_windows_workers_and_reserves_the_name() {
+        const NAME: &str = "ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS";
+        let mut command = Command::new("unused");
+        // Model a caller without the variable without mutating the shared process environment.
+        command.env_remove(NAME);
+        check_environment(&mut command);
+        let value = command
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(NAME))
+            .and_then(|(_, value)| value);
+        if cfg!(windows) {
+            assert_eq!(value, Some(std::ffi::OsStr::new("1")));
+        } else {
+            assert_eq!(value, None);
+        }
+
+        let fixture = Fixture::new();
+        let repo = fixture.0.join("repo");
+        fs::create_dir_all(repo.join(".zodchi")).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "--quiet", "--template="]).unwrap();
+        let policy = repo.join(".zodchi/verify.json");
+        fs::write(&policy, r#"{"checks":["exit 0"]}"#).unwrap();
+        git.run(&["add", "--force", "--", ".zodchi/verify.json"])
+            .unwrap();
+        let commit = || {
+            git.run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ])
+            .unwrap();
+        };
+        commit();
+        let expected = format!(
+            ".zodchi/verify.json.env contains an invalid, reserved or duplicate name {NAME:?}."
+        );
+        let overrides = json!({ "env": { (NAME): "1" } });
+        let error =
+            crate::verify::prepare("HEAD", Some(&repo), &overrides, crate::verify::Selection::All)
+                .err()
+                .unwrap();
+        assert_eq!(error.to_string(), expected);
+
+        fs::write(
+            &policy,
+            json!({ "checks": ["exit 0"], "env": { (NAME): "1" } }).to_string(),
+        )
+        .unwrap();
+        git.run(&["add", "--force", "--", ".zodchi/verify.json"])
+            .unwrap();
+        commit();
+        let error =
+            crate::verify::prepare("HEAD", Some(&repo), &json!({}), crate::verify::Selection::All)
+                .err()
+                .unwrap();
+        assert_eq!(error.to_string(), expected);
+    }
 
     struct Fixture(PathBuf);
 
