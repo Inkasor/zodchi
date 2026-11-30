@@ -182,7 +182,8 @@ run ID for a foreground resume or for another terminal.
 The Windows CI E2E selector sets `ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS=1` for the Rust scenarios. This opts Flow
 into asynchronous workers launched without requesting breakaway. The host must provide a job that its children
 inherit and keep that job open until the scenarios finish. Closing a job configured to kill its processes also
-ends those workers.
+ends those workers. The local launcher does the same on Windows when run as a Flow check command, because the
+check's job object hosts the scenario for its whole duration.
 
 Use `zodchi flow remark <run-id> --file <text>` to record input for the next newly prepared model step. Flow
 filters configured private words and recognizable credential patterns before writing the remark. A blocked
