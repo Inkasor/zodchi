@@ -282,24 +282,36 @@ fn open_default_check_slot() -> Result<Vec<SlotFiles>> {
     Ok(vec![open_slot_in(&dir)?])
 }
 
-fn read_slot_receipt(path: &Path) -> Result<Option<Value>> {
+enum SlotReceipt {
+    Missing,
+    Damaged,
+    Owner(Value),
+}
+
+fn read_slot_receipt(path: &Path) -> SlotReceipt {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
-            GatewayError(format!(
-                "Cannot read the check slot receipt {}: {error}",
-                path.display()
-            ))
-        }),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value)
+                if value.is_object()
+                    && value["runId"].is_string()
+                    && (value["child"].is_null() || value["child"].is_object()) =>
+            {
+                SlotReceipt::Owner(value)
+            }
+            _ => SlotReceipt::Damaged,
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => SlotReceipt::Missing,
+        Err(_) => SlotReceipt::Damaged,
     }
 }
 
 pub(crate) fn live_slot_owners() -> Result<Vec<Value>> {
     let mut owners = Vec::new();
     for files in open_check_slot()? {
-        if let Some(owner) = read_slot_receipt(&files.receipt)?.filter(is_current_holder) {
-            owners.push(owner);
+        if let SlotReceipt::Owner(owner) = read_slot_receipt(&files.receipt) {
+            if is_current_holder(&owner) {
+                owners.push(owner);
+            }
         }
     }
     Ok(owners)
@@ -321,7 +333,7 @@ pub(crate) fn with_idle_slot<T>(
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        if read_slot_receipt(&file.receipt)?.is_some_and(|owner| !owner["child"].is_null()) {
+        if matches!(read_slot_receipt(&file.receipt), SlotReceipt::Owner(owner) if !owner["child"].is_null()) {
             return Ok(None);
         }
     }
@@ -333,6 +345,7 @@ pub(crate) fn with_idle_slot<T>(
 pub struct CheckSlot {
     files: Vec<SlotFiles>,
     owner: Value,
+    damaged_receipt: bool,
 }
 
 impl CheckSlot {
@@ -369,16 +382,23 @@ impl CheckSlot {
                     Err(TryLockError::Error(error)) => return Err(error.into()),
                     Err(TryLockError::WouldBlock) => {
                         contended = true;
-                        if let Some(mut owner) = (!waiting)
-                            .then(|| read_stored(receipt))
-                            .flatten()
-                            .filter(|owner| is_current_holder(owner) && owner["runId"].is_string())
-                        {
-                            if let Some(home) = legacy_home.filter(|_| owner["home"].is_null()) {
-                                owner["home"] = json!(home.display().to_string());
+                        if !waiting {
+                            match read_slot_receipt(receipt) {
+                                SlotReceipt::Owner(mut owner) if is_current_holder(&owner) => {
+                                    if let Some(home) =
+                                        legacy_home.filter(|_| owner["home"].is_null())
+                                    {
+                                        owner["home"] = json!(home.display().to_string());
+                                    }
+                                    record_slot_wait(journal, step, attempt, Some(&owner))?;
+                                    waiting = true;
+                                }
+                                SlotReceipt::Damaged => {
+                                    record_slot_wait(journal, step, attempt, None)?;
+                                    waiting = true;
+                                }
+                                SlotReceipt::Owner(_) | SlotReceipt::Missing => {}
                             }
-                            record_slot_wait(journal, step, attempt, Some(&owner))?;
-                            waiting = true;
                         }
                         pause(100);
                     }
@@ -395,12 +415,20 @@ impl CheckSlot {
         let mut slot = Self {
             files: Vec::new(),
             owner,
+            damaged_receipt: false,
         };
         let mut recover = Vec::new();
         // The home-local lock comes last. Name this run while it waits, keeping any unsettled child recoverable.
         for (files, legacy_home) in locks {
             take(&files.lock, &files.receipt, legacy_home, journal)?;
-            let mut previous = read_slot_receipt(&files.receipt)?.unwrap_or(Value::Null);
+            let mut previous = match read_slot_receipt(&files.receipt) {
+                SlotReceipt::Owner(owner) => owner,
+                SlotReceipt::Missing => Value::Null,
+                SlotReceipt::Damaged => {
+                    slot.damaged_receipt = true;
+                    Value::Null
+                }
+            };
             if previous["child"].is_null() {
                 slot.publish_acquired(files)?;
             } else {
@@ -496,6 +524,19 @@ impl CheckSlot {
             write_json_atomic(&files.receipt, &self.owner)?;
         }
         Ok(())
+    }
+
+    fn annotate_damage(&self, evidence: &mut [Value]) {
+        const DIAGNOSTIC: &str = "a damaged check slot receipt was replaced";
+        if self.damaged_receipt {
+            if let Some(first) = evidence.first_mut() {
+                let note = first["note"].as_str().unwrap_or_default();
+                if !note.lines().any(|line| line == DIAGNOSTIC) {
+                    let separator = if note.is_empty() { "" } else { "\n" };
+                    first["note"] = json!(format!("{note}{separator}{DIAGNOSTIC}"));
+                }
+            }
+        }
     }
 
     fn publish_acquired(&mut self, files: SlotFiles) -> Result<()> {
@@ -1228,7 +1269,13 @@ pub fn command_failure(item: &Value) -> &'static str {
         Some(code) if code != 0 => return "command_exit",
         _ => {}
     }
-    match item["note"].as_str().unwrap_or_default() {
+    match item["note"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+    {
         "the log could not be created" | "the log could not be opened twice" => "log_setup",
         note if note.starts_with("bash could not start (")
             || note.starts_with("Cannot create the check process job:")
@@ -2093,7 +2140,10 @@ impl CheckBatch<'_> {
                     &self.environment,
                     |pid, job| slot.record_start(journal, event.clone(), pid, job),
                 )?;
-                let result = exit.evidence(cmd, source, &log);
+                let mut result = exit.evidence(cmd, source, &log);
+                if evidence.is_empty() {
+                    slot.annotate_damage(std::slice::from_mut(&mut result));
+                }
                 event["pid"] = json!(exit.pid);
                 event["result"] = result.clone();
                 slot.record_end(journal, event)?;
@@ -2101,6 +2151,7 @@ impl CheckBatch<'_> {
                 evidence.push(result);
             }
         }
+        slot.annotate_damage(&mut evidence);
         slot.release_and_sweep(journal, paths);
         Ok(CheckOutcome::Finished { checkout, evidence })
     }
@@ -2592,6 +2643,125 @@ mod tests {
             read_stored(&locks.join("check-slot.json")).unwrap()["runId"],
             "next"
         );
+    }
+
+    #[test]
+    fn damaged_receipts_are_replaced_and_reported_in_check_results() {
+        for damaged in [
+            vec![0; 256],
+            Vec::new(),
+            b"{invalid json".to_vec(),
+            br#"{"unexpected":"shape"}"#.to_vec(),
+        ] {
+            let fixture = Fixture::new();
+            let repo = fixture.0.join("repo");
+            fs::create_dir(&repo).unwrap();
+            let git = Git::new(&repo);
+            git.run(&["init", "--quiet", "--template="]).unwrap();
+            fs::write(repo.join("input"), "fixture").unwrap();
+            git.run(&["add", "-A"]).unwrap();
+            git.run(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ])
+            .unwrap();
+            let tree = git.rev("HEAD^{tree}").unwrap();
+            let paths = ProjectPaths::new(&fixture.0, &git).unwrap();
+            let mut journal = fixture.journal("run");
+            let files = open_slot_in(&fixture.0.join("locks")).unwrap();
+            fs::write(&files.receipt, &damaged).unwrap();
+            let receipt = files.receipt.clone();
+            let mut slot =
+                CheckSlot::acquire_open(&fixture.0, &mut journal, "checks 1", 1, vec![files])
+                    .unwrap();
+            assert_eq!(read_stored(&receipt).unwrap()["runId"], "run");
+            assert_eq!(fs::read_dir(receipt.parent().unwrap()).unwrap().count(), 2);
+
+            let logs = journal.file("logs");
+            let commands = ["printf check-ran".to_string()];
+            let batch = CheckBatch {
+                step: "checks 1",
+                round: 1,
+                attempt: 1,
+                tree: &tree,
+                head: None,
+                logs: &logs,
+                limit: Duration::from_secs(15),
+                environment: CommandEnvironment::default(),
+                checks: ("checks", &commands),
+                verify: ("args.verify", &[]),
+            };
+            let outcome = batch
+                .run(&mut slot, &mut journal, &paths, &[], |staging| {
+                    git.checkout_for_checks(&tree, staging)
+                })
+                .unwrap();
+            let CheckOutcome::Finished { evidence, .. } = outcome else {
+                panic!("check did not finish");
+            };
+            assert_eq!(evidence[0]["exitCode"], 0);
+            assert!(fs::read_to_string(evidence[0]["log"].as_str().unwrap())
+                .unwrap()
+                .contains("check-ran"));
+            assert_eq!(
+                evidence[0]["note"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .filter(|line| *line == "a damaged check slot receipt was replaced")
+                    .count(),
+                1
+            );
+            assert_eq!(fs::read_dir(receipt.parent().unwrap()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_waiter_reports_an_unknown_holder_for_a_damaged_receipt() {
+        let fixture = Fixture::new();
+        let files = open_slot_in(&fixture.0.join("locks")).unwrap();
+        files.lock.try_lock().unwrap();
+        fs::write(&files.receipt, b"damaged secret contents").unwrap();
+        let mut journal = fixture.journal("waiter");
+        let (observer, _) = Journal::open(&fixture.0, "waiter").unwrap();
+        let waiter_files = open_slot_in(&fixture.0.join("locks")).unwrap();
+        let home = fixture.0.clone();
+        let waiter = std::thread::spawn(move || {
+            let slot =
+                CheckSlot::acquire_open(&home, &mut journal, "verify", 1, vec![waiter_files])
+                    .unwrap();
+            (slot, journal)
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        let waiting = loop {
+            if let Some(event) = observer.snapshot().unwrap().into_iter().next() {
+                break Some(event);
+            }
+            if Instant::now() > until {
+                break None;
+            }
+            pause(25);
+        };
+        let still_locked = matches!(
+            open_slot_in(&fixture.0.join("locks")).unwrap().lock.try_lock(),
+            Err(TryLockError::WouldBlock)
+        );
+        drop(files);
+        let (slot, journal) = waiter.join().unwrap();
+        let waiting = waiting.expect("no waiting event while the lock was held");
+        assert!(still_locked);
+        assert_eq!(waiting["kind"], "waiting for the check slot");
+        assert!(waiting["holder"].is_null());
+        assert!(!format!("{waiting} {:?}", journal.events()).contains("damaged secret contents"));
+        assert_eq!(journal.events()[1]["kind"], "check slot acquired");
+        assert!(slot.damaged_receipt);
     }
 
     #[test]

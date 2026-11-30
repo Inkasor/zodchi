@@ -119,7 +119,10 @@ pub fn write_atomic(file: &Path, content: &[u8]) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     };
-    let written = handle.write_all(content).and_then(|_| handle.flush());
+    let written = handle
+        .write_all(content)
+        .and_then(|_| handle.flush())
+        .and_then(|_| handle.sync_all());
     drop(handle);
     if let Err(error) = written {
         let _ = fs::remove_file(&temp);
