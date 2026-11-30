@@ -370,3 +370,117 @@ fn revision_of_first_review_uses_the_original_candidate() {
         draft("Original candidate.")["markdown"].as_str().unwrap()
     );
 }
+
+fn blocked_review() -> Value {
+    json!({"verdict":"blocked", "summary":"Cannot judge yet.", "findings":[],
+        "notVerified":["Which limit applies?", "Who owns the check?"]})
+}
+
+#[test]
+fn blocked_second_review_can_be_revised_with_the_owner_answer() {
+    let f = Fixture::new("important");
+    f.answer("review fix", blocked_review());
+    let id = f.start();
+    let waiting = f.flow(&["design-brief", "--resume", &id], None, 2);
+    let question = waiting["question"].as_str().unwrap();
+    assert!(question.contains("could not judge") && question.contains("Which limit applies?") && question.contains("Who owns the check?"));
+    assert_eq!(waiting["facts"], 1);
+    assert_eq!(waiting["review"]["notVerified"], blocked_review()["notVerified"]);
+    f.reply(&id, b"revise\nanswer: The limit is ten and the owner is operations.", 0);
+    let result = f.flow(&["design-brief", "--resume", &id], None, 0);
+    assert_eq!(result["approved"], true);
+    assert_eq!(result["review"]["verdict"], "approved");
+    let turns = f.turns();
+    let prompt = turns.iter().find(|turn| turn["step"] == "fix 2").unwrap()["prompt"].as_str().unwrap();
+    assert!(attachment(prompt, "owner-answer.txt").contains("The limit is ten and the owner is operations."));
+    assert_eq!(turns.iter().filter(|turn| turn["step"] == "fix 2" || turn["step"] == "review fix 2").count(), 2);
+}
+
+#[test]
+fn blocked_review_accept_and_stop_match_existing_choices() {
+    for (answer, code, approved) in [("accept", 0, true), ("stop", 2, false)] {
+        let f = Fixture::new("important");
+        f.answer("review fix", blocked_review());
+        let id = f.start();
+        f.reply(&id, answer.as_bytes(), 0);
+        let result = f.flow(&["design-brief", "--resume", &id], None, code);
+        assert_eq!(result["approved"], approved);
+        assert!(!f.turns().iter().any(|turn| turn["step"] == "fix 2"));
+    }
+}
+
+#[test]
+fn first_blocked_review_asks_and_a_second_block_after_revision_finishes() {
+    let f = Fixture::new("important");
+    f.answer("review", blocked_review());
+    f.answer("review fix 2", blocked_review());
+    let id = f.start();
+    let waiting = f.flow(&["design-brief", "--resume", &id], None, 2);
+    assert!(waiting["question"].as_str().unwrap().contains("Who owns the check?"));
+    f.reply(&id, b"revise\nanswer: Operations owns it.", 0);
+    let result = f.flow(&["design-brief", "--resume", &id], None, 2);
+    assert_eq!(result["approved"], false);
+    assert_eq!(result["review"]["verdict"], "blocked");
+    assert_ne!(result["status"], "waiting");
+    assert!(!f.turns().iter().any(|turn| turn["step"] == "fix" || turn["step"] == "fix 3"));
+}
+
+#[test]
+fn blocked_question_shortens_entries_without_changing_the_review() {
+    let f = Fixture::new("important");
+    let long = format!("{} END-MARKER", "a".repeat(400));
+    let mut review = blocked_review();
+    review["notVerified"] = json!([long]);
+    f.answer("review", review);
+    let id = f.start();
+    let waiting = f.flow(&["design-brief", "--resume", &id], None, 2);
+    assert!(!waiting["question"].as_str().unwrap().contains("END-MARKER"));
+    assert!(waiting["question"].as_str().unwrap().contains('…'));
+    assert_eq!(waiting["review"]["notVerified"][0], long);
+    f.reply(&id, b"stop", 0);
+    let result = f.flow(&["design-brief", "--resume", &id], None, 2);
+    assert_eq!(result["review"]["notVerified"][0], long);
+}
+
+#[test]
+fn screened_review_is_reported_without_removed_text() {
+    let f = Fixture::new("important");
+    fs::write(f.root.join("zodchi/private-words.txt"), "fixturesecretword\n").unwrap();
+    let mut review = blocked_review();
+    review["summary"] = json!("fixturesecretword hidden summary");
+    review["notVerified"] = json!(["Which limit applies?", "fixturesecretword hidden question"]);
+    f.answer("review fix", review);
+    let id = f.start();
+    let waiting = f.flow(&["design-brief", "--resume", &id], None, 2);
+    let question = waiting["question"].as_str().unwrap();
+    assert!(question.contains("2 field(s)") && question.contains("summary") && question.contains("notVerified[2]") && question.contains("private-word"));
+    assert!(!waiting.to_string().contains("fixturesecretword"));
+    f.reply(&id, b"revise\nanswer: The limit is ten.", 0);
+    let result = f.flow(&["design-brief", "--resume", &id], None, 0);
+    let notice = result["reviewScreening"].as_str().unwrap();
+    assert!(notice.contains("2 field(s)") && notice.contains("summary") && notice.contains("notVerified[2]"));
+    assert!(!result.to_string().contains("fixturesecretword"));
+    let turns = f.turns();
+    let fix = turns.iter().find(|turn| turn["step"] == "fix 2").unwrap();
+    assert!(!fix["prompt"].as_str().unwrap().contains("fixturesecretword"));
+}
+
+#[test]
+fn approved_review_reports_screening_and_clean_approval_is_unchanged() {
+    for screened in [false, true] {
+        let f = Fixture::new("nit");
+        fs::write(f.root.join("zodchi/private-words.txt"), "fixturesecretword\n").unwrap();
+        f.answer("review", json!({"verdict":"approved", "summary": if screened { "fixturesecretword hidden" } else { "Clear." }, "findings":[], "notVerified":[]}));
+        let file = f.root.join("args.json");
+        fs::write(&file, json!({"label":"limit", "goal":"Document the limit.", "repos":[f.repo], "out":f.root.join("brief.md"), "questions":[{"question":"Which value is exported?", "files":["limit.mjs"]}]}).to_string()).unwrap();
+        let result = f.flow(&["design-brief", "--args", file.to_str().unwrap()], None, 0);
+        assert_eq!(result["approved"], true);
+        assert_ne!(result["status"], "waiting");
+        if screened {
+            assert!(result["reviewScreening"].as_str().unwrap().contains("summary"));
+            assert!(!result.to_string().contains("fixturesecretword"));
+        } else {
+            assert!(result["reviewScreening"].is_null());
+        }
+    }
+}

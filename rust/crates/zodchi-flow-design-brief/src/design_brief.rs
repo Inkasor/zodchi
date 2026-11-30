@@ -341,11 +341,14 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                         let path = journal
                             .write_text("candidate.md", &brief(&run, &steps[outcome.draft]))?;
                         context["review"] = steps[outcome.review].clone();
+                        FactCounts::from_steps(&material, &steps)
+                            .report(&mut context, has_repositories(&material));
+                        let question = review_question(&steps[outcome.review], &steps);
                         return wait_for_owner(
                             &mut journal,
                             REVIEW_DECISION_STEP,
                             &json!([{
-                                "question": "Review findings remain. How should the brief proceed?",
+                                "question": question,
                                 "options": [ACCEPT_CLARIFICATIONS, "Revise with the owner's answer", STOP],
                                 "default": STOP,
                             }]),
@@ -826,8 +829,8 @@ fn next_step<'a>(
             review: review_name,
             approved: verdict["verdict"] == "approved" && clear,
         };
-        let clarification = verdict["verdict"] != "blocked"
-            && ((clear
+        let clarification = verdict["verdict"] == "blocked"
+            || ((clear
                 && verdict["findings"]
                     .as_array()
                     .is_some_and(|findings| !findings.is_empty()))
@@ -857,11 +860,62 @@ fn next_step<'a>(
         if clarification {
             return Ok(Next::ReviewClarifications(outcome));
         }
-        if outcome.approved || verdict["verdict"] == "blocked" || draft_name == "fix" {
+        if outcome.approved || draft_name == "fix" {
             return Ok(Next::Finish(outcome));
         }
     }
     unreachable!("the final review produces an outcome")
+}
+
+fn review_screening(steps: &Map<String, Value>) -> Option<String> {
+    let mut fields = BTreeSet::new();
+    for (step, review) in steps
+        .iter()
+        .filter(|(step, _)| matches!(step.as_str(), "review" | "review fix" | "review fix 2"))
+    {
+        for entry in review["rejectedLines"].as_array().into_iter().flatten() {
+            if let (Some(field), Some(reason)) =
+                (entry["field"].as_str(), entry["reason"].as_str())
+            {
+                fields.insert(format!("{step}: {field} ({reason})"));
+            }
+        }
+    }
+    (!fields.is_empty()).then(|| {
+        format!(
+            "Review screening removed text from {} field(s): {}.",
+            fields.len(),
+            fields.into_iter().collect::<Vec<_>>().join("; ")
+        )
+    })
+}
+
+fn review_question(review: &Value, steps: &Map<String, Value>) -> String {
+    let mut question = if review["verdict"] == "blocked" {
+        let mut text = String::from("The reviewer could not judge the brief.");
+        for item in review["notVerified"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let excerpt: String = item.chars().take(300).collect();
+            let excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.push_str(&format!("\n- {excerpt}"));
+            if item.chars().count() > 300 {
+                text.push('…');
+            }
+        }
+        text.push_str("\nHow should the brief proceed?");
+        text
+    } else {
+        String::from("Review findings remain. How should the brief proceed?")
+    };
+    if let Some(screening) = review_screening(steps) {
+        question.push('\n');
+        question.push_str(&screening);
+    }
+    question
 }
 
 fn wait_for_owner(
@@ -1858,6 +1912,9 @@ fn save_result(
     let digest = sha256_hex(&text);
     let candidate = journal.write_text("candidate.md", &text)?;
     result["review"] = steps[decision.review].clone();
+    if let Some(screening) = review_screening(steps) {
+        result["reviewScreening"] = json!(screening);
+    }
     result["reviewedSha256"] = json!(digest);
     result["candidate"] = json!(candidate);
     FactCounts::from_steps(material, steps).report(&mut result, has_repositories(material));
