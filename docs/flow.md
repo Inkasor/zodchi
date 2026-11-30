@@ -191,7 +191,7 @@ writer can leave a question and an open claim. Record the owner's answer with `z
 and then resume. A plain resume while waiting reuses the recorded writer result.
 
 Text replies and remarks must contain nonblank UTF-8 text without NUL characters. The file can contain up to
-2,000 Unicode characters and 8,192 bytes, including surrounding whitespace and line endings. If a design-brief
+8,000 Unicode characters and 32,768 bytes, including surrounding whitespace and line endings. If a design-brief
 reply exceeds either limit, shorten or summarize the answer and retry `zodchi flow reply <run-id> --file <text>`
 with the revised file.
 Video and YouTube media replies use a JSON decision file with an 8,192-byte limit for the entire file.

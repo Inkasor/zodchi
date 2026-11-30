@@ -12,27 +12,36 @@ use zodchi_core::util::{fail, iso, GatewayError, Result};
 #[allow(unused_imports)]
 pub(crate) use crate::input_common::{args_digest, args_match, model_context, scrub, Scrubber};
 
-const MAX_INPUT_BYTES: usize = 8192;
-const MAX_TEXT_CHARS: usize = 2000;
+pub(crate) const MAX_INPUT_BYTES: usize = 32_768;
+pub(crate) const MAX_TEXT_CHARS: usize = 8_000;
+const MAX_MEDIA_INPUT_BYTES: usize = 8_192;
 
 pub(crate) fn read_input(file: &str, media_reply: bool) -> Result<String> {
     read_input_from(fs::File::open(file)?, media_reply)
 }
 
-fn read_input_from(reader: impl Read, media_reply: bool) -> Result<String> {
+fn read_input_from(mut reader: impl Read, media_reply: bool) -> Result<String> {
+    let max_bytes = if media_reply {
+        MAX_MEDIA_INPUT_BYTES
+    } else {
+        MAX_INPUT_BYTES
+    };
     let mut bytes = Vec::new();
     reader
-        .take(MAX_INPUT_BYTES as u64 + 1)
+        .by_ref()
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)?;
     // The lookahead byte may be the start of a multibyte character.
-    if bytes.len() > MAX_INPUT_BYTES {
+    if bytes.len() > max_bytes {
         if media_reply {
             return fail(format!(
-                "Media reply JSON exceeds {MAX_INPUT_BYTES} bytes. Shorten the JSON and retry."
+                "Media reply JSON exceeds {MAX_MEDIA_INPUT_BYTES} bytes. Shorten the JSON and retry."
             ));
         }
+        let actual = bytes.len() as u64 + std::io::copy(&mut reader, &mut std::io::sink())?;
+        let excess = actual - MAX_INPUT_BYTES as u64;
         return fail(format!(
-            "Text input exceeds {MAX_INPUT_BYTES} bytes. Shorten or summarize it and retry."
+            "Text input exceeds {MAX_INPUT_BYTES} bytes: actual {actual}, over by {excess}. Shorten or summarize it and retry."
         ));
     }
     let raw = String::from_utf8(bytes).map_err(|_| {
@@ -46,10 +55,14 @@ fn read_input_from(reader: impl Read, media_reply: bool) -> Result<String> {
             "Workflow input is empty or whitespace-only. Provide a nonempty input file and retry.",
         );
     }
-    if !media_reply && raw.chars().count() > MAX_TEXT_CHARS {
-        return fail(format!(
-            "Text input exceeds {MAX_TEXT_CHARS} characters. Shorten or summarize it and retry."
-        ));
+    if !media_reply {
+        let actual = raw.chars().count();
+        if actual > MAX_TEXT_CHARS {
+            let excess = actual - MAX_TEXT_CHARS;
+            return fail(format!(
+                "Text input exceeds {MAX_TEXT_CHARS} characters: actual {actual}, over by {excess}. Shorten or summarize it and retry."
+            ));
+        }
     }
     Ok(raw)
 }
@@ -372,11 +385,23 @@ mod tests {
         let input = format!("{}\u{1f642}", "a".repeat(MAX_INPUT_BYTES));
         assert_eq!(
             read_input_from(input.as_bytes(), false).unwrap_err().0,
-            "Text input exceeds 8192 bytes. Shorten or summarize it and retry."
+            "Text input exceeds 32768 bytes: actual 32772, over by 4. Shorten or summarize it and retry."
         );
+        let input = format!("{}\u{1f642}", "a".repeat(MAX_MEDIA_INPUT_BYTES));
         assert_eq!(
             read_input_from(input.as_bytes(), true).unwrap_err().0,
             "Media reply JSON exceeds 8192 bytes. Shorten the JSON and retry."
+        );
+    }
+
+    #[test]
+    fn text_character_limit_accepts_8000_and_reports_excess() {
+        let mut input = "a".repeat(8_000);
+        assert_eq!(read_input_from(input.as_bytes(), false).unwrap(), input);
+        input.push('a');
+        assert_eq!(
+            read_input_from(input.as_bytes(), false).unwrap_err().0,
+            "Text input exceeds 8000 characters: actual 8001, over by 1. Shorten or summarize it and retry."
         );
     }
 
@@ -411,14 +436,14 @@ mod tests {
         input.push('\n');
         assert_eq!(
             read_input_from(input.as_bytes(), false).unwrap_err().0,
-            "Text input exceeds 2000 characters. Shorten or summarize it and retry."
+            "Text input exceeds 8000 characters: actual 8001, over by 1. Shorten or summarize it and retry."
         );
     }
 
     #[test]
     fn media_json_can_use_the_full_byte_limit() {
         let mut input = json!({ "decision": "reject", "ownerWords": "Fixture" }).to_string();
-        input.push_str(&" ".repeat(MAX_INPUT_BYTES - input.len()));
+        input.push_str(&" ".repeat(MAX_MEDIA_INPUT_BYTES - input.len()));
         assert_eq!(read_input_from(input.as_bytes(), true).unwrap(), input);
         input.push(' ');
         assert_eq!(
