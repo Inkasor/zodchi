@@ -74,6 +74,11 @@ pub fn checkpoint(events: &[Value]) -> Option<Value> {
             }
             Some(EXIT) | Some("stop") if event["providerWait"].is_object() => {
                 if let Some(wait) = state.as_mut() {
+                    for field in ["evidence", "observation"] {
+                        if let Some(value) = event["providerWait"].get(field) {
+                            wait[field] = value.clone();
+                        }
+                    }
                     wait["stopReason"] = event["providerWait"]["stopReason"].clone();
                 }
             }
@@ -162,9 +167,10 @@ pub fn run<P: Probe, C: Clock>(
     let Some(deadline) = timestamp(&wait["deadline"]) else { return fail("Invalid recorded wait deadline."); };
     if wait["stopReason"] == "timed_out" { return Ok(wait); }
     let mut backoff = 20_000u64;
+    let mut expired_after_probe = false;
     loop {
         let remaining = deadline.saturating_sub(clock.now_ms());
-        if remaining <= 0 {
+        if expired_after_probe || remaining <= 0 {
             wait["stopReason"] = json!("timed_out");
             let id = journal.dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
             let run = journal.read_value("run.json").unwrap_or(Value::Null);
@@ -183,16 +189,21 @@ pub fn run<P: Probe, C: Clock>(
             Observation::Fatal(e) => ("fatal", e, None, Some("fatal")),
         };
         let changed = wait["evidence"] != evidence || wait["observation"] != kind;
-        if changed {
-            wait["evidence"] = evidence;
-            wait["observation"] = json!(kind);
-            journal.append(json!({ "kind": CHANGE, "step": spec.stage, "providerWait": wait }))?;
-            if kind == "pending" { backoff = 20_000; }
+        wait["evidence"] = evidence;
+        wait["observation"] = json!(kind);
+        // A probe can finish after its request timeout; the absolute deadline wins.
+        if clock.now_ms() >= deadline {
+            expired_after_probe = true;
+            continue;
         }
         if let Some(reason) = exit {
             wait["stopReason"] = json!(reason);
             journal.append(json!({ "kind": EXIT, "step": spec.stage, "reason": reason, "providerWait": wait }))?;
             return Ok(wait);
+        }
+        if changed {
+            journal.append(json!({ "kind": CHANGE, "step": spec.stage, "providerWait": wait }))?;
+            if kind == "pending" { backoff = 20_000; }
         }
         let remaining = deadline.saturating_sub(clock.now_ms()).max(0);
         let delay = retry_after.map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX))
@@ -239,6 +250,10 @@ mod tests {
             let expected = run(&mut journal, &spec, &mut OneProbe(Some(observation)), &mut clock).unwrap();
             assert_eq!(expected["stopReason"], reason);
             let events = journal.events().to_vec();
+            assert_eq!(events.iter().map(|event| event["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+                [ENTRY, EXIT]);
+            assert_eq!(events[1]["providerWait"]["evidence"], json!({"result": reason}));
+            assert_eq!(events[1]["providerWait"]["stopReason"], reason);
             drop(lock);
             drop(journal);
 
@@ -256,5 +271,18 @@ mod tests {
             drop(lock);
             fs::remove_dir_all(home).unwrap();
         }
+    }
+
+    #[test]
+    fn legacy_change_followed_by_exit_recovers_terminal_evidence() {
+        let events = vec![
+            json!({"kind": ENTRY, "providerWait": {"evidence": null, "observation": null, "stopReason": null}}),
+            json!({"kind": CHANGE, "providerWait": {"evidence": {"job": "green"}, "observation": "satisfied", "stopReason": null}}),
+            json!({"kind": EXIT, "providerWait": {"stopReason": "satisfied"}}),
+        ];
+        let wait = checkpoint(&events).unwrap();
+        assert_eq!(wait["evidence"], json!({"job": "green"}));
+        assert_eq!(wait["observation"], "satisfied");
+        assert_eq!(wait["stopReason"], "satisfied");
     }
 }

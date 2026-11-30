@@ -1242,7 +1242,7 @@ fn stage_batch(
                 finish_stage = stage;
                 "finished"
             }
-            "provider wait entered" | "provider wait changed" | "provider wait extended" => {
+            "provider wait entered" | "provider wait changed" | "provider wait extended" | "provider wait exited" => {
                 let visit = if kind == "provider wait extended" {
                     current
                 } else {
@@ -1655,6 +1655,37 @@ mod stage_wait_tests {
         assert!(stale(true, Some(STALE_SECONDS + 1), None));
         let last = last_state_event(&records[..3]).unwrap();
         assert_eq!(status_outcome(last, false, false, false), "interrupted");
+
+        // A legacy terminal change followed by an exit remains visible, as does a
+        // new single-record exit. Both retain the original stage entry time.
+        for legacy in [false, true] {
+            let mut completed = records[..3].to_vec();
+            if legacy {
+                completed.push(json!({"kind": "provider wait changed", "step": "checks", "providerWait": {
+                    "stage": "checks", "evidence": {"job": "green"}, "observation": "satisfied", "stopReason": null}}));
+            }
+            completed.push(json!({"kind": "provider wait exited", "step": "checks", "providerWait": {
+                "stage": "checks", "evidence": {"job": "green"}, "observation": "satisfied", "stopReason": "satisfied"}}));
+            completed.push(json!({"kind": "finished", "verdict": "approved"}));
+            let mut completed = journal(completed);
+            for (index, event) in completed.iter_mut().enumerate().skip(1) {
+                event["at"] = json!(format!("2026-11-28T00:{index:02}:00.000Z"));
+            }
+            let result = json!({"approved": true, "verdict": "approved"});
+            let early = scan("run", &run, &completed[..2], None, START).unwrap();
+            let tail = scan("run", &run, &completed, Some(&result), Some(early.position)).unwrap();
+            let replay = scan("run", &run, &completed, Some(&result), Some(early.position)).unwrap();
+            assert_eq!(tail.events, replay.events);
+            assert_eq!(tail.events.iter().map(|event| event["seq"].as_u64().unwrap()).collect::<Vec<_>>(),
+                (3..=completed.len() as u64).collect::<Vec<_>>());
+            let exit = &tail.events[tail.events.len() - 2];
+            assert_eq!(exit["kind"], "stage");
+            assert_eq!(exit["providerWait"]["stopReason"], "satisfied");
+            assert_eq!(exit["providerWait"]["evidence"], json!({"job": "green"}));
+            assert_eq!(exit["stageSince"], completed[0]["at"]);
+            assert_eq!(tail.events.last().unwrap()["kind"], "finished");
+            assert!(scan("run", &run, &completed, Some(&result), Some(tail.position)).unwrap().events.is_empty());
+        }
     }
 
     const START: Option<StagePosition> = Some(StagePosition {

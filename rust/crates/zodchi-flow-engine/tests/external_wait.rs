@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::{collections::VecDeque, fs, path::PathBuf, time::Duration};
+use std::{cell::Cell, collections::VecDeque, fs, path::PathBuf, rc::Rc, time::Duration};
 use zodchi_flow_engine::{external_wait::{self, Clock, Observation, Probe, Wait}, input_common::args_digest, journal::Journal};
 use zodchi_core::util::Result;
 
@@ -47,7 +47,7 @@ fn progress_is_durable_and_identical_observations_do_not_write_ticks() {
     assert_eq!(clock.sleeps, [20_000, 20_000, 40_000, 20_000]);
     assert_eq!(probe.timeouts, [300_000, 280_000, 260_000, 220_000, 200_000]);
     assert_eq!(journal.events().iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["provider wait entered", "provider wait changed", "provider wait changed", "provider wait changed", "provider wait changed", "provider wait exited"]);
+        ["provider wait entered", "provider wait changed", "provider wait changed", "provider wait changed", "provider wait exited"]);
     assert_eq!(external_wait::checkpoint(journal.events()).unwrap(), result);
     drop(_lock);
     fs::remove_dir_all(home).unwrap();
@@ -68,7 +68,37 @@ fn retry_delays_are_honored_and_identical_provider_errors_are_coalesced() {
     assert_eq!(clock.sleeps, [75_000, 75_000]);
     assert_eq!(probe.timeouts, [300_000, 225_000, 150_000]);
     assert_eq!(result["stopReason"], "negative");
-    assert_eq!(journal.events().iter().filter(|event| event["kind"] == "provider wait changed").count(), 2);
+    assert_eq!(journal.events().iter().filter(|event| event["kind"] == "provider wait changed").count(), 1);
+    drop(lock);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn terminal_observation_at_deadline_times_out_with_evidence() {
+    struct SharedClock(Rc<Cell<i128>>);
+    impl Clock for SharedClock {
+        fn now_ms(&self) -> i128 { self.0.get() }
+        fn sleep(&mut self, _: Duration) { panic!("unexpected sleep"); }
+        fn jitter(&mut self, _: u64) -> u64 { panic!("unexpected jitter"); }
+    }
+    struct LateProbe(Rc<Cell<i128>>);
+    impl Probe for LateProbe {
+        fn probe(&mut self, timeout: Duration) -> Result<Observation> {
+            assert_eq!(timeout, Duration::from_secs(300));
+            self.0.set(300_000);
+            Ok(Observation::Satisfied(json!({"job": "green"})))
+        }
+    }
+    let (home, mut journal, _) = fixture();
+    let lock = journal.lock().unwrap();
+    let time = Rc::new(Cell::new(0));
+    let result = external_wait::run(&mut journal, &spec(), &mut LateProbe(time.clone()), &mut SharedClock(time)).unwrap();
+    assert_eq!(result["stopReason"], "timed_out");
+    assert_eq!(result["observation"], "satisfied");
+    assert_eq!(result["evidence"], json!({"job": "green"}));
+    assert_eq!(journal.events().last().unwrap()["kind"], "stop");
+    assert_eq!(external_wait::checkpoint(journal.events()).unwrap(), result);
+    assert!(!journal.events().iter().any(|event| event["kind"] == "provider wait exited"));
     drop(lock);
     fs::remove_dir_all(home).unwrap();
 }
