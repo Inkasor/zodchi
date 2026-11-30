@@ -104,6 +104,55 @@ fn terminal_observation_at_deadline_times_out_with_evidence() {
 }
 
 #[test]
+fn failed_probe_at_deadline_times_out_with_retained_evidence() {
+    struct SharedClock(Rc<Cell<i128>>);
+    impl Clock for SharedClock {
+        fn now_ms(&self) -> i128 { self.0.get() }
+        fn sleep(&mut self, duration: Duration) { self.0.set(self.0.get() + duration.as_millis() as i128); }
+        fn jitter(&mut self, normal_ms: u64) -> u64 { normal_ms }
+    }
+    struct FailingProbe { time: Rc<Cell<i128>>, calls: u8 }
+    impl Probe for FailingProbe {
+        fn probe(&mut self, timeout: Duration) -> Result<Observation> {
+            self.calls += 1;
+            if self.calls == 1 {
+                assert_eq!(timeout, Duration::from_secs(300));
+                Ok(pending("running"))
+            } else {
+                assert_eq!(timeout, Duration::from_secs(280));
+                self.time.set(300_000);
+                zodchi_core::util::fail("provider probe failed")
+            }
+        }
+    }
+    let (home, mut journal, _) = fixture();
+    let lock = journal.lock().unwrap();
+    let time = Rc::new(Cell::new(0));
+    let mut probe = FailingProbe { time: time.clone(), calls: 0 };
+    let result = external_wait::run(&mut journal, &spec(), &mut probe, &mut SharedClock(time)).unwrap();
+    assert_eq!(probe.calls, 2);
+    assert_eq!(result["stopReason"], "timed_out");
+    assert_eq!(result["observation"], "pending");
+    assert_eq!(result["evidence"], json!({"job": "running"}));
+    let stop = journal.events().last().unwrap();
+    assert_eq!(stop["kind"], "stop");
+    assert_eq!(stop["what"], "timed_out");
+    assert_eq!(stop["providerWait"], result);
+    assert_eq!(external_wait::checkpoint(journal.events()).unwrap(), result);
+    drop(lock);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn unrecognized_wait_record_is_reported() {
+    let event = json!({"kind": "provider wait changed", "seq": 12, "providerWait": {
+        "evidence": {"job": "unknown"}, "observation": "unknown"}});
+    let error = external_wait::checked_checkpoint(&[event]).unwrap_err().to_string();
+    assert!(error.contains("provider wait changed"));
+    assert!(error.contains("12"));
+}
+
+#[test]
 fn expiry_clips_retry_delay_and_extension_is_checked_and_durable() {
     let (home, mut journal, run) = fixture();
     let lock = journal.lock().unwrap();

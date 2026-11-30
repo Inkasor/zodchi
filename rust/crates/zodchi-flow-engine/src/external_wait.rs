@@ -56,11 +56,20 @@ fn timestamp(value: &Value) -> Option<i128> { value.as_str().and_then(parse_iso_
 
 /// Recover the latest checkpoint, including its last normalized evidence.
 pub fn checkpoint(events: &[Value]) -> Option<Value> {
+    checked_checkpoint(events).ok().flatten()
+}
+
+/// Reject unrecognized provider-wait records rather than reconstructing incomplete state.
+pub fn checked_checkpoint(events: &[Value]) -> Result<Option<Value>> {
     let mut state: Option<Value> = None;
     for event in events {
         match event["kind"].as_str() {
             Some(ENTRY) => state = Some(event["providerWait"].clone()),
             Some(CHANGE) => {
+                if !matches!(event["providerWait"]["observation"].as_str(), Some("pending" | "retryable"))
+                    || event["providerWait"].get("evidence").is_none() {
+                    return fail(format!("Unrecognized provider wait changed record: {event}"));
+                }
                 if let Some(wait) = state.as_mut() {
                     wait["evidence"] = event["providerWait"]["evidence"].clone();
                     wait["observation"] = event["providerWait"]["observation"].clone();
@@ -72,7 +81,19 @@ pub fn checkpoint(events: &[Value]) -> Option<Value> {
                     wait["stopReason"] = Value::Null;
                 }
             }
-            Some(EXIT) | Some("stop") if event["providerWait"].is_object() => {
+            Some(EXIT) => {
+                let record = &event["providerWait"];
+                if !matches!(record["stopReason"].as_str(), Some("satisfied" | "negative" | "fatal"))
+                    || record["observation"] != record["stopReason"] || record.get("evidence").is_none() {
+                    return fail(format!("Unrecognized provider wait exited record: {event}"));
+                }
+                if let Some(wait) = state.as_mut() {
+                    wait["evidence"] = record["evidence"].clone();
+                    wait["observation"] = record["observation"].clone();
+                    wait["stopReason"] = record["stopReason"].clone();
+                }
+            }
+            Some("stop") if event["providerWait"].is_object() => {
                 if let Some(wait) = state.as_mut() {
                     for field in ["evidence", "observation"] {
                         if let Some(value) = event["providerWait"].get(field) {
@@ -90,7 +111,7 @@ pub fn checkpoint(events: &[Value]) -> Option<Value> {
             _ => {}
         }
     }
-    state
+    Ok(state)
 }
 
 /// Apply an operator-supplied extension under the run lock, after `journal.load()`.
@@ -103,7 +124,7 @@ pub fn approve_extension(
         return fail("The original args do not match their recorded digest.");
     }
     let extension = &approval["waitExtension"];
-    let Some(wait) = checkpoint(journal.events()) else { return fail("No provider wait checkpoint."); };
+    let Some(wait) = checked_checkpoint(journal.events())? else { return fail("No provider wait checkpoint."); };
     let digest = sha256_hex(approval.to_string());
     let previous = &extension["previousDeadline"];
     let new = &extension["newDeadline"];
@@ -140,7 +161,7 @@ pub fn run<P: Probe, C: Clock>(
         || spec.cap.is_some_and(|cap| parse_iso_ms(cap).is_none_or(|cap| initial_deadline > cap)) {
         return fail("Invalid provider wait checkpoint.");
     }
-    let prior = checkpoint(journal.events());
+    let prior = checked_checkpoint(journal.events())?;
     let prior = prior.filter(|prior| {
         prior["key"] == spec.key || prior["stopReason"].is_null() || prior["stopReason"] == "timed_out"
     });
@@ -181,7 +202,13 @@ pub fn run<P: Probe, C: Clock>(
             return Ok(wait);
         }
         let timeout = Duration::from_millis(u64::try_from(remaining).unwrap_or(u64::MAX));
-        let (kind, evidence, retry_after, exit) = match probe.probe(timeout)? {
+        let result = probe.probe(timeout);
+        let expired = clock.now_ms() >= deadline;
+        if expired && result.is_err() {
+            expired_after_probe = true;
+            continue;
+        }
+        let (kind, evidence, retry_after, exit) = match result? {
             Observation::Pending(e) => ("pending", e, None, None),
             Observation::Satisfied(e) => ("satisfied", e, None, Some("satisfied")),
             Observation::Negative(e) => ("negative", e, None, Some("negative")),
@@ -192,7 +219,7 @@ pub fn run<P: Probe, C: Clock>(
         wait["evidence"] = evidence;
         wait["observation"] = json!(kind);
         // A probe can finish after its request timeout; the absolute deadline wins.
-        if clock.now_ms() >= deadline {
+        if expired {
             expired_after_probe = true;
             continue;
         }
@@ -273,16 +300,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_change_followed_by_exit_recovers_terminal_evidence() {
-        let events = vec![
-            json!({"kind": ENTRY, "providerWait": {"evidence": null, "observation": null, "stopReason": null}}),
-            json!({"kind": CHANGE, "providerWait": {"evidence": {"job": "green"}, "observation": "satisfied", "stopReason": null}}),
-            json!({"kind": EXIT, "providerWait": {"stopReason": "satisfied"}}),
-        ];
-        let wait = checkpoint(&events).unwrap();
-        assert_eq!(wait["evidence"], json!({"job": "green"}));
-        assert_eq!(wait["observation"], "satisfied");
-        assert_eq!(wait["stopReason"], "satisfied");
-    }
 }

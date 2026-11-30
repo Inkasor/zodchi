@@ -237,7 +237,7 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     if let Some(saved) = saved_write(&events) {
         result["savedWrite"] = saved.clone();
     }
-    if let Some(wait) = crate::external_wait::checkpoint(&events) {
+    if let Some(wait) = crate::external_wait::checked_checkpoint(&events)? {
         result["providerWait"] = wait;
     }
     if let Some(details) = hooks.details {
@@ -616,6 +616,7 @@ impl Journal {
                 Err(e) => return fail(format!("The journal {} is broken at line {}: {e}. Nothing was run; look at it before resuming.", file.display(), n + 1)),
             }
         }
+        crate::external_wait::checked_checkpoint(&events)?;
         Ok((events, end))
     }
 

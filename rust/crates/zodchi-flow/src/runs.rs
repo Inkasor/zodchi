@@ -190,7 +190,7 @@ fn read_state(
     let workflow = row["workflow"].as_str().unwrap_or_default().to_owned();
     row["status"] = json!(status);
     row["step"] = last["step"].clone();
-    if let Some(wait) = zodchi_flow_engine::external_wait::checkpoint(events) {
+    if let Some(wait) = zodchi_flow_engine::external_wait::checked_checkpoint(events)? {
         row["providerWait"] = wait;
     }
     if status == "waiting" {
@@ -1144,6 +1144,7 @@ fn stage_batch(
         live,
         view,
     } = snapshot;
+    zodchi_flow_engine::external_wait::checked_checkpoint(records)?;
     let Some(workflow) = run["workflow"].as_str().filter(|name| !name.is_empty()) else {
         return fail(format!("The journal for {id} has no workflow in run.json."));
     };
@@ -1340,7 +1341,7 @@ fn stage_batch(
             point,
             event["at"].as_str().and_then(parse_iso_ms),
         );
-        if let Some(wait) = zodchi_flow_engine::external_wait::checkpoint(&records[..=index]) {
+        if let Some(wait) = zodchi_flow_engine::external_wait::checked_checkpoint(&records[..=index])? {
             row["providerWait"] = wait;
         }
         if view != StageView::Text {
@@ -1656,14 +1657,8 @@ mod stage_wait_tests {
         let last = last_state_event(&records[..3]).unwrap();
         assert_eq!(status_outcome(last, false, false, false), "interrupted");
 
-        // A legacy terminal change followed by an exit remains visible, as does a
-        // new single-record exit. Both retain the original stage entry time.
-        for legacy in [false, true] {
+        {
             let mut completed = records[..3].to_vec();
-            if legacy {
-                completed.push(json!({"kind": "provider wait changed", "step": "checks", "providerWait": {
-                    "stage": "checks", "evidence": {"job": "green"}, "observation": "satisfied", "stopReason": null}}));
-            }
             completed.push(json!({"kind": "provider wait exited", "step": "checks", "providerWait": {
                 "stage": "checks", "evidence": {"job": "green"}, "observation": "satisfied", "stopReason": "satisfied"}}));
             completed.push(json!({"kind": "finished", "verdict": "approved"}));
