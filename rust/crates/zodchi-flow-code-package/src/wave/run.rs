@@ -235,6 +235,8 @@ pub(crate) struct FinalFacts {
 pub(crate) struct Projection {
     pub facts: HashMap<String, NodeFacts>,
     pub details: HashMap<String, PackageFact>,
+    /// Open integration intents, keyed by node.
+    pub integration_started: HashMap<String, Value>,
     pub state: WaveState,
     pub generation: Generation,
     /// The last green integration of this generation, or its base.
@@ -294,7 +296,7 @@ pub(crate) fn plan_tick(plan: &Plan, projection: &Projection) -> Tick {
             } else if projection
                 .details
                 .get(&node.id)
-                .is_some_and(|detail| detail.interrupted)
+                .is_some_and(|detail| detail.interrupted || detail.answered_seq.is_some())
             {
                 resume.push((node.id.clone(), attempt.run_id.clone()));
             }
@@ -418,41 +420,7 @@ pub(crate) fn reconcile(
             return escalate(home, wave, journal, frozen, plan);
         }
         let mut changed = !tick.idle();
-        for (node, id) in &tick.resume {
-            let pending = pending_resume(journal.events(), wave, node, id);
-            let seq = if let Some(intent) = pending {
-                intent["seq"]
-                    .as_u64()
-                    .ok_or_else(|| GatewayError("Invalid resume intent sequence".into()))?
-            } else {
-                journal.append(
-                    json!({"kind": "wave-resume-intent", "wave": wave, "node": node,
-                    "runId": id, "dispatchMarker": true}),
-                )?;
-                journal
-                    .events()
-                    .last()
-                    .and_then(|event| event["seq"].as_u64())
-                    .ok_or_else(|| GatewayError("Missing resume intent sequence".into()))?
-            };
-            cut("wave resume intent");
-            let (package, _) = Journal::open(home, id)?;
-            package.write_value(
-                &resume_marker(wave, seq),
-                &json!({"wave": wave, "node": node, "seq": seq}),
-            )?;
-            cut("wave resume dispatch marker");
-            match (hooks.resume_package)(id) {
-                Ok(exit) => journal.append(
-                    json!({"kind": "wave-resume-result", "wave": wave, "node": node,
-                    "runId": id, "code": exit.code, "result": exit.result}),
-                )?,
-                Err(error) => journal.append(
-                    json!({"kind": "wave-resume-result", "wave": wave, "node": node,
-                    "runId": id, "code": 2, "error": error.0}),
-                )?,
-            };
-        }
+        dispatch_resumes(home, wave, journal, &projection, &tick, hooks)?;
         if let Some(node) = &tick.integrate {
             integrate_node(home, wave, journal, plan, &projection, node)?;
             // The tip moved or a rework is due: schedule launches from a fresh projection.
@@ -477,6 +445,68 @@ pub(crate) fn reconcile(
         std::thread::sleep(std::time::Duration::from_secs(delay));
         delay = next_delay(delay, changed);
     }
+}
+
+// Dispatch every projected continuation before starting a potentially long integration.
+fn dispatch_resumes(
+    home: &Path,
+    wave: &str,
+    journal: &mut Journal,
+    projection: &Projection,
+    tick: &Tick,
+    hooks: Hooks,
+) -> Result<()> {
+    for (node, id) in &tick.resume {
+        let answer = projection.details[node].answered_seq;
+        if answer.is_some() && package_fact(home, id)?.answered_seq != answer {
+            // The package acquired a worker or advanced since the tick.
+            continue;
+        }
+        let pending = pending_resume(journal.events(), wave, node, id);
+        // An undispatched interruption intent may precede a new owner
+        // answer. Supersede it explicitly so this continuation stays free.
+        let supersedes = pending.filter(|intent| answer.is_some() && intent["reason"] != "answered")
+            .and_then(|intent| intent["seq"].as_u64());
+        let seq = if let Some(intent) = pending.filter(|_| supersedes.is_none()) {
+            intent["seq"]
+                .as_u64()
+                .ok_or_else(|| GatewayError("Invalid resume intent sequence".into()))?
+        } else {
+            let mut intent = json!({"kind": "wave-resume-intent", "wave": wave, "node": node,
+                "runId": id, "dispatchMarker": true});
+            if let Some(seq) = answer {
+                intent["reason"] = json!("answered");
+                intent["answerSeq"] = json!(seq);
+            }
+            if let Some(seq) = supersedes {
+                intent["supersedes"] = json!(seq);
+            }
+            journal.append(intent)?;
+            journal
+                .events()
+                .last()
+                .and_then(|event| event["seq"].as_u64())
+                .ok_or_else(|| GatewayError("Missing resume intent sequence".into()))?
+        };
+        cut("wave resume intent");
+        let (package, _) = Journal::open(home, id)?;
+        package.write_value(
+            &resume_marker(wave, seq),
+            &json!({"wave": wave, "node": node, "seq": seq}),
+        )?;
+        cut("wave resume dispatch marker");
+        match (hooks.resume_package)(id) {
+            Ok(exit) => journal.append(
+                json!({"kind": "wave-resume-result", "wave": wave, "node": node,
+                "runId": id, "code": exit.code, "result": exit.result}),
+            )?,
+            Err(error) => journal.append(
+                json!({"kind": "wave-resume-result", "wave": wave, "node": node,
+                "runId": id, "code": 2, "error": error.0}),
+            )?,
+        };
+    }
+    Ok(())
 }
 
 /// Reconciler backoff: 2, 4, 8, then at most 10 seconds; any change restarts it.
@@ -1326,6 +1356,7 @@ pub(crate) fn project_wave(
     // The tip is the commit of the last green integration of this generation.
     let mut tip = generation.base.clone();
     let mut integrated = HashMap::new();
+    let mut integration_started = HashMap::new();
     // An amendment starts at the previous checked tip, which already contains
     // these dependencies. Retargets instead rebuild the entire graph.
     if let Some(amend) = events
@@ -1408,6 +1439,7 @@ pub(crate) fn project_wave(
                 let mut fact = package_fact(home, id).unwrap_or_else(|error| PackageFact {
                     outcome: Outcome::Unknown,
                     interrupted: false,
+                    answered_seq: None,
                     cause: Some(format!("cannot observe package {id}: {}", error.0)),
                     question: None,
                     reply: None,
@@ -1415,18 +1447,34 @@ pub(crate) fn project_wave(
                 });
                 // A lost or rejected resume response is ambiguous. Do not
                 // spend another resume until the owner resolves it.
+                // A successful launch followed by the same answer and a dead
+                // worker is a new interruption, not another free continuation.
+                let last_resume = events.iter().rev().find(|event| {
+                    event["kind"] == "wave-resume-intent" && event["wave"] == wave
+                        && event["node"] == node.id && event["runId"] == id
+                });
+                let same_answer = fact.answered_seq.is_some_and(|seq| {
+                    last_resume.is_some_and(|intent| intent["reason"] == "answered"
+                        && intent["answerSeq"].as_u64() == Some(seq))
+                });
+                if fact.answered_seq.is_some_and(|seq| answered_dispatched(events, wave, &node.id, id, seq)) {
+                    fact.answered_seq = None;
+                    fact.interrupted = true;
+                }
                 let mut undispatched = false;
-                if fact.interrupted {
+                if fact.interrupted || fact.answered_seq.is_some() {
                     if let Some(intent) = pending_resume(events, wave, &node.id, id) {
-                        undispatched = resume_not_dispatched(home, id, wave, intent);
-                        if !undispatched {
+                        let safe = resume_not_dispatched(home, id, wave, intent);
+                        undispatched = safe && intent["reason"] != "answered";
+                        if !safe {
                             fact.interrupted = false;
+                            fact.answered_seq = None;
                             fact.outcome = Outcome::Unknown;
                             fact.cause = Some("package resume outcome is unknown or failed".into());
                             fact.question = Some("Inspect the package worker and journal before deciding whether to resume or close it.".into());
                             fact.reply = Some(format!("zodchi flow code-package --resume {id} --detach or zodchi flow close {id} --reason <text>"));
                         }
-                    } else if events
+                    } else if (fact.interrupted || same_answer) && events
                         .iter()
                         .rev()
                         .find(|event| {
@@ -1438,6 +1486,7 @@ pub(crate) fn project_wave(
                         .is_some_and(|event| event["code"] != 0)
                     {
                         fact.interrupted = false;
+                        fact.answered_seq = None;
                         fact.outcome = Outcome::Unknown;
                         fact.cause = Some("package resume outcome is unknown or failed".into());
                         fact.question = Some("Inspect the package worker and journal before deciding whether to resume or close it.".into());
@@ -1468,7 +1517,7 @@ pub(crate) fn project_wave(
                     run_id: String::new(),
                     outcome: outcome.clone(),
                 });
-                details.insert(node.id.clone(), PackageFact { outcome, interrupted: false,
+                details.insert(node.id.clone(), PackageFact { outcome, interrupted: false, answered_seq: None,
                     cause: Some(unknown.and_then(|event| event["cause"].as_str()).unwrap_or(
                         "launch intent has no linked run; recovery is required").into()),
                     question: unknown.map(|_| format!("Inspect launch intent ({wave}, {}, {attempt}), expected label {}. No automatic retry will be made.",
@@ -1483,6 +1532,11 @@ pub(crate) fn project_wave(
                 event["kind"] == "wave-resume-intent"
                     && event["wave"] == wave
                     && event["node"] == node.id
+                    && event["reason"] != "answered"
+                    && !events.iter().any(|later| later["kind"] == "wave-resume-intent"
+                        && later["wave"] == wave && later["node"] == node.id
+                        && later["supersedes"].as_u64().is_some()
+                        && later["supersedes"] == event["seq"])
             })
             .count() as u32)
             .saturating_sub(pending_credit);
@@ -1527,8 +1581,10 @@ pub(crate) fn project_wave(
                     }
                     Some(_) => {}
                     None => {
-                        node_facts.integrating =
-                            events.iter().any(|e| of_last(&e, "wave-integrate-intent"))
+                        if let Some(intent) = events.iter().find(|e| of_last(e, "wave-integrate-intent")) {
+                            node_facts.integrating = true;
+                            integration_started.insert(node.id.clone(), intent["at"].clone());
+                        }
                     }
                 }
             }
@@ -1596,6 +1652,7 @@ pub(crate) fn project_wave(
     Ok(Projection {
         facts,
         details,
+        integration_started,
         state,
         generation,
         tip,
@@ -1622,6 +1679,18 @@ fn pending_resume<'a>(events: &'a [Value], wave: &str, node: &str, id: &str) -> 
     } else {
         Some(intent)
     }
+}
+
+fn answered_dispatched(events: &[Value], wave: &str, node: &str, id: &str, seq: u64) -> bool {
+    events.iter().enumerate().any(|(i, intent)| {
+        intent["kind"] == "wave-resume-intent" && intent["wave"] == wave
+            && intent["node"] == node && intent["runId"] == id
+            && intent["reason"] == "answered" && intent["answerSeq"].as_u64() == Some(seq)
+            && events[i + 1..].iter().find(|event| {
+                (event["kind"] == "wave-resume-result" || event["kind"] == "wave-resume-intent")
+                    && event["wave"] == wave && event["node"] == node && event["runId"] == id
+            }).is_some_and(|result| result["kind"] == "wave-resume-result" && result["code"] == 0)
+    })
 }
 
 fn resume_marker(wave: &str, seq: u64) -> String {
@@ -1700,16 +1769,20 @@ pub(crate) fn report(wave: &str, plan: &Plan, projection: &Projection) -> Value 
             .last()
             .map(|a| a.run_id.as_str())
             .filter(|id| !id.is_empty());
-        if matches!(
+        let answered = matches!(state, NodeState::Running)
+            && detail.is_some_and(|d| d.answered_seq.is_some());
+        if answered || matches!(
             state,
             NodeState::Waiting(_) | NodeState::Failed | NodeState::Broken
         ) {
             let kind = match state {
+                _ if answered => "answered",
                 NodeState::Waiting(kind) => kind.as_str(),
                 _ if detail.is_some_and(|d| d.outcome == Outcome::Unknown) => "unknown",
                 _ => name,
             };
             let reply = match state {
+                _ if answered => Some(format!("zodchi flow wave resume {wave} --detach")),
                 NodeState::Waiting(_) => detail.and_then(|d| d.reply.clone()),
                 NodeState::Broken => Some(format!(
                     "zodchi flow wave skip {wave} {} --reason <text>",
@@ -1723,9 +1796,14 @@ pub(crate) fn report(wave: &str, plan: &Plan, projection: &Projection) -> Value 
                 "runId": run_id, "question": detail.and_then(|d| d.question.as_deref()),
                 "reply": reply}));
         }
-        nodes.push(json!({"id": node.id, "state": name, "cause": cause,
+        let mut item = json!({"id": node.id, "state": name, "cause": cause,
             "attempts": facts.attempts.len(), "infrastructureUsed": facts.infrastructure_used,
-            "workUsed": facts.work_used, "runId": run_id}));
+            "workUsed": facts.work_used, "runId": run_id});
+        if *state == NodeState::Integrating {
+            item["integrationStartedAt"] = projection.integration_started.get(&node.id).cloned().unwrap_or(Value::Null);
+            item["checkTimeoutMin"] = json!(node.isolated_args["checkTimeoutMin"].as_f64().unwrap_or(60.0));
+        }
+        nodes.push(item);
     }
     let f = &projection.final_facts;
     if projection.state.complete() {
@@ -1772,6 +1850,14 @@ pub(crate) fn report(wave: &str, plan: &Plan, projection: &Projection) -> Value 
     result
 }
 
+fn status_report(wave: &str, plan: &Plan, projection: &Projection, active: bool) -> Value {
+    let mut result = report(wave, plan, projection);
+    if active {
+        result["escalations"].as_array_mut().unwrap().retain(|e| e["kind"] != "answered");
+    }
+    result
+}
+
 /// Observe without taking the run lock or changing the journal.
 pub fn status(id: &str) -> Result<Exit> {
     let home = Config::new(None)?.home;
@@ -1785,7 +1871,7 @@ pub fn status(id: &str) -> Result<Exit> {
     let frozen = super::journal::with_fixes(&run["inputs"], &events)?;
     let plan = super::journal::restore(&frozen)?;
     let projection = project_wave(&home, id, &frozen, &plan, &events)?;
-    let mut result = report(id, &plan, &projection);
+    let mut result = status_report(id, &plan, &projection, active);
     if let Some(accepted) = finished.as_ref().filter(|r| r["verdict"] == "accepted by the owner") {
         result["verdict"] = accepted["verdict"].clone();
         result["ownerAcceptance"] = accepted["ownerAcceptance"].clone();
@@ -2218,6 +2304,8 @@ pub(crate) fn claim_holder(repo: &str, node: &Node, label: &str) -> Result<Optio
 pub(crate) struct PackageFact {
     pub outcome: Outcome,
     pub interrupted: bool,
+    /// Sequence of the owner decision awaiting a worker, if ready.
+    pub answered_seq: Option<u64>,
     pub cause: Option<String>,
     pub question: Option<String>,
     pub reply: Option<String>,
@@ -2239,10 +2327,11 @@ pub(crate) fn package_fact(home: &Path, id: &str) -> Result<PackageFact> {
     let events = journal.snapshot()?;
     let result = journal.read_value("result.json");
     let mut fact = project_package(id, &events, result.as_ref(), active, receipt.as_ref());
-    // The worker can publish approval while it still holds the run lock, even
-    // if it had not started at the first sample. Keep the attempt running until ownership clears.
-    if fact.outcome == Outcome::Approved && journal.active() {
+    // A worker can appear after the first liveness sample. Keep it running
+    // rather than integrating its approval or resuming its owner decision.
+    if (fact.outcome == Outcome::Approved || fact.answered_seq.is_some()) && journal.active() {
         fact.outcome = Outcome::Running;
+        fact.answered_seq = None;
     }
     Ok(fact)
 }
@@ -2260,13 +2349,18 @@ fn project_package(
     let mut fact = PackageFact {
         outcome: Outcome::Unknown,
         interrupted: false,
+        answered_seq: None,
         cause: None,
         question: None,
         reply: None,
         approved_at: None,
     };
     match status {
-        "running" | "ready" => fact.outcome = Outcome::Running,
+        "running" => fact.outcome = Outcome::Running,
+        "ready" => {
+            fact.outcome = Outcome::Running;
+            fact.answered_seq = last["seq"].as_u64();
+        }
         "waiting" => {
             fact.question = last["question"].as_str().map(str::to_owned);
             if last["scope"].is_array() {
@@ -2641,6 +2735,7 @@ mod tests {
         Projection {
             facts,
             details: HashMap::new(),
+            integration_started: HashMap::new(),
             state,
             tip: "base".into(),
             integrated: HashMap::new(),
@@ -2657,6 +2752,7 @@ mod tests {
         PackageFact {
             outcome,
             interrupted: false,
+            answered_seq: None,
             cause: None,
             question: None,
             reply: None,
@@ -2694,6 +2790,173 @@ mod tests {
         assert!(!resume_not_dispatched(&home, id, wave, &intent));
         let result = json!({"kind": "wave-resume-result", "wave": wave, "node": "a", "runId": id, "code": 0});
         assert!(pending_resume(&[intent, result], wave, "a", id).is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn answered_continuation_is_dispatched_before_integration_without_budget_charge() {
+        fn unused(_: &Value) -> Result<Exit> { panic!("unexpected hook") }
+        fn resume(_: &str) -> Result<Exit> {
+            Ok(Exit { code: 0, result: json!({"status":"submitted"}) })
+        }
+        let hooks = Hooks { start_package: unused, resume_package: resume, review: unused };
+        let home = std::env::temp_dir().join(format!("wave-answer-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let wave = "20261128-181615-000040";
+        let id = "20261128-181615-000041";
+        let other = "20261128-181615-000042";
+        let mut package = Journal::create(&home, id, &json!({"workflow":"code-package"})).unwrap();
+        package.append(json!({"kind":"waiting", "question":"Continue?"})).unwrap();
+        package.append(json!({"kind":"rerun", "ownerAnswer":"yes"})).unwrap();
+        let answer_seq = package.events().last().unwrap()["seq"].as_u64().unwrap();
+        let mut approved_package = Journal::create(&home, other, &json!({"workflow":"code-package"})).unwrap();
+        approved_package.write_value("result.json", &json!({"verdict":"approved"})).unwrap();
+        approved_package.append(json!({"kind":"finished", "verdict":"approved"})).unwrap();
+        let mut wave_journal = Journal::create(&home, wave, &json!({"workflow":"wave"})).unwrap();
+        for (node, run) in [("a", id), ("b", other)] {
+            wave_journal.append(json!({"kind":"wave-launch-intent", "wave":wave, "node":node, "attempt":1})).unwrap();
+            wave_journal.append(json!({"kind":"wave-launch-run", "wave":wave, "node":node, "attempt":1, "runId":run})).unwrap();
+        }
+        // An exhausted infrastructure budget cannot block an answered continuation.
+        for _ in 0..2 {
+            wave_journal.append(json!({"kind":"wave-resume-intent", "wave":wave, "node":"a", "runId":id})).unwrap();
+            wave_journal.append(json!({"kind":"wave-resume-result", "wave":wave, "node":"a", "runId":id, "code":0})).unwrap();
+        }
+        let plan = plan_of(vec![node("a", vec![]), node("b", vec![])], vec![vec!["a", "b"]], 2);
+        let project = |events: &[Value]| project_wave(&home, wave, &frozen(), &plan, events).unwrap();
+        let lock = package.lock().unwrap();
+        let live = project(wave_journal.events());
+        assert!(plan_tick(&plan, &live).resume.is_empty());
+        assert_eq!(live.details["a"].answered_seq, None);
+        drop(lock);
+        let ready = project(wave_journal.events());
+        let tick = plan_tick(&plan, &ready);
+        assert_eq!(tick.resume, vec![("a".into(), id.into())]);
+        assert_eq!(tick.integrate.as_deref(), Some("b"));
+        assert_eq!(ready.details["a"].answered_seq, Some(answer_seq));
+        let output = status_report(wave, &plan, &ready, false);
+        assert_eq!(output["escalations"][0]["kind"], "answered");
+        assert_eq!(output["escalations"][0]["reply"], format!("zodchi flow wave resume {wave} --detach"));
+        assert!(status_report(wave, &plan, &ready, true)["escalations"].as_array().unwrap().is_empty());
+        dispatch_resumes(&home, wave, &mut wave_journal, &ready, &tick, hooks).unwrap();
+        let intent = wave_journal.events().iter().rev().find(|e| e["kind"] == "wave-resume-intent").unwrap();
+        assert_eq!(intent["reason"], "answered");
+        assert_eq!(intent["answerSeq"], answer_seq);
+        assert!(package.file(&resume_marker(wave, intent["seq"].as_u64().unwrap())).exists());
+        let lost_again = project(wave_journal.events());
+        assert_eq!(lost_again.facts["a"].infrastructure_used, 2);
+        assert_eq!(lost_again.facts["a"].work_used, 0);
+        assert_eq!(lost_again.details["a"].cause.as_deref(), Some("infrastructure resume budget exhausted"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn answered_pending_marker_is_not_dispatched_twice() {
+        let home = std::env::temp_dir().join(format!("wave-answer-marker-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let wave = "20261128-181615-000050";
+        let id = "20261128-181615-000051";
+        let mut package = Journal::create(&home, id, &json!({"workflow":"code-package"})).unwrap();
+        package.append(json!({"kind":"scope allowed"})).unwrap();
+        let answer_seq = package.events().last().unwrap()["seq"].as_u64().unwrap();
+        let mut journal = Journal::create(&home, wave, &json!({"workflow":"wave"})).unwrap();
+        journal.append(json!({"kind":"wave-launch-intent", "wave":wave, "node":"a", "attempt":1})).unwrap();
+        journal.append(json!({"kind":"wave-launch-run", "wave":wave, "node":"a", "attempt":1, "runId":id})).unwrap();
+        journal.append(json!({"kind":"wave-resume-intent", "wave":wave, "node":"a", "runId":id,
+            "reason":"answered", "answerSeq":answer_seq, "dispatchMarker":true})).unwrap();
+        let seq = journal.events().last().unwrap()["seq"].as_u64().unwrap();
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 1);
+        let before = project_wave(&home, wave, &frozen(), &plan, journal.events()).unwrap();
+        assert_eq!(plan_tick(&plan, &before).resume.len(), 1);
+        assert_eq!(before.facts["a"].infrastructure_used, 0);
+        package.write_value(&resume_marker(wave, seq), &json!({"seq":seq})).unwrap();
+        let after = project_wave(&home, wave, &frozen(), &plan, journal.events()).unwrap();
+        assert!(plan_tick(&plan, &after).resume.is_empty());
+        assert_eq!(after.details["a"].outcome, Outcome::Unknown);
+        assert_eq!(after.facts["a"].infrastructure_used, 0);
+        journal.append(json!({"kind":"wave-resume-result", "wave":wave, "node":"a", "runId":id, "code":0})).unwrap();
+        let lost = project_wave(&home, wave, &frozen(), &plan, journal.events()).unwrap();
+        assert!(lost.details["a"].interrupted);
+        assert_eq!(lost.details["a"].answered_seq, None);
+        assert_eq!(plan_tick(&plan, &lost).resume.len(), 1);
+        journal.append(json!({"kind":"wave-resume-intent", "wave":wave, "node":"a", "runId":id})).unwrap();
+        journal.append(json!({"kind":"wave-resume-result", "wave":wave, "node":"a", "runId":id, "code":0})).unwrap();
+        let lost_again = project_wave(&home, wave, &frozen(), &plan, journal.events()).unwrap();
+        assert!(lost_again.details["a"].interrupted);
+        assert_eq!(lost_again.facts["a"].infrastructure_used, 1);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn answer_supersedes_an_undispatched_interruption_intent_without_charging_it() {
+        fn unused(_: &Value) -> Result<Exit> { panic!("unexpected hook") }
+        fn resume(_: &str) -> Result<Exit> { Ok(Exit { code: 0, result: json!({}) }) }
+        let hooks = Hooks { start_package: unused, resume_package: resume, review: unused };
+        let home = std::env::temp_dir().join(format!("wave-answer-supersede-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let wave = "20261128-181615-000070";
+        let id = "20261128-181615-000071";
+        let mut package = Journal::create(&home, id, &json!({"workflow":"code-package"})).unwrap();
+        package.append(json!({"kind":"writer grant"})).unwrap();
+        let mut journal = Journal::create(&home, wave, &json!({"workflow":"wave"})).unwrap();
+        journal.append(json!({"kind":"wave-launch-intent", "wave":wave, "node":"a", "attempt":1})).unwrap();
+        journal.append(json!({"kind":"wave-launch-run", "wave":wave, "node":"a", "attempt":1, "runId":id})).unwrap();
+        journal.append(json!({"kind":"wave-resume-intent", "wave":wave, "node":"a", "runId":id, "dispatchMarker":true})).unwrap();
+        let old_seq = journal.events().last().unwrap()["seq"].as_u64().unwrap();
+        let plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 1);
+        let p = project_wave(&home, wave, &frozen(), &plan, journal.events()).unwrap();
+        assert_eq!(p.facts["a"].infrastructure_used, 0);
+        let tick = plan_tick(&plan, &p);
+        dispatch_resumes(&home, wave, &mut journal, &p, &tick, hooks).unwrap();
+        let new_intent = journal.events().iter().rev().find(|e| e["kind"] == "wave-resume-intent").unwrap();
+        assert_eq!(new_intent["supersedes"], old_seq);
+        assert_eq!(new_intent["reason"], "answered");
+        let after = project_wave(&home, wave, &frozen(), &plan, journal.events()).unwrap();
+        assert_eq!(after.facts["a"].infrastructure_used, 0);
+        assert!(after.details["a"].interrupted);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn all_engine_ready_events_project_as_answered_only_without_a_worker() {
+        for event in [json!({"kind":"scope allowed"}), json!({"kind":"protected dropped"}),
+            json!({"kind":"budget extended"}), json!({"kind":"writer grant"}),
+            json!({"kind":"provider wait extended"}), json!({"kind":"rerun", "ownerAnswer":"yes"})] {
+            let mut event = event;
+            event["seq"] = json!(3);
+            let idle = project_package("run", std::slice::from_ref(&event), None, false, None);
+            assert_eq!(idle.answered_seq, Some(3));
+            assert_eq!(idle.outcome, Outcome::Running);
+            let live = project_package("run", &[event], None, true, None);
+            assert_eq!(live.answered_seq, None);
+        }
+        let waiting = project_package("run", &[json!({"kind":"waiting", "seq":3})], None, false, None);
+        assert!(matches!(waiting.outcome, Outcome::Waiting(_)));
+        assert_eq!(waiting.answered_seq, None);
+    }
+
+    #[test]
+    fn open_integration_status_uses_intent_time_and_frozen_command_limit() {
+        let home = std::env::temp_dir().join(format!("wave-integration-status-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let wave = "20261128-181615-000060";
+        let id = "20261128-181615-000061";
+        let mut package = Journal::create(&home, id, &json!({"workflow":"code-package"})).unwrap();
+        package.write_value("result.json", &json!({"verdict":"approved"})).unwrap();
+        package.append(json!({"kind":"finished", "verdict":"approved"})).unwrap();
+        let mut plan = plan_of(vec![node("a", vec![])], vec![vec!["a"]], 1);
+        plan.packages[0].isolated_args = json!({"checkTimeoutMin":2.5});
+        let events = vec![json!({"kind":"wave-launch-intent", "wave":wave, "node":"a", "attempt":1}),
+            json!({"kind":"wave-launch-run", "wave":wave, "node":"a", "attempt":1, "runId":id}),
+            json!({"kind":"wave-integrate-intent", "generation":1, "node":"a", "attempt":1,
+                "at":"2026-11-30T12:34:56.000Z"})];
+        let p = project_wave(&home, wave, &frozen(), &plan, &events).unwrap();
+        let output = report(wave, &plan, &p);
+        assert_eq!(output["nodes"][0]["state"], "integrating");
+        assert_eq!(output["nodes"][0]["integrationStartedAt"], "2026-11-30T12:34:56.000Z");
+        assert_eq!(output["nodes"][0]["checkTimeoutMin"], 2.5);
+        plan.packages[0].isolated_args = json!({});
+        assert_eq!(report(wave, &plan, &p)["nodes"][0]["checkTimeoutMin"], 60.0);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -3388,6 +3651,7 @@ mod tests {
             PackageFact {
                 outcome: Outcome::Waiting("scope".into()),
                 interrupted: false,
+                answered_seq: None,
                 cause: None,
                 question: Some("Allow?".into()),
                 reply: Some("zodchi flow reply run --allow-files <file.json>".into()),
