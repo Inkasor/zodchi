@@ -868,7 +868,7 @@ fn next_step<'a>(
 }
 
 fn review_screening(steps: &Map<String, Value>) -> Option<String> {
-    let mut fields = BTreeSet::new();
+    let mut fields: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
     for (step, review) in steps
         .iter()
         .filter(|(step, _)| matches!(step.as_str(), "review" | "review fix" | "review fix 2"))
@@ -877,7 +877,7 @@ fn review_screening(steps: &Map<String, Value>) -> Option<String> {
             if let (Some(field), Some(reason)) =
                 (entry["field"].as_str(), entry["reason"].as_str())
             {
-                fields.insert(format!("{step}: {field} ({reason})"));
+                fields.entry((step.as_str(), field)).or_default().insert(reason);
             }
         }
     }
@@ -885,9 +885,52 @@ fn review_screening(steps: &Map<String, Value>) -> Option<String> {
         format!(
             "Review screening removed text from {} field(s): {}.",
             fields.len(),
-            fields.into_iter().collect::<Vec<_>>().join("; ")
+            fields
+                .into_iter()
+                .map(|((step, field), reasons)| format!(
+                    "{step}: {field} ({})",
+                    reasons.into_iter().collect::<Vec<_>>().join(", ")
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_screening_counts_fields_once_and_sorts_reasons() {
+        let steps = json!({
+            "review": {"rejectedLines": [
+                {"field": "summary", "reason": "private-word"},
+                {"field": "summary", "reason": "credential"},
+                {"field": "summary", "reason": "credential"}
+            ]},
+            "draft": {"rejectedLines": [
+                {"field": "markdown", "reason": "private-word"}
+            ]}
+        });
+        assert_eq!(
+            review_screening(steps.as_object().unwrap()).as_deref(),
+            Some("Review screening removed text from 1 field(s): review: summary (credential, private-word).")
+        );
+
+        let steps = json!({
+            "review fix": {"rejectedLines": [
+                {"field": "summary", "reason": "private-word"}
+            ]},
+            "review": {"rejectedLines": [
+                {"field": "summary", "reason": "credential"}
+            ]}
+        });
+        assert_eq!(
+            review_screening(steps.as_object().unwrap()).as_deref(),
+            Some("Review screening removed text from 2 field(s): review: summary (credential); review fix: summary (private-word).")
+        );
+    }
 }
 
 fn review_question(review: &Value, steps: &Map<String, Value>) -> String {

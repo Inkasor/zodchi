@@ -1008,6 +1008,13 @@ impl Scrubber {
             })
     }
 
+    fn safe_label(&self, label: Option<String>) -> Option<String> {
+        label.filter(|label| {
+            self.input_lines(label).all(|(_, reason)| reason.is_none())
+                && self.design_lines(label).all(|(_, reason)| reason.is_none())
+        })
+    }
+
     /// Describe withheld input lines without exposing their values or source text.
     pub fn input_matches(&self, raw: &str) -> Vec<ScreeningMatch> {
         static URL: LazyLock<Regex> =
@@ -1091,6 +1098,7 @@ impl Scrubber {
                 };
                 let column_start = line[..range.start].chars().count() + 1;
                 let column_end = line[..range.end].chars().count().max(column_start);
+                let label = self.safe_label(label);
                 Some(ScreeningMatch {
                     line: index + 1,
                     column_start,
@@ -1175,6 +1183,7 @@ impl Scrubber {
                     "design-value"
                 };
                 let column_start = line[..range.start].chars().count() + 1;
+                let label = self.safe_label(label);
                 Some(ScreeningMatch {
                     line: index + 1,
                     column_start,
@@ -1269,6 +1278,52 @@ pub fn model_context(journal: &Journal) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostic_labels_are_screened_without_losing_metadata() {
+        let private_word = ["fixture", "hidden"].concat();
+        let scrubber = super::Scrubber { words: vec![private_word.clone()] };
+        let suffix = ["api", "_key"].concat();
+        let private_label = format!("{private_word}_{suffix}");
+        let clean_label = format!("public_{suffix}");
+        let short_value = ["sh", "ort"].concat();
+        let long_value = ["aBcDeF", "gH1234"].concat();
+
+        // Design classification gives the value priority over the private word.
+        for value in [&short_value, &long_value] {
+            let line = format!("  {private_label}={value}");
+            let item = scrubber.design_matches(&line).pop().unwrap();
+            assert_eq!((item.line, item.column_start, item.column_end), (1, 3, line.chars().count()));
+            assert_eq!(item.class, ["creden", "tial"].concat());
+            assert_eq!(item.rule_id, ["creden", "tial-setting"].concat());
+            assert_eq!((item.label, item.mask), (None, None));
+        }
+
+        // Input screening classifies the private word first, including for a long value.
+        let line = format!("  {private_label}={long_value}");
+        let item = scrubber.input_matches(&line).pop().unwrap();
+        assert_eq!(item.line, 1);
+        assert_eq!(item.column_start, 3);
+        assert_eq!(item.column_end, 2 + private_word.len());
+        assert_eq!(item.class, "private-word");
+        assert_eq!(item.rule_id, "private-word");
+        assert_eq!((item.label, item.mask), (None, None));
+
+        for value in [&short_value, &long_value] {
+            let line = format!("  {clean_label}={value}");
+            let item = scrubber.design_matches(&line).pop().unwrap();
+            assert_eq!(item.label.as_deref(), Some(clean_label.as_str()));
+            assert_eq!(item.mask, Some(super::SCREENING_MASK));
+        }
+        let line = format!("  {clean_label}={long_value}");
+        let item = scrubber.input_matches(&line).pop().unwrap();
+        assert_eq!(item.label.as_deref(), Some(clean_label.as_str()));
+        assert_eq!(item.mask, Some(super::SCREENING_MASK));
+
+        let shaped = format!("{}{}", ["s", "k-"].concat(), "a".repeat(20));
+        assert_eq!(scrubber.safe_label(Some(shaped)), None);
+        assert_eq!(scrubber.safe_label(Some(private_label)), None);
+    }
+
     #[test]
     fn ordinary_prose_names_and_documentation_remain_available() {
         let scrubber = super::Scrubber { words: vec![] };
