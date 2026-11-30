@@ -276,8 +276,22 @@ pub(crate) fn record_standard_reply(
             "Run {id} must be waiting or stopped to receive a reply."
         ));
     };
+    let form = registry::for_run(run)
+        .and_then(|entry| entry.answer_form)
+        .and_then(|hook| hook(id, run, waiting));
+    let raw = if form.is_some() && policy.read_text.is_none() && policy.media_decision.is_none() {
+        let raw = read_input(file, false)?;
+        form.as_ref()
+            .unwrap()
+            .parse(raw.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES)?;
+        Some(raw)
+    } else {
+        None
+    };
     let text = if let Some(read_text) = policy.read_text {
         read_text(journal, config, run, Path::new(file))?
+    } else if let Some(raw) = &raw {
+        scrub(config, raw.trim(), &private_places(config, run))?
     } else {
         sanitized(config, run, file, policy.media_decision.is_some())?
     };
@@ -287,7 +301,13 @@ pub(crate) fn record_standard_reply(
     if let Some(validate) = policy.media_decision {
         validate(waiting, &text)?;
     }
+    let parsed = form
+        .map(|form| form.parse(text.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES))
+        .transpose()?;
     let mut event = json!({ "kind": "rerun", "step": step, "ownerAnswer": text });
+    if let Some(parsed) = parsed {
+        event["parsedOwnerAnswer"] = parsed.to_json();
+    }
     // A free-text answer to several displayed decisions does not explicitly mark any number answered.
     let mut answered = waiting["decisions"].is_array().then(Vec::new);
     let mut remaining = Vec::new();

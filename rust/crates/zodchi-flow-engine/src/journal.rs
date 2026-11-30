@@ -145,6 +145,7 @@ pub struct PendingRemark {
     pub id: String,
     pub text: String,
     pub after_step: Option<String>,
+    pub target_role: Option<String>,
 }
 
 /// Completion requires both a finished event and a stored result with a closed claim.
@@ -259,13 +260,19 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
         result["writerToolDenials"] = json!({ "count": denials.count(), "latest": latest });
     }
     if run["workflow"] == WORKFLOW {
-        let pending = journal.pending_remarks(&events)?;
+        let pending = journal.all_pending_remarks(&events)?;
         if !pending.is_empty() {
             result["pendingRemarks"] = json!(pending
                 .into_iter()
-                .map(|remark| json!({
-                    "remarkId": remark.id, "text": remark.text, "afterStep": remark.after_step,
-                }))
+                .map(|remark| {
+                    let mut value = json!({
+                        "remarkId": remark.id, "text": remark.text, "afterStep": remark.after_step,
+                    });
+                    if let Some(role) = remark.target_role {
+                        value["targetRole"] = json!(role);
+                    }
+                    value
+                })
                 .collect::<Vec<_>>());
         }
     }
@@ -700,6 +707,29 @@ impl Journal {
     /// event marks the remarks attached to that attempt as delivered.
     #[doc(hidden)]
     pub fn pending_remarks(&self, events: &[Value]) -> Result<Vec<PendingRemark>> {
+        self.pending_remarks_for_role(events, None)
+    }
+
+    /// Returns untargeted remarks and those addressed to this model role.
+    /// Pass `None` when no role is known; targeted remarks remain pending.
+    pub fn pending_remarks_for_role(
+        &self,
+        events: &[Value],
+        role: Option<&str>,
+    ) -> Result<Vec<PendingRemark>> {
+        Ok(self
+            .all_pending_remarks(events)?
+            .into_iter()
+            .filter(|remark| {
+                remark
+                    .target_role
+                    .as_deref()
+                    .is_none_or(|target| Some(target) == role)
+            })
+            .collect())
+    }
+
+    fn all_pending_remarks(&self, events: &[Value]) -> Result<Vec<PendingRemark>> {
         let files = match fs::read_dir(self.file(PENDING_REMARKS)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -736,10 +766,17 @@ impl Journal {
             let Some(text) = value["text"].as_str() else {
                 continue;
             };
+            if value
+                .get("targetRole")
+                .is_some_and(|role| !role.is_null() && !role.is_string())
+            {
+                continue;
+            }
             pending.push(PendingRemark {
                 id: id.to_string(),
                 text: text.to_string(),
                 after_step: value["afterStep"].as_str().map(String::from),
+                target_role: value["targetRole"].as_str().map(String::from),
             });
         }
         pending.sort_by(|a, b| a.id.cmp(&b.id));
@@ -893,6 +930,45 @@ impl Journal {
                 Some((step.to_string(), event["result"].clone()))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod pending_remark_role_tests {
+    use super::*;
+
+    #[test]
+    fn targeted_remarks_wait_for_the_matching_role_and_completion() {
+        let root = std::env::temp_dir().join(format!("zodchi-remark-role-{}", new_run_id()));
+        let journal =
+            Journal::create(&root, "remark-role", &json!({ "workflow": "code-package" })).unwrap();
+        journal
+            .write_value("pending-remarks/01.json", &json!({ "text": "all" }))
+            .unwrap();
+        journal
+            .write_value(
+                "pending-remarks/02.json",
+                &json!({ "text": "writer", "targetRole": "writer" }),
+            )
+            .unwrap();
+        let ids = |events: &[Value], role: Option<&str>| -> Vec<String> {
+            journal
+                .pending_remarks_for_role(events, role)
+                .unwrap()
+                .into_iter()
+                .map(|remark| remark.id)
+                .collect()
+        };
+        assert_eq!(ids(&[], None), vec!["01"]);
+        assert_eq!(ids(&[], Some("reviewer")), vec!["01"]);
+        assert_eq!(ids(&[], Some("writer")), vec!["01", "02"]);
+        let mut events = vec![
+            json!({ "kind": "remarks attached", "step": "write", "attempt": 1, "remarkIds": ["01", "02"] }),
+        ];
+        assert_eq!(ids(&events, Some("writer")), vec!["01", "02"]);
+        events.push(json!({ "kind": "done", "step": "write", "attempt": 1 }));
+        assert!(ids(&events, Some("writer")).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
