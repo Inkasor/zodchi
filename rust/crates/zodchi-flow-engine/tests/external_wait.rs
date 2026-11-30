@@ -1,0 +1,119 @@
+use serde_json::{json, Value};
+use std::{collections::VecDeque, fs, path::PathBuf, time::Duration};
+use zodchi_flow_engine::{external_wait::{self, Clock, Observation, Probe, Wait}, input_common::args_digest, journal::Journal};
+use zodchi_core::util::Result;
+
+struct FakeClock { now: i128, sleeps: Vec<u64> }
+impl Clock for FakeClock {
+    fn now_ms(&self) -> i128 { self.now }
+    fn sleep(&mut self, duration: Duration) {
+        let ms = duration.as_millis() as u64;
+        self.sleeps.push(ms);
+        self.now += i128::from(ms);
+    }
+    fn jitter(&mut self, normal_ms: u64) -> u64 { normal_ms }
+}
+struct FakeProbe { observations: VecDeque<Observation>, timeouts: Vec<u64> }
+impl Probe for FakeProbe {
+    fn probe(&mut self, timeout: Duration) -> Result<Observation> {
+        self.timeouts.push(timeout.as_millis() as u64);
+        Ok(self.observations.pop_front().expect("unexpected probe"))
+    }
+}
+fn fixture() -> (PathBuf, Journal, Value) {
+    let home = std::env::temp_dir().join(format!("zodchi-wait-{:016x}", rand::random::<u64>()));
+    let args = json!({"approved": true});
+    let run = json!({"workflow": "example", "inputs": {"args": args, "argsSha256": args_digest(&args)}});
+    let journal = Journal::create(&home, "run", &run).unwrap();
+    (home, journal, run)
+}
+fn spec() -> Wait<'static> {
+    Wait { key: "ci", target: json!({"repository": "owner/repo"}), stage: "checks",
+        deadline: "1970-01-01T00:05:00Z", cap: Some("1970-01-01T00:10:00Z") }
+}
+fn pending(state: &str) -> Observation { Observation::Pending(json!({"job": state})) }
+
+#[test]
+fn progress_is_durable_and_identical_observations_do_not_write_ticks() {
+    let (home, mut journal, _) = fixture();
+    let _lock = journal.lock().unwrap();
+    let mut clock = FakeClock { now: 0, sleeps: vec![] };
+    let mut probe = FakeProbe { observations: VecDeque::from([
+        pending("missing"), pending("queued"), pending("queued"), pending("running"),
+        Observation::Satisfied(json!({"job": "green"})),
+    ]), timeouts: vec![] };
+    let result = external_wait::run(&mut journal, &spec(), &mut probe, &mut clock).unwrap();
+    assert_eq!(result["stopReason"], "satisfied");
+    assert_eq!(clock.sleeps, [20_000, 20_000, 40_000, 20_000]);
+    assert_eq!(probe.timeouts, [300_000, 280_000, 260_000, 220_000, 200_000]);
+    assert_eq!(journal.events().iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["provider wait entered", "provider wait changed", "provider wait changed", "provider wait changed", "provider wait changed", "provider wait exited"]);
+    assert_eq!(external_wait::checkpoint(journal.events()).unwrap(), result);
+    drop(_lock);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn retry_delays_are_honored_and_identical_provider_errors_are_coalesced() {
+    let (home, mut journal, _) = fixture();
+    let lock = journal.lock().unwrap();
+    let mut clock = FakeClock { now: 0, sleeps: vec![] };
+    let error = || Observation::Retryable {
+        evidence: json!({"error": "rate limited"}), retry_after: Some(Duration::from_secs(75)),
+    };
+    let mut probe = FakeProbe { observations: VecDeque::from([
+        error(), error(), Observation::Negative(json!({"job": "failed"})),
+    ]), timeouts: vec![] };
+    let result = external_wait::run(&mut journal, &spec(), &mut probe, &mut clock).unwrap();
+    assert_eq!(clock.sleeps, [75_000, 75_000]);
+    assert_eq!(probe.timeouts, [300_000, 225_000, 150_000]);
+    assert_eq!(result["stopReason"], "negative");
+    assert_eq!(journal.events().iter().filter(|event| event["kind"] == "provider wait changed").count(), 2);
+    drop(lock);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn expiry_clips_retry_delay_and_extension_is_checked_and_durable() {
+    let (home, mut journal, run) = fixture();
+    let lock = journal.lock().unwrap();
+    let mut clock = FakeClock { now: 290_000, sleeps: vec![] };
+    let mut probe = FakeProbe { observations: VecDeque::from([Observation::Retryable {
+        evidence: json!({"error": "throttled"}), retry_after: Some(Duration::from_secs(30)),
+    }]), timeouts: vec![] };
+    let timed_out = external_wait::run(&mut journal, &spec(), &mut probe, &mut clock).unwrap();
+    assert_eq!(timed_out["stopReason"], "timed_out");
+    assert_eq!(clock.sleeps, [10_000]);
+    assert_eq!(probe.timeouts, [10_000]);
+    assert!(external_wait::run(&mut journal, &Wait { key: "other", ..spec() }, &mut probe, &mut clock).is_err());
+    let count = journal.events().len();
+    external_wait::run(&mut journal, &spec(), &mut probe, &mut clock).unwrap();
+    assert_eq!(journal.events().len(), count);
+    let approval = json!({"waitExtension": {"runId": "run", "waitKey": "ci",
+        "previousDeadline": "1970-01-01T00:05:00Z", "newDeadline": "1970-01-01T00:07:00Z"}});
+    for (field, value) in [("runId", "other"), ("waitKey", "other"),
+        ("previousDeadline", "1970-01-01T00:04:00Z"), ("newDeadline", "1970-01-01T00:04:00Z"),
+        ("newDeadline", "1970-01-01T00:11:00Z")] {
+        let mut invalid = approval.clone();
+        invalid["waitExtension"][field] = json!(value);
+        assert!(external_wait::approve_extension(&mut journal, &run, "run", &invalid, clock.now).is_err());
+    }
+    let mut bad_run = run.clone();
+    bad_run["inputs"]["args"]["approved"] = json!(false);
+    assert!(external_wait::approve_extension(&mut journal, &bad_run, "run", &approval, clock.now).is_err());
+    assert!(external_wait::approve_extension(&mut journal, &run, "run", &approval, clock.now).unwrap());
+    assert!(!external_wait::approve_extension(&mut journal, &run, "run", &approval, clock.now).unwrap());
+    let mut overlapping = approval.clone();
+    overlapping["waitExtension"]["newDeadline"] = json!("1970-01-01T00:08:00Z");
+    assert!(external_wait::approve_extension(&mut journal, &run, "run", &overlapping, clock.now).is_err());
+    drop(lock);
+    let (mut journal, _) = Journal::open(&home, "run").unwrap();
+    let lock = journal.lock().unwrap();
+    journal.load().unwrap();
+    assert_eq!(external_wait::checkpoint(journal.events()).unwrap()["deadline"], "1970-01-01T00:07:00Z");
+    probe.observations.push_back(Observation::Satisfied(json!({"job": "green"})));
+    external_wait::run(&mut journal, &spec(), &mut probe, &mut clock).unwrap();
+    assert!(external_wait::approve_extension(&mut journal, &run, "run", &approval, clock.now).is_err());
+    drop(lock);
+    fs::remove_dir_all(home).unwrap();
+}

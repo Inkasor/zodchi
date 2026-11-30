@@ -29,6 +29,11 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const OLD_DAYS: u64 = 7;
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+fn stale(live: bool, age: Option<u64>, wait: Option<&Value>) -> bool {
+    live && age.is_some_and(|seconds| seconds > STALE_SECONDS)
+        && !wait.is_some_and(|wait| wait.is_object() && wait["stopReason"].is_null())
+}
+
 fn run_ids(flows: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(flows) {
         Ok(entries) => entries,
@@ -185,6 +190,9 @@ fn read_state(
     let workflow = row["workflow"].as_str().unwrap_or_default().to_owned();
     row["status"] = json!(status);
     row["step"] = last["step"].clone();
+    if let Some(wait) = zodchi_flow_engine::external_wait::checkpoint(events) {
+        row["providerWait"] = wait;
+    }
     if status == "waiting" {
         let decision = ["decisions", "scope", "video", "planSha256", "frames"]
             .iter()
@@ -511,12 +519,14 @@ fn attention_rows(home: &Path, repo: Option<&Path>, short: bool) -> Result<Vec<A
             "interrupted" => "interrupted",
             _ if integration.is_some() => "integrated",
             _ if candidate => "candidate",
-            "running" if live && age.is_some_and(|seconds| seconds > STALE_SECONDS) => "stale",
+            "running" if stale(live, age, row.get("providerWait")) => "stale",
             _ => continue,
         };
         let workflow = row["workflow"].as_str().unwrap_or("");
         let resume = if workflow == "wave" {
             format!("zodchi flow wave resume {id}")
+        } else if row["providerWait"]["stopReason"] == "timed_out" {
+            format!("zodchi flow {workflow} --resume {id} --resume-approval <file.json>")
         } else {
             format!("zodchi flow {workflow} --resume {id}")
         };
@@ -724,7 +734,7 @@ pub(crate) fn list_output(args: &[String], text: Option<&mut Option<String>>) ->
         row["lastWriteAt"] = json!(timestamp);
         row["secondsSinceLastWrite"] = json!(age);
         row["live"] = json!(live);
-        row["stale"] = json!(live && age.is_some_and(|seconds| seconds > STALE_SECONDS));
+        row["stale"] = json!(stale(live, age, row.get("providerWait")));
         rows.push((modified, id, row, line));
     }
     rows.sort_by(|(a_time, a_id, ..), (b_time, b_id, ..)| {
@@ -990,7 +1000,18 @@ fn stage_visit<'a>(
         } else {
             None
         };
-    let mut definition = public_stage(workflow, queued_setup.unwrap_or(step))?;
+    let explicit = event["providerWait"]["stage"].as_str();
+    let mut definition = if let Some(name) = explicit {
+        let existing = current.filter(|visit| visit.definition.name == name);
+        Stage {
+            name,
+            round: existing.and_then(|visit| visit.definition.round),
+            attempt: existing.and_then(|visit| visit.definition.attempt),
+            continuation_of: None,
+        }
+    } else {
+        public_stage(workflow, queued_setup.unwrap_or(step))?
+    };
     if queued_setup.is_some() {
         // Writer setup shares the check slot, and the queue itself belongs to checks.
         definition.name = public_stage(workflow, "checks")?.name;
@@ -1221,6 +1242,20 @@ fn stage_batch(
                 finish_stage = stage;
                 "finished"
             }
+            "provider wait entered" | "provider wait changed" | "provider wait extended" => {
+                let visit = if kind == "provider wait extended" {
+                    current
+                } else {
+                    step.and_then(|step| stage_visit(workflow, run, event, step, current, &attempts))
+                };
+                let Some(mut visit) = visit else { continue; };
+                if let Some(before) = current.filter(|before| visit.same_stage(*before)) {
+                    visit.since = before.since;
+                }
+                current = Some(visit);
+                stage = current;
+                "stage"
+            }
             "intent"
             | "submitted"
             | "done"
@@ -1305,6 +1340,9 @@ fn stage_batch(
             point,
             event["at"].as_str().and_then(parse_iso_ms),
         );
+        if let Some(wait) = zodchi_flow_engine::external_wait::checkpoint(&records[..=index]) {
+            row["providerWait"] = wait;
+        }
         if view != StageView::Text {
             row["at"] = event["at"].clone();
             row["kind"] = json!(reported);
@@ -1441,10 +1479,15 @@ impl StageBatch {
                 "question",
                 "outcome",
                 "stoppedAt",
+                "providerWait",
             ] {
                 if let Some(value) = row.get(field) {
                     event[field] = value.clone();
                 }
+            }
+            if row["providerWait"].is_object() {
+                event["stageSince"] = row["stageSince"].clone();
+                event["elapsedSec"] = row["elapsedSec"].clone();
             }
             row = event;
         } else {
@@ -1579,6 +1622,40 @@ fn wait_stages(
 #[cfg(test)]
 mod stage_wait_tests {
     use super::*;
+
+    #[test]
+    fn provider_progress_replays_in_order_without_restarting_the_stage_clock() {
+        let run = json!({"workflow": "example"});
+        let mut records = journal(vec![
+            json!({"kind": "provider wait entered", "step": "checks", "providerWait": {
+                "key": "ci", "target": "repo", "stage": "checks", "deadline": "2026-11-28T01:00:00Z",
+                "evidence": null, "observation": null, "stopReason": null}}),
+            json!({"kind": "provider wait changed", "step": "checks", "providerWait": {
+                "stage": "checks", "evidence": {"job": "queued"}, "observation": "pending"}}),
+            json!({"kind": "provider wait changed", "step": "checks", "providerWait": {
+                "stage": "checks", "evidence": {"job": "running"}, "observation": "pending"}}),
+            json!({"kind": "stop", "step": "checks", "stoppedAt": "provider wait", "providerWait": {
+                "stage": "checks", "stopReason": "timed_out"}}),
+        ]);
+        records[1]["at"] = json!("2026-11-28T00:01:00.000Z");
+        records[2]["at"] = json!("2026-11-28T00:02:00.000Z");
+        records[3]["at"] = json!("2026-11-28T00:03:00.000Z");
+        let batch = scan("run", &run, &records, None, START).unwrap();
+        assert_eq!(batch.events.iter().map(|event| event["seq"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(batch.events[2]["providerWait"]["evidence"]["job"], "running");
+        assert_eq!(batch.events[2]["stageSince"], records[0]["at"]);
+        assert_eq!(batch.events[3]["kind"], "stopped");
+        assert_eq!(batch.events[3]["providerWait"]["stopReason"], "timed_out");
+        assert!(scan("run", &run, &records, None, Some(batch.position)).unwrap().events.is_empty());
+        let active = StageSnapshot { records: &records[..3], live: true, view: StageView::Snapshot, ..StageSnapshot::default() };
+        let snapshot = stage_batch("run", &run, active, None).unwrap().current;
+        assert_eq!(snapshot["state"], "running");
+        assert_eq!(snapshot["stageSince"], records[0]["at"]);
+        assert!(!stale(true, Some(STALE_SECONDS + 1), snapshot.get("providerWait")));
+        assert!(stale(true, Some(STALE_SECONDS + 1), None));
+        let last = last_state_event(&records[..3]).unwrap();
+        assert_eq!(status_outcome(last, false, false, false), "interrupted");
+    }
 
     const START: Option<StagePosition> = Some(StagePosition {
         seq: 0,

@@ -21,6 +21,7 @@ pub mod checks;
 pub mod claims;
 pub mod cleanup;
 pub mod executor;
+pub mod external_wait;
 pub mod gateway;
 pub mod git;
 pub mod input_common;

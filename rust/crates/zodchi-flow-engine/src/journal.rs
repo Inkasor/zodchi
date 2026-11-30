@@ -237,6 +237,9 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     if let Some(saved) = saved_write(&events) {
         result["savedWrite"] = saved.clone();
     }
+    if let Some(wait) = crate::external_wait::checkpoint(&events) {
+        result["providerWait"] = wait;
+    }
     if let Some(details) = hooks.details {
         details(&run, &events, &mut result);
     }
@@ -298,6 +301,9 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     if last["kind"] == "stop" && !active {
         result["stoppedAt"] = last["stoppedAt"].clone();
         result["infra"] = last["what"].clone();
+        if last["providerWait"].is_object() {
+            result["next"] = last["next"].clone();
+        }
         if let Some(stop_details) = hooks.stop_details {
             stop_details(&run, last, &mut result);
         }
@@ -331,6 +337,7 @@ pub fn status_outcome(
     } else if last["kind"] == "scope allowed"
         || last["kind"] == "protected dropped"
         || last["kind"] == "budget extended"
+        || last["kind"] == "provider wait extended"
         || (last["kind"] == "rerun" && last.get("ownerAnswer").is_some())
     {
         "ready"

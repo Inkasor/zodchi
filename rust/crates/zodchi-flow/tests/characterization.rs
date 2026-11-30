@@ -587,6 +587,10 @@ fn cli_catalog_controls_and_invalid_calls() {
             "       zodchi flow <workflow> --resume",
         ))
         .replace("--allow-files <file.json>\n", "--allow-files <file.json> [--file <text>]\n")
+        .replace(
+            "zodchi flow <workflow> --resume <run-id> [--args <file.json>] [--rerun <step>] [--detach]",
+            "zodchi flow <workflow> --resume <run-id> [--args <file.json>] [--resume-approval <file.json>] [--rerun <step>] [--detach]",
+        )
         .replace("0 success or approved,", "0 success, approved or closed by the owner,")
         // 1.0.8: the attention list and the integration ref commands.
         .replace("       zodchi flow runs [--active]

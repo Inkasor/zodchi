@@ -493,6 +493,9 @@ pub(crate) fn describe_run(
     worker: Option<&Value>,
 ) {
     let event = journal::last_state_event(records).unwrap_or(&Value::Null);
+    if let Some(wait) = zodchi_flow_engine::external_wait::checkpoint(records) {
+        row["providerWait"] = wait;
+    }
     let receipt = result.or(worker).unwrap_or(&Value::Null);
     match row["state"].as_str() {
         Some("waiting") => {
@@ -559,6 +562,9 @@ pub(crate) fn run_line(row: &Value) -> String {
     }
     if let Some(applied) = row["finish"]["applied"].as_bool() {
         columns.push(format!("applied: {}", if applied { "yes" } else { "no" }));
+    }
+    if row["providerWait"].is_object() {
+        columns.push(format!("provider wait: {}", single_line(&row["providerWait"].to_string())));
     }
     columns.push(row["elapsedSec"].as_u64().map_or_else(
         || "time unknown".to_owned(),
@@ -1844,6 +1850,17 @@ pub fn resume(
     rerun: Option<&str>,
     detach: bool,
 ) -> Result<Exit> {
+    resume_with_approval(workflow, id, given, None, rerun, detach)
+}
+
+pub fn resume_with_approval(
+    workflow: &str,
+    id: &str,
+    given: Option<&Value>,
+    approval: Option<&Value>,
+    rerun: Option<&str>,
+    detach: bool,
+) -> Result<Exit> {
     let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
     if run["workflow"] != workflow {
         return zodchi_core::util::fail(format!("Run {id} belongs to {}.", run["workflow"]));
@@ -1857,6 +1874,23 @@ pub fn resume(
     }
     if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
         return Ok(exit);
+    }
+    if approval.is_some() || zodchi_flow_engine::external_wait::checkpoint(&journal.snapshot()?)
+        .is_some_and(|wait| wait["stopReason"] == "timed_out") {
+        let still_expired = {
+            let _lock = journal.lock()?;
+            journal.load()?;
+            if let Some(approval) = approval {
+                zodchi_flow_engine::external_wait::approve_extension(
+                    &mut journal, &run, id, approval, now_ms(),
+                )?;
+            }
+            zodchi_flow_engine::external_wait::checkpoint(journal.events())
+                .is_some_and(|wait| wait["stopReason"] == "timed_out")
+        };
+        if still_expired {
+            return status(id);
+        }
     }
     if let Some(exit) = refused_rerun(&journal, id, rerun)? {
         return Ok(exit);

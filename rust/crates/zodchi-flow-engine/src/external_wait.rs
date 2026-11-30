@@ -1,0 +1,260 @@
+//! Durable, provider-neutral waits. Callers hold the run lock and load the journal.
+//!
+//! A probe must enforce the supplied timeout on all of its provider requests and
+//! return normalized evidence without observation timestamps or volatile fields.
+
+use crate::{input_common::args_match, journal::Journal};
+use serde_json::{json, Value};
+use std::time::Duration;
+use zodchi_core::util::{fail, now_ms, parse_iso_ms, sha256_hex, Result};
+
+const ENTRY: &str = "provider wait entered";
+const CHANGE: &str = "provider wait changed";
+const EXTENSION: &str = "provider wait extended";
+const EXIT: &str = "provider wait exited";
+
+/// A provider adapter classifies the outcome and supplies stable, public evidence.
+pub enum Observation {
+    Pending(Value),
+    Satisfied(Value),
+    Negative(Value),
+    Retryable { evidence: Value, retry_after: Option<Duration> },
+    Fatal(Value),
+}
+
+pub trait Probe {
+    fn probe(&mut self, timeout: Duration) -> Result<Observation>;
+}
+
+pub trait Clock {
+    fn now_ms(&self) -> i128;
+    fn sleep(&mut self, duration: Duration);
+    /// A jittered delay for the given normal backoff, in milliseconds.
+    fn jitter(&mut self, normal_ms: u64) -> u64;
+}
+
+pub struct SystemClock;
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i128 { now_ms() }
+    fn sleep(&mut self, duration: Duration) { std::thread::sleep(duration); }
+    fn jitter(&mut self, normal_ms: u64) -> u64 {
+        // Start at 20 seconds and keep the normal two-minute cap.
+        (normal_ms * (100 + u64::from(rand::random::<u8>()) % 21) / 100).min(120_000)
+    }
+}
+
+/// `deadline` and optional `cap` are absolute RFC 3339 timestamps.
+pub struct Wait<'a> {
+    pub key: &'a str,
+    pub target: Value,
+    pub stage: &'a str,
+    pub deadline: &'a str,
+    pub cap: Option<&'a str>,
+}
+
+fn timestamp(value: &Value) -> Option<i128> { value.as_str().and_then(parse_iso_ms) }
+
+/// Recover the latest checkpoint, including its last normalized evidence.
+pub fn checkpoint(events: &[Value]) -> Option<Value> {
+    let mut state: Option<Value> = None;
+    for event in events {
+        match event["kind"].as_str() {
+            Some(ENTRY) => state = Some(event["providerWait"].clone()),
+            Some(CHANGE) => {
+                if let Some(wait) = state.as_mut() {
+                    wait["evidence"] = event["providerWait"]["evidence"].clone();
+                    wait["observation"] = event["providerWait"]["observation"].clone();
+                }
+            }
+            Some(EXTENSION) => {
+                if let Some(wait) = state.as_mut() {
+                    wait["deadline"] = event["newDeadline"].clone();
+                    wait["stopReason"] = Value::Null;
+                }
+            }
+            Some(EXIT) | Some("stop") if event["providerWait"].is_object() => {
+                if let Some(wait) = state.as_mut() {
+                    wait["stopReason"] = event["providerWait"]["stopReason"].clone();
+                }
+            }
+            Some("finished" | "closed") => {
+                if let Some(wait) = state.as_mut() {
+                    wait["stopReason"] = json!("closed");
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+/// Apply an operator-supplied extension under the run lock, after `journal.load()`.
+/// The digest covers the complete approval object, not provider output.
+pub fn approve_extension(
+    journal: &mut Journal, run: &Value, run_id: &str, approval: &Value, now: i128,
+) -> Result<bool> {
+    if !run["inputs"]["argsSha256"].is_string()
+        || !args_match(&run["inputs"], &run["inputs"]["args"]) {
+        return fail("The original args do not match their recorded digest.");
+    }
+    let extension = &approval["waitExtension"];
+    let Some(wait) = checkpoint(journal.events()) else { return fail("No provider wait checkpoint."); };
+    let digest = sha256_hex(approval.to_string());
+    let previous = &extension["previousDeadline"];
+    let new = &extension["newDeadline"];
+    if extension["runId"] != run_id || extension["waitKey"] != wait["key"] {
+        return fail("The wait extension names another run or wait.");
+    }
+    if let Some(last) = journal.events().iter().rev().find(|event| event["kind"] == EXTENSION) {
+        if last["approvalSha256"] == digest && last["previousDeadline"] == *previous
+            && last["newDeadline"] == *new && wait["deadline"] == *new
+            && (wait["stopReason"].is_null() || wait["stopReason"] == "timed_out") {
+            return Ok(false);
+        }
+    }
+    if wait["stopReason"] != "timed_out" || previous != &wait["deadline"] {
+        return fail("The checkpoint is closed or its previous deadline is stale.");
+    }
+    let (Some(old_ms), Some(new_ms)) = (timestamp(previous), timestamp(new)) else {
+        return fail("The wait extension deadlines must be RFC 3339 timestamps.");
+    };
+    if new_ms <= old_ms || new_ms <= now || timestamp(&wait["cap"]).is_some_and(|cap| new_ms > cap) {
+        return fail("The new wait deadline is expired, not later, or exceeds the enclosing cap.");
+    }
+    journal.append(json!({ "kind": EXTENSION, "step": wait["stage"], "key": wait["key"],
+        "previousDeadline": previous, "newDeadline": new, "approvalSha256": digest }))?;
+    Ok(true)
+}
+
+/// Run the wait with an already locked and loaded journal. A timeout is a resumable stop.
+pub fn run<P: Probe, C: Clock>(
+    journal: &mut Journal, spec: &Wait<'_>, probe: &mut P, clock: &mut C,
+) -> Result<Value> {
+    let Some(initial_deadline) = parse_iso_ms(spec.deadline) else { return fail("Invalid wait deadline."); };
+    if spec.key.is_empty() || spec.stage.is_empty() || spec.target.is_null()
+        || spec.cap.is_some_and(|cap| parse_iso_ms(cap).is_none_or(|cap| initial_deadline > cap)) {
+        return fail("Invalid provider wait checkpoint.");
+    }
+    let prior = checkpoint(journal.events());
+    let prior = prior.filter(|prior| {
+        prior["key"] == spec.key || prior["stopReason"].is_null() || prior["stopReason"] == "timed_out"
+    });
+    let mut wait = if let Some(prior) = prior {
+        if prior["key"] != spec.key || prior["target"] != spec.target || prior["stage"] != spec.stage
+            || prior["cap"] != json!(spec.cap) || prior["initialDeadline"] != spec.deadline {
+            return fail("A different provider wait checkpoint is already recorded.");
+        }
+        match prior["stopReason"].as_str() {
+            Some("satisfied" | "negative" | "fatal") => return Ok(prior),
+            Some("timed_out") => {}
+            Some(_) => return fail("The provider wait checkpoint is closed."),
+            None if !prior["stopReason"].is_null() => return fail("The provider wait checkpoint is closed."),
+            None => {}
+        }
+        prior
+    } else {
+        let wait = json!({ "key": spec.key, "target": spec.target, "stage": spec.stage,
+            "deadline": spec.deadline, "initialDeadline": spec.deadline, "cap": spec.cap,
+            "evidence": null, "observation": null, "stopReason": null });
+        journal.append(json!({ "kind": ENTRY, "step": spec.stage, "providerWait": wait }))?;
+        wait
+    };
+    let Some(deadline) = timestamp(&wait["deadline"]) else { return fail("Invalid recorded wait deadline."); };
+    if wait["stopReason"] == "timed_out" { return Ok(wait); }
+    let mut backoff = 20_000u64;
+    loop {
+        let remaining = deadline.saturating_sub(clock.now_ms());
+        if remaining <= 0 {
+            wait["stopReason"] = json!("timed_out");
+            let id = journal.dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let run = journal.read_value("run.json").unwrap_or(Value::Null);
+            let workflow = run["workflow"].as_str().unwrap_or("<workflow>");
+            let instruction = format!("zodchi flow {workflow} --resume {id} --resume-approval <file.json> [--detach]");
+            journal.append(json!({ "kind": "stop", "step": spec.stage, "stoppedAt": "provider wait",
+                "what": "timed_out", "next": instruction, "providerWait": wait }))?;
+            return Ok(wait);
+        }
+        let timeout = Duration::from_millis(u64::try_from(remaining).unwrap_or(u64::MAX));
+        let (kind, evidence, retry_after, exit) = match probe.probe(timeout)? {
+            Observation::Pending(e) => ("pending", e, None, None),
+            Observation::Satisfied(e) => ("satisfied", e, None, Some("satisfied")),
+            Observation::Negative(e) => ("negative", e, None, Some("negative")),
+            Observation::Retryable { evidence, retry_after } => ("retryable", evidence, retry_after, None),
+            Observation::Fatal(e) => ("fatal", e, None, Some("fatal")),
+        };
+        let changed = wait["evidence"] != evidence || wait["observation"] != kind;
+        if changed {
+            wait["evidence"] = evidence;
+            wait["observation"] = json!(kind);
+            journal.append(json!({ "kind": CHANGE, "step": spec.stage, "providerWait": wait }))?;
+            if kind == "pending" { backoff = 20_000; }
+        }
+        if let Some(reason) = exit {
+            wait["stopReason"] = json!(reason);
+            journal.append(json!({ "kind": EXIT, "step": spec.stage, "reason": reason, "providerWait": wait }))?;
+            return Ok(wait);
+        }
+        let remaining = deadline.saturating_sub(clock.now_ms()).max(0);
+        let delay = retry_after.map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or_else(|| clock.jitter(backoff).min(120_000));
+        clock.sleep(Duration::from_millis(delay.min(u64::try_from(remaining).unwrap_or(u64::MAX))));
+        backoff = backoff.saturating_mul(2).min(120_000);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct FakeClock;
+    impl Clock for FakeClock {
+        fn now_ms(&self) -> i128 { 0 }
+        fn sleep(&mut self, _: Duration) { panic!("unexpected sleep"); }
+        fn jitter(&mut self, _: u64) -> u64 { panic!("unexpected jitter"); }
+    }
+
+    struct OneProbe(Option<Observation>);
+    impl Probe for OneProbe {
+        fn probe(&mut self, _: Duration) -> Result<Observation> {
+            Ok(self.0.take().expect("unexpected probe"))
+        }
+    }
+
+    #[test]
+    fn terminal_checkpoint_recovers_after_reopening_without_probing_or_writing() {
+        for reason in ["satisfied", "negative", "fatal"] {
+            let home = std::env::temp_dir().join(format!("zodchi-wait-recovery-{:016x}", rand::random::<u64>()));
+            let mut journal = Journal::create(&home, "run", &json!({"workflow": "example"})).unwrap();
+            let lock = journal.lock().unwrap();
+            let spec = Wait { key: "ci", target: json!({"repository": "owner/repo"}), stage: "checks",
+                deadline: "1970-01-01T00:05:00Z", cap: Some("1970-01-01T00:10:00Z") };
+            let evidence = json!({"result": reason});
+            let observation = match reason {
+                "satisfied" => Observation::Satisfied(evidence),
+                "negative" => Observation::Negative(evidence),
+                _ => Observation::Fatal(evidence),
+            };
+            let mut clock = FakeClock;
+            let expected = run(&mut journal, &spec, &mut OneProbe(Some(observation)), &mut clock).unwrap();
+            assert_eq!(expected["stopReason"], reason);
+            let events = journal.events().to_vec();
+            drop(lock);
+            drop(journal);
+
+            let (mut journal, _) = Journal::open(&home, "run").unwrap();
+            let lock = journal.lock().unwrap();
+            journal.load().unwrap();
+            let mut no_probe = OneProbe(None);
+            assert_eq!(run(&mut journal, &spec, &mut no_probe, &mut clock).unwrap(), expected);
+            assert_eq!(journal.events(), events);
+            let different = Wait { target: json!({"repository": "other/repo"}), ..spec };
+            assert!(run(&mut journal, &different, &mut no_probe, &mut clock).is_err());
+            assert_eq!(journal.events(), events);
+            journal.append(json!({"kind": "finished"})).unwrap();
+            assert!(run(&mut journal, &spec, &mut no_probe, &mut clock).is_err());
+            drop(lock);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+}
