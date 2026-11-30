@@ -1,4 +1,17 @@
-# zodchi flow: Claude as an executor
+# Claude Code and Zodchi Flow
+
+From a Claude Code session, use the shared `zodchi-flow` skill and run `zodchi flow guide --repo "<directory>"`
+for the target Git worktree. Delegate implementation and independent review to `code-package`, and use `research`
+and `design-brief` for questions and design work. When a detached start returns a run ID, immediately start
+`zodchi flow wait <run-id>` as a background tool call and report the outcome when it returns.
+
+The source marketplace's `zodchi-core:runner` remains available for command execution and evidence. Use
+`zodchi flow verify <commit-or-ref> --repo "<directory>"` for project checks on a committed tree, and
+`repo-audit` or `workspace-audit` for the respective audits. For web apps, use `branch-review` to review
+committed changes independently. Use `candidate-acceptance` for local browser checks and
+`release-acceptance` for browser checks on the deployed release.
+
+## Claude as an executor
 
 **Experimental, opt-in.** Claude can answer one-shot text roles through the locally installed Claude Code CLI,
 signed in with the person's Claude subscription. The default role table supplies the usual Codex picks.
@@ -54,7 +67,7 @@ in order and records any skipped candidate with its reason.
 `model` is what `claude --model` takes (an alias such as `opus` or a full model name); `effort` is what
 `claude --effort` takes (`low`, `medium`, `high`, `xhigh`, `max`).
 
-Flow defaults a Haiku candidate's effort to `high` when the candidate omits it. For one-shot CLI calls, Claude Code resolves the context and auto-compaction settings. The Haiku subagents in the Claude Code plugin set their auto-compaction window to 100,000 tokens.
+Flow defaults a Haiku candidate's effort to `high` when the candidate omits it. For one-shot CLI calls, Claude Code resolves the context and auto-compaction settings.
 
 The program is the native `claude` on PATH (`claude.exe` on Windows; an npm `claude.cmd` shim is a shell script and
 is never run), or the one named by `ZODCHI_CLAUDE_BIN` (a `.js` or `.mjs` file runs with the Node on PATH).
@@ -157,7 +170,7 @@ with the same pinned pair.
 
 ## Verification
 
-`node scripts/e2e.mjs` runs `scripts/e2e/scenarios/flow-claude.mjs` against `scripts/e2e/fake-claude.mjs`, a
+The Rust `flow-claude-*` scenarios exercise the Claude executor with `scripts/e2e/fake-claude.mjs`, a
 stand-in for the CLI that reads the message, logs each invocation and answers with the step's scripted JSON (on POSIX
 it is a `claude` program on PATH; on Windows it is named by `ZODCHI_CLAUDE_BIN`):
 

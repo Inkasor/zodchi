@@ -35,6 +35,13 @@ goes to the lead. At the continuation limit the claim is marked `awaiting`.
 for `args.rerun`. Raising `args.continuations` also lets the run continue.
 An `unknown` outcome waits for a human decision.
 
+Every code-package writer, including the tool-free expert and any repair or continuation, must hand off without
+building or running tests. Flow runs the package's declared checks after handoff. For wave packages, the lead runs
+end-to-end verification after integration. A project can pin `writerBlockedTools` to intercept named tools through
+the local agent writer's PATH, including PATH inherited by child processes. Hosts and executors without native guard
+support report rule-only enforcement. When supported guard preparation fails, Flow stops before the writer turn.
+Denials appear in the run journal and in `zodchi flow status <id>`. See [Flow verification policy](flow.md#check-command-environment).
+
 On Windows, `0xC0000142` (`3221225794` or `-1073741502`) is
 `STATUS_DLL_INIT_FAILED`. It records a process initialization failure.
 An `EPERM` when creating a test fixture link indicates an unavailable prerequisite.
@@ -83,6 +90,170 @@ Return code 2 records incomplete verification. A recorded test failure still ret
    a sleep or run it again until it passes. A check that fails without a cause
    in the change is reported as flaky with its log, and the package stops;
    deleting a flaky test is the lead's decision (`args.allowCheckChanges`).
+
+## Committed verification levels for code-package
+
+A repository can opt in by committing a `levels` object in `.zodchi/verify.json`.
+The trusted base selects the mode. A package started from a retained candidate
+requires the same policy blob in its seed. Flow pins the mode, base, seed and
+blob and requires the committed policy and saved plan when resuming. It reads
+commands from Git objects, so working-tree edits and policy edits in the
+candidate cannot select their own commands. Changes to the policy file still
+require the usual protected-path approval.
+
+```json
+{
+  "tools": ["node", "cargo"],
+  "writerBlockedTools": ["cargo", "rustc"],
+  "levels": {
+    "version": 1,
+    "package": ["node --check scripts/e2e.mjs"],
+    "integration": {
+      "areas": [
+        {
+          "paths": ["rust/crates/example/", "scripts/e2e/scenarios/example.mjs"],
+          "cargo": ["example"],
+          "e2e": ["example-flow"],
+          "commands": ["cargo test --manifest-path rust/Cargo.toml -p example", "node scripts/e2e.mjs example-flow"]
+        }
+      ],
+      "fallback": {
+        "cargo": [],
+        "e2e": ["example-smoke"],
+        "commands": ["node scripts/e2e.mjs example-smoke"]
+      }
+    },
+    "release": { "run": "local", "commands": ["npm run verify:release"] }
+  }
+}
+```
+
+- `package` is a nonempty command array for no-build checks. Maintainers declare
+  which commands meet that contract. The engine runs the declared commands and
+  keeps the existing writer no-build rule and configured native tool denial.
+  Existing `tools`, `cache`, `env`, `writerEnv` and `writerBlockedTools` still apply.
+- `integration.areas` is an ordered list. Each area matches exact,
+  case-sensitive Git paths or directory prefixes ending in `/`. Each coverage
+  entry declares `cargo`, `e2e` and a nonempty `commands` array. At least one of
+  `cargo` or `e2e` must contain an ID. Integration commands are explicit in this
+  version. The engine records the selected IDs for the integration runner.
+- `integration.fallback` has the same coverage fields, with at most eight
+  entries per list. It contributes coverage when any changed path is unmapped
+  or the diff is empty. Flow combines all matching areas and then the fallback,
+  deduplicating each list in order of first occurrence.
+- `release` declares `{ "run": "local", "commands": [...] }` with a nonempty
+  command array, or `"run": "ci"` with the `github` policy described below.
+
+The candidate plan comes from the Git diff between the target base and actual
+candidate tree. Both sides of a rename and the paths of deleted files count.
+Before starting checks, the journal records the trust commit, seed, policy
+blob, diff endpoints, tree, commands, coverage IDs, and uncovered paths.
+Resume and retry use that same selection. A missing or inconsistent plan after
+checks have started stops the run. Check fixes and later rounds each get a plan
+for their own candidate tree.
+
+Managed packages use `levels.package` in place of legacy `setup`, `checks`,
+`verify` and `full`. Command overrides in package args are refused. A solo
+package runs the selected integration commands after its package checks and
+uses the normal commit and review route. A wave runs the package commands and
+reports `integrationVerification.status: deferred` with the exact plan and
+empty integration receipts. Its `verification.evidence` reports what ran in
+the package. Repositories using the legacy manifest and old journal plans
+retain their existing behavior. Standalone `zodchi flow verify` without
+`--release` continues to use its legacy fields and explicit overrides.
+
+## Verify a release commit
+
+```sh
+zodchi flow verify <revision> --release [--repo <dir>] [--detach]
+zodchi flow verify --resume <run-id>
+```
+
+Flow resolves the revision to a commit and reads `.zodchi/verify.json` from the
+commit at the repository's local `refs/remotes/origin/HEAD`. Keep that trusted
+default-branch reference current before starting release verification. Flow
+requires the reference and a valid `levels` policy and resolves both commits
+locally. It takes the release commands, tool requirements, cache paths and
+environment from the trusted policy. `--args` and `--only` are unavailable in
+release mode.
+
+A local release run executes every `levels.release.commands` entry in order in
+an isolated checkout of the selected commit. JSON output includes `runId`,
+`verdict`, `commit`, `tree`, `releasePlan`, and `commands`. The plan includes
+the trusted policy commit and blob, execution mode and ordered commands for
+local mode. Each outcome includes its command, exit code, duration, log path
+and note. A passing run exits with code 0 and includes `releaseReceipt`.
+Detached starts return a run ID for status and resume.
+
+Flow reuses a passing receipt for the same checkout, release commit and policy
+commit and blob. A squash creates a new commit and needs its own verification,
+even when Git reports the same tree. An interrupted run keeps its run ID. Flow
+uses durable completed outcomes and resumes pending commands when their
+checkout is still available. An uncertain command stops the run with code 2.
+Inspect its journal and logs, then use `--resume <run-id> --rerun verify` if
+repeating the commands is safe. To retry a completed red run, start release
+verification again.
+
+For GitHub CI, commit the provider settings inside `levels.release` on the
+trusted branch. Use the GitHub REST API's numeric repository and workflow IDs,
+the workflow file path, the protected release branch, the exact Actions job
+names and the exact step names that run the required work. Declare every
+required job or shard and include jobs for all three platforms.
+
+```json
+{
+  "run": "ci",
+  "github": {
+    "repository": "example/project",
+    "repositoryId": 123456789,
+    "workflowId": 98765432,
+    "workflowPath": ".github/workflows/release-checks.yml",
+    "branch": "main",
+    "checks": [
+      { "name": "test (windows-latest)", "os": "windows", "runnerLabel": "windows-latest", "steps": ["Full tests"] },
+      { "name": "test (ubuntu-latest)", "os": "linux", "runnerLabel": "ubuntu-latest", "steps": ["Full tests"] },
+      { "name": "test (macos-latest)", "os": "macos", "runnerLabel": "macos-latest", "steps": ["Full tests"] }
+    ]
+  }
+}
+```
+
+`runnerLabel` is the job's GitHub runner label for the declared OS. Hosted
+labels begin with `windows-`, `ubuntu-` or `macos-` respectively. A
+self-hosted runner can use its Windows, Linux or macOS label. Keep the
+workflow and its release branch under the repository's normal review and
+branch protection. Configure the workflow to check out the push SHA, run full
+verification in each required job and propagate step failures.
+
+After a squash, let the push to the declared branch trigger the workflow on
+the final commit. Run `verify <final-sha> --release` from a checkout that
+contains the commit. Flow reads GitHub using `gh api` on `github.com`. Use a
+GitHub CLI version with `gh api --paginate --slurp` and authentication with
+read access to Actions and repository contents. Flow examines the latest
+matching push run and its current attempt. It requires the exact SHA and
+tree, a successful completed workflow, and successful completed jobs and
+steps within the current push attempt.
+
+Pending, red, cancelled, missing or unreadable evidence produces
+`verdict: waiting-ci` and exit code 2. Inspect `infra` and `ciEvidence` for
+the reason and any available run, job and check IDs and conclusions. After
+addressing a failed check, rerun all jobs of the push run in GitHub so the
+required jobs appear together in the new attempt. Use
+`zodchi flow verify --resume <run-id>` to refresh the same verification.
+Existing `{ "run": "ci" }` declarations keep their waiting behavior. After
+committing provider settings and updating `origin/HEAD`, start a new release
+verification to pin the new policy.
+
+A passing configured CI run emits a version 2 receipt with `ciEvidence`
+and an empty command outcome list. Local receipts retain version 1 and
+their command outcomes. A release consumer can resolve an engine
+`verify::release::Target` and call `require_receipt` with the Flow home and
+run ID. The method validates the stored receipt against the pinned target
+and durable journal evidence. A completed CI receipt records the provider
+attempt observed when Flow issued it.
+Ordinary verification, package checks, queue drain, land and local packaging
+builds issue no release receipt. Local packaging builds remain available on
+their existing entry points.
 
 ## Writing REVIEW.md
 
@@ -144,11 +315,10 @@ and publish guard, plus `node scripts/ci-select.test.mjs` for the coverage rules
 - A change in a mapped workflow crate or an e2e scenario file selects the scenarios that cover it. Changes to the
   engine, facade, core, CLI, server, e2e driver or fixtures run the full suite. Unmapped paths also run the full
   suite. Markdown used as workflow or plugin input follows those coverage rules.
-- Pushes to `main`, `codex/zodchi-v*` and tags, and manual runs, run the full suite on every OS. Check the full
-  run on the release revision before tagging it. Full runs split the registered scenario names by a stable hash
-  into two concurrent shards on each runner, with both results reported by that OS's required check.
+- Pushes to `main` and tags, and manual runs, run the full suite on every OS. Feature branches run CI through a pull request.
+  Check the full run on the release revision before tagging it. The selector distributes scenarios by recorded duration and assigns browser and acceptance scenarios to dedicated shards.
 
-The CI driver runs the built binaries with `scripts/e2e/fake-codex.mjs`, including the installer round trip in a
+The Rust harness runs the built binaries with the native gateway and Flow Codex fixtures, including the installer round trip in a
 scratch home on full runs. The suite writes one trace per scenario, and CI uploads the shard directories together
 as the OS's trace artifact. To run the full suite locally, use `npm run e2e` or the
 [verify skill](../.claude/skills/verify/SKILL.md).
@@ -213,4 +383,4 @@ Run selected end-to-end scenarios by passing their names to `node scripts/e2e.mj
 | Research, owner reply and brief publication | `flow-design-brief-private-jobs`, `flow-design-brief-decision`, `flow-design-brief-unsafe-evidence` |
 | Plugin packaging and stale cache detection | `flow-client-plugin`, `flow-release-bundle`, `install-plugins-stale-other-workflow` |
 
-Run the full suite with `node scripts/e2e.mjs`. Scenario files under `scripts/e2e/scenarios/` describe the precise fixtures and expected results.
+Run the full suite with `npm run e2e`. Look up an ID in `scripts/e2e/oracle/manifest.json` for its Rust implementation and historical Node revision. Test cases that exercise Node itself still launch the Node executable.

@@ -40,11 +40,16 @@ struct Args {
 }
 
 fn parse(args: &[String]) -> Result<Args> {
-    let mut out = Args { positional: Vec::new(), options: Default::default() };
+    let mut out = Args {
+        positional: Vec::new(),
+        options: Default::default(),
+    };
     let mut i = 0;
     while i < args.len() {
         if let Some(name) = args[i].strip_prefix("--") {
-            let Some(value) = args.get(i + 1) else { return fail(format!("--{name} needs a value")) };
+            let Some(value) = args.get(i + 1) else {
+                return fail(format!("--{name} needs a value"));
+            };
             out.options.insert(name.to_string(), value.clone());
             i += 2;
         } else {
@@ -58,7 +63,11 @@ fn parse(args: &[String]) -> Result<Args> {
 fn number(args: &Args, name: &str, default: usize) -> Result<usize> {
     match args.options.get(name) {
         None => Ok(default),
-        Some(v) => v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| GatewayError(format!("--{name} is a whole number above 0"))),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| GatewayError(format!("--{name} is a whole number above 0"))),
     }
 }
 
@@ -67,7 +76,9 @@ fn threads(args: &Args, default: usize) -> Result<usize> {
     // The minimum is checked on any whole number, so `--threads 0` gets the same message as `--threads 1`.
     let n = match args.options.get("threads") {
         None => default,
-        Some(v) => v.parse::<usize>().map_err(|_| GatewayError("--threads is a whole number, at least 2".to_string()))?,
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| GatewayError("--threads is a whole number, at least 2".to_string()))?,
     };
     if n < MIN_THREADS {
         return fail(format!("--threads is at least {MIN_THREADS}: a long poll holds one HTTP thread, and one more must stay free for every other request."));
@@ -76,16 +87,31 @@ fn threads(args: &Args, default: usize) -> Result<usize> {
 }
 
 fn print(value: &Value) {
-    println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
 }
 
 fn main_inner(raw: Vec<String>) -> Result<u8> {
     let args = parse(&raw)?;
-    let known = ["data", "listen", "threads", "max-user-jobs", "max-jobs", "user", "key"];
+    let known = [
+        "data",
+        "listen",
+        "threads",
+        "max-user-jobs",
+        "max-jobs",
+        "user",
+        "key",
+    ];
     if let Some(name) = args.options.keys().find(|k| !known.contains(&k.as_str())) {
         return fail(format!("Unknown option --{name}"));
     }
-    let data = args.options.get("data").map(PathBuf::from).unwrap_or_else(default_data);
+    let data = args
+        .options
+        .get("data")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data);
     let words: Vec<&str> = args.positional.iter().map(String::as_str).collect();
     match words.as_slice() {
         [] | ["help"] => {
@@ -100,7 +126,12 @@ fn main_inner(raw: Vec<String>) -> Result<u8> {
             opts.threads = threads(&args, opts.threads)?;
             opts.max_user_jobs = number(&args, "max-user-jobs", opts.max_user_jobs)?;
             opts.max_jobs = number(&args, "max-jobs", opts.max_jobs)?;
-            serve(&opts, Box::new(TokenAuthenticator { data: std::path::absolute(&data)? }))?;
+            serve(
+                &opts,
+                Box::new(TokenAuthenticator {
+                    data: std::path::absolute(&data)?,
+                }),
+            )?;
             Ok(0)
         }
         ["user", "add", name] => {
@@ -123,11 +154,14 @@ fn main_inner(raw: Vec<String>) -> Result<u8> {
         }
         ["user", "token", id] => {
             let token = registry::reissue(&data, id)?;
-            print(&json!({ "id": id, "token": token, "note": "The earlier tokens of this user no longer work." }));
+            print(
+                &json!({ "id": id, "token": token, "note": "The earlier tokens of this user no longer work." }),
+            );
             Ok(0)
         }
         ["work"] => {
-            let (Some(user), Some(key)) = (args.options.get("user"), args.options.get("key")) else {
+            let (Some(user), Some(key)) = (args.options.get("user"), args.options.get("key"))
+            else {
                 return fail("work needs --data <dir> --user <id> --key <key>");
             };
             // The same factory as the HTTP handlers: this user's jobs and this user's Codex home, nothing else.

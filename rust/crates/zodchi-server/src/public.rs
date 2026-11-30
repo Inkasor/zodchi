@@ -36,9 +36,26 @@ use serde_json::{json, Map, Value};
 /// | `unknown` | job | whether the call ran is not known |
 /// | `safety_blocked` | job | the provider explicitly flagged the request for safety |
 pub const CODES: [&str; 20] = [
-    "bad_request", "unauthorized", "not_found", "method_not_allowed", "key_conflict", "not_final", "busy", "role_not_found", "role_not_allowed",
-    "role_invalid", "storage_error", "unavailable", "codex_unavailable", "sign_in_failed", "auth_required", "limited", "timeout", "job_failed",
-    "unknown", "safety_blocked",
+    "bad_request",
+    "unauthorized",
+    "not_found",
+    "method_not_allowed",
+    "key_conflict",
+    "not_final",
+    "busy",
+    "role_not_found",
+    "role_not_allowed",
+    "role_invalid",
+    "storage_error",
+    "unavailable",
+    "codex_unavailable",
+    "sign_in_failed",
+    "auth_required",
+    "limited",
+    "timeout",
+    "job_failed",
+    "unknown",
+    "safety_blocked",
 ];
 
 /// A public error with the status it is answered with.
@@ -53,7 +70,12 @@ pub struct PublicError {
 impl PublicError {
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> PublicError {
         debug_assert!(CODES.contains(&code), "{code} is not a public code");
-        PublicError { status, code, message: message.into(), field: None }
+        PublicError {
+            status,
+            code,
+            message: message.into(),
+            field: None,
+        }
     }
 
     /// The same error naming the field of the request it is about.
@@ -63,7 +85,12 @@ impl PublicError {
     }
 
     /// A public error whose raw `detail` goes to the server's log and nowhere else.
-    pub fn logged(status: u16, code: &'static str, message: impl Into<String>, detail: &str) -> PublicError {
+    pub fn logged(
+        status: u16,
+        code: &'static str,
+        message: impl Into<String>,
+        detail: &str,
+    ) -> PublicError {
         let error = PublicError::new(status, code, message);
         log(&error.message, detail);
         error
@@ -101,10 +128,22 @@ pub fn log(public: &str, detail: &str) {
 /// failure when it settled the job) and its message is fixed. None for a status that is not a failure.
 pub fn job_error(status: &str) -> Option<Value> {
     let (code, message) = match status {
-        "failed" => ("job_failed", "The job failed. The server's operator has the details."),
-        "limited" => ("limited", "The ChatGPT subscription's limit is used up; try again after it resets."),
-        "auth_required" => ("auth_required", "The ChatGPT subscription is not signed in; sign in with POST /v1/login."),
-        "timeout" => ("timeout", "The call did not end in its time and was stopped."),
+        "failed" => (
+            "job_failed",
+            "The job failed. The server's operator has the details.",
+        ),
+        "limited" => (
+            "limited",
+            "The ChatGPT subscription's limit is used up; try again after it resets.",
+        ),
+        "auth_required" => (
+            "auth_required",
+            "The ChatGPT subscription is not signed in; sign in with POST /v1/login.",
+        ),
+        "timeout" => (
+            "timeout",
+            "The call did not end in its time and was stopped.",
+        ),
         "unknown" => ("unknown", "Whether the model turn ran is not known."),
         "safety_blocked" => ("safety_blocked", zodchi_core::appserver::SAFETY_MESSAGE),
         _ => return None,
@@ -115,8 +154,26 @@ pub fn job_error(status: &str) -> Option<Value> {
 /// The fields of a stored job a client sees. Anything else (the job's folder, the Codex process and thread, the
 /// servers of a role, the request's hash) is the server's own.
 const JOB_FIELDS: [&str; 20] = [
-    "key", "role", "kind", "mode", "model", "effort", "status", "timeoutMs", "account", "accountsSkipped", "tokens", "credits", "result",
-    "workerPid", "createdAt", "startedAt", "turnRequestedAt", "turnStartedAt", "finishedAt", "resetsAt",
+    "key",
+    "role",
+    "kind",
+    "mode",
+    "model",
+    "effort",
+    "status",
+    "timeoutMs",
+    "account",
+    "accountsSkipped",
+    "tokens",
+    "credits",
+    "result",
+    "workerPid",
+    "createdAt",
+    "startedAt",
+    "turnRequestedAt",
+    "turnStartedAt",
+    "finishedAt",
+    "resetsAt",
 ];
 
 /// What a client sees of a stored job: the fields of [`JOB_FIELDS`], and `error` as `{code, message}` mapped from the
@@ -125,7 +182,9 @@ pub fn job_view(job: &Value) -> Value {
     let mut out = Map::new();
     let stored = job.as_object();
     for name in JOB_FIELDS {
-        let Some(value) = stored.and_then(|m| m.get(name)) else { continue };
+        let Some(value) = stored.and_then(|m| m.get(name)) else {
+            continue;
+        };
         if name == "resetsAt" && !(value.is_number() || value.is_null()) {
             continue;
         }

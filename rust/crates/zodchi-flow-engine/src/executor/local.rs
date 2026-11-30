@@ -24,9 +24,10 @@ impl LocalGateway {
 
 pub fn pinned_image(file: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(file)?.take((job::LIMIT_IMAGE_BYTES + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > job::LIMIT_IMAGE_BYTES
-        || zodchi_core::appserver::image_type(&bytes).is_none()
+    File::open(file)?
+        .take((job::LIMIT_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > job::LIMIT_IMAGE_BYTES || zodchi_core::appserver::image_type(&bytes).is_none()
     {
         return fail("A frame must be PNG, JPEG or WebP, up to 20 MB.");
     }
@@ -35,7 +36,9 @@ pub fn pinned_image(file: &Path) -> Result<Vec<u8>> {
 
 fn request(key: &str, stored: &Value) -> Result<Request> {
     let images = if let Some(image) = stored.get("decisionsImage") {
-        let file = image["file"].as_str().map(Path::new)
+        let file = image["file"]
+            .as_str()
+            .map(Path::new)
             .ok_or_else(|| GatewayError("The Decisions request has no pinned frame.".into()))?;
         let bytes = pinned_image(file)?;
         if image["sha256"] != sha256_hex(&bytes) {
@@ -61,12 +64,26 @@ fn request(key: &str, stored: &Value) -> Result<Request> {
 impl Executor for LocalGateway {
     /// The role as the job gets it: the installed role, with the pinned model and effort and the schema of this version.
     fn role(&self, name: &str, pick: &Pick, schema: &Value) -> Result<Value> {
-        let mut role = load_role(&self.cfg, name, &Overrides { model: Some(pick.model.clone()), effort: Some(pick.effort.clone()), ..Default::default() })?;
+        let mut role = load_role(
+            &self.cfg,
+            name,
+            &Overrides {
+                model: Some(pick.model.clone()),
+                effort: Some(pick.effort.clone()),
+                ..Default::default()
+            },
+        )?;
         if name == crate::agent::ROLE {
             crate::agent::check_writer_role(&role)?;
         }
-        if name == "research" && (role["mode"] != "work" || role["sandbox"] != "read-only" || role["mcpServers"] != json!([])) {
-            return zodchi_core::util::fail("The Flow research role needs read-only access and an empty MCP server list.");
+        if name == "research"
+            && (role["mode"] != "work"
+                || role["sandbox"] != "read-only"
+                || role["mcpServers"] != json!([]))
+        {
+            return zodchi_core::util::fail(
+                "The Flow research role needs read-only access and an empty MCP server list.",
+            );
         }
         if name == "method-synthesis" && role["mode"] != "expert" {
             return zodchi_core::util::fail("The method-synthesis role must run as an expert.");
@@ -83,7 +100,9 @@ impl Executor for LocalGateway {
 
     /// Whether the job folder of a key holds a job.
     fn exists(&self, key: &str) -> bool {
-        job::job_dir(&self.cfg, key).map(|d| d.join("job.json").exists() || d.join("final.json").exists()).unwrap_or(false)
+        job::job_dir(&self.cfg, key)
+            .map(|d| d.join("job.json").exists() || d.join("final.json").exists())
+            .unwrap_or(false)
     }
 
     /// Waits in the foreground until the job is final; the job has its own time limit, so this ends.
@@ -99,7 +118,9 @@ impl Executor for LocalGateway {
     /// A job that failed before its model turn started: nothing was asked, a new key may ask again. Any other end
     /// (succeeded, unknown, a timeout, a limit, a sign-in) is never asked again by itself.
     fn died_before_turn(&self, fin: &Value) -> bool {
-        fin["status"] == "failed" && fin["turnRequestedAt"].is_null() && fin["turnStartedAt"].is_null()
+        fin["status"] == "failed"
+            && fin["turnRequestedAt"].is_null()
+            && fin["turnStartedAt"].is_null()
     }
 
     fn name(&self) -> &'static str {

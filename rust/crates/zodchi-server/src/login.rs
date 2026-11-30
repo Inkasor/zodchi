@@ -10,6 +10,7 @@
 //! (a replacing start, DELETE, shutdown) cancels and stops it first, and the watcher stops it before it settles the
 //! state. Shutdown also joins every watcher, so no sign-in app-server outlives it.
 
+use crate::public::{error_value, PublicError};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,6 @@ use std::time::{Duration, Instant};
 use zodchi_core::appserver::AppServer;
 use zodchi_core::config::Config;
 use zodchi_core::job::mask_email;
-use crate::public::{error_value, PublicError};
 
 type Result<T> = std::result::Result<T, PublicError>;
 
@@ -73,13 +73,23 @@ fn pending_json(p: &Pending) -> Value {
 /// A field of the answer to `account/login/start`, at its top level or one level down.
 fn field(answer: &Value, name: &str) -> Option<String> {
     let direct = answer.get(name).and_then(Value::as_str);
-    let nested = || answer.as_object()?.values().find_map(|v| v.get(name).and_then(Value::as_str));
+    let nested = || {
+        answer
+            .as_object()?
+            .values()
+            .find_map(|v| v.get(name).and_then(Value::as_str))
+    };
     direct.or_else(nested).map(String::from)
 }
 
 /// A failure of Codex itself: the client learns that, and what it was only the log knows.
 fn codex_unavailable(message: &str, detail: &str) -> PublicError {
-    PublicError::logged(500, "codex_unavailable", format!("{message} The server's operator has the details."), detail)
+    PublicError::logged(
+        500,
+        "codex_unavailable",
+        format!("{message} The server's operator has the details."),
+        detail,
+    )
 }
 
 /// The public form of a failed attempt (`error` of `GET /v1/login`).
@@ -88,7 +98,11 @@ fn failed_json(code: &str, message: &str) -> Value {
 }
 
 fn cancel_and_stop(server: &AppServer, login_id: &str) {
-    let _ = server.send("account/login/cancel", json!({ "loginId": login_id }), Duration::from_secs(10));
+    let _ = server.send(
+        "account/login/cancel",
+        json!({ "loginId": login_id }),
+        Duration::from_secs(10),
+    );
     server.stop();
 }
 
@@ -99,21 +113,46 @@ impl Logins {
 
     /// With another life of the code (tests).
     pub fn with_life(data: &Path, life: Duration) -> Logins {
-        Logins { data: data.to_path_buf(), life, states: Mutex::new(HashMap::new()), accounts: Arc::new(Mutex::new(HashMap::new())), attempts: AtomicU64::new(0), closed: AtomicBool::new(false),
-            watchers: Mutex::new(Vec::new()) }
+        Logins {
+            data: data.to_path_buf(),
+            life,
+            states: Mutex::new(HashMap::new()),
+            accounts: Arc::new(Mutex::new(HashMap::new())),
+            attempts: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            watchers: Mutex::new(Vec::new()),
+        }
     }
 
     fn slot(&self, user: &str) -> Slot {
-        Arc::clone(self.states.lock().unwrap().entry(user.to_string()).or_insert_with(|| Arc::new(Mutex::new(State::None))))
+        Arc::clone(
+            self.states
+                .lock()
+                .unwrap()
+                .entry(user.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(State::None))),
+        )
     }
 
     fn server_for(&self, user: &str) -> Result<AppServer> {
-        let storage = |detail: &str| PublicError::logged(500, "storage_error", "The server cannot reach the sign-in of this user. The server's operator has the details.", detail);
+        let storage = |detail: &str| {
+            PublicError::logged(500, "storage_error", "The server cannot reach the sign-in of this user. The server's operator has the details.", detail)
+        };
         let cfg = Config::tenant(&self.data, user).map_err(|e| storage(&e.0))?;
         let account = &cfg.accounts[0];
         std::fs::create_dir_all(&account.codex_home).map_err(|e| storage(&e.to_string()))?;
-        let user_dir = account.codex_home.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
-        Ok(AppServer::new(&cfg.codex_bin, &account.codex_home, &user_dir, None, Some(user_dir.join("login-stderr.log"))))
+        let user_dir = account
+            .codex_home
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        Ok(AppServer::new(
+            &cfg.codex_bin,
+            &account.codex_home,
+            &user_dir,
+            None,
+            Some(user_dir.join("login-stderr.log")),
+        ))
     }
 
     /// `POST /v1/login`: the open attempt, or a new device-code sign-in.
@@ -123,7 +162,11 @@ impl Logins {
         // Checked under the slot's lock: either shutdown has closed admission (and this start is refused), or it has
         // not yet collected this slot and will wait for this lock, find the attempt and cancel it.
         if self.closed.load(Ordering::SeqCst) {
-            return Err(PublicError::new(500, "unavailable", "The server is stopping; no sign-in is started."));
+            return Err(PublicError::new(
+                500,
+                "unavailable",
+                "The server is stopping; no sign-in is started.",
+            ));
         }
         match &*state {
             State::Pending(p) if Instant::now() < p.deadline => return Ok(pending_json(p)),
@@ -138,21 +181,40 @@ impl Logins {
         let server = Arc::new(self.server_for(user)?);
         // Subscribed before the start is sent: a completion that comes before the answer is not lost.
         let events = server.subscribe_account();
-        let answer = match server.send("account/login/start", json!({ "type": "chatgptDeviceCode" }), RPC) {
+        let answer = match server.send(
+            "account/login/start",
+            json!({ "type": "chatgptDeviceCode" }),
+            RPC,
+        ) {
             Ok(a) => a,
             Err(e) => {
                 server.stop();
-                return Err(codex_unavailable("The sign-in could not be started.", &e.message));
+                return Err(codex_unavailable(
+                    "The sign-in could not be started.",
+                    &e.message,
+                ));
             }
         };
-        let (Some(login_id), Some(verification_url), Some(user_code)) =
-            (field(&answer, "loginId"), field(&answer, "verificationUrl"), field(&answer, "userCode"))
-        else {
+        let (Some(login_id), Some(verification_url), Some(user_code)) = (
+            field(&answer, "loginId"),
+            field(&answer, "verificationUrl"),
+            field(&answer, "userCode"),
+        ) else {
             server.stop();
-            return Err(codex_unavailable("The sign-in could not be started.", "Codex answered account/login/start without loginId, verificationUrl and userCode."));
+            return Err(codex_unavailable(
+                "The sign-in could not be started.",
+                "Codex answered account/login/start without loginId, verificationUrl and userCode.",
+            ));
         };
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-        let pending = Pending { attempt, login_id: login_id.clone(), server: Arc::clone(&server), deadline: Instant::now() + self.life, verification_url, user_code };
+        let pending = Pending {
+            attempt,
+            login_id: login_id.clone(),
+            server: Arc::clone(&server),
+            deadline: Instant::now() + self.life,
+            verification_url,
+            user_code,
+        };
         let out = pending_json(&pending);
         let deadline = pending.deadline;
         *state = State::Pending(pending);
@@ -160,7 +222,11 @@ impl Logins {
         let user = user.to_string();
         let watcher = {
             let slot = Arc::clone(&slot);
-            thread::spawn(move || watch(slot, attempt, login_id, server, events, deadline, accounts, user))
+            thread::spawn(move || {
+                watch(
+                    slot, attempt, login_id, server, events, deadline, accounts, user,
+                )
+            })
         };
         // Registered while the slot is still locked: a shutdown that finds this attempt also finds its watcher.
         let mut watchers = self.watchers.lock().unwrap();
@@ -193,8 +259,10 @@ impl Logins {
             }
         };
         if account.get("type").and_then(Value::as_str) == Some("chatgpt") {
-            return Ok(json!({ "status": "connected", "email": mask_email(account.get("email").and_then(Value::as_str)),
-                "plan": account.get("planType").cloned().unwrap_or(Value::Null) }));
+            return Ok(
+                json!({ "status": "connected", "email": mask_email(account.get("email").and_then(Value::as_str)),
+                "plan": account.get("planType").cloned().unwrap_or(Value::Null) }),
+            );
         }
         Ok(match failed {
             Some((code, message)) => failed_json(code, message),
@@ -212,8 +280,12 @@ impl Logins {
         let server = self.server_for(user)?;
         let read = server.account();
         server.stop();
-        let value = read.map_err(|e| codex_unavailable("The sign-in could not be read.", &e.message))?;
-        self.accounts.lock().unwrap().insert(user.to_string(), (Instant::now(), value.clone()));
+        let value =
+            read.map_err(|e| codex_unavailable("The sign-in could not be read.", &e.message))?;
+        self.accounts
+            .lock()
+            .unwrap()
+            .insert(user.to_string(), (Instant::now(), value.clone()));
         Ok(value)
     }
 
@@ -259,8 +331,16 @@ impl Logins {
 /// Follows one attempt to its end. It always stops its own app-server, and only then changes the state, and only
 /// while the state is still this attempt: until its process is gone the attempt stays visible to shutdown.
 #[allow(clippy::too_many_arguments)]
-fn watch(slot: Slot, attempt: u64, login_id: String, server: Arc<AppServer>, events: Receiver<Value>, deadline: Instant,
-    accounts: Arc<Mutex<HashMap<String, (Instant, Value)>>>, user: String) {
+fn watch(
+    slot: Slot,
+    attempt: u64,
+    login_id: String,
+    server: Arc<AppServer>,
+    events: Receiver<Value>,
+    deadline: Instant,
+    accounts: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+    user: String,
+) {
     let settle = |next: State| {
         let mut state = slot.lock().unwrap();
         if matches!(&*state, State::Pending(p) if p.attempt == attempt) {
@@ -273,7 +353,8 @@ fn watch(slot: Slot, attempt: u64, login_id: String, server: Arc<AppServer>, eve
                 let params = event.get("params").cloned().unwrap_or(Value::Null);
                 match event.get("method").and_then(Value::as_str).unwrap_or("") {
                     "account/login/completed" => {
-                        if params.get("loginId").and_then(Value::as_str) != Some(login_id.as_str()) {
+                        if params.get("loginId").and_then(Value::as_str) != Some(login_id.as_str())
+                        {
                             continue;
                         }
                         server.stop();
@@ -282,15 +363,27 @@ fn watch(slot: Slot, attempt: u64, login_id: String, server: Arc<AppServer>, eve
                             settle(State::Connected);
                         } else {
                             // What Codex said goes to the log; the client gets a fixed message.
-                            let detail = params.get("error").and_then(Value::as_str).unwrap_or("no reason given");
-                            crate::public::log(&format!("The sign-in of {user} did not complete."), detail);
-                            settle(State::Failed("sign_in_failed", "The sign-in did not complete; start again."));
+                            let detail = params
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("no reason given");
+                            crate::public::log(
+                                &format!("The sign-in of {user} did not complete."),
+                                detail,
+                            );
+                            settle(State::Failed(
+                                "sign_in_failed",
+                                "The sign-in did not complete; start again.",
+                            ));
                         }
                         return;
                     }
                     "__gone__" => {
                         server.stop();
-                        settle(State::Failed("codex_unavailable", "The sign-in process exited before the sign-in completed; start again."));
+                        settle(State::Failed(
+                            "codex_unavailable",
+                            "The sign-in process exited before the sign-in completed; start again.",
+                        ));
                         return;
                     }
                     _ => {}
@@ -298,12 +391,18 @@ fn watch(slot: Slot, attempt: u64, login_id: String, server: Arc<AppServer>, eve
             }
             Err(RecvTimeoutError::Timeout) => {
                 cancel_and_stop(&server, &login_id);
-                settle(State::Failed("timeout", "The code expired before the sign-in completed; start again."));
+                settle(State::Failed(
+                    "timeout",
+                    "The code expired before the sign-in completed; start again.",
+                ));
                 return;
             }
             Err(RecvTimeoutError::Disconnected) => {
                 server.stop();
-                settle(State::Failed("codex_unavailable", "The sign-in process exited before the sign-in completed; start again."));
+                settle(State::Failed(
+                    "codex_unavailable",
+                    "The sign-in process exited before the sign-in completed; start again.",
+                ));
                 return;
             }
         }

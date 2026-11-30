@@ -124,7 +124,9 @@ impl Drop for Fixture {
 }
 impl Fixture {
     pub(super) fn running(&mut self) -> Result<()> {
-        if self.child.try_wait()?.is_some() { return fail("Fixture exited before the browser finished."); }
+        if self.child.try_wait()?.is_some() {
+            return fail("Fixture exited before the browser finished.");
+        }
         Ok(())
     }
 
@@ -200,8 +202,11 @@ child.on('exit', (code) => process.exit(code === null ? 1 : code));"#;
         active: true,
         pin: spec["pin"].clone(),
     };
-    let start = process_start(pid).ok_or_else(|| GatewayError("Could not identify fixture process before startup.".into()))?;
-    journal.append(json!({"kind":"check started", "step":step, "attempt":1, "pid":pid, "start":start}))?;
+    let start = process_start(pid)
+        .ok_or_else(|| GatewayError("Could not identify fixture process before startup.".into()))?;
+    journal.append(
+        json!({"kind":"check started", "step":step, "attempt":1, "pid":pid, "start":start}),
+    )?;
     boundary::cut("fixture recorded before start");
     fixture.child.stdin.as_mut().unwrap().write_all(&[1])?;
     boundary::cut("fixture started before readiness");

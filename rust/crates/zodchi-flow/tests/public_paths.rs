@@ -27,6 +27,27 @@ use zodchi_flow::{
 type Decoded<T> = std::result::Result<T, String>;
 type Blobs = Vec<(String, String)>;
 type ModelPair = (Pick, Pick, Vec<String>);
+type RunChecks = fn(
+    &[String],
+    &str,
+    &Path,
+    &Path,
+    Duration,
+    &mut dyn FnMut(Phase, u32) -> bool,
+) -> (Vec<Value>, bool);
+type OpenClaim = fn(&Path, &str, &str, &[String], &str, &str) -> Result<Vec<String>>;
+type ExtendClaim = fn(&Path, &str, &str, &[String]) -> Result<Vec<String>>;
+type GitOutput = fn(&Git, &[&str], &[(&str, OsString)], Option<&[u8]>) -> Result<Output>;
+type GitRunEnv = fn(&Git, &[&str], &[(&str, OsString)], Option<&[u8]>) -> Result<String>;
+type GitEntryAt = fn(&Git, &str, &str) -> Result<Option<(String, String, String)>>;
+type GitShow = fn(&Git, &str, &str) -> Result<Option<Vec<u8>>>;
+type GitCandidateTree = fn(&Git, &str, &[String], &[String], &Path) -> Result<String>;
+type GitExportPaths = fn(&Git, &str, &Path, &Path, Option<&[String]>) -> Result<()>;
+type ModelTable = fn(&Config, &Path, &Map<String, Value>) -> Decoded<Map<String, Value>>;
+type ResolveModels =
+    fn(&Map<String, Value>, &Decoded<()>, &str, bool, &[String]) -> Decoded<ModelPair>;
+type PlanPatch =
+    fn(&Git, &Args, &str, &Patch, &[String]) -> Result<std::result::Result<Plan, Refusal>>;
 
 macro_rules! signatures {
     ($($path:path : $ty:ty;)*) => { $(const _: $ty = $path;)* };
@@ -47,7 +68,7 @@ signatures! {
     checks::preflight: fn() -> Result<()>;
     checks::preflight_tools: fn(&[String]) -> Result<()>;
     checks::end_group: fn(u32) -> Decoded<()>;
-    checks::run_list: fn(&[String], &str, &Path, &Path, Duration, &mut dyn FnMut(Phase, u32) -> bool) -> (Vec<Value>, bool);
+    checks::run_list: RunChecks;
     checks::name: fn(&[Value], usize) -> String;
     checks::sanitize: fn(&str, &[(String, &str)]) -> String;
     checks::passed: fn(&[Value]) -> bool;
@@ -60,8 +81,8 @@ signatures! {
     claims::fold: fn(&str, &str) -> String;
     claims::claims_dir: fn(&str) -> PathBuf;
     claims::file: fn(&Path, &str) -> PathBuf;
-    claims::open: fn(&Path, &str, &str, &[String], &str, &str) -> Result<Vec<String>>;
-    claims::extend: fn(&Path, &str, &str, &[String]) -> Result<Vec<String>>;
+    claims::open: OpenClaim;
+    claims::extend: ExtendClaim;
     claims::holds: fn(&Path, &str, &str, &[String]) -> bool;
     claims::close: fn(&Path, &str, &str, &str) -> Result<bool>;
     executor::flow_server: fn(&Config) -> Option<String>;
@@ -79,16 +100,16 @@ signatures! {
     gateway::base_key: fn(&str, &str, u32) -> String;
     gateway::summary: fn(&Value) -> Value;
     Git::new: fn(&Path) -> Git;
-    Git::output: fn(&Git, &[&str], &[(&str, OsString)], Option<&[u8]>) -> Result<Output>;
-    Git::run_env: fn(&Git, &[&str], &[(&str, OsString)], Option<&[u8]>) -> Result<String>;
+    Git::output: GitOutput;
+    Git::run_env: GitRunEnv;
     Git::run: fn(&Git, &[&str]) -> Result<String>;
     Git::test: fn(&Git, &[&str]) -> Result<bool>;
     Git::rev: fn(&Git, &str) -> Result<String>;
     Git::branch: fn(&Git) -> Result<Option<String>>;
     Git::dirty: fn(&Git) -> Result<Vec<String>>;
-    Git::entry_at: fn(&Git, &str, &str) -> Result<Option<(String, String, String)>>;
+    Git::entry_at: GitEntryAt;
     Git::exists_at: fn(&Git, &str, &str) -> Result<bool>;
-    Git::show: fn(&Git, &str, &str) -> Result<Option<Vec<u8>>>;
+    Git::show: GitShow;
     Git::index_mode: fn(&Git, &str) -> Result<Option<String>>;
     Git::staged_paths: fn(&Git, &str, &[String]) -> Result<Vec<String>>;
     Git::reset_index_paths: fn(&Git, &str, &[String]) -> Result<()>;
@@ -96,9 +117,9 @@ signatures! {
     Git::changes: fn(&Git, &str, &str) -> Result<Blobs>;
     Git::blob_of: fn(&Git, &[u8]) -> Result<String>;
     Git::blob_of_file: fn(&Git, &str) -> Result<Option<String>>;
-    Git::candidate_tree: fn(&Git, &str, &[String], &[String], &Path) -> Result<String>;
+    Git::candidate_tree: GitCandidateTree;
     Git::export: fn(&Git, &str, &Path, &Path) -> Result<()>;
-    Git::export_paths: fn(&Git, &str, &Path, &Path, Option<&[String]>) -> Result<()>;
+    Git::export_paths: GitExportPaths;
     Git::checkout_for_checks: fn(&Git, &str, &Path) -> Result<()>;
     Git::init_snapshot: fn(&Git, &Path) -> Result<Git>;
     journal::flows_dir: fn(&Path) -> PathBuf;
@@ -123,19 +144,19 @@ signatures! {
     Journal::read_verified: fn(&Journal, &str, &Value) -> Result<String>;
     Pick::to_json: fn(&Pick) -> Value;
     Pick::from_json: fn(&Value) -> Pick;
-    models::table: fn(&Config, &Path, &Map<String, Value>) -> Decoded<Map<String, Value>>;
+    models::table: ModelTable;
     models::claude_enabled: fn(&Config) -> bool;
     models::codex_usable: fn(&Value) -> Decoded<()>;
     ClaudeGate::of: fn(&Map<String, Value>) -> ClaudeGate;
     ClaudeGate::usable: fn(&mut ClaudeGate, &Pick) -> Decoded<String>;
-    models::resolve: fn(&Map<String, Value>, &Decoded<()>, &str, bool, &[String]) -> Decoded<ModelPair>;
+    models::resolve: ResolveModels;
     patch::parse: fn(&Value) -> Decoded<Patch>;
     Plan::to_json: fn(&Plan) -> Value;
     Plan::from_json: fn(&Value) -> Option<Plan>;
     patch::no_links: fn(&Path, &str) -> bool;
     patch::claimed_as: fn(&[String], &str) -> Option<String>;
     patch::outside: fn(&Patch, &[String]) -> Vec<String>;
-    patch::plan: fn(&Git, &Args, &str, &Patch, &[String]) -> Result<std::result::Result<Plan, Refusal>>;
+    patch::plan: PlanPatch;
     patch::apply: fn(&Path, &Plan) -> Result<()>;
     patch::apply_recoverable: fn(&Git, &Plan) -> Result<()>;
     patch::reconcile: fn(&Git, &Plan) -> Result<&'static str>;
@@ -147,18 +168,16 @@ signatures! {
 use claude::{Claude, Program};
 
 // These signatures take generic closures. Arbitrary consumer closures must continue to type-check.
-fn callbacks(
+fn gateway_callback(
     journal: &mut Journal,
     cfg: &Config,
     call: Call<'_>,
     validate: impl Fn(&Value) -> Decoded<()>,
-    program: &claude::Program,
-    dir: &Path,
-    started: impl FnOnce() -> Result<()>,
-    log: &Path,
-    clean: impl FnOnce(&str) -> String,
 ) {
     let _: std::result::Result<Value, CallError> = gateway::ask(journal, cfg, call, validate);
+}
+
+fn claude_callback(program: &claude::Program, dir: &Path, started: impl FnOnce() -> Result<()>) {
     let _: std::result::Result<(Value, String), (claude::Sent, String, String)> = claude::call(
         program,
         dir,
@@ -169,6 +188,9 @@ fn callbacks(
         Duration::from_secs(1),
         started,
     );
+}
+
+fn review_output_callback(log: &Path, clean: impl FnOnce(&str) -> String) {
     let _: String = checks::review_output(log, 100, clean);
 }
 
@@ -230,19 +252,7 @@ macro_rules! public_struct {
     }};
 }
 
-fn public_fields(
-    args: Args,
-    check: verify::Plan,
-    journal: Journal,
-    git: Git,
-    exit: code_package::Exit,
-    call: Call<'_>,
-    pick: Pick,
-    program: Program,
-    change: Change,
-    patch: Patch,
-    plan: Plan,
-) {
+fn public_fields(args: Args, check: verify::Plan, journal: Journal, git: Git) {
     fields!(args; label: String, brief: String, repo: String, repo_norm: String,
         files: Vec<String>, review_context: Vec<String>, agent: bool, browser: Option<(String, String)>,
         isolated: bool, source_run: Option<String>, continuations: u32, rounds: u32, fixes: u32,
@@ -253,6 +263,17 @@ fn public_fields(
     fields!(journal; dir: PathBuf);
     // Git keeps a private batch reader since 1.0.6; build it with Git::new. Its root stays public.
     fields!(git; root: PathBuf);
+}
+
+fn public_structs(
+    exit: code_package::Exit,
+    call: Call<'_>,
+    pick: Pick,
+    program: Program,
+    change: Change,
+    patch: Patch,
+    plan: Plan,
+) {
     public_struct!(exit, Exit; result: Value, code: u8);
     public_struct!(call, Call; id: &str, step: &str, round: u32, role: &str, pick: &Pick,
         schema: &Value, prompt: String, writer_workspace: Option<&Path>);

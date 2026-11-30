@@ -4,10 +4,47 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
+
+// A harness process runs one scenario against the build selected by its runner.
+static BIN_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_bin_dir(bin: PathBuf) {
+    BIN_DIR.set(bin).expect("binary directory selected once");
+}
+
+pub fn selected_codex_fixture(flow: bool) -> io::Result<PathBuf> {
+    let bin = BIN_DIR.get().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing selected --bin-dir for Fake Codex",
+        )
+    })?;
+    native_fixture(bin, flow)
+}
+
+fn native_fixture(bin: &Path, flow: bool) -> io::Result<PathBuf> {
+    let name = if flow {
+        "zodchi-e2e-fake-codex-flow"
+    } else {
+        "zodchi-e2e-fake-codex"
+    };
+    let path = bin.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "missing native Fake Codex executable in --bin-dir: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(path)
+}
 
 // The real path as Node's fs.realpathSync gives it. On Windows fs::canonicalize returns the verbatim
 // form (a drive path behind the \\?\ prefix), which the product would then receive in argv, prompts and CODEX_HOME while the
@@ -38,6 +75,8 @@ pub struct Piped {
 }
 
 pub struct World {
+    checkout: PathBuf,
+    command_fixture: Option<(PathBuf, PathBuf)>,
     pub root: PathBuf,
     pub repo: PathBuf,
     pub home: PathBuf,
@@ -48,13 +87,35 @@ pub struct World {
     pub out: PathBuf,
     pub commands: Vec<Value>,
     pub assertions: Vec<Value>,
+    pub flow: bool,
 }
+
+fn fixture_checkout() -> io::Result<PathBuf> {
+    // CI supplies the checkout on the runner that downloaded the harness.
+    // A locally built harness also supports the oracle's scratch launch cwd.
+    let checkout = env::var_os("ZODCHI_E2E_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."));
+    let checkout = env::current_dir()?.join(checkout);
+    if !checkout.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "missing checkout {} (set ZODCHI_E2E_ROOT to the checkout)",
+                checkout.display()
+            ),
+        ));
+    }
+    Ok(checkout)
+}
+
+type RecordedCommand = (io::Result<(i32, String, String)>, Value);
 
 // A command in flight is needed to observe waits while fake turns are held.
 // Its record is appended on completion, just as the Node recorder does.
 #[allow(dead_code)]
 pub struct PendingCommand {
-    thread: thread::JoinHandle<(io::Result<(i32, String, String)>, Value)>,
+    thread: thread::JoinHandle<RecordedCommand>,
 }
 
 #[allow(dead_code)]
@@ -86,6 +147,8 @@ impl World {
         let out = self.out.join(format!("pending-{id}"));
         fs::create_dir_all(&out)?;
         let mut worker = Self {
+            checkout: self.checkout.clone(),
+            command_fixture: self.command_fixture.clone(),
             root: self.root.clone(),
             repo: self.repo.clone(),
             home: self.home.clone(),
@@ -96,6 +159,7 @@ impl World {
             out,
             commands: vec![Value::Null; self.commands.len()],
             assertions: vec![],
+            flow: self.flow,
         };
         let program = program.to_owned();
         let args = args.to_owned();
@@ -133,6 +197,33 @@ impl World {
                 }
             }
         };
+        Self::at_root(out, root, name, true)
+    }
+
+    // A scenario can create another independently configured fixture under the
+    // same scratch root. Move the shared receipt vectors into it so command and
+    // assertion order stays identical to the Node recorder.
+    pub fn next_fixture(&mut self, name: &str) -> io::Result<Self> {
+        self.next_fixture_with_auth(name, true)
+    }
+
+    pub fn next_unsigned_fixture(&mut self, name: &str) -> io::Result<Self> {
+        self.next_fixture_with_auth(name, false)
+    }
+
+    pub fn checkout(&self) -> io::Result<PathBuf> {
+        real_path(&self.checkout)
+    }
+
+    fn next_fixture_with_auth(&mut self, name: &str, signed_in: bool) -> io::Result<Self> {
+        let mut next = Self::at_root(&self.out, self.root.clone(), name, signed_in)?;
+        next.commands = std::mem::take(&mut self.commands);
+        next.assertions = std::mem::take(&mut self.assertions);
+        Ok(next)
+    }
+
+    fn at_root(out: &Path, root: PathBuf, name: &str, signed_in: bool) -> io::Result<Self> {
+        let checkout = fixture_checkout()?;
         let dir = root.join(name);
         let home = dir.join("home");
         let zhome = dir.join("zodchi-home");
@@ -141,7 +232,9 @@ impl World {
         for p in [&home, &zhome, &codex, &roles, out] {
             fs::create_dir_all(p)?;
         }
-        fs::write(codex.join("fake-auth.json"), "{}")?;
+        if signed_in {
+            fs::write(codex.join("fake-auth.json"), "{}")?;
+        }
         for (name, value) in [
             (
                 "ask.json",
@@ -171,6 +264,8 @@ impl World {
             fs::write(roles.join(name), serde_json::to_vec(&value)?)?;
         }
         Ok(Self {
+            checkout,
+            command_fixture: None,
             root,
             repo: dir.join("repo"),
             home,
@@ -181,24 +276,94 @@ impl World {
             out: out.to_owned(),
             commands: vec![],
             assertions: vec![],
+            flow: false,
         })
     }
-    // The environment of every child, as Node's world() gives it.
-    fn configure(&self, mut command: Command) -> Command {
+
+    // Once selected, every child in this world must use this CLI and fixture.
+    pub fn set_command_fixture(&mut self, program: &Path, fixture: PathBuf) -> io::Result<()> {
+        if !fixture.is_absolute() || !fixture.is_file() {
+            return Err(io::Error::other(format!(
+                "expected an absolute fixture file: {}",
+                fixture.display()
+            )));
+        }
+        self.command_fixture = Some((program.to_owned(), fixture));
+        Ok(())
+    }
+
+    fn spawn(
+        &self,
+        command: &mut Command,
+        overrides: &[(&str, &str)],
+        entry: &mut Value,
+    ) -> io::Result<Child> {
+        let fixture = if let Some((program, fixture)) = &self.command_fixture {
+            if program != Path::new(command.get_program()) {
+                return Err(io::Error::other(format!(
+                    "trial fixture requires CLI {}, got {}",
+                    program.display(),
+                    Path::new(command.get_program()).display()
+                )));
+            }
+            Some(fixture.clone())
+        } else if command.get_program() == "git"
+            || overrides.iter().any(|(key, _)| *key == "ZODCHI_CODEX_BIN")
+        {
+            None
+        } else {
+            BIN_DIR
+                .get()
+                .map(|bin| native_fixture(bin, self.flow))
+                .transpose()?
+        };
+        // Give each child the isolated World environment.
         command
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("ZODCHI_HOME", &self.zhome)
             .env("CODEX_HOME", &self.codex)
             .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
+            .env_remove("ZODCHI_CODEX_BIN")
             .env(
-                "ZODCHI_CODEX_BIN",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/e2e/fake-codex.mjs"),
+                "ZODCHI_ROLES",
+                if self.flow {
+                    self.checkout.join("roles")
+                } else {
+                    self.roles.clone()
+                },
             )
-            .env("ZODCHI_ROLES", &self.roles)
             .env_remove("OPENAI_API_KEY")
             .env_remove("ZODCHI_DENYLIST");
-        command
+        if self.flow {
+            command.env_remove("ZODCHI_FLOW_CUT");
+        }
+        if let Some(fixture) = &fixture {
+            command.env("ZODCHI_CODEX_BIN", fixture);
+        }
+        command.envs(overrides.iter().copied());
+        let Some(fixture) = fixture else {
+            return command.spawn();
+        };
+
+        // Read the configured value after all overrides, at the spawn boundary.
+        let actual = command
+            .get_envs()
+            .find(|(key, _)| *key == "ZODCHI_CODEX_BIN")
+            .and_then(|(_, value)| value);
+        if actual != Some(fixture.as_os_str()) {
+            return Err(io::Error::other(format!(
+                "trial fixture requires ZODCHI_CODEX_BIN={}, got {actual:?}",
+                fixture.display()
+            )));
+        }
+        let actual = actual
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| io::Error::other("fixture path cannot be recorded as UTF-8"))?
+            .to_owned();
+        let child = command.spawn()?;
+        entry["codexBin"] = json!(actual);
+        Ok(child)
     }
 
     /// A command the scenario spawns itself with stdout piped and stderr inherited (cli-submit-pipe). The record
@@ -222,17 +387,19 @@ impl World {
         use std::io::{Read, Write};
         use std::sync::mpsc;
         let n = self.commands.len();
-        self.commands.push(json!({"program": program.to_string_lossy(), "argv": args, "cwd": cwd.to_string_lossy(), "code": null, "stdout": "", "stderr": "", "stdoutBytes": [], "stderrBytes": [], "timedOut": false}));
+        let mut entry = json!({"program": program.to_string_lossy(), "argv": args, "cwd": cwd.to_string_lossy(), "code": null, "stdout": "", "stderr": "", "stdoutBytes": [], "stderrBytes": [], "timedOut": false});
         let stderr_file = self.out.join(format!("{n}.stderr"));
         let spawned = File::create(&stderr_file).and_then(|err| {
-            self.configure(Command::new(program))
+            let mut command = Command::new(program);
+            command
                 .args(args)
                 .current_dir(cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(err)
-                .spawn()
+                .stderr(err);
+            self.spawn(&mut command, &[], &mut entry)
         });
+        self.commands.push(entry);
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -346,11 +513,51 @@ impl World {
         args: &[String],
         cwd: &Path,
     ) -> io::Result<(i32, String, String)> {
+        self.command_with_env(program, args, cwd, &[])
+    }
+
+    /// Apply per-invocation overrides after the isolated fixture environment.
+    /// Flow cut points must affect only the command that requests them.
+    #[allow(dead_code)]
+    pub fn command_with_env(
+        &mut self,
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        overrides: &[(&str, &str)],
+    ) -> io::Result<(i32, String, String)> {
         let n = self.commands.len();
         let stdout = self.out.join(format!("{n}.stdout"));
         let stderr = self.out.join(format!("{n}.stderr"));
         let mut entry = json!({"program": program.to_string_lossy(), "argv": args, "cwd": cwd.to_string_lossy(), "code": null, "stdout": null, "stderr": null, "timedOut": false});
         let result = (|| -> io::Result<(i32, String, String)> {
+            if args.len() >= 4 && args[..3] == ["flow", "wave", "validate"] {
+                fn snapshot(path: &Path) -> io::Result<Option<Vec<u8>>> {
+                    match fs::read(path) {
+                        Ok(bytes) => Ok(Some(bytes)),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+                let plan = cwd.join(&args[3]);
+                let bytes = snapshot(&plan)?;
+                let mut packages = Vec::new();
+                if let Some(value) = bytes
+                    .as_ref()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                {
+                    if let Some(items) = value["packages"].as_array() {
+                        for item in items {
+                            if let Some(name) = item["args"].as_str() {
+                                let file = cwd.join(name);
+                                packages.push(json!({"path": file, "bytes": snapshot(&file)?}));
+                            }
+                        }
+                    }
+                }
+                entry["waveInputs"] =
+                    json!({"plan": {"path": plan, "bytes": bytes}, "packages": packages});
+            }
             if let Some(index) = args.iter().position(|arg| arg == "--list") {
                 if let Some(path) = args.get(index + 1) {
                     if let Ok(bytes) = fs::read(cwd.join(path)) {
@@ -358,14 +565,14 @@ impl World {
                     }
                 }
             }
-            let mut child = self
-                .configure(Command::new(program))
+            let mut command = Command::new(program);
+            command
                 .args(args)
                 .current_dir(cwd)
                 .stdin(Stdio::null())
                 .stdout(File::create(&stdout)?)
-                .stderr(File::create(&stderr)?)
-                .spawn()?;
+                .stderr(File::create(&stderr)?);
+            let mut child = self.spawn(&mut command, overrides, &mut entry)?;
             let deadline = Instant::now() + Duration::from_secs(120);
             let status = loop {
                 if let Some(status) = child.try_wait()? {
@@ -452,6 +659,69 @@ mod tests {
 
     fn node(script: &str) -> (PathBuf, Vec<String>) {
         (PathBuf::from("node"), vec!["-e".into(), script.into()])
+    }
+
+    #[test]
+    fn next_fixture_preserves_receipts_and_isolates_environment() {
+        let (mut first, out) = world("first-fixture");
+        first.assertion("first".into(), true).unwrap();
+        let second = first.next_fixture("second-fixture").unwrap();
+        assert_eq!(second.root, first.root);
+        assert_ne!(second.repo, first.repo);
+        assert_ne!(second.home, first.home);
+        assert_eq!(second.assertions.len(), 1);
+        assert!(first.assertions.is_empty());
+        assert!(second.codex.join("fake-auth.json").is_file());
+        cleanup(second, out);
+    }
+
+    #[test]
+    fn native_fixture_requires_the_lane_executable_in_the_selected_build() {
+        let (w, out) = world("native-fixture-paths");
+        let bin = w.dir.join("selected build");
+        fs::create_dir(&bin).unwrap();
+        let gateway = bin.join(format!("zodchi-e2e-fake-codex{}", env::consts::EXE_SUFFIX));
+        let flow = bin.join(format!(
+            "zodchi-e2e-fake-codex-flow{}",
+            env::consts::EXE_SUFFIX
+        ));
+
+        fs::write(&gateway, "").unwrap();
+        assert_eq!(native_fixture(&bin, false).unwrap(), gateway);
+        let error = native_fixture(&bin, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&flow.display().to_string()));
+
+        fs::remove_file(&gateway).unwrap();
+        fs::write(&flow, "").unwrap();
+        assert_eq!(native_fixture(&bin, true).unwrap(), flow);
+        let error = native_fixture(&bin, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&gateway.display().to_string()));
+        cleanup(w, out);
+    }
+
+    #[test]
+    fn trial_fixture_rejects_a_different_cli_before_spawn() {
+        let (mut w, out) = world("trial-fixture-mismatch");
+        let cwd = w.dir.clone();
+        let fixture = cwd.join("selected-fixture");
+        fs::write(&fixture, "").unwrap();
+        let cli = cwd.join("expected-cli");
+        let wrong = cwd.join("wrong-cli");
+        w.set_command_fixture(&cli, fixture).unwrap();
+
+        let err = w.command(&wrong, &[], &cwd).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "trial fixture requires CLI {}, got {}",
+                cli.display(),
+                wrong.display()
+            )
+        );
+        assert!(w.commands[0].get("codexBin").is_none());
+        cleanup(w, out);
     }
 
     #[test]

@@ -8,15 +8,18 @@ use crate::{
     boundary::{Exit, WORKFLOW},
     budget::Budget,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use zodchi_core::config::Config;
 use zodchi_core::process::{alive, process_start, reused_after_reboot};
-use zodchi_core::util::{fail, iso, pretty, read_stored, sha256_hex, write_json_atomic, GatewayError, Result};
+use zodchi_core::util::{
+    fail, iso, pretty, read_stored, sha256_hex, write_json_atomic, GatewayError, Result,
+};
 
 pub struct Journal {
     pub dir: PathBuf,
@@ -64,31 +67,78 @@ pub fn application_status(events: &[Value]) -> Option<Value> {
     })
 }
 
+/// The latest retained writer proposal. The handle identifies the exact result
+/// receipt and, for an agent, the private workspace prepared for that result.
+pub fn saved_write(events: &[Value]) -> Option<&Value> {
+    events
+        .iter()
+        .rev()
+        .find(|event| event["kind"] == "writer saved")
+        .and_then(|event| event.get("savedWrite"))
+}
+
+/// The receipt for the first failed command, with a one-based index within its source.
+/// Keep log paths and omit the command itself and any captured output.
+pub fn failed_check(evidence: &[Value]) -> Option<Value> {
+    let (index, item) = evidence.iter().enumerate().find(|(_, item)| {
+        item["source"].is_string() && item.get("exitCode").is_some() && item["exitCode"] != 0
+    })?;
+    let source = &item["source"];
+    let command_index = evidence[..=index]
+        .iter()
+        .filter(|entry| &entry["source"] == source)
+        .count();
+    Some(json!({
+        "source": source, "index": command_index, "exitCode": item["exitCode"], "log": item["log"],
+    }))
+}
+
 /// Administrative events leave the stopped step in place.
 pub fn last_state_event(events: &[Value]) -> Option<&Value> {
-    events.iter().rev().find(|event| {
-        match event["kind"].as_str() {
-            Some("owner clarification" | "cleanup" | "cancel requested" | "remarks attached") => false,
+    events
+        .iter()
+        .rev()
+        .find(|event| match event["kind"].as_str() {
+            Some(
+                "owner clarification"
+                | "cleanup"
+                | "cancel requested"
+                | "remarks attached"
+                | crate::writer_guard::DENIAL,
+            ) => false,
             Some("scope allowed") => event["awaitingReply"] != true,
             Some("finished") => event["verdict"] != "closed",
             _ => true,
-        }
-    })
+        })
 }
 
 pub fn scope_approvals(events: &[Value]) -> impl Iterator<Item = &Value> {
     events.iter().filter_map(|event| {
-        if event["kind"] == "scope allowed" { Some(event) } else { event.get("scopeApproval") }
+        if event["kind"] == "scope allowed" {
+            Some(event)
+        } else {
+            event.get("scopeApproval")
+        }
     })
 }
 
 /// Legacy waiting and approval events may predate the round field.
 pub fn scope_round(event: &Value) -> u64 {
     let step = event["step"].as_str().unwrap_or("");
-    event["round"].as_u64().or_else(|| {
-        step.strip_prefix("apply ").unwrap_or(step).split_whitespace().nth(1)?
-            .split('.').next()?.parse().ok()
-    }).unwrap_or(1).max(1)
+    event["round"]
+        .as_u64()
+        .or_else(|| {
+            step.strip_prefix("apply ")
+                .unwrap_or(step)
+                .split_whitespace()
+                .nth(1)?
+                .split('.')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(1)
+        .max(1)
 }
 
 pub struct PendingRemark {
@@ -99,9 +149,11 @@ pub struct PendingRemark {
 
 /// Completion requires both a finished event and a stored result with a closed claim.
 pub fn finished_event<'a>(events: &'a [Value], result: Option<&Value>) -> Option<&'a Value> {
-    let result = result.filter(|result| result.is_object() && result.get("claimLeftOpen").is_none())?;
+    let result =
+        result.filter(|result| result.is_object() && result.get("claimLeftOpen").is_none())?;
     events.iter().rfind(|event| {
-        event["kind"] == "finished" && (event["verdict"] == "closed") == (result["verdict"] == "closed")
+        event["kind"] == "finished"
+            && (event["verdict"] == "closed") == (result["verdict"] == "closed")
     })
 }
 
@@ -109,14 +161,19 @@ pub fn finished_event<'a>(events: &'a [Value], result: Option<&Value>) -> Option
 pub fn unknown_model_step(events: &[Value]) -> Option<&str> {
     let mut settled = HashSet::new();
     for event in events.iter().rev() {
-        let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64()) else {
+        let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64())
+        else {
             continue;
         };
         let call = (step, attempt);
-        let resolved = matches!(event["kind"].as_str(), Some("done" | "safety blocked")) || known_model_stop(event);
+        let resolved = matches!(event["kind"].as_str(), Some("done" | "safety blocked"))
+            || known_model_stop(event);
         let model_intent = event["kind"] == "intent"
             && (event["model"].is_string()
-                || matches!(event["effect"].as_str(), Some("gateway job" | "acceptor" | "expert job")));
+                || matches!(
+                    event["effect"].as_str(),
+                    Some("gateway job" | "acceptor" | "expert job")
+                ));
         if resolved {
             settled.insert(call);
         } else if (event["kind"] == "submitted" || model_intent) && !settled.contains(&call) {
@@ -127,9 +184,11 @@ pub fn unknown_model_step(events: &[Value]) -> Option<&str> {
 }
 
 fn known_model_stop(event: &Value) -> bool {
-    event["kind"] == "stop" && event["stoppedAt"].as_str().is_some_and(|at| {
-        (at.starts_with("gateway ") && !at.starts_with("gateway unknown")) || at.starts_with("invalid answer at ")
-    })
+    event["kind"] == "stop"
+        && event["stoppedAt"].as_str().is_some_and(|at| {
+            (at.starts_with("gateway ") && !at.starts_with("gateway unknown"))
+                || at.starts_with("invalid answer at ")
+        })
 }
 
 pub fn safety_block(events: &[Value]) -> Option<Value> {
@@ -153,15 +212,18 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     let active = journal.active();
     let receipt = journal.read_value("worker-result.json");
     let events = journal.snapshot()?;
-    let final_result = journal.read_value("result.json").filter(|result| finished_event(&events, Some(result)).is_some()).map(|mut result| {
-        if let Some(applied) = application_status(&events) {
-            result["application"] = applied;
-        }
-        if let Some(check_result) = hooks.check_result {
-            result = check_result(&run, result);
-        }
-        result
-    });
+    let final_result = journal
+        .read_value("result.json")
+        .filter(|result| finished_event(&events, Some(result)).is_some())
+        .map(|mut result| {
+            if let Some(applied) = application_status(&events) {
+                result["application"] = applied;
+            }
+            if let Some(check_result) = hooks.check_result {
+                result = check_result(&run, result);
+            }
+            result
+        });
     let last = last_state_event(&events).unwrap_or(&Value::Null);
     let outcome = status_outcome(last, final_result.is_some(), active, receipt.is_some());
     let mut result = json!({
@@ -172,25 +234,55 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     if let Some(commit) = run.get("buildCommit") {
         result["buildCommit"] = commit.clone();
     }
+    if let Some(saved) = saved_write(&events) {
+        result["savedWrite"] = saved.clone();
+    }
     if let Some(details) = hooks.details {
         details(&run, &events, &mut result);
     }
     if let Some(block) = safety_block(&events) {
         result["safetyBlock"] = block;
     }
+    if events
+        .iter()
+        .any(|event| event.get("writerBuildGuard").is_some())
+    {
+        let denials = events
+            .iter()
+            .filter(|event| event["kind"] == crate::writer_guard::DENIAL);
+        let latest = denials
+            .clone()
+            .max_by_key(|event| (event["invokedAtMs"].as_i64(), event["seq"].as_u64()));
+        result["writerToolDenials"] = json!({ "count": denials.count(), "latest": latest });
+    }
     if run["workflow"] == WORKFLOW {
         let pending = journal.pending_remarks(&events)?;
         if !pending.is_empty() {
-            result["pendingRemarks"] = json!(pending.into_iter().map(|remark| json!({
-                "remarkId": remark.id, "text": remark.text, "afterStep": remark.after_step,
-            })).collect::<Vec<_>>());
+            result["pendingRemarks"] = json!(pending
+                .into_iter()
+                .map(|remark| json!({
+                    "remarkId": remark.id, "text": remark.text, "afterStep": remark.after_step,
+                }))
+                .collect::<Vec<_>>());
         }
     }
     if outcome == "waiting" {
         result["question"] = last["question"].clone();
-        if let Some(reason) = last.get("reason") { result["reason"] = reason.clone(); }
+        if let Some(reason) = last.get("reason") {
+            result["reason"] = reason.clone();
+        }
+        for field in ["next", "conflicts", "owningRuns"] {
+            if let Some(value) = last.get(field) {
+                result[field] = value.clone();
+            }
+        }
         if last["scope"].is_array() {
-            result["outsideClaim"] = last["scope"].clone();
+            let field = if last["reason"] == "protected change" {
+                "protectedChanged"
+            } else {
+                "outsideClaim"
+            };
+            result[field] = last["scope"].clone();
         }
         if last["decisions"].is_array() {
             result["ownerDecisions"] = last["decisions"].clone();
@@ -237,6 +329,7 @@ pub fn status_outcome(
     } else if last["kind"] == "youtube processing" {
         "processing"
     } else if last["kind"] == "scope allowed"
+        || last["kind"] == "protected dropped"
         || last["kind"] == "budget extended"
         || (last["kind"] == "rerun" && last.get("ownerAnswer").is_some())
     {
@@ -255,26 +348,41 @@ pub fn live_pid(owner: &Value) -> Option<u32> {
         return None;
     }
     // A reboot can give the pid to a protected system process (csrss), whose start this user cannot read.
-    if owner["start"].as_str().is_some_and(|start| reused_after_reboot(pid, start)) {
+    if owner["start"]
+        .as_str()
+        .is_some_and(|start| reused_after_reboot(pid, start))
+    {
         return None;
     }
     // A detached process may have exited without being reaped yet. It can no longer hold the lock.
     #[cfg(target_os = "linux")]
-    if fs::read_to_string(format!("/proc/{pid}/stat")).ok()
-        .and_then(|stat| stat.rsplit_once(") ")?.1.as_bytes().first().copied()) == Some(b'Z')
+    if fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat.rsplit_once(") ")?.1.as_bytes().first().copied())
+        == Some(b'Z')
     {
         return None;
     }
     // Elsewhere on Unix (macOS) there is no /proc: `ps` reports the zombie state. A wave's reconciler starts its packages
     // and does not wait for them, so a finished package stays a zombie until the reconciler exits.
     #[cfg(all(unix, not(target_os = "linux")))]
-    if std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().ok()
+    if std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .ok()
         .filter(|out| out.status.success())
-        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'))
+        .is_some_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim_start()
+                .starts_with('Z')
+        })
     {
         return None;
     }
-    if owner["start"].as_str().is_some_and(|expected| process_start(pid).is_some_and(|actual| expected != actual)) {
+    if owner["start"]
+        .as_str()
+        .is_some_and(|expected| process_start(pid).is_some_and(|actual| expected != actual))
+    {
         return None;
     }
     Some(pid)
@@ -283,7 +391,9 @@ pub fn live_pid(owner: &Value) -> Option<u32> {
 /// A recorded pid outside the range a process can have is no owner. On Unix `kill(pid, 0)` cannot test a pid above
 /// `i32::MAX` and reports it as unknown, which `live_pid` would otherwise keep as a live, unreadable owner.
 pub(crate) fn owner_pid(owner: &Value) -> Option<u32> {
-    u32::try_from(owner["pid"].as_u64()?).ok().filter(|&pid| pid != 0 && pid <= i32::MAX as u32)
+    u32::try_from(owner["pid"].as_u64()?)
+        .ok()
+        .filter(|&pid| pid != 0 && pid <= i32::MAX as u32)
 }
 
 pub(crate) fn source_ids(run: &Value) -> impl Iterator<Item = &str> {
@@ -294,8 +404,88 @@ pub(crate) fn source_ids(run: &Value) -> impl Iterator<Item = &str> {
 }
 
 pub fn is_run_id(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && text.as_bytes()[0].is_ascii_alphanumeric()
+}
+
+/// Delivery state for one watched run. Sequence zero denotes the start of the journal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StagePosition {
+    pub seq: u64,
+    /// A finish can be confirmed after a later journal sequence was delivered.
+    pub finished: bool,
+    /// A worker receipt can report a stop at a sequence already delivered as a stage.
+    pub receipt_stop_seq: Option<u64>,
+}
+
+pub type StageCursor = BTreeMap<String, StagePosition>;
+
+pub fn encode_stage_cursor(positions: &StageCursor) -> String {
+    // The optional third field keeps cursors without receipt stops in their original format.
+    let stored: BTreeMap<_, _> = positions
+        .iter()
+        .map(|(id, position)| {
+            let StagePosition {
+                seq,
+                finished,
+                receipt_stop_seq,
+            } = *position;
+            let fields = match receipt_stop_seq {
+                Some(stop) => json!([seq, finished, stop]),
+                None => json!([seq, finished]),
+            };
+            (id, fields)
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&stored).expect("run IDs and sequence numbers serialize");
+    let digest = sha256_hex(&bytes);
+    format!("v1.{}.{digest}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub fn decode_stage_cursor(cursor: &str) -> Result<StageCursor> {
+    let invalid = || {
+        GatewayError("Invalid stage cursor. Use a cursor from flow wait or --after start.".into())
+    };
+    let (encoded, digest) = cursor
+        .strip_prefix("v1.")
+        .and_then(|rest| rest.split_once('.'))
+        .ok_or_else(invalid)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+    if sha256_hex(&bytes) != digest {
+        return Err(invalid());
+    }
+    let stored: BTreeMap<String, Vec<Value>> =
+        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    stored
+        .into_iter()
+        .map(|(id, fields)| {
+            let (seq, finished, receipt_stop_seq) = match fields.as_slice() {
+                [seq, finished] => (seq, finished, None),
+                [seq, finished, stop] => (seq, finished, Some(stop.as_u64().ok_or_else(invalid)?)),
+                _ => return Err(invalid()),
+            };
+            let seq = seq.as_u64().ok_or_else(invalid)?;
+            let finished = finished.as_bool().ok_or_else(invalid)?;
+            if !is_run_id(&id)
+                || (seq == 0 && finished)
+                || receipt_stop_seq.is_some_and(|stop| stop > seq)
+            {
+                return Err(invalid());
+            }
+            Ok((
+                id,
+                StagePosition {
+                    seq,
+                    finished,
+                    receipt_stop_seq,
+                },
+            ))
+        })
+        .collect()
 }
 
 pub fn new_run_id() -> String {
@@ -305,6 +495,11 @@ pub fn new_run_id() -> String {
 }
 
 impl Journal {
+    /// CLI entry point for reporting a native stand-in invocation before ordinary CLI setup.
+    pub fn report_writer_tool_invocation() -> Option<u8> {
+        crate::writer_guard::dispatch()
+    }
+
     /// A new run folder; refuses one that exists.
     pub fn create(home: &Path, id: &str, run: &Value) -> Result<Journal> {
         let dir = flows_dir(home).join(id);
@@ -319,7 +514,8 @@ impl Journal {
         } else {
             None
         };
-        fs::create_dir(&dir).map_err(|e| GatewayError(format!("Cannot make the journal {}: {e}", dir.display())))?;
+        fs::create_dir(&dir)
+            .map_err(|e| GatewayError(format!("Cannot make the journal {}: {e}", dir.display())))?;
         fs::File::create(dir.join("events.jsonl"))?.sync_all()?;
         let pinned = zodchi_core::config::dev_build_commit(home).map(|commit| {
             let mut run = run.clone();
@@ -330,7 +526,10 @@ impl Journal {
         if run["workflow"] == WORKFLOW {
             crate::cleanup::note_package_home(home, id);
         }
-        Ok(Journal { dir, events: vec![] })
+        Ok(Journal {
+            dir,
+            events: vec![],
+        })
     }
 
     /// Opens the run folder; its events are read by `load`, under the lock.
@@ -342,7 +541,13 @@ impl Journal {
         let Some(run) = read_stored(&dir.join("run.json")) else {
             return fail(format!("No run {id} in {}.", flows_dir(home).display()));
         };
-        Ok((Journal { dir, events: vec![] }, run))
+        Ok((
+            Journal {
+                dir,
+                events: vec![],
+            },
+            run,
+        ))
     }
 
     /// Reads the events; call it holding the lock. Only a record without its line end, the last one, can be cut in
@@ -356,13 +561,16 @@ impl Journal {
         {
             return fail("This run is being closed. Finish closing it before working on it.");
         }
+        crate::writer_guard::collect(self)?;
         Ok(())
     }
 
     #[doc(hidden)]
     pub fn load_for_shutdown(&mut self) -> Result<()> {
         let file = self.dir.join("events.jsonl");
-        let bytes = fs::read(&file).map_err(|e| GatewayError(format!("Cannot read the journal {}: {e}", file.display())))?;
+        let bytes = fs::read(&file).map_err(|e| {
+            GatewayError(format!("Cannot read the journal {}: {e}", file.display()))
+        })?;
         let (events, end) = Self::decode_events(&file, &bytes)?;
         if end < bytes.len() {
             let f = fs::OpenOptions::new().write(true).open(&file)?;
@@ -386,7 +594,11 @@ impl Journal {
     }
 
     fn decode_events(file: &Path, bytes: &[u8]) -> Result<(Vec<Value>, usize)> {
-        let end = bytes.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+        let end = bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
         let mut events = Vec::new();
         for (n, line) in bytes[..end].split(|b| *b == b'\n').enumerate() {
             if line.iter().all(u8::is_ascii_whitespace) {
@@ -415,7 +627,8 @@ impl Journal {
     }
 
     fn live_owner_at(dir: &Path, ignore_pid: Option<u32>) -> Option<(u32, Value)> {
-        ["lock/owner.json", "worker.json"].iter()
+        ["lock/owner.json", "worker.json"]
+            .iter()
             .filter_map(|name| read_stored(&dir.join(name)))
             .find_map(|owner| {
                 let pid = live_pid(&owner).filter(|&pid| Some(pid) != ignore_pid)?;
@@ -435,22 +648,32 @@ impl Journal {
             match fs::create_dir(&dir) {
                 Ok(()) => {
                     let me = std::process::id();
-                    write_json_atomic(&dir.join("owner.json"), &json!({
-                        "pid": me, "start": process_start(me), "at": iso(),
-                        "executable": std::env::current_exe().ok().map(|path| path.display().to_string()),
-                    }))?;
+                    write_json_atomic(
+                        &dir.join("owner.json"),
+                        &json!({
+                            "pid": me, "start": process_start(me), "at": iso(),
+                            "executable": std::env::current_exe().ok().map(|path| path.display().to_string()),
+                        }),
+                    )?;
                     return Ok(RunLock { dir });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let owner = read_stored(&dir.join("owner.json")).unwrap_or(Value::Null);
                     if let Some(pid) = live_pid(&owner).filter(|&pid| pid != std::process::id()) {
-                        return fail(format!("Another process (pid {pid}) works on this run; one at a time."));
+                        return fail(format!(
+                            "Another process (pid {pid}) works on this run; one at a time."
+                        ));
                     }
                     if owner.is_null() {
                         // A lock folder without its owner file may be one being made right now.
-                        let age = fs::metadata(&dir).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                        let age = fs::metadata(&dir)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok());
                         if age.is_none_or(|a| a.as_secs() < 60) {
-                            return fail("Another process is taking the lock of this run; one at a time.");
+                            return fail(
+                                "Another process is taking the lock of this run; one at a time.",
+                            );
                         }
                     }
                     let _ = fs::remove_dir_all(&dir);
@@ -477,7 +700,8 @@ impl Journal {
         let mut attached = HashMap::new();
         let mut delivered = HashSet::new();
         for event in events {
-            let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64()) else {
+            let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64())
+            else {
                 continue;
             };
             let call = (step, attempt);
@@ -492,14 +716,22 @@ impl Journal {
         let mut pending = Vec::new();
         for entry in files {
             let name = entry?.file_name();
-            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
             if delivered.contains(id) {
                 continue;
             }
-            let Some(value) = self.read_value(&format!("{PENDING_REMARKS}/{id}.json")) else { continue };
-            let Some(text) = value["text"].as_str() else { continue };
+            let Some(value) = self.read_value(&format!("{PENDING_REMARKS}/{id}.json")) else {
+                continue;
+            };
+            let Some(text) = value["text"].as_str() else {
+                continue;
+            };
             pending.push(PendingRemark {
-                id: id.to_string(), text: text.to_string(), after_step: value["afterStep"].as_str().map(String::from),
+                id: id.to_string(),
+                text: text.to_string(),
+                after_step: value["afterStep"].as_str().map(String::from),
             });
         }
         pending.sort_by(|a, b| a.id.cmp(&b.id));
@@ -510,7 +742,8 @@ impl Journal {
     pub fn unknown_file_step(&self) -> Option<(&str, Value)> {
         let mut settled = HashSet::new();
         for event in self.events.iter().rev() {
-            let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64()) else {
+            let (Some(step), Some(attempt)) = (event["step"].as_str(), event["attempt"].as_u64())
+            else {
                 continue;
             };
             let call = (step, attempt);
@@ -536,8 +769,12 @@ impl Journal {
     pub fn append(&mut self, mut event: Value) -> Result<()> {
         event["seq"] = json!(self.events.len() + 1);
         event["at"] = json!(iso());
-        let mut file = fs::OpenOptions::new().append(true).open(self.dir.join("events.jsonl"))?;
-        file.write_all(format!("{}\n", serde_json::to_string(&event).unwrap_or_default()).as_bytes())?;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(self.dir.join("events.jsonl"))?;
+        file.write_all(
+            format!("{}\n", serde_json::to_string(&event).unwrap_or_default()).as_bytes(),
+        )?;
         file.sync_all()?;
         self.events.push(event);
         Ok(())
@@ -545,16 +782,29 @@ impl Journal {
 
     /// The last event of a kind for a step and attempt.
     pub fn last(&self, kind: &str, step: &str, attempt: u32) -> Option<&Value> {
-        self.events.iter().rev().find(|e| e["kind"] == json!(kind) && e["step"] == json!(step) && e["attempt"] == json!(attempt))
+        self.events.iter().rev().find(|e| {
+            e["kind"] == json!(kind) && e["step"] == json!(step) && e["attempt"] == json!(attempt)
+        })
     }
 
     pub fn all(&self, kind: &str, step: &str, attempt: u32) -> Vec<&Value> {
-        self.events.iter().filter(|e| e["kind"] == json!(kind) && e["step"] == json!(step) && e["attempt"] == json!(attempt)).collect()
+        self.events
+            .iter()
+            .filter(|e| {
+                e["kind"] == json!(kind)
+                    && e["step"] == json!(step)
+                    && e["attempt"] == json!(attempt)
+            })
+            .collect()
     }
 
     /// The attempt a step is on: 1, plus one for each recorded rerun of it.
     pub fn attempt(&self, step: &str) -> u32 {
-        1 + self.events.iter().filter(|e| e["kind"] == json!("rerun") && e["step"] == json!(step)).count() as u32
+        1 + self
+            .events
+            .iter()
+            .filter(|e| e["kind"] == json!("rerun") && e["step"] == json!(step))
+            .count() as u32
     }
 
     pub fn last_event(&self) -> Option<&Value> {
@@ -577,7 +827,11 @@ impl Journal {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temp = file.with_file_name(format!(".{}.{}.tmp", file.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()));
+        let temp = file.with_file_name(format!(
+            ".{}.{}.tmp",
+            file.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            std::process::id()
+        ));
         {
             let mut f = fs::File::create(&temp)?;
             f.write_all(bytes)?;
@@ -619,13 +873,18 @@ impl Journal {
 
     #[doc(hidden)]
     pub fn completed_steps(&self) -> Map<String, Value> {
-        self.events.iter().filter_map(|event| {
-            let step = event["step"].as_str()?;
-            if event["kind"] != "done" || event["attempt"].as_u64()? != u64::from(self.attempt(step)) {
-                return None;
-            }
-            Some((step.to_string(), event["result"].clone()))
-        }).collect()
+        self.events
+            .iter()
+            .filter_map(|event| {
+                let step = event["step"].as_str()?;
+                if event["kind"] != "done"
+                    || event["attempt"].as_u64()? != u64::from(self.attempt(step))
+                {
+                    return None;
+                }
+                Some((step.to_string(), event["result"].clone()))
+            })
+            .collect()
     }
 }
 
@@ -649,6 +908,82 @@ impl Drop for RunLock {
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
+
+#[cfg(test)]
+mod stage_cursor_tests {
+    use super::*;
+
+    fn position(seq: u64, finished: bool) -> StagePosition {
+        StagePosition {
+            seq,
+            finished,
+            ..StagePosition::default()
+        }
+    }
+
+    #[test]
+    fn stage_cursor_round_trips_and_keeps_existing_positions_when_a_run_is_added() {
+        let old = StageCursor::from([
+            ("run-1".into(), position(9, true)),
+            ("run_2".into(), position(0, false)),
+        ]);
+        let encoded = encode_stage_cursor(&old);
+        let mut positions = decode_stage_cursor(&encoded).unwrap();
+        assert_eq!(positions, old);
+        assert_eq!(encode_stage_cursor(&positions), encoded);
+        assert_eq!(positions.get("run.3"), None);
+        positions.insert("run.3".into(), position(4, false));
+        assert_eq!(
+            decode_stage_cursor(&encode_stage_cursor(&positions)).unwrap(),
+            positions
+        );
+        assert_eq!(positions["run-1"], position(9, true));
+        assert_eq!(positions["run_2"], position(0, false));
+    }
+
+    #[test]
+    fn stage_cursor_preserves_original_positions_and_adds_receipt_stop_sequences() {
+        let bytes = br#"{"run":[5,false]}"#;
+        let legacy = format!("v1.{}.{}", URL_SAFE_NO_PAD.encode(bytes), sha256_hex(bytes));
+        let mut positions = decode_stage_cursor(&legacy).unwrap();
+        assert_eq!(positions["run"], position(5, false));
+        assert_eq!(encode_stage_cursor(&positions), legacy);
+        positions.insert(
+            "start".into(),
+            StagePosition {
+                receipt_stop_seq: Some(0),
+                ..StagePosition::default()
+            },
+        );
+        positions.get_mut("run").unwrap().receipt_stop_seq = Some(4);
+        assert_eq!(
+            decode_stage_cursor(&encode_stage_cursor(&positions)).unwrap(),
+            positions
+        );
+        positions.get_mut("run").unwrap().receipt_stop_seq = Some(6);
+        assert!(decode_stage_cursor(&encode_stage_cursor(&positions)).is_err());
+    }
+
+    #[test]
+    fn damaged_stage_cursors_are_errors() {
+        let old = StageCursor::from([("run".into(), position(21, false))]);
+        let encoded = encode_stage_cursor(&old);
+        let new = encode_stage_cursor(&StageCursor::from([("run".into(), position(22, false))]));
+        let (payload, _) = encoded.rsplit_once('.').unwrap();
+        let (_, wrong_digest) = new.rsplit_once('.').unwrap();
+        let damaged = format!("{payload}.{wrong_digest}");
+        assert!(decode_stage_cursor(&damaged).is_err());
+        assert!(decode_stage_cursor(&encoded[..encoded.len() - 1]).is_err());
+        assert!(
+            decode_stage_cursor(&encode_stage_cursor(&StageCursor::from([(
+                "../run".into(),
+                position(0, false)
+            )])))
+            .is_err()
+        );
+    }
+}
+
 #[cfg(all(test, windows))]
 mod owner_tests {
     use super::*;
@@ -662,7 +997,10 @@ mod owner_tests {
         let start = process_start(own).unwrap();
         assert_eq!(live_pid(&json!({"pid": own, "start": start})), Some(own));
         // A readable process with another start is the existing proof of reuse.
-        assert_eq!(live_pid(&json!({"pid": own, "start": "132223104000000000"})), None);
+        assert_eq!(
+            live_pid(&json!({"pid": own, "start": "132223104000000000"})),
+            None
+        );
         if process_start(SYSTEM).is_some() {
             eprintln!("skipping: the System process is readable (elevated test run)");
             return;
@@ -671,10 +1009,16 @@ mod owner_tests {
         // 2020-01-01 as FILETIME: before any boot of a machine running these tests.
         let before_boot = 132_223_104_000_000_000u64.to_string();
         let legacy = (before_boot.parse::<u64>().unwrap() + 504_911_232_000_000_000).to_string();
-        assert_eq!(live_pid(&json!({"pid": SYSTEM, "start": before_boot})), None);
+        assert_eq!(
+            live_pid(&json!({"pid": SYSTEM, "start": before_boot})),
+            None
+        );
         assert_eq!(live_pid(&json!({"pid": SYSTEM, "start": legacy})), None);
         // A start in this boot, or none, keeps the conservative answer for an unreadable process.
-        assert_eq!(live_pid(&json!({"pid": SYSTEM, "start": start})), Some(SYSTEM));
+        assert_eq!(
+            live_pid(&json!({"pid": SYSTEM, "start": start})),
+            Some(SYSTEM)
+        );
         assert_eq!(live_pid(&json!({"pid": SYSTEM})), Some(SYSTEM));
     }
 }

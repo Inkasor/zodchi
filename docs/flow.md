@@ -2,18 +2,43 @@
 
 The same Rust engine and local journal serve Codex, Claude Code and any terminal. `zodchi flow list` shows the catalog.
 
+For a failed CI build or a session journal investigation, follow the [operator recipes](flow-recipes.md).
+
 In `code-package`, models propose changes and review them. The engine owns the claim, edits, process checks and commit.
 Model steps can use Codex, a [Zodchi server](flow-server.md), or [Claude as an enabled executor](flow-claude.md).
+
+## Find the right command for a repository
+
+```sh
+zodchi flow guide --repo <directory>
+zodchi flow guide --repo <directory> --json
+```
+
+The guide works before the first run, without sign-in or a model call. It creates no journal and leaves the
+repository and Zodchi home unchanged. It identifies the running build and the Git worktree selected by
+`--repo`, shows workflows enabled by the committed domain configuration, and points to their runnable help.
+An empty Git worktree shows no commit or committed settings, with all installed domains available by default.
+Use workflow help and the code-package preview to evaluate the inputs of a specific run. Model candidates come
+from the configured role table. The run handoff records which picks were selected and which models answered
+when that evidence is available.
+
+Text is the default. The JSON object has `schemaVersion: 1` and the same six sections, `target`, `routes`,
+`project`, `supervise`, `recover`, and `work`. Command templates are argument arrays. The guide gives
+commands for preview, detached start, stage waits with a cursor, and recording an answer before resuming the
+same run ID. See [Watch the stages of Flow runs](watching.md) for the cursor and exit codes.
+
+The work section summarizes current runs and items needing attention for the selected repository. It reads
+`runs --repo` and `attention --repo` and shows run IDs, workflows, and states. An available reader with no
+matching items returns an empty list. A build without a scoped reader reports it as unsupported. A read that
+fails reports it as unavailable. Use a displayed run ID with `status` for journal details.
 
 ## Three ways to start it
 
 The same `zodchi flow code-package --args <file>` run starts three ways, and all three reach the same engine, journal
-and result. An agent does the starting from a skill; the skill tells it how to write the brief (goal, files, done,
-checks, verify and the `## Review boundary` section), how to write the args file, to run the command in the foreground
-with the longest timeout its shell tool allows, to read `verdict`, `stoppedAt`, `next`, `openFindings` and
-`verifiedBy` from the result, to resume a cut run with `--resume <run-id>` (the id is the newest journal folder of the
-repository and label, a saved `result.json` included: a cut can come between it and the closing of the claim), and never to edit the journal, resubmit a step by hand, background the
-run or switch branches during it.
+and result. The shared skill directs agents to `zodchi flow guide --repo <directory>` and the selected workflow's
+help. Agents preview the package, start it with `--detach`, keep the returned run ID, and wait for the outcome.
+Use `zodchi flow status <run-id> --handoff --text` to report the outcome and detailed status to inspect receipts.
+Resume an interrupted run with its recorded ID.
 
 | Way | Skill | Model steps |
 |---|---|---|
@@ -24,6 +49,10 @@ run or switch branches during it.
 The shared plugin supplies the same workflow catalog and skills to both clients.
 
 ## Running it
+
+Run `zodchi flow code-package --help` for the brief template (`briefTemplate`), JSON args example (`example`),
+and commands. Include the review boundary from the template and put the brief and args in the project's ignored
+`.agent-tmp/` directory.
 
 From anywhere, with the repository named in the args:
 
@@ -66,7 +95,7 @@ The engine validates arguments before claiming files.
 | `extendClaim` | `true`: legacy preauthorization in expert mode. The default waits for an explicit scope decision before application |
 | `checkTimeoutMin` | time limit in minutes of one setup or check command, default 60 |
 | `allowInputLines` | `["path:line", …]` lines at the base commit that the input check refuses but the owner has checked are not secrets (a test fixture, for example). The engine keeps their content digests, allows the same content at every gate of the run, and journals path, line and digest, never the text. Private words and key blocks cannot be allowed |
-| `wave` | `true` for a package in a parallel wave: the writer is told not to build, `verify` is skipped (checks still run), the reviewer knows the lead verifies after integration, and the result says `verifiedBy: "wave-integration"` |
+| `wave` | `true` for a package in a parallel wave. Flow runs the cheap checks and leaves end-to-end verification to wave integration. The reviewer sees that policy and the result says `verifiedBy: "wave-integration"`. |
 | `kind` | `"code"` (default) or `"analysis"`; analysis tasks take the `hardWriter` pick of the role table |
 | `tmp`, `commit: true` | accepted for compatibility; the journal replaces `tmp` |
 
@@ -117,10 +146,9 @@ The engine pins the regular file's resolved path and SHA-256 in the run and chec
 including on resume. Only writer shells receive the configured variable. Keep the executable installed at the
 same path and restore the same bytes if a resumed run reports a changed pin.
 
-Project setup should install the project's Node and Playwright dependencies in the isolated writer workspace. Tests
-must pass the configured variable as Playwright's `executablePath` and select `headless: true`. If the author's
-sandbox cannot launch the browser, report the writer check as failed with the launch error and use the configured
-candidate-acceptance check on the project's runner.
+Project setup can install the project's Node and Playwright dependencies in the isolated workspace. Browser tests
+must pass the configured variable as Playwright's `executablePath` and select `headless: true`. Flow verifies the
+candidate after the writer hands off.
 
 ## Managing a run
 
@@ -151,10 +179,22 @@ start receipt is a submission, and the journal reports the verdict when the work
 If the Windows job hosting the caller prevents breakaway, the start receipt explains the refusal and keeps the
 run ID for a foreground resume or for another terminal.
 
+The Windows CI E2E selector sets `ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS=1` for the Rust scenarios. This opts Flow
+into asynchronous workers launched without requesting breakaway. The host must provide a job that its children
+inherit and keep that job open until the scenarios finish. Closing a job configured to kill its processes also
+ends those workers.
+
 Use `zodchi flow remark <run-id> --file <text>` to record input for the next newly prepared model step. Flow
 filters configured private words and recognizable credential patterns before writing the remark. A blocked
 writer can leave a question and an open claim. Record the owner's answer with `zodchi flow reply <run-id> --file <text>`
 and then resume. A plain resume while waiting reuses the recorded writer result.
+
+Text replies and remarks must contain nonblank UTF-8 text without NUL characters. The file can contain up to
+2,000 Unicode characters and 8,192 bytes, including surrounding whitespace and line endings. If a design-brief
+reply exceeds either limit, shorten or summarize the answer and retry `zodchi flow reply <run-id> --file <text>`
+with the revised file.
+Video and YouTube media replies use a JSON decision file with an 8,192-byte limit for the entire file.
+The `ownerWords` field must contain nonblank text without NUL characters and can contain up to 2,000 characters.
 
 Each new model job in Codex opens an ephemeral thread. In agent mode the writer works in a private export of
 the candidate and uses local tools to read and edit the claimed files. The writer stays on its current step while
@@ -193,14 +233,29 @@ verification files protected.
 - `writerEnv` sets variables for the agent writer and its `setup` commands. It follows the `env` rules and also
   reserves the configured browser variable. Setup receives both sets, with `writerEnv` taking precedence on shared
   names. Checks and verification use `env`. Flow pins the effective writer variables in the journal.
+- `writerBlockedTools` lists up to 16 bare command names such as `["cargo", "rustc"]`. Each name starts with an ASCII
+  letter or digit and can also contain `-`, `_` or `+`, up to 64 characters. Paths, extensions and Zodchi executable
+  names are reserved. Flow deduplicates the pinned list, using lowercase on Windows. A missing list leaves the
+  writer's shell configuration as before.
 
 In `writerEnv` values, `{writerCache}` resolves to `<home>/flow-cache/<repo-slug>/writer`, using the same repository
 slug as `{cache}`. Flow creates the folder when used and adds it to the writer's Codex sandbox writable roots.
-For Cargo, `"writerEnv": { "CARGO_TARGET_DIR": "{writerCache}/target", "CARGO_BUILD_JOBS": "4" }` lets writers reuse
-compiled dependencies and limits each build to four jobs. Cargo coordinates concurrent builds in the shared target
-folder with its own lock. If the local Codex version or platform ignores the writable-root setting, builds that write
-there fail in the writer sandbox. Remove the variable that uses `{writerCache}` from the project configuration in
-that environment.
+Set build-specific variables such as `CARGO_BUILD_JOBS` in `env` for the verifier.
+
+Writers hand off code without building or testing in every round, including repairs and continuations. A local Codex
+agent with a configured tool list receives native stand-ins at the front of its shell PATH. Child processes that inherit
+that PATH also find the stand-ins, including native `.exe` lookup on Windows. Absolute executable paths, a replaced PATH,
+shell aliases or functions, and commands resolved earlier by the host's executable search are outside this guard's
+coverage. The written rule applies to every invocation. Tool-free experts and executors without native support proceed
+under the written rule, with rule-only enforcement reported at turn start and in the journal when the list is configured.
+A failure to prepare supported stand-ins stops the turn before submission.
+
+Each invocation that reaches a stand-in exits nonzero and writes a small receipt to that turn's inbox outside the
+checkout. Flow grants write access to the inbox itself and keeps the stand-ins outside the writer's added writable
+roots. Flow projects valid completed receipts once, after the turn or on resume. The standard `zodchi flow status <id>`
+response for guarded runs includes `writerToolDenials.count` and `writerToolDenials.latest`. The denial records contain
+the invocation ID, run and turn coordinates, tool basename and time. Inherited PATH is applied only to the private
+gateway job, outside the saved Flow request and prompt.
 
 Engine-run setup, checks and verify commands share one slot across repositories and `ZODCHI_HOME` values.
 On Windows every launch for an account takes the lock in `%LOCALAPPDATA%\zodchi\locks\` first and records its
@@ -267,6 +322,14 @@ claimed file changed, inspect the conflict before retrying. After an interrupted
 `apply` command to reconcile the files, index and branch with their recorded states. `flow status` reports the
 application receipt. Ordinary packages without `isolated` retain their original round-by-round commit behavior.
 
+`flow apply` exports files using only repository settings for line endings. Git uses local
+`core.autocrlf` and `core.eol`, `.gitattributes` from the tree being applied, `info/attributes`, and the
+local `core.attributesFile` setting, with relative paths anchored at the repository root. The preflight skips
+symlinked worktree `.gitattributes` files and stages the exported bytes in a trial worktree. It uses an
+explicit `core.attributesFile` setting and ignores Git's default user attributes file when the setting is unset.
+On Unix, the preflight misses the trial copy of the attributes file when an absolute `core.attributesFile`
+path goes through a missing directory followed by `..` and the patch creates that directory and writes the file.
+
 A correction with `sourceRun` keeps the original comparison base, starts from the retained commit, and gives
 its new writer and independent reviewer the original brief and prior findings. A correction has its own run ID,
 scope, verification and budget. Use `--resume` for a live, paused or interrupted run.
@@ -295,6 +358,18 @@ absolute `brief` supplies the intended behavior. Use `context` to attach committ
 comparison, review material, and workflow version before the first review. Starting a worker and resuming the run
 use the same flags as code-package. Review inputs come from those pinned files on each continuation.
 
+Run `zodchi flow branch-review --args <file.json> --dry-run` to validate the inputs and assemble the screened
+review material before starting. The JSON preview reports the resolved base, head and candidate tree, the input
+source, approved files, diff and blob-only paths, context files, screening coverage, verification binding and
+the next command. Pin the reported base and head in the args before starting if the original refs can move.
+For a `sourceRun` review, pin `head` and let the source package supply the base.
+
+The preview measures the assembled UTF-8 material and the initial prompt for each requested review role. It
+reports the start gate's reserve and the gateway byte limit. Local verification will add a receipt after the
+commands pass. The preview reads local inputs and committed Git objects. Model selection and account checks,
+verification commands, and journal creation happen at start. Exit 0 means the prepared inputs fit the review
+gate. Exit 2 reports a refusal. An oversized preview still reports the complete coverage and byte counts.
+
 For a fork with a remote named `upstream`, the review uses `.zodchi/allowed-words.txt` from the base commit for terminology in the diff and verification evidence. Set `"publicRepo": true` to apply public screening for a public review. Credential screening applies in both modes. Recognized environment variable lookups and HTTP header names in regular source can remain visible. The result and handoff report the number of affected diff lines in `screening.diffLinesWithheld` and list their file, diff line, reason and scope in `screening.withheld`. The reviewer can report missing evidence in `notVerified` and independently decides its verdict.
 
 Set `exclude` to changed Git paths whose diff contents are too large to include, for example
@@ -306,8 +381,10 @@ largest contributions and the byte limit. A local review checks the gateway's Gi
 For repeat review, give `sourceRun` and an explicit `head` in place of `base`. The source package supplies its
 base, brief, claimed paths, writers and its previous verdict and findings. `author` can name additional authors
 of the correction. Review refuses a candidate that contains paths outside the original package. An optional
-`verificationRun` attaches recorded passing commands only if their checked tree matches `head`. The workflow
-submits independent review jobs and records its verdict.
+`verificationRun` attaches recorded passing commands only if their checked tree matches `head`. A refusal
+reports the run's journal status, its recorded tree and the target tree. Wait for a matching active run or
+use the reported `zodchi flow verify` command to check the pinned head and supply the new passing run ID.
+The workflow submits independent review jobs and records its verdict.
 
 To follow up on a finished `branch-review`, keep the same repository, base and `sourceRun` if used, and set
 `previousReview` to the most recent review's run ID. The reviewer receives earlier findings and open evidence gaps
@@ -453,9 +530,8 @@ is pointed at:
 (whatever folder it is started from), with the saved brief and base REVIEW.md (a run that had one stops without
 it). Each step comes back from the journal when it has a `done`; otherwise:
 
-- a model call with an `intent` is never submitted again: the job of its stored key is looked up and waited for, so
-  a cut after a submission never asks the model twice. A key without its job folder is an unknown outcome: a
-  cleaned or swept folder looks the same as a job never submitted. A job that failed before its model turn started
+- a local model call with an `intent` is looked up and waited for under its stored key, including after a cut before
+  the submission receipt was saved. An absent or unreadable job leaves an unknown outcome. A job that failed before its model turn started
   is asked again under the next key (`-r2`, `-r3`, at most two); any other end of a job is not asked again by
   itself. A writer turn with an `intent` or a `done` is replayed before any claimed file is read.
 - an apply with an `intent` reads its saved plan (missing, damaged or not matching the intent's digest: an unknown
@@ -484,8 +560,23 @@ run with `stoppedAt: "unknown outcome at <step>"`, keeps the claim open and is n
 infrastructure failure (the gateway refused, a job failed after its turn started, an answer outside the schema)
 stops with `infrastructure at <step>`, `gateway <status> at <step>` or `invalid answer at <step>`, the claim open.
 After looking, `--resume <run-id> --rerun "<step>"` runs that step again under a new key (`-a2`, ...); `--rerun`
-must name the step the run stopped at. A finished run resumed returns its result and runs nothing. `--args` with
+must name the step the run stopped at. It can spend again. Use `zodchi flow status <run-id>` to inspect the stopped
+step and the gateway lookup diagnostic, then use `zodchi flow code-package --resume <run-id> --rerun "<step>"`
+if you choose a new attempt. A finished run resumed returns its result and runs nothing. `--args` with
 `--resume` must be the args the run started with.
+
+The local gateway sweeps terminal jobs after seven days on new submissions to the same job store. If the matching
+Flow intent is still awaiting a durable disposition, the sweep keeps the original response. The next sweep can
+reclaim it after Flow records the answer or a known failure, or the owner reruns the step or explicitly closes the
+run. The sweep keeps a response if the matching journal is damaged, unreadable, or exceeds the 16 MiB event-file
+read limit. Flow cleanup keeps run-owned evidence while a local gateway
+outcome is unresolved. Use the run's original `ZODCHI_HOME` for recovery and sweeping. New Flow jobs record the
+owning home's fingerprint. For older jobs, protection depends on the journal being in the home used for the sweep.
+
+The server retains jobs under its own policy. Local Flow journals are unavailable to it, including while the client
+is disconnected. Restore the pinned server and account to look up the original key. If the server has already
+expired that key, local Flow cannot recover its answer. The server executor's existing replay window applies only
+when it can check the pinned origin and account and the journal has no submission receipt.
 
 `ZODCHI_FLOW_CUT=<step>` (for example `submit write`, `commit 1`, or `result` between the saved result and the
 closing of the claim) ends the process with exit code 75 right after that effect and before its receipt is
@@ -493,7 +584,7 @@ journaled, as a crash would. It exists for the recovery scenarios of the end-to-
 
 ## Verification of the engine
 
-`node scripts/e2e.mjs` runs the release `zodchi flow` against `scripts/e2e/fake-codex-flow.mjs`, which answers each
+`node scripts/e2e.mjs` runs `zodchi flow` against the native `zodchi-e2e-fake-codex-flow` fixture, which answers each
 model turn by its step from a scripted file, on a throwaway fixture repository (a `clamp` stub, its test, a smoke
 command and a REVIEW.md):
 
@@ -536,8 +627,6 @@ command and a REVIEW.md):
 - One expert writer turn per step. Required context over 512 KB stops
   with `context too large at <step>` before anything is submitted.
 - Blob ids in a patch are those of the bytes in the work tree (`git hash-object --no-filters`).
-- A finished gateway job is kept seven days; a run resumed after that cannot poll a job it submitted and stops
-  with an unknown outcome instead of asking again.
 - What a fixing writer sees of a failed check is cleaned of the known private folders and of lines with credential
   words, not of every possible secret: a check that prints a private value without such a word passes it on.
 
@@ -562,17 +651,19 @@ See [flow-claude.md](flow-claude.md).
 
 ## The entry points
 
-`node scripts/e2e.mjs` runs `scripts/e2e/scenarios/flow-entry.mjs`, which follows the skills as written: the brief is made
-from the skill's own template, the args file from its own JSON example, and each command line of its `sh` blocks is
-run, as written, by bash with its placeholders filled, from files in a folder whose name has a space in it. A real run with real Codex and Claude sessions belongs to the before-release run, not
-to CI.
+The native entry scenarios exercise the release CLI with scripted model fixtures. The server, Claude, and failed
+verification scenarios build package inputs from public workflow help. They launch from another directory with
+an args path containing spaces. The pre-release run exercises the entry points with real Codex and Claude sessions.
+For changes to entry guidance or skill distribution, rerun the scenarios below. Pass each scenario ID
+to `zodchi-e2e --bin-dir <bin-dir> --out <trace-dir> <scenario>` with the candidate binaries.
 
 | Scenario | What a user would see |
 |---|---|
-| `flow-entry-skills` | the two skills share one body; exactly the run, resume and rerun commands; a brief template with the review boundary; an args example the engine takes; nothing that backgrounds a run, edits the journal, resubmits or switches branches; no real host |
-| `flow-entry-install` | the installer puts the Codex skill in `$CODEX_HOME/skills` (else `~/.codex/skills`) and the Claude Code skill in the plugin it installs; it leaves a file it did not write or you changed, `--force` replaces it, `--no-codex-skill` skips it (on `--uninstall` too, whatever `$CODEX_HOME` is by then), `--uninstall` removes both |
-| `flow-entry-local` | the Codex skill's steps on the local gateway: brief, args, run from another folder, result read, finished run resumed, a refusal read. Also checks `--usage`, JSON errors and warnings, consent without a terminal, and when a flow start takes the release update lock. |
-| `flow-entry-cut` | the Claude Code skill's steps with the run cut after the write submission, and with the `result` cut after the result is saved: the run id found as the skill says, resumed, one model turn per step, no second run, the claim closed without a model call |
-| `flow-entry-failing-verify` | the Codex skill's steps with a verify command that fails: `verifiedBy` is `none` while `verification.evidence` holds the command's exit code, as the skill says to tell it from a run in which nothing ran |
-| `flow-entry-server` | the Codex skill's steps with the model steps on a zodchi-server; nothing runs on this machine's Codex, the token is in no result or commit |
-| `flow-entry-claude` | the Codex skill's steps with a Claude writer (the fake `claude`): a failed write stops the run, the skill's rerun of the step named in `stoppedAt` goes on to approval |
+| `flow-entry-local` | both skill copies match the canonical skill. The local gateway starts a package from another directory, reports the result, and handles resume and refusals. This scenario also covers CLI diagnostics and the release update lock. |
+| `flow-entry-cut`, `flow-entry-cut-result` | a cut after write submission or after saving the result resumes the same run, uses one model turn per step, and closes the claim. |
+| `flow-entry-failing-verify` | failed verification yields `verifiedBy: "none"` with command exit codes and logs in `verification.evidence`. The handoff reports failed verification. |
+| `flow-entry-server` | the guide leads to package help and the preview leaves local state intact. The server runs both model steps and the token stays out of results and commits. |
+| `flow-entry-claude` | a failed Claude write stops the run. The guide's rerun command targets the step named in `stoppedAt` and the same run reaches approval. |
+| `flow-workflow-help` | the read-only CLI help exposes the workflow catalog, package commands, and brief template. |
+| `flow-client-plugin` | Codex and Claude Code receive the same canonical skill, catalog, and hooks from a real release archive. |
+| `flow-release-bundle` | the installed CLI serves the bundled package help. Skill printing and export use the selected release's bytes, with idempotent export, conflict refusal, and forced replacement. |

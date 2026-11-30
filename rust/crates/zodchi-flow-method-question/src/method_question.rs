@@ -47,7 +47,13 @@ fn method_models(
     codex: impl Fn() -> std::result::Result<(), String>,
 ) -> Result<Value> {
     let mut skipped = Vec::new();
-    let check = |pick: &Pick| if pick.provider == "codex" { codex() } else { Ok(()) };
+    let check = |pick: &Pick| {
+        if pick.provider == "codex" {
+            codex()
+        } else {
+            Ok(())
+        }
+    };
     let researcher = claude
         .one_shot(table, "researcher", Some(researcher), &mut skipped, |pick| {
             if pick.provider == "claude" {
@@ -57,7 +63,8 @@ fn method_models(
             }
         })
         .map_err(GatewayError)?;
-    let editor = claude.one_shot(table, "methodEditor", Some(editor), &mut skipped, check)
+    let editor = claude
+        .one_shot(table, "methodEditor", Some(editor), &mut skipped, check)
         .map_err(GatewayError)?;
     let mut pair = json!({ "researcher": researcher.to_json(), "methodEditor": editor.to_json() });
     if !skipped.is_empty() {
@@ -200,7 +207,10 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
         }
     }
     let mut claude = models::ClaudeGate::of(&table);
-    let codex = models::local_codex(&cfg, "method-question requires a local Codex gateway with the read-only research role.");
+    let codex = models::local_codex(
+        &cfg,
+        "method-question requires a local Codex gateway with the read-only research role.",
+    );
     let pair = method_models(&table, &mut claude, &researcher_role, &editor_role, codex)?;
     fs::create_dir_all(&tmp)?;
     let tmp = fs::canonicalize(&tmp)?;
@@ -467,7 +477,10 @@ fn traceable(source: &str) -> bool {
     })
 }
 
-fn validate_research(value: &Value, scrubber: &input_common::Scrubber) -> std::result::Result<(), String> {
+fn validate_research(
+    value: &Value,
+    scrubber: &input_common::Scrubber,
+) -> std::result::Result<(), String> {
     let text = |value: &Value| {
         value
             .as_str()
@@ -610,12 +623,12 @@ mod tests {
         for enabled in [true, false] {
             let (table, mut gate) =
                 models::test_one_shot_gate(&["researcher", "methodEditor"], enabled);
-            let pair = method_models(&table, &mut gate, &Value::Null, &Value::Null, || Ok(()))
-                .unwrap();
+            let pair =
+                method_models(&table, &mut gate, &Value::Null, &Value::Null, || Ok(())).unwrap();
             assert_eq!(pair["researcher"]["provider"], "codex");
             assert_eq!(
                 pair["skipped"][0],
-                "researcher claude/opus: the method researcher needs read-only tool and web access. The Claude executor runs without tools."
+                "researcher claude/opus: the method researcher needs read-only tool and web access. The Claude executor runs without tools. (role source: the provided role table)"
             );
             if enabled {
                 assert_eq!(pair["methodEditor"]["provider"], "claude");
@@ -631,7 +644,8 @@ mod tests {
 
     #[test]
     fn method_refuses_a_claude_only_researcher() {
-        let (mut table, mut gate) = models::test_one_shot_gate(&["researcher", "methodEditor"], true);
+        let (mut table, mut gate) =
+            models::test_one_shot_gate(&["researcher", "methodEditor"], true);
         table.get_mut("researcher").unwrap()["candidates"]
             .as_array_mut()
             .unwrap()
@@ -641,6 +655,8 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.0.contains("No available candidate for researcher."));
-        assert!(error.0.contains("the method researcher needs read-only tool and web access"));
+        assert!(error
+            .0
+            .contains("the method researcher needs read-only tool and web access"));
     }
 }

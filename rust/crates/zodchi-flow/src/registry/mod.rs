@@ -33,6 +33,10 @@ mod ops_script_entry;
 mod player_acceptance_entry;
 #[path = "release_acceptance.rs"]
 mod release_acceptance_entry;
+#[path = "release_sequence.rs"]
+mod release_sequence_entry;
+#[path = "repo_audit.rs"]
+mod repo_audit_entry;
 #[path = "research.rs"]
 mod research_entry;
 #[path = "rubric_probe.rs"]
@@ -52,6 +56,7 @@ mod youtube_publish_entry;
 
 pub(crate) use zodchi_flow_code_package::PinnedClaim as ShutdownClaim;
 
+type SpecialCommand = fn(&[String]) -> Option<Result<Exit>>;
 type Start = fn(&Value, Option<Launch>) -> Result<Exit>;
 type Resume = fn(&str, Option<&Value>, Option<&str>) -> Result<Exit>;
 type Handoff = fn(&str, &Value, &Value, &Value, &Path) -> Value;
@@ -73,7 +78,7 @@ pub(crate) struct Entry {
     start: Start,
     resume: Resume,
     pub dry_run: Option<fn(&Value) -> Result<Exit>>,
-    pub special: Option<fn(&[String]) -> Option<Result<Exit>>>,
+    pub special: Option<SpecialCommand>,
     pub requests_consent: Option<fn(&[String]) -> bool>,
     status: StatusHooks,
     pub handoff_from_run: Option<Handoff>,
@@ -132,6 +137,7 @@ impl Entry {
 
 static ENTRIES: &[&Entry] = &[
     &research_entry::ENTRY,
+    &repo_audit_entry::ENTRY,
     &code_package_entry::ENTRY,
     &incident_triage_entry::ENTRY,
     &design_brief_entry::ENTRY,
@@ -147,9 +153,19 @@ static ENTRIES: &[&Entry] = &[
     &youtube_publish_entry::ENTRY,
     &candidate_acceptance_entry::ENTRY,
     &release_acceptance_entry::ENTRY,
+    &release_sequence_entry::ENTRY,
     &player_acceptance_entry::ENTRY,
     &ops_script_entry::ENTRY,
 ];
+
+pub(crate) fn preview_workflows() -> String {
+    ENTRIES
+        .iter()
+        .filter(|entry| entry.dry_run.is_some())
+        .map(|entry| entry.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 pub(crate) fn get(name: &str) -> Option<&'static Entry> {
     ENTRIES.iter().copied().find(|entry| entry.name == name)
@@ -162,7 +178,7 @@ pub(crate) fn for_run(run: &Value) -> Option<&'static Entry> {
 fn catalog() -> &'static Value {
     static CATALOG: OnceLock<Value> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let catalog: Value = serde_json::from_str(catalog::SHIPPED).expect("workflow catalog");
+        let catalog = catalog::shipped_help();
         for item in catalog["workflows"].as_array().expect("workflows") {
             if let Some(entry) = item["name"].as_str().and_then(get) {
                 assert_eq!(
@@ -247,12 +263,24 @@ mod tests {
     #[test]
     fn compiled_catalog_matches_shipped_catalog() {
         let shipped: Value = serde_json::from_str(catalog::SHIPPED).expect("workflow catalog");
-        assert_eq!(compiled_catalog().to_string(), shipped.to_string());
+        let mut compiled = compiled_catalog();
+        for item in compiled["workflows"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("stages");
+        }
+        assert_eq!(compiled, shipped);
         for entry in ENTRIES {
             let item = catalog_entry(entry.name).unwrap_or_else(|| {
-                panic!("workflow {:?} is missing from the shipped catalog", entry.name)
+                panic!(
+                    "workflow {:?} is missing from the shipped catalog",
+                    entry.name
+                )
             });
-            assert_eq!(item["version"].as_str(), Some(entry.catalog_version), "{}", entry.name);
+            assert_eq!(
+                item["version"].as_str(),
+                Some(entry.catalog_version),
+                "{}",
+                entry.name
+            );
         }
     }
 }

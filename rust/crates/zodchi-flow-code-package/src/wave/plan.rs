@@ -1,89 +1,279 @@
 use serde_json::Value;
-use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
 use zodchi_flow_engine::{args, claims};
 
 #[derive(Clone, Debug)]
-pub struct Node { pub id: String, pub args: PathBuf, pub after: Vec<String>, pub files: Vec<String>, pub isolated_args: Value }
+pub struct Node {
+    pub id: String,
+    pub args: PathBuf,
+    pub after: Vec<String>,
+    pub files: Vec<String>,
+    pub isolated_args: Value,
+}
 #[derive(Clone, Debug)]
-pub struct Plan { pub label: String, pub repo: String, pub max_parallel: usize, pub check: Vec<String>, pub derived: Vec<String>, pub packages: Vec<Node>, pub layers: Vec<Vec<String>> }
+pub struct Plan {
+    pub label: String,
+    pub repo: String,
+    pub max_parallel: usize,
+    pub check: Vec<String>,
+    pub derived: Vec<String>,
+    pub packages: Vec<Node>,
+    pub layers: Vec<Vec<String>>,
+}
 
 fn strings(v: Option<&Value>, name: &str) -> Result<Vec<String>, String> {
-    match v { None => Ok(vec![]), Some(Value::Array(a)) => a.iter().map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| format!("{name} must contain strings"))).collect(), _ => Err(format!("{name} must be an array")) }
+    match v {
+        None => Ok(vec![]),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{name} must contain strings"))
+            })
+            .collect(),
+        _ => Err(format!("{name} must be an array")),
+    }
 }
-fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> { v[key].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("{key} must be a nonempty string")) }
-fn reaches(i: usize, target: usize, nodes: &[Node], ids: &HashMap<String, usize>, seen: &mut HashSet<usize>) -> bool {
-    if !seen.insert(i) { return false; }
-    nodes[i].after.iter().any(|d| { let j = ids[d]; j == target || reaches(j, target, nodes, ids, seen) })
+fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{key} must be a nonempty string"))
 }
-fn cycle(i: usize, nodes: &[Node], ids: &HashMap<String, usize>, marks: &mut [u8], stack: &mut Vec<usize>) -> Option<Vec<String>> {
-    marks[i] = 1; stack.push(i);
-    for dep in &nodes[i].after { let j = ids[dep]; if marks[j] == 1 { let pos = stack.iter().position(|&x| x == j).unwrap(); let mut c: Vec<_> = stack[pos..].iter().map(|&x| nodes[x].id.clone()).collect(); c.push(nodes[j].id.clone()); return Some(c); } if marks[j] == 0 { if let Some(c) = cycle(j,nodes,ids,marks,stack) { return Some(c); } } }
-    stack.pop(); marks[i] = 2; None
+fn reaches(
+    i: usize,
+    target: usize,
+    nodes: &[Node],
+    ids: &HashMap<String, usize>,
+    seen: &mut HashSet<usize>,
+) -> bool {
+    if !seen.insert(i) {
+        return false;
+    }
+    nodes[i].after.iter().any(|d| {
+        let j = ids[d];
+        j == target || reaches(j, target, nodes, ids, seen)
+    })
 }
-fn covers(a: &str, b: &str) -> bool { a == b || b.strip_prefix(a).is_some_and(|s| s.starts_with('/')) }
+fn cycle(
+    i: usize,
+    nodes: &[Node],
+    ids: &HashMap<String, usize>,
+    marks: &mut [u8],
+    stack: &mut Vec<usize>,
+) -> Option<Vec<String>> {
+    marks[i] = 1;
+    stack.push(i);
+    for dep in &nodes[i].after {
+        let j = ids[dep];
+        if marks[j] == 1 {
+            let pos = stack.iter().position(|&x| x == j).unwrap();
+            let mut c: Vec<_> = stack[pos..].iter().map(|&x| nodes[x].id.clone()).collect();
+            c.push(nodes[j].id.clone());
+            return Some(c);
+        }
+        if marks[j] == 0 {
+            if let Some(c) = cycle(j, nodes, ids, marks, stack) {
+                return Some(c);
+            }
+        }
+    }
+    stack.pop();
+    marks[i] = 2;
+    None
+}
+fn covers(a: &str, b: &str) -> bool {
+    a == b || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
+}
 fn safe_id(id: &str) -> bool {
     let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
             && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-    !reserved && id.len() <= 40 && !id.ends_with('.')
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-'|b'.'))
+    !reserved
+        && id.len() <= 40
+        && !id.ends_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 pub fn load(path: &Path) -> Result<Plan, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("plan {}: {e}", path.display()))?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| format!("plan JSON: {e}"))?;
-    let label = text(&v,"label")?.to_owned(); let repo = text(&v,"repo")?.to_owned();
+    let label = text(&v, "label")?.to_owned();
+    let repo = text(&v, "repo")?.to_owned();
     let repo_abs = std::path::absolute(&repo).map_err(|e| format!("repo: {e}"))?;
     let repo_norm = claims::norm(&repo_abs.display().to_string()).map_err(|e| e.0)?;
-    let max_parallel = match v.get("maxParallel") { None => 2, Some(x) => x.as_u64().filter(|n| (1..=8).contains(n)).ok_or("maxParallel must be from 1 to 8")? as usize };
-    let check = strings(v.get("check"),"check")?;
-    let derived = strings(v.get("derived"),"derived")?.iter().map(|p| args::rel(&repo_norm,p)).collect::<Result<Vec<_>,_>>()?;
-    let entries = v["packages"].as_array().ok_or("packages must be an array")?;
-    let mut packages = Vec::new(); let mut ids = HashMap::new(); let mut filenames = HashSet::new();
+    let max_parallel = match v.get("maxParallel") {
+        None => 2,
+        Some(x) => x
+            .as_u64()
+            .filter(|n| (1..=8).contains(n))
+            .ok_or("maxParallel must be from 1 to 8")? as usize,
+    };
+    let check = strings(v.get("check"), "check")?;
+    let derived = strings(v.get("derived"), "derived")?
+        .iter()
+        .map(|p| args::rel(&repo_norm, p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let entries = v["packages"]
+        .as_array()
+        .ok_or("packages must be an array")?;
+    let mut packages = Vec::new();
+    let mut ids = HashMap::new();
+    let mut filenames = HashSet::new();
     for entry in entries {
-        let id = text(entry,"id")?.to_owned();
-        if !safe_id(&id) { return Err(format!("unsafe package id {id:?}")); }
-        if !filenames.insert(id.to_ascii_lowercase()) { return Err(format!("duplicate package id {id}")); }
+        let id = text(entry, "id")?.to_owned();
+        if !safe_id(&id) {
+            return Err(format!("unsafe package id {id:?}"));
+        }
+        if !filenames.insert(id.to_ascii_lowercase()) {
+            return Err(format!("duplicate package id {id}"));
+        }
         ids.insert(id.clone(), packages.len());
-        let args_path = path.parent().unwrap_or(Path::new(".")).join(text(entry,"args")?);
-        let raw = fs::read_to_string(&args_path).map_err(|e| format!("package {id} args {}: {e}",args_path.display()))?;
-        let mut value: Value = serde_json::from_str(&raw).map_err(|e| format!("package {id} args JSON: {e}"))?;
-        let object = value.as_object_mut().ok_or_else(|| format!("package {id} args must be an object"))?;
+        let args_path = path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(text(entry, "args")?);
+        let raw = fs::read_to_string(&args_path)
+            .map_err(|e| format!("package {id} args {}: {e}", args_path.display()))?;
+        let mut value: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("package {id} args JSON: {e}"))?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| format!("package {id} args must be an object"))?;
         object.insert("isolated".into(), Value::Bool(true));
         let parsed = args::parse(&value).map_err(|e| format!("package {id}: {e}"))?;
-        let same = match (fs::canonicalize(&repo_abs), fs::canonicalize(&parsed.repo)) { (Ok(a),Ok(b)) => a == b, _ => claims::fold(&repo_norm,&repo_norm) == claims::fold(&repo_norm,&parsed.repo_norm) };
-        if !same { return Err(format!("package {id} args names foreign repo {}",parsed.repo)); }
-        packages.push(Node { id, args: args_path, after: strings(entry.get("after"),"after")?, files: parsed.files, isolated_args: value });
+        let same = match (fs::canonicalize(&repo_abs), fs::canonicalize(&parsed.repo)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => {
+                claims::fold(&repo_norm, &repo_norm) == claims::fold(&repo_norm, &parsed.repo_norm)
+            }
+        };
+        if !same {
+            return Err(format!(
+                "package {id} args names foreign repo {}",
+                parsed.repo
+            ));
+        }
+        packages.push(Node {
+            id,
+            args: args_path,
+            after: strings(entry.get("after"), "after")?,
+            files: parsed.files,
+            isolated_args: value,
+        });
     }
-    for n in &packages { for dep in &n.after { if !ids.contains_key(dep) { return Err(format!("package {} has unknown after id {dep}",n.id)); } } }
+    for n in &packages {
+        for dep in &n.after {
+            if !ids.contains_key(dep) {
+                return Err(format!("package {} has unknown after id {dep}", n.id));
+            }
+        }
+    }
     let mut marks = vec![0; packages.len()];
-    for i in 0..packages.len() { if marks[i] == 0 { if let Some(c) = cycle(i,&packages,&ids,&mut marks,&mut vec![]) { return Err(format!("cycle: {}",c.join(" -> "))); } } }
-    for i in 0..packages.len() { for j in i+1..packages.len() {
-        if reaches(i,j,&packages,&ids,&mut HashSet::new()) || reaches(j,i,&packages,&ids,&mut HashSet::new()) { continue; }
-        for a in &packages[i].files { for b in &packages[j].files {
-            let a = claims::fold(&repo_norm,a); let b = claims::fold(&repo_norm,b);
-            let overlap = if covers(&a,&b) { Some(&b) } else if covers(&b,&a) { Some(&a) } else { None };
-            if let Some(p) = overlap { if !derived.iter().any(|d| covers(&claims::fold(&repo_norm,d),p)) { return Err(format!("parallel packages {} and {} overlap at {p}",packages[i].id,packages[j].id)); } }
-        } }
-    } }
-    let mut done = HashSet::new(); let mut layers = Vec::new();
-    while done.len() < packages.len() { let layer: Vec<_> = packages.iter().filter(|n| !done.contains(&n.id) && n.after.iter().all(|d| done.contains(d))).map(|n| n.id.clone()).collect(); for id in &layer { done.insert(id.clone()); } layers.push(layer); }
-    Ok(Plan { label, repo, max_parallel, check, derived, packages, layers })
+    for i in 0..packages.len() {
+        if marks[i] == 0 {
+            if let Some(c) = cycle(i, &packages, &ids, &mut marks, &mut vec![]) {
+                return Err(format!("cycle: {}", c.join(" -> ")));
+            }
+        }
+    }
+    for i in 0..packages.len() {
+        for j in i + 1..packages.len() {
+            if reaches(i, j, &packages, &ids, &mut HashSet::new())
+                || reaches(j, i, &packages, &ids, &mut HashSet::new())
+            {
+                continue;
+            }
+            for a in &packages[i].files {
+                for b in &packages[j].files {
+                    let a = claims::fold(&repo_norm, a);
+                    let b = claims::fold(&repo_norm, b);
+                    let overlap = if covers(&a, &b) {
+                        Some(&b)
+                    } else if covers(&b, &a) {
+                        Some(&a)
+                    } else {
+                        None
+                    };
+                    if let Some(p) = overlap {
+                        if !derived
+                            .iter()
+                            .any(|d| covers(&claims::fold(&repo_norm, d), p))
+                        {
+                            return Err(format!(
+                                "parallel packages {} and {} overlap at {p}",
+                                packages[i].id, packages[j].id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut done = HashSet::new();
+    let mut layers = Vec::new();
+    while done.len() < packages.len() {
+        let layer: Vec<_> = packages
+            .iter()
+            .filter(|n| !done.contains(&n.id) && n.after.iter().all(|d| done.contains(d)))
+            .map(|n| n.id.clone())
+            .collect();
+        for id in &layer {
+            done.insert(id.clone());
+        }
+        layers.push(layer);
+    }
+    Ok(Plan {
+        label,
+        repo,
+        max_parallel,
+        check,
+        derived,
+        packages,
+        layers,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
     use serde_json::json;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
     #[test]
     fn windows_filename_ids() {
-        for id in ["CON", "nul.txt", "Lpt9.log", "com1", "name.", ".", ".."] { assert!(!safe_id(id), "{id}"); }
-        for id in ["console", "com0", "lpt10", "build.txt"] { assert!(safe_id(id), "{id}"); }
-        let dir = std::env::temp_dir().join(format!("wave-ids-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        for id in ["CON", "nul.txt", "Lpt9.log", "com1", "name.", ".", ".."] {
+            assert!(!safe_id(id), "{id}");
+        }
+        for id in ["console", "com0", "lpt10", "build.txt"] {
+            assert!(safe_id(id), "{id}");
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "wave-ids-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("a.json"), json!({"label":"pkg","brief":"brief","repo":dir,"files":["src"]}).to_string()).unwrap();
+        fs::write(
+            dir.join("a.json"),
+            json!({"label":"pkg","brief":"brief","repo":dir,"files":["src"]}).to_string(),
+        )
+        .unwrap();
         let path = dir.join("wave.json");
         fs::write(&path, json!({"label":"wave","repo":dir,"packages":[{"id":"Build","args":"a.json"},{"id":"build","args":"a.json"}]}).to_string()).unwrap();
         assert!(load(&path).unwrap_err().contains("duplicate package id"));
@@ -91,22 +281,53 @@ mod tests {
     }
     #[test]
     fn parser_and_validation_refusals() {
-        let dir = std::env::temp_dir().join(format!("wave-plan-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "wave-plan-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let repo = dir.to_string_lossy().to_string();
-        let args = |files: Vec<&str>| json!({"label":"pkg","brief":"brief","repo":repo,"files":files});
-        fs::write(dir.join("a.json"),args(vec!["src"]).to_string()).unwrap();
-        fs::write(dir.join("b.json"),args(vec!["src/file"]).to_string()).unwrap();
+        let args =
+            |files: Vec<&str>| json!({"label":"pkg","brief":"brief","repo":repo,"files":files});
+        fs::write(dir.join("a.json"), args(vec!["src"]).to_string()).unwrap();
+        fs::write(dir.join("b.json"), args(vec!["src/file"]).to_string()).unwrap();
         let path = dir.join("wave.json");
         let mut v = json!({"label":"wave","repo":repo,"packages":[{"id":"a","args":"a.json"},{"id":"b","args":"b.json","after":["a"]}]});
-        let write = |v: &Value| fs::write(&path,v.to_string()).unwrap();
-        write(&v); let p = load(&path).unwrap(); assert_eq!(p.max_parallel,2); assert_eq!(p.layers,vec![vec!["a"],vec!["b"]]); assert_eq!(p.packages[0].isolated_args["isolated"],true);
-        v["packages"][0]["after"] = json!(["b"]); write(&v); assert!(load(&path).unwrap_err().contains("cycle:"));
-        v["packages"][0]["after"] = json!(["missing"]); write(&v); assert!(load(&path).unwrap_err().contains("unknown after"));
-        v["packages"][0]["after"] = json!([]); v["packages"][1]["after"] = json!([]); write(&v); assert!(load(&path).unwrap_err().contains("overlap"));
-        v["derived"] = json!(["src/file"]); write(&v); assert!(load(&path).is_ok());
-        v["packages"][0]["args"] = json!("missing.json"); write(&v); assert!(load(&path).unwrap_err().contains("missing.json"));
-        v["packages"][0]["args"] = json!("a.json"); fs::write(dir.join("a.json"),json!({"label":"pkg","brief":"brief","repo":dir.join("foreign"),"files":["src"]}).to_string()).unwrap(); write(&v); assert!(load(&path).is_err());
+        let write = |v: &Value| fs::write(&path, v.to_string()).unwrap();
+        write(&v);
+        let p = load(&path).unwrap();
+        assert_eq!(p.max_parallel, 2);
+        assert_eq!(p.layers, vec![vec!["a"], vec!["b"]]);
+        assert_eq!(p.packages[0].isolated_args["isolated"], true);
+        v["packages"][0]["after"] = json!(["b"]);
+        write(&v);
+        assert!(load(&path).unwrap_err().contains("cycle:"));
+        v["packages"][0]["after"] = json!(["missing"]);
+        write(&v);
+        assert!(load(&path).unwrap_err().contains("unknown after"));
+        v["packages"][0]["after"] = json!([]);
+        v["packages"][1]["after"] = json!([]);
+        write(&v);
+        assert!(load(&path).unwrap_err().contains("overlap"));
+        v["derived"] = json!(["src/file"]);
+        write(&v);
+        assert!(load(&path).is_ok());
+        v["packages"][0]["args"] = json!("missing.json");
+        write(&v);
+        assert!(load(&path).unwrap_err().contains("missing.json"));
+        v["packages"][0]["args"] = json!("a.json");
+        fs::write(
+            dir.join("a.json"),
+            json!({"label":"pkg","brief":"brief","repo":dir.join("foreign"),"files":["src"]})
+                .to_string(),
+        )
+        .unwrap();
+        write(&v);
+        assert!(load(&path).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

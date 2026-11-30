@@ -37,7 +37,11 @@ const COMMANDS: &[(&str, Command, Flags)] = &[
     (
         "build",
         Command::Build,
-        &[("--out", "directory"), ("--source", "directory"), ("--archive", "boolean")],
+        &[
+            ("--out", "directory"),
+            ("--source", "directory"),
+            ("--archive", "boolean"),
+        ],
     ),
     (
         "marketplace",
@@ -47,7 +51,11 @@ const COMMANDS: &[(&str, Command, Flags)] = &[
     (
         "install",
         Command::Install,
-        &[("--archive", "file"), ("--sha256", "digest"), ("--clients", "client-list")],
+        &[
+            ("--archive", "file"),
+            ("--sha256", "digest"),
+            ("--clients", "client-list"),
+        ],
     ),
     (
         "dev",
@@ -56,11 +64,19 @@ const COMMANDS: &[(&str, Command, Flags)] = &[
     ),
     ("notes", Command::Notes, &[("--hook", "boolean")]),
     ("current", Command::Current, &[]),
-    ("register", Command::Register, &[("--clients", "client-list")]),
+    (
+        "register",
+        Command::Register,
+        &[("--clients", "client-list")],
+    ),
     (
         "skill",
         Command::Skill,
-        &[("--print", "boolean"), ("--into", "directory"), ("--force", "boolean")],
+        &[
+            ("--print", "boolean"),
+            ("--into", "directory"),
+            ("--force", "boolean"),
+        ],
     ),
 ];
 
@@ -124,8 +140,7 @@ pub fn cli(args: &[String]) -> Result<Output> {
     let result = match command {
         Command::Build | Command::Marketplace => {
             let source_arg = options.get("--source");
-            let source =
-                source_arg.map_or_else(env::current_dir, |path| std::path::absolute(path))?;
+            let source = source_arg.map_or_else(env::current_dir, std::path::absolute)?;
             let out = std::path::absolute(required("--out")?)?;
             if matches!(command, Command::Build) {
                 bundle::build_release(

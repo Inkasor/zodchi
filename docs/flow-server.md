@@ -131,8 +131,7 @@ token is the same account's before it posts a journaled request again.
 
 ## Verification
 
-`node scripts/e2e.mjs` starts a real `zodchi-server` on `127.0.0.1` with `scripts/e2e/fake-codex-flow.mjs` as its
-users' Codex and runs `zodchi flow` against it from the fixture repository (`scripts/e2e/scenarios/flow-server.mjs`):
+The Rust `flow-server-*` scenarios start a real `zodchi-server` on `127.0.0.1` with the native `zodchi-e2e-fake-codex-flow` as its users' Codex. They run `zodchi flow` against that server from a fixture repository.
 
 | Scenario | What a user would see |
 |---|---|

@@ -14,7 +14,88 @@
         "label": "study",
         "request": "/tmp/request.md",
         "questions": [{"file": "/tmp/question.md", "title": "Question"}]
-      }
+      },
+      "useWhen": "Collect screened expert proposals and check cited facts before deciding.",
+      "avoidWhen": "Use design-brief when the deliverable is a reviewed implementation brief.",
+      "inputs": {
+        "repo": "Absolute Git checkout root with a commit and .agent-tmp/ ignored.",
+        "tmp": "Absolute research state directory. Keep decisions.json here across rounds.",
+        "label": "Gateway key, up to 40 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit.",
+        "request": "Absolute path to a UTF-8 request file, up to 100,000 bytes.",
+        "questions": "Array of 1–5 objects with file (absolute path to UTF-8 text, up to 50,000 bytes) and optional title (one line, up to 80 characters after screening).",
+        "attachments": "Optional array of up to 12 distinct absolute paths to UTF-8 text files (200,000 bytes each).",
+        "allowNoScrub": "Boolean, default false. True explicitly allows a missing or empty private-words file.",
+        "maxLines": "Integer from 1 to 200, default 30. Must cover at least one line per question.",
+        "models": "Optional role table for constraintChecker, researchExpert and factChecker."
+      },
+      "rules": [
+        "Use a configured private-words file or explicitly authorize allowNoScrub.",
+        "Use the existing run ID to continue a cut or answered round. Start a new run for a new paid attempt."
+      ],
+      "refusals": [
+        {
+          "reason": "Supply one to five question files.",
+          "fix": "Give questions as an array of one to five file objects."
+        },
+        {
+          "reason": "The research checkout must ignore .agent-tmp/.",
+          "fix": "Use a checkout that ignores the gateway scratch directory."
+        }
+      ],
+      "answerForms": [
+        {
+          "kind": "Proposal decisions",
+          "command": "zodchi flow reply <id> --file <reply.json>",
+          "file": "JSON array. Each entry uses either n (current number) or id (earlier open ID) and a verdict. A fix needs nonempty replacement text in text, up to 600 characters. Omitted lines stay open.",
+          "options": [
+            "accept",
+            "drop",
+            "fix"
+          ]
+        }
+      ],
+      "commands": {
+        "start": "zodchi flow research --args <file.json> --detach",
+        "resume": "zodchi flow research --resume <id>",
+        "inspect": "zodchi flow status <id>"
+      },
+      "result": "Report the proposal list, fact report and unconfirmed constraints when available. An applied reply records the decisions ledger. A stop can identify an unresolved job key."
+    },
+    {
+      "name": "repo-audit",
+      "version": "1",
+      "domain": "core",
+      "purpose": "Compare two local implementations using cited lines from owner-approved files at pinned commits.",
+      "limits": "Up to five questions and sixteen UTF-8 files per side. Each file is up to 64 KiB. The prompt limit is 512 KiB. Uses a local Codex research expert without tools.",
+      "required": ["left", "right", "questions"],
+      "docs": "docs/repo-audit.md",
+      "example": {
+        "left": {"repo": "/project-a", "commit": "0123456789abcdef0123456789abcdef01234567", "files": ["src/parser.rs"]},
+        "right": {"repo": "/project-b", "commit": "89abcdef0123456789abcdef0123456789abcdef", "files": ["lib/parser.rs"]},
+        "questions": ["How does each implementation handle empty input?"]
+      },
+      "useWhen": "Compare selected source files from two known local commits.",
+      "avoidWhen": "Use workspace-audit to inventory a directory.",
+      "inputs": {
+        "left": "Object with an absolute checkout root in repo, a full Git commit ID in commit and exact repository-relative paths in files.",
+        "right": "Same shape as left, for the second pinned checkout.",
+        "questions": "One to five question strings.",
+        "allowNoScrub": "Boolean. True authorizes a missing or empty private-words file.",
+        "models": "Optional model table with a local Codex researchExpert candidate."
+      },
+      "rules": [
+        "Source files and line numbers come from the pinned commits.",
+        "An evidence gap can be followed up by starting a new run with a revised allowlist explicitly approved by the owner.",
+        "Resume by run ID to reuse analyst receipts. An unknown outcome stops the run."
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow repo-audit --args <file.json> --detach",
+        "dryRun": "zodchi flow repo-audit --args <file.json> --dry-run",
+        "resume": "zodchi flow repo-audit --resume <id>",
+        "inspect": "zodchi flow status <id>"
+      },
+      "result": "A managed JSON report with both pinned manifests, cited comparisons and evidence gaps per question."
     },
     {
       "name": "code-package",
@@ -41,7 +122,157 @@
         "files": [
           "src/app.js"
         ]
-      }
+      },
+      "useWhen": "Implement a bounded change with an independent review and recorded checks.",
+      "avoidWhen": "Use branch-review for an opinion on existing commits. Use flow verify for checks alone.",
+      "inputs": {
+        "repo": "Path, required. Top of a Git worktree with a checked-out branch and a commit.",
+        "brief": "Path, required. Readable UTF-8 Markdown brief describing the change.",
+        "label": "String, required. Up to 40 ASCII letters, digits, dots, underscores or hyphens.",
+        "files": "Path or array, required. Exact paths inside repo, including files to create.",
+        "mode": "String, default expert. Use agent for a local Codex writer with a private workspace.",
+        "kind": "String, default code. Use analysis to select the hardWriter role.",
+        "isolated": "Boolean, default false. True keeps the candidate off the target branch.",
+        "sourceRun": "Run ID, optional. Requires isolation and a finished package with a retained candidate on the same branch and base.",
+        "continuations": "Integer, default 2 in agent mode. Extra writer turns per step, 0–32. A budget replaces this limit.",
+        "budget": "Object, optional. Positive integer calls and optional minutes limit new submissions and wall time.",
+        "rounds": "Integer, default 3. Maximum review rounds, 1–10.",
+        "fixes": "Integer, default 1. Check-fix attempts, 0–5.",
+        "checkTimeoutMin": "Number, default 60. Minutes per command, above 0 and at most 600.",
+        "checks": "Command(s), default project checks or none. Run after writes and require exit code 0.",
+        "verify": "Command(s), default project verify or none. Run after passing checks.",
+        "setup": "Command(s), default project setup or none in agent mode. Prepare each fresh writer workspace.",
+        "browser": "Agent-only object, optional. Absolute executable and optional uppercase variable (default ZODCHI_ACCEPTANCE_CHROMIUM).",
+        "reviewContext": "Path or array, default empty. Relative paths to regular committed UTF-8 source read for review.",
+        "protect": "Path or array, default empty. Add repository files or directories to the protected checks.",
+        "allowCheckChanges": "Path, array or object keys, default empty. Exact protected paths approved for changes.",
+        "allowInputLines": "String array, default empty. Owner-cleared path:line entries for eligible withheld text at the base.",
+        "extendClaim": "Boolean, default false. True preauthorizes claim extension in expert mode, subject to scope checks.",
+        "models": "Role settings object, default configured table. Override expertWriter, writer, hardWriter or reviewer candidates.",
+        "wave": "Boolean, default false. True keeps checks and defers verification to wave integration.",
+        "base": "Full lowercase Git commit ID (40 or 64 hex characters), default HEAD. An explicit base requires isolation.",
+        "tmp": "Any JSON value, optional. Ignored legacy argument. The engine uses its journal.",
+        "commit": "Boolean, default true. Only true is accepted. The engine commits each checked round."
+      },
+      "rules": [
+        "List exact files, including new files, in files. Folders are refused.",
+        "Give a full commit ID for an explicit base.",
+        "List every protected test file the brief permits changing in allowCheckChanges at launch.",
+        "Packages running in parallel must claim disjoint files.",
+        "Include all inherited changed paths in files when seeding from sourceRun.",
+        "Use command strings or objects with cmd and optional pass set to exit code 0.",
+        "Apply an isolated approval with flow apply on the recorded branch. At the recorded base, this lands the reviewed commit.",
+        "If the branch has moved, application checks for overlap with the approved paths.",
+        "Resume a cut run using its existing ID. Resume after recording an answer or extending the budget."
+      ],
+      "refusals": [
+        {
+          "reason": "Package inputs contain lines that would be withheld: <locations>. Rewrite the brief, remove the marked files from the claim, or list the lines in allowInputLines after checking they are not secrets.",
+          "fix": "Rewrite the brief or remove the files. Allow only screened lines you have verified are safe."
+        },
+        {
+          "reason": "No writer/reviewer pair of distinct models: <diagnostics>",
+          "fix": "Choose available writer and reviewer candidates with different provider/model identities."
+        },
+        {
+          "reason": "the Codex subscription has no limit left (zodchi account)",
+          "fix": "Wait for the limit to reset or select another available model in models."
+        },
+        {
+          "reason": "the Codex subscription has no limit left and no credits (zodchi account)",
+          "fix": "Wait for the limit to reset or select another available model in models."
+        },
+        {
+          "reason": "protected checks changed at <step>",
+          "fix": "Review the diff. Approve exact paths if the run is waiting and the owner intended the changes, or restore the checks."
+        },
+        {
+          "reason": "patch outside the claim at <step>",
+          "fix": "If waiting, approve exact paths or keep the writer in scope. If finished, correct files in a new package."
+        },
+        {
+          "reason": "claim conflict",
+          "fix": "Finish the other package or close its stale claim before proceeding."
+        },
+        {
+          "reason": "Open packages claim the same files: <conflicts>. Finish them, or close a stale one (status \"closed\" in <directory>).",
+          "fix": "Finish the overlapping run or choose disjoint files."
+        },
+        {
+          "reason": "args.base is a full commit id",
+          "fix": "Resolve the base to its full lowercase commit ID and set isolated to true."
+        },
+        {
+          "reason": "args.files names files only; <path> is a folder. List the files of the package one by one.",
+          "fix": "Replace the folder with the exact files the writer may change or create."
+        },
+        {
+          "reason": "args.<key> is not an option of zodchi flow code-package v1",
+          "fix": "Use an argument listed in inputs."
+        }
+      ],
+      "answerForms": [
+        {
+          "kind": "Evidence gap",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "One block per gap. Start each with <gap id>: <option> and put the explanation below.",
+          "options": ["accept", "attach context or verification", "review again"]
+        },
+        {
+          "kind": "Extra files",
+          "command": "zodchi flow reply <id> --allow-files <file.json>",
+          "file": "JSON array of exact repository-relative file paths."
+        },
+        {
+          "kind": "Free-text question",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "Plain text answering the writer's question."
+        },
+        {
+          "kind": "Writer made no progress",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "The single word continue or rerun, as offered in the question."
+        },
+        {
+          "kind": "Budget decision",
+          "command": "zodchi flow budget <id> --add-calls <n> or zodchi flow budget <id> --add-minutes <n>",
+          "file": "No file. Pass a positive integer. Adding minutes requires an existing time limit."
+        },
+        {
+          "kind": "Drop protected changes",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "The single word drop."
+        },
+        {
+          "kind": "Review stopped converging",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "One word: continue, close, or accept (isolated candidates only)."
+        }
+      ],
+      "commands": {
+        "start": "zodchi flow code-package --args <file.json> --detach",
+        "dryRun": "zodchi flow code-package --args <file.json> --dry-run",
+        "resume": "zodchi flow code-package --resume <id>",
+        "inspect": "zodchi flow status <id> --handoff",
+        "apply": "zodchi flow apply <id>"
+      },
+      "result": "Report the verdict, actual writer and reviewer models, commits or retained candidate, verification evidence with exit codes, open findings and application status. A detached start receipt only supplies the run ID for tracking.",
+      "briefTemplate": [
+        "# Brief: <package name>",
+        "## Goal",
+        "<what the change does and why, in a few sentences>",
+        "## Files",
+        "<each file the package may change or create, one repository path per line, no folders>",
+        "## Done",
+        "<what must be true, observable by a command or by reading the files>",
+        "## Checks",
+        "<cheap commands that must exit 0 after every write and what each covers>",
+        "## Verify",
+        "<the slow run of the real program, or say there is none>",
+        "## Review boundary",
+        "Important: <what the reviewer must block on for this package, with an example>",
+        "Out of scope: <what the reviewer must leave alone, with an example>"
+      ]
     },
     {
       "name": "incident-triage",
@@ -52,7 +283,43 @@
       "required": ["repo", "incident", "adapter", "tmp"],
       "anyOf": [["report"], ["reportFile"]],
       "docs": "docs/incident-triage.md",
-      "example": {"repo": "/project", "incident": "case-1", "adapter": "/project/adapter.json", "tmp": "/tmp/case-1", "report": "Describe the incident", "params": {"id": "4711"}}
+      "example": {"repo": "/project", "incident": "case-1", "adapter": "/project/adapter.json", "tmp": "/tmp/case-1", "report": "Describe the incident", "params": {"id": "4711"}},
+      "useWhen": "Collect local evidence for one incident and prepare a draft for the lead.",
+      "avoidWhen": "Use a separate operator or implementation workflow to act on the draft.",
+      "inputs": {
+        "repo": "Absolute Git checkout root with a commit and .agent-tmp/ ignored.",
+        "incident": "Incident ID of up to 64 ASCII letters, digits, dots, underscores or hyphens.",
+        "adapter": "Absolute path to a local JSON incident adapter.",
+        "tmp": "Absolute incident state directory. A new run there creates another revision.",
+        "report": "Report text, up to 1 MiB. Supply exactly one of report and reportFile.",
+        "reportFile": "Absolute path to a UTF-8 report, up to 1 MiB. Alternative to report.",
+        "params": "Optional object of values for adapter operation placeholders.",
+        "role": "Classifier role name, default architect.",
+        "models": "Optional model candidate table keyed by role."
+      },
+      "rules": [
+        "Provide adapter parameters for the reads you need. Missing values skip those operations.",
+        "This workflow uses no owner replies. Use the draft for manual handoff.",
+        "Name the exact unresolved read step or stopped classify step for an explicit rerun."
+      ],
+      "refusals": [
+        {
+          "reason": "Provide report or reportFile, exactly one.",
+          "fix": "Supply a single report source."
+        },
+        {
+          "reason": "The adapter is not JSON.",
+          "fix": "Correct the adapter file using the incident adapter format."
+        }
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow incident-triage --args <file.json> --detach",
+        "resume": "zodchi flow incident-triage --resume <id>",
+        "inspect": "zodchi flow status <id>",
+        "rerun": "zodchi flow incident-triage --resume <id> --rerun \"<step>\""
+      },
+      "result": "Report incident and revision, classifier and route, and the paths and hashes for evidence, classification and draft. Report the stopped step and job key if available."
     },
     {
       "name": "design-brief",
@@ -74,7 +341,92 @@
           "/project"
         ],
         "out": "/tmp/brief.md"
-      }
+      },
+      "useWhen": "Turn a goal and pinned source evidence into a reviewed brief.",
+      "avoidWhen": "Use code-package to implement a brief that is ready for execution.",
+      "inputs": {
+        "label": "Short key, up to 64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit.",
+        "goal": "Nonempty task text.",
+        "repos": "One absolute Git checkout root or an array of roots. Flow pins the source commits.",
+        "out": "Absolute Markdown output path. Reuse an existing output only when it belongs to this label.",
+        "tmp": "Any JSON value, optional legacy field. The workflow uses its journal for state.",
+        "questions": "Optional array of up to eight strings or objects with question, optional repo from repos, and optional files as a repo-relative path or array.",
+        "context": "Optional absolute path or array of paths to text documents.",
+        "template": "Optional absolute path or array of paths to brief templates.",
+        "publicRepo": "Boolean, default false. True screens material for a public brief.",
+        "allowPrivateWords": "Optional string array of private-word entries for a private brief.",
+        "gatewayRepo": "Optional absolute Git checkout root, default first source repository.",
+        "models": "Optional role settings object for planning, research, writing and independent review."
+      },
+      "rules": [
+        "Use another output path if the existing Markdown belongs to another label.",
+        "Start a new run to add repositories or file hints after sources are pinned.",
+        "Resume a cut or answered run by ID. Request a fresh attempt only for the stopped step."
+      ],
+      "refusals": [
+        {
+          "reason": "The requested output already belongs to another file.",
+          "fix": "Choose a new output path or the original label for this output."
+        },
+        {
+          "reason": "A question file is outside the available, screened Git source.",
+          "fix": "Use a readable screened file at a pinned commit or supply a focused extract in context."
+        }
+      ],
+      "answerForms": [
+        {
+          "kind": "Draft decisions",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "Plain text addressing the displayed choices. Use --answered 1,3 or --answered all to mark questions. Use --no-new-decisions to close the decision round and carry open choices as assumptions."
+        },
+        {
+          "kind": "Task screening",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "Use an offered option verbatim. If the run asks for original inputs after the word exception, use resumeWithArgs in the foreground.",
+          "options": [
+            "Continue without those lines",
+            "Stop to rephrase",
+            "Allow these words for this run"
+          ]
+        },
+        {
+          "kind": "Missing source material",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "Provide a screened extract of up to 2,000 characters for the displayed research question."
+        },
+        {
+          "kind": "No verified repository facts",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "Use an offered option verbatim. Add sources starts a new run with revised inputs.",
+          "options": [
+            "Continue anyway",
+            "Add sources",
+            "Stop"
+          ]
+        },
+        {
+          "kind": "Review clarifications",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "Use an offered option verbatim.",
+          "options": [
+            "Accept with clarifications",
+            "Stop"
+          ]
+        },
+        {
+          "kind": "Clarification for a stopped step",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "Provide plain text. Use rerun with the exact stopped step to request a fresh answer with the clarification."
+        }
+      ],
+      "commands": {
+        "start": "zodchi flow design-brief --args <file.json> --detach",
+        "resume": "zodchi flow design-brief --resume <id>",
+        "inspect": "zodchi flow status <id>",
+        "rerun": "zodchi flow design-brief --resume <id> --rerun \"<step>\"",
+        "resumeWithArgs": "zodchi flow design-brief --resume <id> --args <file.json>"
+      },
+      "result": "Report approval, the published path when approved, the candidate and review when available, and any open decision or stopped step."
     },
     {
       "name": "branch-review",
@@ -104,7 +456,70 @@
         "author": [
           "codex/model"
         ]
-      }
+      },
+      "useWhen": "Get an independent review of a committed Git range, including a follow-up on an earlier review.",
+      "avoidWhen": "Use code-package to implement changes. Use flow verify for checks alone.",
+      "inputs": {
+        "repo": "Absolute path, required. Top directory of the Git checkout.",
+        "label": "String, required. Up to 40 ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit.",
+        "base": "Git commit or ref, required for direct review. A source package supplies its own base.",
+        "head": "Git commit or ref, default HEAD for direct review. Required explicitly with sourceRun.",
+        "author": "String or array of provider/model names. Required for direct review. With sourceRun, adds authors to the recorded writers.",
+        "sourceRun": "Run ID, optional. A code-package of this repo supplies the base, writers and scope. Requires head.",
+        "previousReview": "Run ID, optional. A finished branch-review of the same repo, base and sourceRun if used.",
+        "rounds": "Integer, default 3 on the first review. Set 1–3. Follow-ups inherit the first review's cap.",
+        "brief": "Absolute file path, optional. Attach the intended behavior to the review.",
+        "context": "Path or array, default empty. Relative regular Git files at head, disjoint from exclude.",
+        "exclude": "Path or array, default empty. Changed regular Git paths to summarize by blob and size.",
+        "architecture": "Boolean, default false. True adds a separate independent architect.",
+        "models": "Role settings object, default configured model table. Override reviewer and architect candidates.",
+        "publicRepo": "Boolean, default false. True uses public screening and skips the fork allowlist.",
+        "checks": "Command(s), default none. Fast local checks run on head and must exit 0 before verify.",
+        "verify": "Command(s), default none. Local verification runs on head and must exit 0.",
+        "verificationRun": "Run ID, optional. Use passing flow verify or package evidence on the exact head tree.",
+        "verificationFile": "Absolute UTF-8 JSON file path, optional. Supply tree, optional matching head and commands with command, exitCode 0 and optional output.",
+        "tmp": "Any JSON value, optional. Ignored legacy argument. The engine uses its journal."
+      },
+      "rules": [
+        "For direct review, provide base and author.",
+        "For repeat review, provide sourceRun and explicit head in place of base. The range must contain only that package's files.",
+        "For a follow-up, set previousReview to the most recent finished branch-review ID.",
+        "Keep context and exclude disjoint.",
+        "Choose one evidence route if supplying evidence: checks/verify, verificationRun or verificationFile.",
+        "Without a chosen route, matching evidence from sourceRun is attached when available.",
+        "Use command strings or objects with cmd and optional pass set to exit code 0.",
+        "Resume a cut review using its existing ID."
+      ],
+      "refusals": [
+        {
+          "reason": "<path> is outside the approved files of run <id>. Review a range containing only that package.",
+          "fix": "Pin head to a commit whose range from the package base contains only approved paths."
+        },
+        {
+          "reason": "Use args.head with args.sourceRun. The source package supplies the comparison base.",
+          "fix": "Set head explicitly and omit base."
+        },
+        {
+          "reason": "<path> appears in both args.context and args.exclude. Choose how to include it.",
+          "fix": "Remove the path from one of the lists."
+        },
+        {
+          "reason": "Choose args.verificationRun, args.verificationFile or local verification commands for this review.",
+          "fix": "Keep one evidence route."
+        },
+        {
+          "reason": "Unknown branch-review argument: <key>",
+          "fix": "Use an argument listed in inputs. For a follow-up use previousReview."
+        }
+      ],
+      "answerForms": [],
+      "commands": {
+        "dryRun": "zodchi flow branch-review --args <file.json> --dry-run",
+        "start": "zodchi flow branch-review --args <file.json> --detach",
+        "resume": "zodchi flow branch-review --resume <id>",
+        "inspect": "zodchi flow status <id> --handoff"
+      },
+      "result": "Report the verdict, actual review models, pinned base and head, verification evidence with exit codes, and open findings, identifying which ones block approval. A detached start receipt only supplies the run ID for tracking."
     },
     {
       "name": "verify",
@@ -114,7 +529,51 @@
       "limits": "Runs the committed plan in the shared check checkout and records a reusable receipt.",
       "required": ["commit-or-ref"],
       "docs": "docs/flow.md#verify-a-commit",
-      "example": {"commit-or-ref": "HEAD"}
+      "example": {"commit-or-ref": "HEAD"},
+      "useWhen": "Run a committed verification plan and capture evidence without a model call.",
+      "avoidWhen": "Use branch-review for an advisory review or code-package to make a change.",
+      "positionals": {
+        "commit-or-ref": "Required first argument. Git commit or ref resolving to a commit. The example shows the positional value."
+      },
+      "flags": {
+        "--repo": "Git checkout directory. Defaults to the current checkout.",
+        "--args": "Optional JSON file of plan overrides described in inputs.",
+        "--only": "Select checks or verify. By default, verification follows successful checks. The verify group includes local full commands.",
+        "--release": "Use the trusted release policy for the exact commit. Supply the repository and optional --detach. The policy owns the commands and CI requirements.",
+        "--detach": "Start in the background and return the run ID."
+      },
+      "inputs": {
+        "setup": "Optional command or array replacing project setup when nonempty. Setup runs before checks or verification.",
+        "checks": "Optional command or array replacing project checks when nonempty.",
+        "verify": "Optional command or array replacing project verify when nonempty.",
+        "tools": "Optional replacement array of PATH command names or objects with name and os (windows, linux or macos).",
+        "env": "Optional object of environment overrides. Use valid, unreserved variable names and string values without newlines or NUL."
+      },
+      "rules": [
+        "Put the commit or ref immediately after verify. The optional JSON file supplies overrides.",
+        "Supply command strings or objects with cmd and optional pass set to exit code 0.",
+        "Select at least one check, verify command or included local full command. Each command has a 60-minute limit.",
+        "This model-free command uses no owner replies. Use rerun only when the run stopped at verify."
+      ],
+      "refusals": [
+        {
+          "reason": "--only accepts checks or verify.",
+          "fix": "Choose one of those groups or omit --only."
+        },
+        {
+          "reason": "No verification commands selected. Declare checks or verify in the project plan or --args.",
+          "fix": "Select a group with commands or provide commands in the plan or override file."
+        }
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]",
+        "release": "zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]",
+        "resume": "zodchi flow verify --resume <id>",
+        "inspect": "zodchi flow status <id>",
+        "rerun": "zodchi flow verify --resume <id> --rerun verify"
+      },
+      "result": "Report the commit, tree, journal, verdict and command exit codes, durations, screened output and logs. Use a passing run ID or receipt for branch-review of the same tree."
     },
     {
       "name": "method-question",
@@ -238,7 +697,42 @@
       "docs": "docs/workspace-audit.md",
       "example": {
         "root": "/workspace"
-      }
+      },
+      "useWhen": "Inventory a local directory, optionally search for terms or make verified archive copies.",
+      "avoidWhen": "Use a separate owner-authorized cleanup for removal.",
+      "inputs": {
+        "root": "Absolute path to the directory to inventory. It must exclude the active Zodchi journal.",
+        "archive": "Optional absolute path to a new directory with an existing parent outside the audit root and Git checkouts.",
+        "search": "Optional object with terms (absolute UTF-8 terms path or private-words), exclude (relative path or glob array) and maxFileMb (positive integer, default 8)."
+      },
+      "rules": [
+        "The audit and archive are model-free. An inventory-only run has no owner reply.",
+        "Archive only eligible regular top-level files. A root inside a Git checkout can be inventoried.",
+        "If the inventory is unavailable and the run may have used search, start a new run with the original inputs."
+      ],
+      "refusals": [
+        {
+          "reason": "The audit root contains the active Zodchi journal.",
+          "fix": "Choose a narrower audit root outside the journal."
+        },
+        {
+          "reason": "The archive must be a new directory outside the audited workspace and any Git repository.",
+          "fix": "Choose a new path in an existing directory outside both."
+        }
+      ],
+      "answerForms": [
+        {
+          "kind": "Approve archive copies",
+          "command": "zodchi flow reply <id> --file <decision.json>",
+          "file": "JSON object with inventorySha256 and copy. List distinct archivable names or, with search enabled, their pathSha256 values. An empty array keeps everything."
+        }
+      ],
+      "commands": {
+        "start": "zodchi flow workspace-audit --args <file.json> --detach",
+        "resume": "zodchi flow workspace-audit --resume <id>",
+        "inspect": "zodchi flow status <id>"
+      },
+      "result": "Report the inventory path, digest and item count. An archive run also reports verified or skipped copies."
     },
     {
       "name": "video",
@@ -369,7 +863,106 @@
             ]
           }
         ]
-      }
+      },
+      "useWhen": "Check a local web candidate at an explicit Git commit.",
+      "avoidWhen": "Use release-acceptance for evidence about a deployed version.",
+      "inputs": {
+        "repo": "Absolute Git checkout root.",
+        "head": "Required commit SHA (7–64 hex characters) resolvable in repo.",
+        "label": "Nonempty run label.",
+        "choose": "Optional goal string for model selection from declared scenarios.",
+        "review": "Optional criterion string for model review of frames after checks pass.",
+        "models": "Optional role table overriding acceptor for selection or visual review.",
+        "browser": "Object with executable (dedicated Chromium) and optional node. Node-test mode accepts variable. Fixture mode accepts module and headless isolation.",
+        "setup": "Optional array of shell commands run from the pinned checkout.",
+        "fixture": "Optional object with script (committed relative path or pinned absolute path), args, readyPrefix, timeoutSeconds, storageState and allowedWrites.",
+        "scenarios": "Array of 1–32 scenarios with unique id and optional label. Supply test (committed Node test path) and optional timeoutSeconds and frames, or fixture steps with optional ready and apiCheck."
+      },
+      "rules": [
+        "Choose committed Node tests or managed fixture steps. Each fixture scenario must start with open and each step needs one action and expect.",
+        "Keep setup outputs Git-ignored and use a loopback fixture. Fixture writes require exact allowlist entries.",
+        "Runs with neither choose nor review are model-free. This workflow has no owner reply.",
+        "Resume with the original ID to reuse receipts. If an executed effect lost its receipt, inspect the log before starting a new run."
+      ],
+      "refusals": [
+        {
+          "reason": "candidate-acceptance requires an explicit commit in head.",
+          "fix": "Provide the SHA of the local candidate."
+        },
+        {
+          "reason": "Choose headless, or private-desktop on Windows.",
+          "fix": "Use headless for a managed fixture."
+        }
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow candidate-acceptance --args <file.json> --detach",
+        "resume": "zodchi flow candidate-acceptance --resume <id>",
+        "inspect": "zodchi flow status <id> --handoff"
+      },
+      "result": "Report the verdict, commit, scenario outcomes and evidence paths. Include model selection and visual review when used."
+    },
+    {
+      "name": "release-sequence",
+      "version": "1",
+      "domain": "core",
+      "purpose": "Carry out an owner-approved GitHub release from an exact reviewed PR head through squash, tag and a verified local installation.",
+      "limits": "Model-free. Same-repository PRs and stable versions. The committed release gate must issue an authoritative receipt for the exact squash commit. Configured GitHub CI receipts must cover the current push attempt.",
+      "required": ["repo", "releasePlan"],
+      "docs": "docs/release-sequence.md",
+      "dryRun": "zodchi flow release-sequence --args <file.json> --dry-run",
+      "example": {
+        "repo": "/project",
+        "releasePlan": {
+          "approved": true,
+          "approval": "Release owner decision 123",
+          "repository": "owner/project",
+          "version": "1.2.3",
+          "sourceRef": "refs/heads/release/1.2.3",
+          "mainRef": "refs/heads/main",
+          "reviewedSha": "2222222222222222222222222222222222222222",
+          "mainSha": "1111111111111111111111111111111111111111",
+          "reviewer": "independent-reviewer",
+          "prCiWorkflows": [101],
+          "prCiJobs": {
+            "101": ["test (windows-latest)", "test (macos-latest)", "test (ubuntu-latest)"]
+          },
+          "finalCiWorkflow": 101,
+          "releaseWorkflow": 103,
+          "platform": "linux-x64",
+          "assets": [
+            "LICENSE",
+            "zodchi-win32-x64.exe", "zodchi-win32-x64.bundle.json.gz",
+            "zodchi-linux-x64", "zodchi-linux-x64.bundle.json.gz",
+            "zodchi-darwin-x64", "zodchi-darwin-x64.bundle.json.gz",
+            "zodchi-darwin-arm64", "zodchi-darwin-arm64.bundle.json.gz"
+          ]
+        }
+      },
+      "useWhen": "The release owner has approved the pinned repository, refs, reviewed commit, workflow IDs, platform and expected assets.",
+      "avoidWhen": "Use verify --release to obtain a release receipt for an existing commit without changing GitHub refs.",
+      "inputs": {
+        "repo": "Absolute path to the local GitHub checkout, with origin/HEAD pinned to the approved main parent.",
+        "releasePlan": "Frozen owner approval. Provide approved: true, approval reference, repository, version, sourceRef, mainRef, reviewedSha, mainSha, reviewer, a nonempty list of distinct numeric prCiWorkflows IDs, numeric releaseWorkflow ID, platform and the full set of published assets. Optional prCiJobs maps a listed workflow ID to exact required job names. Optional pullRequest pins an existing PR. For GitHub CI policy, finalCiWorkflow must match the committed provider's workflow ID."
+      },
+      "rules": [
+        "Keep the same run ID when waiting for evidence or reconciling an interrupted effect.",
+        "Require the independent reviewer's GitHub approval, successful PR workflows and any named jobs in the latest attempts bound to the exact PR and head.",
+        "Require the engine-owned release verification receipt for the resulting squash commit and, for GitHub CI, match its current provider run and attempt before pushing the annotated tag.",
+        "Install into the run's isolated managed release home and verify the reported version."
+      ],
+      "refusals": [
+        { "reason": "A recorded effect has no matching outcome.", "fix": "Inspect the saved intent and the remote or isolated install state, then resume the same run when the matching evidence is available." },
+        { "reason": "The linked CI verification is waiting for evidence on the exact squash commit.", "fix": "Inspect the linked verifier run and resume the release sequence after the required GitHub CI results are available." }
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow release-sequence --args <file.json> [--detach]",
+        "dryRun": "zodchi flow release-sequence --args <file.json> --dry-run",
+        "resume": "zodchi flow release-sequence --resume <run-id> [--detach]",
+        "inspect": "zodchi flow status <run-id>"
+      },
+      "result": "Report the exact PR head, reviews and CI runs, squash commit and release verification, tag object, published asset digests, isolated installation and version. Stops identify the stage and any outstanding evidence."
     },
     {
       "name": "release-acceptance",
@@ -413,7 +1006,45 @@
             ]
           }
         ]
-      }
+      },
+      "useWhen": "Check browser behavior against a deployed commit identified by a health endpoint.",
+      "avoidWhen": "Use candidate-acceptance to run tests in a local pinned checkout.",
+      "inputs": {
+        "repo": "Absolute Git checkout root.",
+        "head": "Required commit SHA (7–64 hex characters) resolvable in repo.",
+        "label": "Nonempty run label.",
+        "choose": "Optional goal string for model selection from declared scenarios.",
+        "review": "Optional criterion string for model review of frames after checks pass.",
+        "models": "Optional role table overriding acceptor for selection or visual review.",
+        "baseUrl": "HTTPS origin or HTTP loopback origin.",
+        "health": "Object with path and a JSON pointer to the deployed commit SHA.",
+        "browser": "Object with executable (dedicated Chromium), optional node and module paths, and optional isolation (headless or Windows private-desktop).",
+        "storageState": "Optional path to a prepared Playwright state file for a read-only session.",
+        "scenarios": "Array of 1–32 scenarios with unique id, steps, and optional label, ready and apiCheck. Each step needs an action and expect."
+      },
+      "rules": [
+        "Start each scenario with open on the configured origin. The health SHA must match head before and after each scenario.",
+        "Use a read-only session. The browser blocks writes.",
+        "Runs with neither choose nor review are model-free. This workflow has no owner reply.",
+        "Resume with the original ID to reuse receipts. If an executed effect lost its receipt, inspect the log before starting a new run."
+      ],
+      "refusals": [
+        {
+          "reason": "release-acceptance requires the deployed commit in head.",
+          "fix": "Provide the deployed SHA available from health."
+        },
+        {
+          "reason": "baseUrl needs an HTTPS product origin, or HTTP on loopback.",
+          "fix": "Supply only the origin, with HTTPS for non-loopback hosts."
+        }
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow release-acceptance --args <file.json> --detach",
+        "resume": "zodchi flow release-acceptance --resume <id>",
+        "inspect": "zodchi flow status <id> --handoff"
+      },
+      "result": "Report the verdict, commit, scenario outcomes and evidence paths. Include model selection and visual review when used."
     },
     {
       "name": "player-acceptance",
@@ -449,7 +1080,41 @@
             ]
           }
         ]
-      }
+      },
+      "useWhen": "Check a prepared Windows player using a trusted local harness.",
+      "avoidWhen": "Use unity-check for checks against a running Unity Editor.",
+      "inputs": {
+        "repo": "Absolute Git checkout root.",
+        "head": "Optional commit SHA (7–64 hex characters), default HEAD.",
+        "label": "Nonempty run label.",
+        "choose": "Optional goal string for model selection from declared scenarios.",
+        "review": "Optional criterion string for model review of frames after checks pass.",
+        "models": "Optional role table overriding acceptor for selection or visual review.",
+        "scenarios": "Array of 1–32 scenarios with unique id, optional label and steps. Each step requires id, program, args (string array) and receipt. Optional fields are inputs, timeoutSeconds, expect, match and artifacts."
+      },
+      "rules": [
+        "Use a Windows host with a private desktop. Use {runDir} for scenario state and {stepDir} for step evidence.",
+        "Write the JSON receipt below {stepDir}. Use JSON pointers for expect and compare only against earlier steps with match.",
+        "Runs with neither choose nor review are model-free. This workflow has no owner reply.",
+        "Resume with the original ID to reuse receipts. If an executed effect lost its receipt, inspect the log before starting a new run."
+      ],
+      "refusals": [
+        {
+          "reason": "player-acceptance needs a Windows host with a private desktop.",
+          "fix": "Run from the local interactive session on Windows."
+        },
+        {
+          "reason": "Player args must be strings without NUL.",
+          "fix": "Pass a separate string for each argument."
+        }
+      ],
+      "answerForms": [],
+      "commands": {
+        "start": "zodchi flow player-acceptance --args <file.json> --detach",
+        "resume": "zodchi flow player-acceptance --resume <id>",
+        "inspect": "zodchi flow status <id> --handoff"
+      },
+      "result": "Report the verdict, commit, scenario outcomes and evidence paths. Include model selection and visual review when used."
     },
     {
       "name": "ops-script",
@@ -468,7 +1133,50 @@
         "tmp": "/srv/ops/tmp",
         "check": ["python3", "{copy}", "--check"],
         "sudo": ["sudo", "python3", "{script}", "--apply"]
-      }
+      },
+      "useWhen": "Check a trusted local script and prepare its operator command.",
+      "avoidWhen": "Use an operator terminal to carry out the prepared command.",
+      "inputs": {
+        "script": "Absolute path to the original script.",
+        "tmp": "Absolute path to an existing snapshot directory.",
+        "files": "Optional absolute companion path or array. Inputs must be distinct regular files with distinct basenames.",
+        "check": "Argv array or simple whitespace-separated string. Default python3 {copy} --check for Python and bash {copy} --check otherwise.",
+        "sudo": "Argv array or simple whitespace-separated string. Begin with sudo, the same explicit interpreter as check when used, then {script}.",
+        "nopass": "Boolean, default false. The result still supplies a command for manual execution.",
+        "fixes": "Nonnegative integer, default 2. Maximum repair attempts.",
+        "repo": "Optional absolute checkout path. Required for scoped repairs of a claimable primary script.",
+        "repairFiles": "Optional array of distinct absolute paths from files. Each selected companion must be eligible source inside repo.",
+        "writer": "Optional legacy nonempty Claude writer model name. Use either writer or models.expertWriter.",
+        "models": "Optional object of repair role settings for expertWriter and reviewer."
+      },
+      "rules": [
+        "Use {copy} immediately followed by --check. Windows requires an explicit interpreter. Linux also supports direct execution with a supported absolute shebang.",
+        "Keep check mode free of changes. Static checks and check mode are model-free. Eligible defects can start a model-assisted repair when repo is set and fixes remain.",
+        "If an effect ran without a saved receipt, inspect it before starting a new run."
+      ],
+      "refusals": [
+        {
+          "reason": "Remote mode is not available in this build; no remote action was started",
+          "fix": "Omit remote and use a local script."
+        },
+        {
+          "reason": "args.sudo must use sudo and the same interpreter as args.check immediately before {script}",
+          "fix": "Use matching interpreters or the supported direct form."
+        }
+      ],
+      "answerForms": [
+        {
+          "kind": "Repair handoff",
+          "command": "zodchi flow reply <id> --file <text>",
+          "file": "For an owner handoff on this run, edit only the named originals, record a plain-text response and resume. For a child waiting for its own decision, inspect its run ID."
+        }
+      ],
+      "commands": {
+        "start": "zodchi flow ops-script --args <file.json> --detach",
+        "resume": "zodchi flow ops-script --resume <id>",
+        "inspect": "zodchi flow status <id>"
+      },
+      "result": "Report ready, snapshot, static and dry-run receipts and forHuman on success. Otherwise report the failed or unresolved step or the repair handoff and child ID when available."
     }
   ]
 }

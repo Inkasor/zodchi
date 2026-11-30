@@ -20,20 +20,52 @@ use std::time::{Duration, Instant};
 pub const CLIENT_NAME: &str = "zodchi-gateway";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// forced_login_method keeps a job on the ChatGPT account: an API key is never used as a fallback.
-const COMMON_CONFIG: [&str; 4] =
-    ["approval_policy=\"never\"", "forced_login_method=\"chatgpt\"", "model_provider=\"openai\"", "notify=[]"];
+const COMMON_CONFIG: [&str; 4] = [
+    "approval_policy=\"never\"",
+    "forced_login_method=\"chatgpt\"",
+    "model_provider=\"openai\"",
+    "notify=[]",
+];
 const EXPERT_CONFIG: [&str; 2] = ["project_doc_max_bytes=0", "web_search=\"disabled\""];
 /// Every enabled feature adds tool descriptions to each turn and lets the model act on the machine.
 pub const EXPERT_DISABLED: [&str; 23] = [
-    "shell_tool", "unified_exec", "apps", "hooks", "multi_agent", "goals", "browser_use", "browser_use_external",
-    "computer_use", "remote_plugin", "memories", "plugins", "skill_search", "sleep_tool", "in_app_browser",
-    "in_app_local_automation", "guardian_approval", "mentions_v2", "image_generation", "shell_snapshot",
-    "skill_mcp_dependency_install", "plugin_discovery_prefetch", "context_management",
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "hooks",
+    "multi_agent",
+    "goals",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "remote_plugin",
+    "memories",
+    "plugins",
+    "skill_search",
+    "sleep_tool",
+    "in_app_browser",
+    "in_app_local_automation",
+    "guardian_approval",
+    "mentions_v2",
+    "image_generation",
+    "shell_snapshot",
+    "skill_mcp_dependency_install",
+    "plugin_discovery_prefetch",
+    "context_management",
 ];
 /// Off in a work call unless the role enables them: they reach outside the checkout or write into the user's Codex.
 pub const WORK_DISABLED: [&str; 11] = [
-    "apps", "plugins", "remote_plugin", "plugin_discovery_prefetch", "skill_mcp_dependency_install", "browser_use",
-    "browser_use_external", "computer_use", "in_app_browser", "in_app_local_automation", "memories",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "plugin_discovery_prefetch",
+    "skill_mcp_dependency_install",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "in_app_browser",
+    "in_app_local_automation",
+    "memories",
 ];
 /// What an image role needs: the image tool, reached from the `exec` tool of code mode.
 pub const IMAGE_FEATURES: [&str; 2] = ["image_generation", "code_mode_host"];
@@ -46,11 +78,39 @@ pub const BASE_INSTRUCTIONS: &str = "You are a model called by the lead agent of
 Do exactly what the request asks, from the material in the request alone. Do not ask follow-up questions.";
 /// Only these variables reach Codex. OPENAI_API_KEY and NODE_OPTIONS of the caller never do.
 const ENV_KEEP: [&str; 27] = [
-    "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
-    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "HTTPS_PROXY",
-    "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE",
+    "PATH",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
 ];
-const LIMIT_CODES: [&str; 3] = ["usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded"];
+const LIMIT_CODES: [&str; 3] = [
+    "usageLimitExceeded",
+    "rateLimitExceeded",
+    "sessionBudgetExceeded",
+];
 
 pub const SAFETY_BLOCKED: &str = "safety_blocked";
 pub const SAFETY_MESSAGE: &str = "Codex flagged this request for possible cybersecurity risk.";
@@ -67,7 +127,12 @@ pub struct TurnFailed {
 
 impl TurnFailed {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        TurnFailed { code, message: message.into(), resets_at: None, rpc: None }
+        TurnFailed {
+            code,
+            message: message.into(),
+            resets_at: None,
+            rpc: None,
+        }
     }
 }
 
@@ -76,7 +141,9 @@ pub type TurnResult<T> = std::result::Result<T, TurnFailed>;
 pub fn classify_error(error: &Value) -> &'static str {
     // Use the explicit provider error, never the content of a prompt, tool result or assistant answer.
     if error["message"].as_str().is_some_and(|message| {
-        message.trim_start().starts_with("This content was flagged for possible cybersecurity risk.")
+        message
+            .trim_start()
+            .starts_with("This content was flagged for possible cybersecurity risk.")
     }) {
         return SAFETY_BLOCKED;
     }
@@ -107,7 +174,9 @@ pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
 /// The answer the gateway gives to a request of Codex: it approves nothing.
 fn refusal(method: &str) -> Option<Value> {
     Some(match method {
-        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => json!({ "decision": "decline" }),
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({ "decision": "decline" })
+        }
         "item/permissions/requestApproval" => json!({ "permissions": {} }),
         "mcpServer/elicitation/request" => json!({ "action": "decline" }),
         "item/tool/requestUserInput" => json!({ "answers": {} }),
@@ -118,34 +187,68 @@ fn refusal(method: &str) -> Option<Value> {
 }
 
 pub fn environment(codex_home: &Path) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> =
-        ENV_KEEP.iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect();
+    let mut env: Vec<(String, String)> = ENV_KEEP
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect();
     env.push(("CODEX_HOME".into(), codex_home.display().to_string()));
     env
 }
 
 /// The settings and feature flags Codex starts with for a role. Without a role it starts as for an expert call.
 pub fn launch_flags(role: Option<&Value>) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mode = role.and_then(|r| r.get("mode")).and_then(Value::as_str).unwrap_or("expert");
-    let kind = role.and_then(|r| r.get("kind")).and_then(Value::as_str).unwrap_or("text");
+    let mode = role
+        .and_then(|r| r.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("expert");
+    let kind = role
+        .and_then(|r| r.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("text");
     let strings = |v: Option<&Value>| -> Vec<String> {
-        v.and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+        v.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
     };
     if mode != "work" {
-        let enable: Vec<String> = if kind == "image" { IMAGE_FEATURES.iter().map(|s| s.to_string()).collect() } else { vec![] };
-        let settings = COMMON_CONFIG.iter().chain(EXPERT_CONFIG.iter()).map(|s| s.to_string()).collect();
-        let disable = EXPERT_DISABLED.iter().filter(|n| !enable.iter().any(|e| e == *n)).map(|s| s.to_string()).collect();
+        let enable: Vec<String> = if kind == "image" {
+            IMAGE_FEATURES.iter().map(|s| s.to_string()).collect()
+        } else {
+            vec![]
+        };
+        let settings = COMMON_CONFIG
+            .iter()
+            .chain(EXPERT_CONFIG.iter())
+            .map(|s| s.to_string())
+            .collect();
+        let disable = EXPERT_DISABLED
+            .iter()
+            .filter(|n| !enable.iter().any(|e| e == *n))
+            .map(|s| s.to_string())
+            .collect();
         return (settings, disable, enable);
     }
     let features = role.and_then(|r| r.get("features"));
     let enable = strings(features.and_then(|f| f.get("enable")));
-    let mut disable: Vec<String> = WORK_DISABLED.iter().filter(|n| !enable.iter().any(|e| e == *n)).map(|s| s.to_string()).collect();
+    let mut disable: Vec<String> = WORK_DISABLED
+        .iter()
+        .filter(|n| !enable.iter().any(|e| e == *n))
+        .map(|s| s.to_string())
+        .collect();
     for extra in strings(features.and_then(|f| f.get("disable"))) {
         if !disable.contains(&extra) {
             disable.push(extra);
         }
     }
-    (COMMON_CONFIG.iter().map(|s| s.to_string()).collect(), disable, enable)
+    (
+        COMMON_CONFIG.iter().map(|s| s.to_string()).collect(),
+        disable,
+        enable,
+    )
 }
 
 fn launcher(codex_bin: &Path) -> Command {
@@ -162,22 +265,41 @@ fn launcher(codex_bin: &Path) -> Command {
 
 /// Codex rejects unknown feature flags at startup and the set changes between versions. The probe gets 30 seconds in
 /// all, output included, and stops early when `cancelled` says so; a probe that overruns is killed with its tree.
-fn supported_features(codex_bin: &Path, codex_home: &Path, cancelled: &dyn Fn() -> bool,
-    before_spawn: &mut dyn FnMut() -> TurnResult<()>, on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>) -> TurnResult<Option<Vec<String>>> {
+fn supported_features(
+    codex_bin: &Path,
+    codex_home: &Path,
+    cancelled: &dyn Fn() -> bool,
+    before_spawn: &mut dyn FnMut() -> TurnResult<()>,
+    on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>,
+) -> TurnResult<Option<Vec<String>>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<Vec<String>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(found) = cache.lock().unwrap().get(codex_bin) {
         return Ok(found.clone());
     }
     let mut command = launcher(codex_bin);
-    command.args(["features", "list"]).env_clear().envs(environment(codex_home)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .args(["features", "list"])
+        .env_clear()
+        .envs(environment(codex_home))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     no_window(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let record = |e: TurnFailed| TurnFailed::new("failed", format!("The Codex feature probe could not be recorded: {}; the model was not called.", e.message));
+    let record = |e: TurnFailed| {
+        TurnFailed::new(
+            "failed",
+            format!(
+                "The Codex feature probe could not be recorded: {}; the model was not called.",
+                e.message
+            ),
+        )
+    };
     before_spawn().map_err(record)?;
     let mut child = match command.spawn() {
         Ok(c) => c,
@@ -231,9 +353,15 @@ fn supported_features(codex_bin: &Path, codex_home: &Path, cancelled: &dyn Fn() 
         return Ok(None);
     }
     let names = status.filter(|s| s.success()).map(|_| {
-        text.unwrap_or_default().lines().filter_map(|l| l.split_whitespace().next().map(String::from)).collect::<Vec<_>>()
+        text.unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next().map(String::from))
+            .collect::<Vec<_>>()
     });
-    cache.lock().unwrap().insert(codex_bin.to_path_buf(), names.clone());
+    cache
+        .lock()
+        .unwrap()
+        .insert(codex_bin.to_path_buf(), names.clone());
     Ok(names)
 }
 
@@ -258,27 +386,46 @@ fn action(item: &Value) -> Option<Value> {
             Some(command)
         }
         "fileChange" => {
-            let files: Vec<Value> = item.get("changes").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(|c| {
-                let kind = c.get("kind").map(|k| k.get("type").cloned().unwrap_or_else(|| k.clone())).unwrap_or(Value::Null);
-                json!({ "path": c.get("path").cloned().unwrap_or(Value::Null), "kind": kind })
-            }).collect();
+            let files: Vec<Value> = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|c| {
+                    let kind = c
+                        .get("kind")
+                        .map(|k| k.get("type").cloned().unwrap_or_else(|| k.clone()))
+                        .unwrap_or(Value::Null);
+                    json!({ "path": c.get("path").cloned().unwrap_or(Value::Null), "kind": kind })
+                })
+                .collect();
             Some(json!({ "type": "fileChange", "status": get("status"), "files": files }))
         }
-        "mcpToolCall" => Some(json!({ "type": "mcp", "server": get("server"), "tool": get("tool"), "status": get("status") })),
+        "mcpToolCall" => Some(
+            json!({ "type": "mcp", "server": get("server"), "tool": get("tool"), "status": get("status") }),
+        ),
         _ => None,
     }
 }
 
 /// The picture of an `imageGeneration` item: inline, or the file Codex saved under its own home (never outside it).
 pub fn image_bytes(item: &Value, codex_home: &Path) -> Option<Vec<u8>> {
-    if let Some(inline) = item.get("result").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(inline) = item
+        .get("result")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(inline) {
             if image_type(&bytes).is_some() {
                 return Some(bytes);
             }
         }
     }
-    let saved = item.get("savedPath").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let saved = item
+        .get("savedPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
     let home = fs::canonicalize(codex_home).ok()?;
     let file = fs::canonicalize(saved).ok()?;
     if file == home || !file.starts_with(&home) {
@@ -321,9 +468,17 @@ impl Shared {
     }
     fn write(&self, message: &Value) -> TurnResult<()> {
         let mut guard = self.stdin.lock().unwrap();
-        let Some(stdin) = guard.as_mut() else { return Err(TurnFailed::new("unknown", "The Codex process is not running.")) };
+        let Some(stdin) = guard.as_mut() else {
+            return Err(TurnFailed::new(
+                "unknown",
+                "The Codex process is not running.",
+            ));
+        };
         let line = format!("{}\n", message);
-        stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|_| TurnFailed::new("unknown", "The Codex process is not running."))
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.flush())
+            .map_err(|_| TurnFailed::new("unknown", "The Codex process is not running."))
     }
     /// Nothing waits for an answer of a process that is gone or is being stopped.
     fn drop_all(&self) {
@@ -340,11 +495,16 @@ impl Shared {
     }
     fn dispatch(&self, message: Value) {
         let id = message.get("id").filter(|v| !v.is_null()).cloned();
-        let method = message.get("method").and_then(Value::as_str).map(String::from);
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .map(String::from);
         match (id, method) {
             (Some(id), None) => {
                 let Some(id) = id.as_u64() else { return };
-                let Some((_, tx)) = self.pending.lock().unwrap().remove(&id) else { return };
+                let Some((_, tx)) = self.pending.lock().unwrap().remove(&id) else {
+                    return;
+                };
                 let reply = match message.get("error") {
                     Some(error) if !error.is_null() => Err(error.clone()),
                     _ => Ok(message.get("result").cloned().unwrap_or(json!({}))),
@@ -356,7 +516,9 @@ impl Shared {
                 self.notify_audit();
                 let answer = match refusal(&method) {
                     Some(result) => json!({ "id": id, "result": result }),
-                    None => json!({ "id": id, "error": { "code": -32601, "message": "not supported by the gateway" } }),
+                    None => {
+                        json!({ "id": id, "error": { "code": -32601, "message": "not supported by the gateway" } })
+                    }
                 };
                 let _ = self.write(&answer);
             }
@@ -385,8 +547,12 @@ impl Shared {
                         let _ = tx.send(json!({ "method": method, "params": params }));
                     }
                 }
-                let thread_id = params.get("threadId").and_then(Value::as_str)
-                    .or_else(|| params.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str));
+                let thread_id = params.get("threadId").and_then(Value::as_str).or_else(|| {
+                    params
+                        .get("thread")
+                        .and_then(|t| t.get("id"))
+                        .and_then(Value::as_str)
+                });
                 if let Some(thread_id) = thread_id {
                     if let Some(tx) = self.threads.lock().unwrap().get(thread_id) {
                         let _ = tx.send(json!({ "method": method, "params": params }));
@@ -444,7 +610,13 @@ struct Life {
 }
 
 impl AppServer {
-    pub fn new(codex_bin: &Path, codex_home: &Path, cwd: &Path, role: Option<Value>, stderr_file: Option<PathBuf>) -> Self {
+    pub fn new(
+        codex_bin: &Path,
+        codex_home: &Path,
+        cwd: &Path,
+        role: Option<Value>,
+        stderr_file: Option<PathBuf>,
+    ) -> Self {
         AppServer {
             codex_bin: codex_bin.to_path_buf(),
             codex_home: codex_home.to_path_buf(),
@@ -492,8 +664,18 @@ impl AppServer {
     /// A feature to disable that this Codex does not know is skipped; a feature the role enables must exist.
     /// Called with the child lock held, so the feature probe, like Codex itself, starts only before shutdown and
     /// shutdown waits for it to be killed and reaped. The probe is recorded through the same hooks as Codex.
-    fn arguments(&self, before_spawn: &mut dyn FnMut() -> TurnResult<()>, on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>) -> TurnResult<Vec<String>> {
-        let known = supported_features(&self.codex_bin, &self.codex_home, &|| self.life.lock().unwrap().stopping, before_spawn, on_spawn)?;
+    fn arguments(
+        &self,
+        before_spawn: &mut dyn FnMut() -> TurnResult<()>,
+        on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>,
+    ) -> TurnResult<Vec<String>> {
+        let known = supported_features(
+            &self.codex_bin,
+            &self.codex_home,
+            &|| self.life.lock().unwrap().stopping,
+            before_spawn,
+            on_spawn,
+        )?;
         let (settings, disable, enable) = launch_flags(self.role.as_ref());
         let mut args = vec!["app-server".to_string()];
         for s in settings {
@@ -508,7 +690,10 @@ impl AppServer {
         }
         for f in enable {
             if known.as_ref().is_some_and(|k| !k.contains(&f)) {
-                return Err(TurnFailed::new("failed", format!("The installed Codex has no feature {f}; the model was not called.")));
+                return Err(TurnFailed::new(
+                    "failed",
+                    format!("The installed Codex has no feature {f}; the model was not called."),
+                ));
             }
             args.push("--enable".into());
             args.push(f);
@@ -518,7 +703,11 @@ impl AppServer {
 
     /// Starts Codex once. `before_spawn` runs right before the process is created (an error: no process);
     /// `on_spawn` gets the pid, or None when none came to be.
-    pub fn start(&self, before_spawn: &mut dyn FnMut() -> TurnResult<()>, on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>) -> TurnResult<()> {
+    pub fn start(
+        &self,
+        before_spawn: &mut dyn FnMut() -> TurnResult<()>,
+        on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>,
+    ) -> TurnResult<()> {
         let mut started = self.started.lock().unwrap();
         if let Some(done) = started.clone() {
             return done;
@@ -532,7 +721,11 @@ impl AppServer {
     /// `on_spawn` gets the pid, or None when none came to be; an error from it stops the process before any request.
     /// Spawning and registering the child happen under the child lock, which stop() takes before it kills, and after
     /// shutdown has begun no process is started.
-    fn start_once(&self, before_spawn: &mut dyn FnMut() -> TurnResult<()>, on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>) -> TurnResult<()> {
+    fn start_once(
+        &self,
+        before_spawn: &mut dyn FnMut() -> TurnResult<()>,
+        on_spawn: &mut dyn FnMut(Option<u32>) -> TurnResult<()>,
+    ) -> TurnResult<()> {
         let cancelled = || TurnFailed::new("unknown", "The Codex process was stopped.");
         if self.life.lock().unwrap().stopping {
             return Err(cancelled());
@@ -543,10 +736,19 @@ impl AppServer {
         }
         let args = self.arguments(before_spawn, on_spawn)?;
         let mut command = launcher(&self.codex_bin);
-        command.args(&args).current_dir(&self.cwd).env_clear().envs(environment(&self.codex_home));
+        command
+            .args(&args)
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(environment(&self.codex_home));
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let stderr = match &self.stderr_file {
-            Some(file) => fs::OpenOptions::new().create(true).append(true).open(file).map(Stdio::from).unwrap_or_else(|_| Stdio::null()),
+            Some(file) => fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null()),
             None => Stdio::null(),
         };
         command.stderr(stderr);
@@ -560,12 +762,23 @@ impl AppServer {
             if self.life.lock().unwrap().stopping {
                 return Err(cancelled());
             }
-            before_spawn().map_err(|e| TurnFailed::new("failed", format!("The Codex process could not be recorded: {}; the model was not called.", e.message)))?;
+            before_spawn().map_err(|e| {
+                TurnFailed::new(
+                    "failed",
+                    format!(
+                        "The Codex process could not be recorded: {}; the model was not called.",
+                        e.message
+                    ),
+                )
+            })?;
             let mut child = match command.spawn() {
                 Ok(c) => c,
                 Err(error) => {
                     let _ = on_spawn(None);
-                    return Err(TurnFailed::new("failed", format!("Codex could not be started: {error}; the model was not called.")));
+                    return Err(TurnFailed::new(
+                        "failed",
+                        format!("Codex could not be started: {error}; the model was not called."),
+                    ));
                 }
             };
             let pid = child.id();
@@ -576,7 +789,13 @@ impl AppServer {
             if let Err(error) = on_spawn(Some(pid)) {
                 drop(slot);
                 self.stop();
-                return Err(TurnFailed::new("failed", format!("The Codex process could not be recorded: {}; the model was not called.", error.message)));
+                return Err(TurnFailed::new(
+                    "failed",
+                    format!(
+                        "The Codex process could not be recorded: {}; the model was not called.",
+                        error.message
+                    ),
+                ));
             }
             stdout
         };
@@ -594,10 +813,18 @@ impl AppServer {
         });
         let info = json!({ "clientInfo": { "name": CLIENT_NAME, "version": CLIENT_VERSION } });
         match self.request("initialize", info, Duration::from_secs(60)) {
-            Ok(_) => self.shared.write(&json!({ "method": "initialized", "params": {} })),
+            Ok(_) => self
+                .shared
+                .write(&json!({ "method": "initialized", "params": {} })),
             Err(error) => {
                 self.stop();
-                Err(TurnFailed::new("failed", format!("Codex did not start: {} The model was not called.", error.message)))
+                Err(TurnFailed::new(
+                    "failed",
+                    format!(
+                        "Codex did not start: {} The model was not called.",
+                        error.message
+                    ),
+                ))
             }
         }
     }
@@ -605,27 +832,42 @@ impl AppServer {
     fn request(&self, method: &str, params: Value, timeout: Duration) -> TurnResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = channel();
-        self.shared.pending.lock().unwrap().insert(id, (method.to_string(), tx));
+        self.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(id, (method.to_string(), tx));
         if *self.shared.gone.lock().unwrap() {
             self.shared.pending.lock().unwrap().remove(&id);
             return Err(TurnFailed::new("unknown", "The Codex process exited."));
         }
-        if let Err(error) = self.shared.write(&json!({ "id": id, "method": method, "params": params })) {
+        if let Err(error) = self
+            .shared
+            .write(&json!({ "id": id, "method": method, "params": params }))
+        {
             self.shared.pending.lock().unwrap().remove(&id);
             return Err(error);
         }
         match rx.recv_timeout(timeout) {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) if error.get("__gone__").is_some() => Err(TurnFailed::new("unknown", "The Codex process exited.")),
+            Ok(Err(error)) if error.get("__gone__").is_some() => {
+                Err(TurnFailed::new("unknown", "The Codex process exited."))
+            }
             Ok(Err(error)) => {
-                let text = error.get("message").and_then(Value::as_str).unwrap_or("error");
+                let text = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
                 let mut failed = TurnFailed::new("failed", format!("{method}: {text}"));
                 failed.rpc = Some(error.clone());
                 Err(failed)
             }
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
                 self.shared.pending.lock().unwrap().remove(&id);
-                Err(TurnFailed::new("timeout", format!("Codex did not answer {method}.")))
+                Err(TurnFailed::new(
+                    "timeout",
+                    format!("Codex did not answer {method}."),
+                ))
             }
         }
     }
@@ -637,11 +879,19 @@ impl AppServer {
     }
 
     pub fn account(&self) -> TurnResult<Value> {
-        Ok(self.send("account/read", json!({}), Duration::from_secs(60))?.get("account").cloned().unwrap_or(Value::Null))
+        Ok(self
+            .send("account/read", json!({}), Duration::from_secs(60))?
+            .get("account")
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
     pub fn rate_limits(&self) -> TurnResult<Value> {
-        self.send("account/rateLimits/read", json!({}), Duration::from_secs(60))
+        self.send(
+            "account/rateLimits/read",
+            json!({}),
+            Duration::from_secs(60),
+        )
     }
 
     fn server_statuses(&self, thread_id: &str) -> TurnResult<Vec<Value>> {
@@ -653,7 +903,12 @@ impl AppServer {
                 params["cursor"] = c.clone();
             }
             let page = self.send("mcpServerStatus/list", params, Duration::from_secs(60))?;
-            all.extend(page.get("data").and_then(Value::as_array).cloned().unwrap_or_default());
+            all.extend(
+                page.get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             cursor = page.get("nextCursor").filter(|c| !c.is_null()).cloned();
             if cursor.is_none() {
                 return Ok(all);
@@ -663,33 +918,85 @@ impl AppServer {
 
     /// Opens the thread of the role and proves its MCP servers: every server the role lists is connected and no
     /// other server is.
-    pub fn open_thread(&self, role: &Value, model: &str, cwd: &Path, ephemeral: bool, thread_id: Option<&str>) -> TurnResult<OpenedThread> {
+    pub fn open_thread(
+        &self,
+        role: &Value,
+        model: &str,
+        cwd: &Path,
+        ephemeral: bool,
+        thread_id: Option<&str>,
+    ) -> TurnResult<OpenedThread> {
         let work = role.get("mode").and_then(Value::as_str) == Some("work");
         let allowed: Vec<String> = if work {
-            role.get("mcpServers").and_then(Value::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
+            role.get("mcpServers")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
         } else {
             vec![]
         };
-        let mut config: Map<String, Value> = if work { role.get("config").and_then(Value::as_object).cloned().unwrap_or_default() } else { Map::new() };
-        let read = self.send("config/read", json!({ "cwd": cwd.display().to_string() }), Duration::from_secs(60))?;
-        let configured: Vec<String> = read.get("config").and_then(|c| c.get("mcp_servers")).and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        let mut config: Map<String, Value> = if work {
+            role.get("config")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        let read = self.send(
+            "config/read",
+            json!({ "cwd": cwd.display().to_string() }),
+            Duration::from_secs(60),
+        )?;
+        let configured: Vec<String> = read
+            .get("config")
+            .and_then(|c| c.get("mcp_servers"))
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
         for name in configured {
             if allowed.contains(&name) {
                 continue;
             }
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
                 return Err(TurnFailed::new("failed", format!("MCP server \"{name}\" cannot be switched off by name; the model was not called.")));
             }
             config.insert(format!("mcp_servers.{name}.enabled"), json!(false));
         }
-        let sandbox = if work { role.get("sandbox").cloned().unwrap_or(json!("read-only")) } else { json!("read-only") };
+        let sandbox = if work {
+            role.get("sandbox").cloned().unwrap_or(json!("read-only"))
+        } else {
+            json!("read-only")
+        };
         let mut params = json!({ "cwd": cwd.display().to_string(), "model": model, "config": config, "approvalPolicy": "never", "sandbox": sandbox });
         let kind = role.get("kind").and_then(Value::as_str).unwrap_or("text");
         let windows_verification = if work && cfg!(windows) {
             "Use focused checks in this work session. If a program exits with STATUS_DLL_INIT_FAILED (0xC0000142, 3221225794 or -1073741502), record the command and exit code as a startup failure and leave its checks unverified. Treat EPERM while creating a test fixture link as a missing environment prerequisite. The lead runs the declared full verification on the candidate with the project runner."
-        } else { "" };
-        let frame: Vec<&str> = [if kind == "image" { IMAGE_INSTRUCTIONS } else { "" }, role.get("instructions").and_then(Value::as_str).unwrap_or(""), windows_verification]
-            .into_iter().filter(|s| !s.is_empty()).collect();
+        } else {
+            ""
+        };
+        let frame: Vec<&str> = [
+            if kind == "image" {
+                IMAGE_INSTRUCTIONS
+            } else {
+                ""
+            },
+            role.get("instructions")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            windows_verification,
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
         if !frame.is_empty() {
             params["developerInstructions"] = json!(frame.join("\n\n"));
         }
@@ -707,13 +1014,22 @@ impl AppServer {
                 self.send("thread/start", params, Duration::from_secs(60))?
             }
         };
-        let id = opened.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+        let id = opened
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let mut servers = Map::new();
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             let mut waiting = Vec::new();
             for status in self.server_statuses(&id)? {
-                let name = status.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let name = status
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let runtime = status.get("runtimeStatus").cloned().unwrap_or(Value::Null);
                 let text = runtime.as_str().unwrap_or("");
                 let pending = runtime.is_null() || text == "starting" || text == "notStarted";
@@ -724,12 +1040,20 @@ impl AppServer {
                 if pending {
                     waiting.push(name);
                 } else if listed && text != "connected" {
-                    return Err(TurnFailed::new("failed", format!("MCP server {name} of the role is {text}; the model was not called.")));
+                    return Err(TurnFailed::new(
+                        "failed",
+                        format!(
+                            "MCP server {name} of the role is {text}; the model was not called."
+                        ),
+                    ));
                 } else if !listed && text == "connected" {
                     return Err(TurnFailed::new("failed", format!("MCP server {name} is connected, but the role does not list it; the model was not called.")));
                 }
             }
-            let missing: Vec<&String> = allowed.iter().filter(|n| !servers.contains_key(*n)).collect();
+            let missing: Vec<&String> = allowed
+                .iter()
+                .filter(|n| !servers.contains_key(*n))
+                .collect();
             if !missing.is_empty() {
                 let names: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
                 return Err(TurnFailed::new("failed", format!("MCP server {} of the role is not configured in this repository; the model was not called.", names.join(", "))));
@@ -738,7 +1062,13 @@ impl AppServer {
                 break;
             }
             if Instant::now() > deadline {
-                return Err(TurnFailed::new("failed", format!("MCP servers did not settle: {}; the model was not called.", waiting.join(", "))));
+                return Err(TurnFailed::new(
+                    "failed",
+                    format!(
+                        "MCP servers did not settle: {}; the model was not called.",
+                        waiting.join(", ")
+                    ),
+                ));
             }
             thread::sleep(Duration::from_secs(1));
         }
@@ -747,22 +1077,47 @@ impl AppServer {
             servers: Value::Object(servers),
             sandbox: opened.get("sandbox").cloned().unwrap_or(Value::Null),
             approval_policy: opened.get("approvalPolicy").cloned().unwrap_or(Value::Null),
-            instruction_sources: opened.get("instructionSources").cloned().unwrap_or(json!([])),
+            instruction_sources: opened
+                .get("instructionSources")
+                .cloned()
+                .unwrap_or(json!([])),
         })
     }
 
     /// One model turn in the role. A turn that was asked for and neither accepted nor refused may have run.
     #[allow(clippy::too_many_arguments)]
-    pub fn run_turn(&self, prompt: &str, role: &Value, model: &str, effort: &str, cwd: &Path, image_paths: &[PathBuf],
-        resume_thread_id: Option<&str>, keep_thread: bool, timeout: Duration, hooks: TurnHooks<'_>) -> TurnResult<TurnOutput> {
+    pub fn run_turn(
+        &self,
+        prompt: &str,
+        role: &Value,
+        model: &str,
+        effort: &str,
+        cwd: &Path,
+        image_paths: &[PathBuf],
+        resume_thread_id: Option<&str>,
+        keep_thread: bool,
+        timeout: Duration,
+        hooks: TurnHooks<'_>,
+    ) -> TurnResult<TurnOutput> {
         let work = role.get("mode").and_then(Value::as_str) == Some("work");
-        let opened = self.open_thread(role, model, cwd, !(work && keep_thread), resume_thread_id)?;
+        let opened =
+            self.open_thread(role, model, cwd, !(work && keep_thread), resume_thread_id)?;
         let thread_id = opened.thread_id.clone();
         (hooks.on_thread)(&thread_id, &opened.servers);
         let (tx, rx) = channel();
-        self.shared.threads.lock().unwrap().insert(thread_id.clone(), tx);
+        self.shared
+            .threads
+            .lock()
+            .unwrap()
+            .insert(thread_id.clone(), tx);
         if *self.shared.gone.lock().unwrap() {
-            let _ = self.shared.threads.lock().unwrap().get(&thread_id).map(|t| t.send(json!({ "method": "__gone__" })));
+            let _ = self
+                .shared
+                .threads
+                .lock()
+                .unwrap()
+                .get(&thread_id)
+                .map(|t| t.send(json!({ "method": "__gone__" })));
         }
         let result = (|| {
             let mut input = vec![json!({ "type": "text", "text": prompt })];
@@ -770,34 +1125,57 @@ impl AppServer {
                 let full = std::path::absolute(file).unwrap_or_else(|_| file.clone());
                 input.push(json!({ "type": "localImage", "path": full.display().to_string() }));
             }
-            let mut params = json!({ "threadId": thread_id, "input": input, "model": model, "effort": effort });
+            let mut params =
+                json!({ "threadId": thread_id, "input": input, "model": model, "effort": effort });
             if let Some(schema) = role.get("outputSchema").filter(|s| !s.is_null()) {
                 params["outputSchema"] = schema.clone();
             }
             (hooks.on_turn_request)()?;
-            let accepted = self.send("turn/start", params, Duration::from_secs(60)).map_err(|e| {
-                if let Some(rpc) = &e.rpc {
-                    if classify_error(rpc) == SAFETY_BLOCKED {
-                        return TurnFailed::new(SAFETY_BLOCKED, SAFETY_MESSAGE);
+            let accepted = self
+                .send("turn/start", params, Duration::from_secs(60))
+                .map_err(|e| {
+                    if let Some(rpc) = &e.rpc {
+                        if classify_error(rpc) == SAFETY_BLOCKED {
+                            return TurnFailed::new(SAFETY_BLOCKED, SAFETY_MESSAGE);
+                        }
+                        let rpc = rpc
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error");
+                        TurnFailed::new(
+                            "failed",
+                            format!("Codex refused the turn: {rpc}. The model was not called."),
+                        )
+                    } else {
+                        e
                     }
-                    let rpc = rpc.get("message").and_then(Value::as_str).unwrap_or("error");
-                    TurnFailed::new("failed", format!("Codex refused the turn: {rpc}. The model was not called."))
-                } else {
-                    e
-                }
-            })?;
+                })?;
             (hooks.on_turn_start)();
-            let turn_id = accepted.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+            let turn_id = accepted
+                .get("turn")
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let deadline = Instant::now() + timeout;
-            let (mut items, mut error, mut turn, mut tokens, mut gone) = (Vec::new(), Value::Null, Value::Null, Value::Null, false);
+            let (mut items, mut error, mut turn, mut tokens, mut gone) =
+                (Vec::new(), Value::Null, Value::Null, Value::Null, false);
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(left) {
                     Ok(message) => {
                         let params = message.get("params").cloned().unwrap_or(json!({}));
                         match message.get("method").and_then(Value::as_str).unwrap_or("") {
-                            "item/completed" => items.push(params.get("item").cloned().unwrap_or(json!({}))),
-                            "thread/tokenUsage/updated" => tokens = params.get("tokenUsage").and_then(|t| t.get("total")).cloned().unwrap_or(Value::Null),
+                            "item/completed" => {
+                                items.push(params.get("item").cloned().unwrap_or(json!({})))
+                            }
+                            "thread/tokenUsage/updated" => {
+                                tokens = params
+                                    .get("tokenUsage")
+                                    .and_then(|t| t.get("total"))
+                                    .cloned()
+                                    .unwrap_or(Value::Null)
+                            }
                             "error" => {
                                 if classify_error(&params["error"]) == SAFETY_BLOCKED {
                                     return Err(TurnFailed::new(SAFETY_BLOCKED, SAFETY_MESSAGE));
@@ -806,33 +1184,61 @@ impl AppServer {
                                     error = params.get("error").cloned().unwrap_or(json!({}));
                                 }
                             }
-                            "turn/completed" => { turn = params.get("turn").cloned().unwrap_or(json!({})); break; }
-                            "__gone__" => { gone = true; break; }
+                            "turn/completed" => {
+                                turn = params.get("turn").cloned().unwrap_or(json!({}));
+                                break;
+                            }
+                            "__gone__" => {
+                                gone = true;
+                                break;
+                            }
                             _ => {}
                         }
                     }
                     Err(_) => {
-                        let _ = self.send("turn/interrupt", json!({ "threadId": thread_id, "turnId": turn_id }), Duration::from_secs(10));
-                        return Err(TurnFailed::new("timeout", "The model did not finish in the allowed time."));
+                        let _ = self.send(
+                            "turn/interrupt",
+                            json!({ "threadId": thread_id, "turnId": turn_id }),
+                            Duration::from_secs(10),
+                        );
+                        return Err(TurnFailed::new(
+                            "timeout",
+                            "The model did not finish in the allowed time.",
+                        ));
                     }
                 }
             }
             if gone {
-                return Err(TurnFailed::new("unknown", "The Codex process exited during the turn; the outcome is unknown."));
+                return Err(TurnFailed::new(
+                    "unknown",
+                    "The Codex process exited during the turn; the outcome is unknown.",
+                ));
             }
             let turn_error = turn.get("error").filter(|e| !e.is_null()).unwrap_or(&error);
             let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
             if status != "completed" || !turn_error.is_null() {
-                if classify_error(turn_error) == SAFETY_BLOCKED || classify_error(&error) == SAFETY_BLOCKED {
+                if classify_error(turn_error) == SAFETY_BLOCKED
+                    || classify_error(&error) == SAFETY_BLOCKED
+                {
                     return Err(TurnFailed::new(SAFETY_BLOCKED, SAFETY_MESSAGE));
                 }
-                let message = turn_error.get("message").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("The turn ended with status {status}."));
+                let message = turn_error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("The turn ended with status {status}."));
                 return Err(TurnFailed::new(classify_error(turn_error), message));
             }
             let mut text = String::new();
             for item in &items {
-                if item.get("type").and_then(Value::as_str) == Some("agentMessage") && item.get("phase").and_then(Value::as_str) != Some("commentary") {
-                    if let Some(t) = item.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                if item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                    && item.get("phase").and_then(Value::as_str) != Some("commentary")
+                {
+                    if let Some(t) = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
+                    {
                         text = t.to_string();
                     }
                 }
@@ -847,20 +1253,41 @@ impl AppServer {
                     if !wanted {
                         continue;
                     }
-                    let kind = failure.get("type").and_then(Value::as_str).unwrap_or("no reason given");
-                    let mut failed = TurnFailed::new(if kind == "usageLimitExceeded" { "limited" } else { "failed" }, format!("Codex did not make the image: {kind}."));
+                    let kind = failure
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("no reason given");
+                    let mut failed = TurnFailed::new(
+                        if kind == "usageLimitExceeded" {
+                            "limited"
+                        } else {
+                            "failed"
+                        },
+                        format!("Codex did not make the image: {kind}."),
+                    );
                     failed.resets_at = failure.get("resetsAt").cloned();
                     return Err(failed);
                 }
                 match image_bytes(item, &self.codex_home) {
-                    Some(bytes) => images.push((bytes, item.get("revisedPrompt").cloned().unwrap_or(Value::Null), item.get("generationId").cloned().unwrap_or(Value::Null))),
-                    None if wanted && item.get("status").and_then(Value::as_str) == Some("completed") => {
+                    Some(bytes) => images.push((
+                        bytes,
+                        item.get("revisedPrompt").cloned().unwrap_or(Value::Null),
+                        item.get("generationId").cloned().unwrap_or(Value::Null),
+                    )),
+                    None if wanted
+                        && item.get("status").and_then(Value::as_str) == Some("completed") =>
+                    {
                         return Err(TurnFailed::new("failed", "Codex reported an image and the gateway could not reach its content as a PNG, JPEG or WebP. The turn ran and was spent."));
                     }
                     None => {}
                 }
             }
-            Ok(TurnOutput { text, images, tokens, duration_ms: turn.get("durationMs").cloned().unwrap_or(Value::Null) })
+            Ok(TurnOutput {
+                text,
+                images,
+                tokens,
+                duration_ms: turn.get("durationMs").cloned().unwrap_or(Value::Null),
+            })
         })();
         self.shared.threads.lock().unwrap().remove(&thread_id);
         result
@@ -890,7 +1317,9 @@ impl AppServer {
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(100))
+                    }
                     _ => {
                         // The child is not reaped yet, so its pid is still this process.
                         kill_tree(child.id());
@@ -923,7 +1352,8 @@ mod tests {
     #[test]
     fn a_worker_command_keeps_the_windows_initialization_failure() {
         for code in [-1073741502_i64, 3221225794] {
-            let recorded = action(&json!({ "type": "commandExecution", "exitCode": code })).unwrap();
+            let recorded =
+                action(&json!({ "type": "commandExecution", "exitCode": code })).unwrap();
             assert_eq!(recorded["exitCode"], code);
             assert_eq!(recorded["environmentIssue"], "windows-dll-initialization");
         }

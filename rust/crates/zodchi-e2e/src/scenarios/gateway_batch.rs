@@ -49,6 +49,14 @@ pub fn wait_many(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<(
 
 pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
     let mut w = World::for_scenario(out, scratch, "gateway-batch-submit")?;
+    let exe = bin.join(if cfg!(windows) {
+        "zodchi.exe"
+    } else {
+        "zodchi"
+    });
+    let fixture = std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_FIXTURE");
+    let trial_delivery =
+        fixture.is_some() || std::env::var_os("ZODCHI_E2E_GATEWAY_BATCH_DELIVERY").is_some();
     let result = (|| {
         fs::create_dir_all(&w.repo)?;
         let repo = w.repo.clone();
@@ -66,11 +74,10 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
         )?;
         w.assertion("git init repo".into(), code == 0)?;
         fs::write(repo.join(".gitignore"), ".agent-tmp/\n")?;
-        let exe = bin.join(if cfg!(windows) {
-            "zodchi.exe"
-        } else {
-            "zodchi"
-        });
+        // Apply the explicit trial fixture to the CLI calls after Git setup.
+        if let Some(path) = &fixture {
+            w.set_command_fixture(&exe, path.as_os_str().into())?;
+        }
         submit_preflight(&mut w, &exe)
     })();
     let verdict = match &result {
@@ -85,7 +92,36 @@ pub fn submit(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> 
             "assertions": w.assertions, "verdict": verdict
         }))?,
     )?;
-    result
+    result?;
+    if trial_delivery {
+        record_trial_delivery(&mut w, &exe)?;
+    }
+    Ok(())
+}
+
+fn record_trial_delivery(w: &mut World, exe: &Path) -> io::Result<()> {
+    // Record a new wait on the completed jobs after the original trace is saved.
+    let jobs = r#"[{"key":"plain","out":"delivered/plain.txt"},{"key":"attached","out":"delivered/attached.txt"},{"key":"structured","out":"delivered/structured.json"},{"key":"k1","out":"delivered/k1.txt"},{"key":"k2","out":"delivered/k2.txt"}]"#;
+    let file = list(w, "trial-delivery", jobs, None)?;
+    w.out = w.out.join("delivery");
+    fs::create_dir(&w.out)?;
+    w.commands.clear();
+    let result = call(
+        w,
+        exe,
+        &["wait", "--all", "--list", &file, "--wait-sec", "30"],
+    );
+    fs::write(
+        w.out.join("command.json"),
+        serde_json::to_vec_pretty(&w.commands[0])?,
+    )?;
+    let (code, _, _) = result?;
+    if code != 0 {
+        return Err(io::Error::other(format!(
+            "trial delivery wait exited {code}"
+        )));
+    }
+    Ok(())
 }
 
 // The caller supplies a JSON string in Node's property order: list input bytes
@@ -228,17 +264,28 @@ fn held(w: &mut World, exe: &Path, keys: &[&str]) -> io::Result<String> {
     Ok(file)
 }
 
+struct ExpectedWaitReport<'a> {
+    code: i32,
+    mode: &'a str,
+    keys: &'a [&'a str],
+    done: &'a [&'a str],
+    pending: &'a [&'a str],
+}
+
 #[allow(dead_code)]
 fn check_report(
     w: &mut World,
     code: i32,
     out: &str,
-    expected_code: i32,
-    mode: &str,
-    keys: &[&str],
-    done: &[&str],
-    pending: &[&str],
+    expected: ExpectedWaitReport<'_>,
 ) -> io::Result<serde_json::Value> {
+    let ExpectedWaitReport {
+        code: expected_code,
+        mode,
+        keys,
+        done,
+        pending,
+    } = expected;
     w.assertion(format!("exit code of --{mode}"), code == expected_code)?;
     let report: serde_json::Value = serde_json::from_str(out)?;
     let jobs = report["jobs"]
@@ -348,7 +395,18 @@ fn wait_many_any(w: &mut World, exe: &Path) -> io::Result<()> {
         "--any wakes on completion before its deadline".into(),
         released.elapsed() < Duration::from_secs(15),
     )?;
-    let report = check_report(w, code, &out, 0, "any", &["a", "b"], &["a"], &["b"])?;
+    let report = check_report(
+        w,
+        code,
+        &out,
+        ExpectedWaitReport {
+            code: 0,
+            mode: "any",
+            keys: &["a", "b"],
+            done: &["a"],
+            pending: &["b"],
+        },
+    )?;
     delivered(w, &report["jobs"][0], "a.out")?;
     w.assertion(
         "pending b has no delivery".into(),
@@ -381,7 +439,18 @@ fn wait_many_remaining(w: &mut World, exe: &Path) -> io::Result<()> {
     )?;
     w.release("d")?;
     let (code, out, _) = all.finish(w)?;
-    let report = check_report(w, code, &out, 0, "all", &["c", "d"], &["c", "d"], &[])?;
+    let report = check_report(
+        w,
+        code,
+        &out,
+        ExpectedWaitReport {
+            code: 0,
+            mode: "all",
+            keys: &["c", "d"],
+            done: &["c", "d"],
+            pending: &[],
+        },
+    )?;
     for key in ["c", "d"] {
         let row = &report["jobs"][if key == "c" { 0 } else { 1 }];
         delivered(w, row, &format!("{key}.out"))?;
@@ -401,7 +470,18 @@ fn wait_many_remaining(w: &mut World, exe: &Path) -> io::Result<()> {
                 "2",
             ],
         )?;
-        let report = check_report(w, code, &out, 3, mode, &["e"], &[], &["e"])?;
+        let report = check_report(
+            w,
+            code,
+            &out,
+            ExpectedWaitReport {
+                code: 3,
+                mode,
+                keys: &["e"],
+                done: &[],
+                pending: &["e"],
+            },
+        )?;
         w.assertion(
             "timeout leaves e pending".into(),
             report["jobs"][0]["status"] == "running"
@@ -423,7 +503,18 @@ fn wait_many_remaining(w: &mut World, exe: &Path) -> io::Result<()> {
         None,
     )?;
     let (code, out, _) = call(w, exe, &["wait", "--any", "--list", &subset, "--keys", "b"])?;
-    let report = check_report(w, code, &out, 0, "any", &["b"], &["b"], &[])?;
+    let report = check_report(
+        w,
+        code,
+        &out,
+        ExpectedWaitReport {
+            code: 0,
+            mode: "any",
+            keys: &["b"],
+            done: &["b"],
+            pending: &[],
+        },
+    )?;
     delivered(w, &report["jobs"][0], "subset/b")?;
     w.assertion(
         "only the selected file was written".into(),
@@ -461,11 +552,13 @@ fn wait_many_remaining(w: &mut World, exe: &Path) -> io::Result<()> {
             w,
             code,
             &out,
-            2,
-            mode,
-            &["failed", "c"],
-            &["failed", "c"],
-            &[],
+            ExpectedWaitReport {
+                code: 2,
+                mode,
+                keys: &["failed", "c"],
+                done: &["failed", "c"],
+                pending: &[],
+            },
         )?;
         w.assertion(
             "the failed job has no delivery".into(),

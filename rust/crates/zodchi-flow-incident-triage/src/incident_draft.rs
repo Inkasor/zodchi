@@ -120,21 +120,39 @@ pub(super) fn judge(answer: &Value, bundle: &Value, adapter: &Value) -> Value {
             "other"
         };
         if about == "capability" {
-            let sources: Vec<_> = evidence.iter().map(|id| by_id[id])
+            let sources: Vec<_> = evidence
+                .iter()
+                .map(|id| by_id[id])
                 .filter(|item| item["outcome"] == "ok")
-                .map(|item| s(item, "source")).collect();
+                .map(|item| s(item, "source"))
+                .collect();
             if !sources.contains(&"agentSkill")
                 || !sources
                     .iter()
                     .any(|source| source.starts_with("allowList:"))
             {
-                for (label, present) in [("agent skill", sources.contains(&"agentSkill")),
-                    ("effective allow-list", sources.iter().any(|source| source.starts_with("allowList:")))] {
+                for (label, present) in [
+                    ("agent skill", sources.contains(&"agentSkill")),
+                    (
+                        "effective allow-list",
+                        sources
+                            .iter()
+                            .any(|source| source.starts_with("allowList:")),
+                    ),
+                ] {
                     if !present {
-                        let ids = evidence.iter().filter(|id| {
-                            let source = s(by_id[*id], "source");
-                            if label == "agent skill" { source == "agentSkill" } else { source.starts_with("allowList:") }
-                        }).cloned().collect();
+                        let ids = evidence
+                            .iter()
+                            .filter(|id| {
+                                let source = s(by_id[*id], "source");
+                                if label == "agent skill" {
+                                    source == "agentSkill"
+                                } else {
+                                    source.starts_with("allowList:")
+                                }
+                            })
+                            .cloned()
+                            .collect();
                         capability_missing.push((label, ids));
                     }
                 }
@@ -234,7 +252,8 @@ pub(super) fn judge(answer: &Value, bundle: &Value, adapter: &Value) -> Value {
     if discarded {
         for finding in &mut findings {
             if finding["note"].is_null() {
-                finding["note"] = json!("Withheld: written in the same answer as an unsupported finding.");
+                finding["note"] =
+                    json!("Withheld: written in the same answer as an unsupported finding.");
             }
         }
         summaries.fill(String::new());
@@ -734,8 +753,16 @@ mod tests {
         let result = judge(&answer, &bundle, &json!({}));
         assert_eq!(result["next"]["route"], "needs-evidence");
         assert_eq!(result["findings"][0]["kind"], "unknown");
-        assert!(result["gaps"].as_array().unwrap().iter().any(|gap| gap["evidence"] == json!(["E5"]) && !gap["proposal"].as_str().unwrap_or("").is_empty()));
+        assert!(result["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| gap["evidence"] == json!(["E5"])
+                && !gap["proposal"].as_str().unwrap_or("").is_empty()));
         bundle["items"][4]["outcome"] = json!("empty");
-        assert_eq!(judge(&answer, &bundle, &json!({}))["next"]["route"], "needs-evidence");
+        assert_eq!(
+            judge(&answer, &bundle, &json!({}))["next"]["route"],
+            "needs-evidence"
+        );
     }
 }

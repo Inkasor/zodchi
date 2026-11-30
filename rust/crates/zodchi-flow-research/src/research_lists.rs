@@ -18,7 +18,7 @@ pub fn ledger(file: &Path) -> Result<(Value, String)> {
     if data["version"] != 1
         || !data["appliedRounds"]
             .as_array()
-            .is_some_and(|rounds| rounds.iter().enumerate().all(|(i, n)| n == &(i + 1)))
+            .is_some_and(|rounds| rounds.iter().enumerate().all(|(i, n)| n == i + 1))
         || !data["entries"].as_array().is_some_and(|entries| {
             let mut ids = HashSet::new();
             entries.iter().all(|entry| {
@@ -85,12 +85,7 @@ pub fn scrub_corrections(actions: &mut [Value], privacy: &Privacy) {
     }
 }
 
-pub fn apply(
-    mut ledger: Value,
-    actions: &[Value],
-    round: u64,
-    lines: &[Value],
-) -> Result<Value> {
+pub fn apply(mut ledger: Value, actions: &[Value], round: u64, lines: &[Value]) -> Result<Value> {
     let entries = ledger["entries"].as_array_mut().expect("validated entries");
     for line in lines {
         let mut entry = line.clone();

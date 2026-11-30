@@ -1,9 +1,24 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
-import { browserShardCount, ciShardPlan, loadDurations, parseJobs, phasePlan, phaseShardLabel, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
+import { browserShardCount, ciShardPlan, loadCoverage, loadDurations, parseJobs, phasePlan, phaseShardLabel, runE2e, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
 
 const skip = { mode: "skip", scenarios: [] };
 const full = { mode: "full", scenarios: [] };
+const selected = (...scenarios) => ({ mode: "selected", scenarios });
+
+test("CI triggers and job names keep pull request checks distinct from pushes", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.match(workflow, /  workflow_dispatch:\s*\n  push:\s*\n    branches: \[main\]\s*\n    tags: \['\*\*'\]\s*\n  pull_request:/);
+  for (const os of ["windows", "macos", "ubuntu"]) {
+    assert.ok(workflow.includes(`  test-${os}:\n    name: test (${os}-latest\${{ github.event_name == 'push' && ', push' || '' }})`));
+    assert.ok(workflow.includes(`  build-${os}:\n    name: build-${os}\${{ github.event_name == 'push' && ' (push)' || '' }}`));
+    assert.ok(workflow.includes(`  e2e-${os}:\n    name: e2e-${os} (\${{ matrix.shard }}\${{ github.event_name == 'push' && ', push' || '' }})`));
+  }
+  assert.ok(workflow.includes("  select:\n    name: select${{ github.event_name == 'push' && ' (push)' || '' }}"));
+});
 const researchFile = "scripts/e2e/scenarios/flow-research.mjs";
 const researchScenarios = [
   "flow-research-config-pin",
@@ -21,11 +36,16 @@ test("documentation and release notes keep only the repository checks", async ()
 
 test("a workflow crate selects the e2e scenarios covering that workflow", async () => {
   const files = ["rust/crates/zodchi-flow-research/src/research.rs", "docs/research.md"];
-  assert.deepEqual(await selectChanges(files), {
-    mode: "selected",
-    scenarios: [...researchScenarios, "flow-research-claude", "flow-research-deferred-fixes",
-      "flow-research-drain-failed-peer", "flow-research-mixed-batch"].sort(),
-  });
+  const research = await selectChanges(files);
+  assert.equal(research.mode, "selected");
+  const related = ["flow-claude-experts", "flow-client-plugin"].map(name => "scripts/e2e/scenarios/" + name + ".mjs");
+  const own = (await selectChanges([researchFile])).scenarios;
+  const relatedResearch = (await selectChanges(related)).scenarios.filter(id => id.startsWith("flow-research-"));
+  assert.deepEqual(research.scenarios, [...new Set([...own, ...relatedResearch])].sort());
+  for (const id of [...researchScenarios, "flow-research-claude", "flow-research-deferred-fixes",
+    "flow-research-drain-failed-peer", "flow-research-mixed-batch"]) {
+    assert.ok(research.scenarios.includes(id), id);
+  }
   const prompt = await selectChanges(["rust/crates/zodchi-flow-code-package/flows/code-package/v1/write.md"]);
   assert.equal(prompt.mode, "selected");
   assert.ok(prompt.scenarios.includes("flow-entry-local"));
@@ -33,9 +53,15 @@ test("a workflow crate selects the e2e scenarios covering that workflow", async 
 });
 
 test("a scenario file selects its own registered scenarios and combines with other changes", async () => {
-  assert.deepEqual(await selectChanges([researchFile]), { mode: "selected", scenarios: researchScenarios });
-  const mixed = await selectChanges([researchFile, "rust/crates/zodchi-flow-unity-check/src/lib.rs"]);
-  assert.deepEqual(mixed, { mode: "selected", scenarios: [...researchScenarios, "flow-unity-check-resume"] });
+  const research = await selectChanges([researchFile]);
+  assert.equal(research.mode, "selected");
+  for (const id of researchScenarios) assert.ok(research.scenarios.includes(id), id);
+  const unityFile = "rust/crates/zodchi-flow-unity-check/src/lib.rs";
+  const unity = await selectChanges([unityFile]);
+  assert.equal(unity.mode, "selected");
+  assert.ok(unity.scenarios.includes("flow-unity-check-resume"));
+  const mixed = await selectChanges([researchFile, unityFile]);
+  assert.deepEqual(mixed, selected(...[...new Set([...research.scenarios, ...unity.scenarios])].sort()));
   const incident = await selectChanges(["scripts/e2e/scenarios/flow-incident-triage.mjs"]);
   assert.ok(incident.scenarios.includes("flow-incident-triage-fixture-bad-adapter"), "include names registered in loops");
 });
@@ -200,3 +226,486 @@ test("shard process status stays separate from scenario counts", () => {
   assert.deepEqual(shardResult([2, 0, 0, 0, 1], 3, 2), { counts: [2, 0, 0, 0, 1], status: 2 });
   assert.deepEqual(shardResult([1, 1, 0, 1, 0], 3, 2), { counts: [1, 1, 0, 1, 0], status: 1 });
 });
+
+test("ordinary selection ingests the protected manifest and keeps pinned source mappings", async () => {
+  const nodeFile = "scripts/e2e/scenarios/gateway-wait-keys-order.mjs";
+  const batchFile = "scripts/e2e/scenarios/gateway-batch.mjs";
+  const companionFile = "scripts/e2e/scenarios/gateway-batch-list-fields.mjs";
+  const { pinned, ports } = loadCoverage();
+  assert.equal(pinned.get("gateway-wait-keys-first-missing"), nodeFile);
+  assert.equal(pinned.get("gateway-batch-submit"), batchFile);
+  assert.equal(pinned.get("gateway-wait-many"), batchFile);
+  assert.equal(pinned.get("flow-isolated-apply"), "scripts/e2e/scenarios/flow-isolated.mjs");
+
+  const sourceCases = [[nodeFile, [nodeFile]], [batchFile, [batchFile, companionFile]], [companionFile, [companionFile]]];
+  for (const [file, sources] of sourceCases) {
+    const names = [...pinned].filter(([, source]) => sources.includes(source)).map(([id]) => id).sort();
+    assert.deepEqual(await selectChanges([file], new Set(), async () => []), names.length ? selected(...names) : full);
+    const live = new Set(names);
+    for (const source of sources) {
+      const url = new URL("../" + source, import.meta.url);
+      if (fs.existsSync(url)) {
+        const { default: register } = await import(url.href);
+        await register({ scenario: id => live.add(id) });
+      }
+    }
+    assert.deepEqual(await selectChanges([file]), live.size ? selected(...[...live].sort()) : full);
+  }
+  const waveFile = "scripts/e2e/scenarios/flow-wave.mjs";
+  const wave = await selectChanges([waveFile]);
+  assert.equal(wave.mode, "selected");
+  for (const name of ["flow-wave-validate", "flow-wave-parallel"]) assert.ok(wave.scenarios.includes(name));
+  const rustFiles = new Set([...ports.values()].map(port => port.file));
+  for (const file of rustFiles) {
+    const names = [...ports].filter(([, port]) => port.file === file).map(([id]) => id).sort();
+    assert.deepEqual(await selectChanges([file]), selected(...names), file);
+    assert.deepEqual(await selectChanges([waveFile, file]),
+      selected(...[...new Set([...wave.scenarios, ...names])].sort()), file);
+  }
+  assert.deepEqual(await selectChanges(["rust/crates/zodchi-e2e/src/scenarios/unmapped.rs", nodeFile]), full);
+  assert.deepEqual(await selectChanges(["rust/crates/zodchi-e2e/src/harness.rs"]), full);
+});
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-selector-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  return dir;
+}
+
+test("the production manifest routes every historical ID to a Rust source", () => {
+  const { pinned, ports, nativeOnly } = loadCoverage();
+  assert.equal(nativeOnly, true);
+  assert.deepEqual([...ports.keys()], [...pinned.keys()]);
+  const manifest = JSON.parse(fs.readFileSync(new URL("./e2e/oracle/manifest.json", import.meta.url)));
+  for (const row of manifest.scenarios) assert.match(row.nodeReplayRevision, /^[a-f0-9]{40}$/);
+});
+
+const retired = "fixture-retired";
+const migrating = "fixture-migrating";
+const addition = "new-node-case";
+const browserCase = "fixture-browser";
+const acceptanceCase = "fixture-acceptance";
+const migratingSource = "scripts/e2e/scenarios/fixture-migrating.mjs";
+// Use checked-in source files so the fixture exercises the real file and receipt validation.
+// The IDs and routing decisions belong only to this fixture.
+const fixtureRust = {
+  file: "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
+  parity: "2026-01-01 Windows x64 Node/Rust paired run; synthetic receipt; commit 123abcd; flow verify fixture-run",
+};
+
+function writeCoverage(dir, rust = { ...fixtureRust, provisional: true }) {
+  const coverageManifest = path.join(dir, "coverage.json");
+  fs.writeFileSync(coverageManifest, JSON.stringify({ scenarios: [
+    { id: retired, source: "scripts/e2e.mjs", rust: fixtureRust },
+    { id: migrating, source: migratingSource, rust },
+  ] }));
+  return coverageManifest;
+}
+
+function stubRunners(t) {
+  const dir = scratch(t);
+  const config = path.join(dir, "config.json");
+  const log = path.join(dir, "calls.jsonl");
+  const stub = path.join(dir, "runner.mjs");
+  fs.writeFileSync(stub, `
+    import fs from "node:fs";
+    import path from "node:path";
+    const [config, log, kind, ...args] = process.argv.slice(2);
+    const settings = JSON.parse(fs.readFileSync(config));
+    const sentinel = ":ci-list-scenarios:";
+    if (kind === "node" && args.includes(sentinel)) {
+      if (!settings.breakNodeList) console.error("No scenario " + sentinel + ". Scenarios: " + settings.node.join(", "));
+      process.exit(1);
+    }
+    if (kind === "rust" && args[0] === "--list") {
+      console.log(JSON.stringify(settings.rust));
+      process.exit(settings.breakRustList ? 1 : 0);
+    }
+    const out = args[args.indexOf("--out") + 1];
+    if (kind === "rust" && settings.scratchLog) fs.writeFileSync(settings.scratchLog, path.dirname(path.dirname(out)));
+    const binDir = args[args.indexOf("--bin-dir") + 1];
+    const binaries = ["zodchi", "zodchi-server"];
+    if (kind === "rust") binaries.push("zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow");
+    for (const file of binaries) {
+      fs.accessSync(path.join(binDir, file + (process.platform === "win32" ? ".exe" : "")));
+    }
+    const names = kind === "rust" ? args.slice(6) : args.slice(7);
+    if (!names.length || (kind === "rust" && names.length !== 1) ||
+        names.some(id => !settings[kind].includes(id))) throw new Error("unfiltered or invalid invocation");
+    const hostOwnsFlowWorkers = process.env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS;
+    fs.appendFileSync(log, JSON.stringify({ kind, names, out, hostOwnsFlowWorkers }) + "\\n");
+    fs.mkdirSync(out, { recursive: true });
+    const codes = names.map(id => settings.codes?.[id] ?? 0);
+    for (const [index, id] of names.entries()) {
+      if (kind === "rust" && settings.startupFailure === id) {
+        console.error("timed out waiting for fixture discovery with Bearer synthetic-header");
+      }
+      if (kind === "rust" && settings.runnerStderr) {
+        process.stderr.write(settings.runnerStderr);
+      }
+      if (kind === "rust" && settings.commandFailure === id) {
+        fs.writeFileSync(path.join(out, "0.stdout"), "command output zs_synthetic\\n");
+        const pending = path.join(out, "pending-0");
+        fs.mkdirSync(pending);
+        fs.writeFileSync(path.join(pending, "1.stderr"), "command diagnostic Bearer synthetic-header\\n");
+        fs.writeFileSync(path.join(out, "private-state.json"), "should stay in scratch");
+        const world = args[args.indexOf("--scratch-root") + 1];
+        fs.writeFileSync(path.join(world, "2.stderr"), "fixture state should stay in scratch");
+      }
+      if (settings.missingTrace === id) continue;
+      if (kind === "node") {
+        fs.writeFileSync(path.join(out, id + ".log"), id);
+      } else {
+        if (!process.env.ZODCHI_E2E_ROOT) throw new Error("checkout missing");
+        fs.writeFileSync(path.join(out, id + ".json"), JSON.stringify({
+          scenario: id, verdict: ["pass", "fail", "blocked"][codes[index]],
+          commands: [{ stdout: "zs_synthetic", stdoutBytes: [1] }], assertions: [{ name: "stub", passed: true }],
+        }));
+      }
+    }
+    process.exitCode = codes.includes(1) ? 1 : codes.includes(2) ? 2 : codes[0];
+  `);
+  for (const name of ["zodchi", "zodchi-server", "zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow"]) {
+    fs.writeFileSync(path.join(dir, name + (process.platform === "win32" ? ".exe" : "")), "");
+  }
+  const coverageManifest = writeCoverage(dir);
+  const settings = {
+    node: [migrating, addition, browserCase, acceptanceCase],
+    rust: [retired, migrating],
+  };
+  return {
+    dir,
+    out: path.join(dir, "traces"),
+    settings,
+    coverageManifest,
+    calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [],
+    run: (plan, env = {}, options = {}) => {
+      fs.writeFileSync(config, JSON.stringify(settings));
+      return runE2e(plan, path.join(dir, "traces"), {
+        ...options,
+        env: { CI_E2E_SHARDS: "1", CI_E2E_BROWSER_SHARDS: "2", ...env },
+        binDir: dir,
+        node: [process.execPath, stub, config, log, "node"],
+        rust: [process.execPath, stub, config, log, "rust"],
+        coverageManifest,
+      });
+    },
+  };
+}
+
+test("full CI shards run the complete union once and keep browser shards first", async t => {
+  const stubs = stubRunners(t);
+  const shardDirs = [0, 1, 2, 3].map(i => path.join(stubs.out, `shard-${i}`));
+  for (const i of shardDirs.keys()) {
+    assert.equal(await stubs.run(full, { CI_E2E_SHARD: String(i), CI_E2E_SHARDS: "2" }), 0);
+  }
+  const calls = stubs.calls();
+  const actual = calls.flatMap(({ kind, names }) => names.map(name => [name, kind]));
+  const expected = [[retired, "rust"], ...[migrating, addition, browserCase, acceptanceCase].map(id => [id, "node"])];
+  assert.deepEqual(actual.sort(), expected.sort());
+  for (const { kind, names, out } of calls) {
+    if (kind !== "node") continue;
+    const shard = shardDirs.indexOf(out);
+    assert.notEqual(shard, -1);
+    assert.ok(names.every(name => /browser|acceptance/.test(name) === (shard < 2)));
+  }
+  const rustShards = shardDirs.filter(dir => fs.existsSync(path.join(dir, "rust", `${retired}.json`)));
+  assert.equal(rustShards.length, 1, "exactly one shard publishes the Rust receipt");
+  const [rustShard] = rustShards;
+  assert.ok(shardDirs.indexOf(rustShard) >= 2, "the Rust receipt is in a non-browser shard");
+  const trace = JSON.parse(fs.readFileSync(path.join(rustShard, "rust", `${retired}.json`), "utf8"));
+  assert.equal(trace.commands[0].stdout, "zs_<redacted>");
+  assert.equal(trace.commands[0].stdoutBytes, undefined);
+  assert.deepEqual(trace.assertions, [{ name: "stub", passed: true }]);
+
+  const plan = selected(browserCase, retired, migrating, retired);
+  for (const i of shardDirs.keys()) {
+    assert.equal(await stubs.run(plan, { CI_E2E_SHARD: String(i), CI_E2E_SHARDS: "2" }), 0);
+  }
+  const selectedCalls = stubs.calls().slice(calls.length).flatMap(({ kind, names }) => names.map(id => [id, kind]));
+  assert.deepEqual(selectedCalls.sort(), [[browserCase, "node"], [migrating, "node"], [retired, "rust"]]);
+});
+
+test("selected routing uses only the requested names and never invokes an empty subset", async t => {
+  const stubs = stubRunners(t);
+  assert.equal(await stubs.run(selected(retired, retired, migrating, addition)), 0);
+  assert.equal(await stubs.run(selected(retired)), 0);
+  assert.equal(await stubs.run(selected(migrating)), 0);
+  assert.equal(await stubs.run(selected(retired), { CI_E2E_SHARD: "0" }), 0);
+  assert.equal(await stubs.run(selected()), 0);
+  assert.equal(await stubs.run(skip), 0);
+  stubs.settings.node = [];
+  assert.equal(await stubs.run(selected(retired)), 0);
+  assert.deepEqual(stubs.calls().map(({ kind, names }) => [kind, names.sort()]), [
+    ["node", [migrating, addition]], ["rust", [retired]], ["rust", [retired]], ["node", [migrating]], ["rust", [retired]],
+  ]);
+});
+
+test("the host lifetime opt-in reaches only Windows Rust scenario invocations", async t => {
+  const stubs = stubRunners(t);
+  const plan = selected(retired, addition);
+  const inherited = process.env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS;
+  assert.equal(await stubs.run(plan), 0);
+  assert.equal(await stubs.run(plan, {}, { hostOwnsFlowWorkers: true }), 0);
+  assert.deepEqual(stubs.calls().map(({ kind, hostOwnsFlowWorkers }) => [kind, hostOwnsFlowWorkers]), [
+    ["node", inherited],
+    ["rust", inherited],
+    ["node", inherited],
+    ["rust", process.platform === "win32" ? "1" : inherited],
+  ]);
+  assert.equal(process.env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS, inherited);
+});
+
+test("one scenario stays selectable as it verifies and then retires from Node", async t => {
+  const stubs = stubRunners(t);
+  stubs.settings.node = [migrating, browserCase];
+  const selectSource = () => selectChanges([migratingSource], new Set(),
+    async () => stubs.settings.node.filter(id => id === migrating), stubs.coverageManifest);
+
+  for (const [rust, node, runner] of [
+    [{ ...fixtureRust, provisional: true }, [migrating, browserCase], "node"],
+    [fixtureRust, [migrating, browserCase], "rust"],
+    [fixtureRust, [browserCase], "rust"],
+  ]) {
+    writeCoverage(stubs.dir, rust);
+    stubs.settings.node = node;
+    const start = stubs.calls().length;
+    const plan = await selectSource();
+    assert.deepEqual(plan, selected(migrating));
+    assert.equal(await stubs.run(plan), 0);
+    assert.deepEqual(stubs.calls().slice(start).map(({ kind, names }) => [kind, names]), [[runner, [migrating]]]);
+  }
+
+  // Only the browser case remains on Node after the last ordinary case retires.
+  const start = stubs.calls().length;
+  assert.equal(await stubs.run(full), 0);
+  assert.deepEqual(stubs.calls().slice(start).map(({ kind, names }) => [kind, names]).sort(), [
+    ["node", [browserCase]], ["rust", [migrating]], ["rust", [retired]],
+  ]);
+
+  // A subsequent ordinary Node addition joins the full plan without a manifest edit.
+  stubs.settings.node.push(addition);
+  const withAddition = stubs.calls().length;
+  assert.equal(await stubs.run(full), 0);
+  assert.deepEqual(stubs.calls().slice(withAddition).map(({ kind, names }) => [kind, names]).sort(), [
+    ["node", [browserCase]], ["node", [addition]], ["rust", [migrating]], ["rust", [retired]],
+  ]);
+});
+
+test("registry failures and missing IDs stop dispatch", async t => {
+  const stubs = stubRunners(t);
+  await assert.rejects(stubs.run(selected("missing")), /Scenario missing is missing/);
+  stubs.settings.node = stubs.settings.node.filter(name => name !== migrating);
+  await assert.rejects(stubs.run(full), /Scenario fixture-migrating is missing/);
+  await assert.rejects(stubs.run(selected(migrating)), /Scenario fixture-migrating is missing/);
+  stubs.settings.breakNodeList = true;
+  await assert.rejects(stubs.run(full), /Could not list Node scenarios/);
+  stubs.settings.breakNodeList = false;
+  stubs.settings.breakRustList = true;
+  await assert.rejects(stubs.run(selected(addition)), /Could not list Rust scenarios/);
+  stubs.settings.breakRustList = false;
+  for (const [kind, label] of [["node", "Node"], ["rust", "Rust"]]) {
+    stubs.settings[kind].push(stubs.settings[kind][0]);
+    await assert.rejects(stubs.run(selected(addition)), new RegExp("duplicate IDs in the " + label));
+    stubs.settings[kind].pop();
+  }
+  stubs.settings.rust = stubs.settings.rust.filter(name => name !== retired);
+  await assert.rejects(stubs.run(selected(addition)), /Configured port fixture-retired is missing from the Rust registry/);
+  assert.deepEqual(stubs.calls(), []);
+});
+
+test("a Rust-only manifest checks both directions and never invokes the Node registry", async t => {
+  const stubs = stubRunners(t);
+  const manifest = JSON.parse(fs.readFileSync(stubs.coverageManifest));
+  manifest.runner = "rust";
+  manifest.scenarios.find(row => row.id === migrating).rust = { file: fixtureRust.file };
+  fs.writeFileSync(stubs.coverageManifest, JSON.stringify(manifest));
+  stubs.settings.breakNodeList = true;
+  assert.equal(await stubs.run(full), 0);
+  assert.ok(stubs.calls().every(call => call.kind === "rust"));
+  stubs.settings.rust.push("unmapped");
+  await assert.rejects(stubs.run(full), /unmapped is missing from the coverage manifest/);
+});
+
+test("single Rust recording preserves the native receipt bytes at the requested path", async t => {
+  const stubs = stubRunners(t);
+  const record = path.join(stubs.dir, "raw record.json");
+  const scratchRoot = fs.mkdtempSync(path.join(stubs.dir, "world-"));
+  assert.equal(await stubs.run(selected(retired), {}, { record, scratchRoot }), 0);
+  const receipt = JSON.parse(fs.readFileSync(record));
+  assert.equal(receipt.scenario, retired);
+  assert.deepEqual(receipt.commands[0].stdoutBytes, [1]);
+  await assert.rejects(stubs.run(full, {}, { record, scratchRoot }), /requires one selected scenario/);
+});
+
+test("a failed native shard keeps the failed case and releases its other scratch copies", async t => {
+  const stubs = stubRunners(t);
+  const manifest = JSON.parse(fs.readFileSync(stubs.coverageManifest));
+  manifest.runner = "rust";
+  fs.writeFileSync(stubs.coverageManifest, JSON.stringify(manifest));
+  stubs.settings.codes = { [retired]: 1 };
+  stubs.settings.scratchLog = path.join(stubs.dir, "shard-dir");
+  assert.equal(await stubs.run(full), 1);
+  const scratch = fs.realpathSync(fs.readFileSync(stubs.settings.scratchLog, "utf8"));
+  assert.equal(path.dirname(scratch), fs.realpathSync(os.tmpdir()));
+  assert.match(path.basename(scratch), /^zodchi-ci-rust-[a-zA-Z0-9]+$/);
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
+  assert.ok(fs.existsSync(path.join(scratch, retired, "out", retired + ".json")));
+  assert.ok(!fs.existsSync(path.join(scratch, migrating)));
+  assert.ok(!fs.existsSync(path.join(scratch, "bin")));
+});
+
+test("selected coverage requires pinned IDs after a whole module or one registration disappears", async t => {
+  const stubs = stubRunners(t);
+  const selectSource = registrations => selectChanges([migratingSource], new Set(),
+    async () => registrations, stubs.coverageManifest);
+  assert.deepEqual(await selectSource([migrating, addition]), selected(migrating, addition));
+  for (const registrations of [[], [addition]]) {
+    const plan = await selectSource(registrations);
+    assert.deepEqual(plan, selected(migrating, ...registrations));
+    stubs.settings.node = [browserCase, ...registrations];
+    await assert.rejects(stubs.run(plan), /Scenario fixture-migrating is missing/);
+  }
+  assert.deepEqual(stubs.calls(), []);
+});
+
+test("a manifest requires unique IDs, an accepted parity receipt and a real Rust source file", t => {
+  const dir = scratch(t);
+  for (const rust of [{ file: fixtureRust.file }, { ...fixtureRust, parity: fixtureRust.parity.replace("synthetic", "pending") }]) {
+    const manifest = writeCoverage(dir, rust);
+    const { pinned, ports } = loadCoverage(manifest);
+    assert.ok(pinned.has(migrating));
+    assert.deepEqual([...ports.keys()], [retired]);
+  }
+  const manifest = writeCoverage(dir, { ...fixtureRust, file: "rust/crates/zodchi-e2e/src/scenarios/missing_fixture.rs" });
+  assert.throws(() => loadCoverage(manifest), /missing Rust file for configured port fixture-migrating/);
+  const data = JSON.parse(fs.readFileSync(writeCoverage(dir), "utf8"));
+  data.scenarios.push(data.scenarios[0]);
+  fs.writeFileSync(manifest, JSON.stringify(data));
+  assert.throws(() => loadCoverage(manifest), /duplicate scenario in the oracle manifest: fixture-retired/);
+});
+
+test("mixed exit status gives failures precedence over blocks and checks successful traces", async t => {
+  const stubs = stubRunners(t);
+  const plan = selected(retired, migrating);
+  stubs.settings.codes = { [retired]: 2 };
+  assert.equal(await stubs.run(plan), 2);
+  stubs.settings.codes[migrating] = 1;
+  assert.equal(await stubs.run(plan), 1);
+  stubs.settings.codes = { [migrating]: 2, [retired]: 1 };
+  assert.equal(await stubs.run(plan), 1);
+  stubs.settings.codes = {};
+  stubs.settings.missingTrace = retired;
+  assert.equal(await stubs.run(plan), 1);
+  stubs.settings.missingTrace = migrating;
+  assert.equal(await stubs.run(plan), 1);
+  assert.deepEqual(stubs.calls().map(({ names }) => names), [[migrating], [retired], [migrating], [retired],
+    [migrating], [retired], [migrating], [retired], [migrating], [retired]]);
+});
+
+function rustDiagnostics(stubs, id) {
+  const out = path.join(stubs.out, "phase-2-shard-1", "rust");
+  const dirs = fs.readdirSync(out).filter(name => name.startsWith(`${id}-diagnostics-`));
+  return { out, dirs: dirs.map(name => path.join(out, name)) };
+}
+
+test("Rust failures before the scenario receipt publish the harness error and preserve the exit status", async t => {
+  const stubs = stubRunners(t);
+  const consoleError = t.mock.method(console, "error", () => {});
+  stubs.settings.startupFailure = retired;
+  stubs.settings.missingTrace = retired;
+  stubs.settings.codes = { [retired]: 1 };
+  assert.equal(await stubs.run(selected(retired)), 1);
+  stubs.settings.codes[retired] = 2;
+  assert.equal(await stubs.run(selected(retired)), 2);
+
+  const { out, dirs } = rustDiagnostics(stubs, retired);
+  assert.equal(fs.existsSync(path.join(out, `${retired}.json`)), false);
+  const exits = dirs.map(dir => {
+    const diagnostic = JSON.parse(fs.readFileSync(path.join(dir, "diagnostic.json"), "utf8"));
+    assert.equal(diagnostic.scenario, retired);
+    assert.match(diagnostic.receiptError, /missing .*scenario receipt/);
+    const reason = "timed out waiting for fixture discovery with Bearer <redacted>";
+    assert.equal(fs.readFileSync(path.join(dir, "runner.stderr"), "utf8"), reason + "\n");
+    const messages = consoleError.mock.calls.map(call => call.arguments.join(" "));
+    assert.ok(messages.some(line => line.includes(reason) && line.includes(path.basename(dir))));
+    assert.equal(diagnostic.status, diagnostic.exitCode);
+    return diagnostic.exitCode;
+  });
+  assert.deepEqual(exits.sort(), [1, 2]);
+});
+
+test("long Rust stderr keeps redacted context and the terminal error with a bounded console diagnostic", async t => {
+  const stubs = stubRunners(t);
+  const consoleError = t.mock.method(console, "error", () => {});
+  const initial = "fixture discovery started with zs_initial-secret\n";
+  const head = initial + "x".repeat(16 * 1024 - initial.length - 8) + "zs_head-split-secret\n";
+  const tailStart = "arer\nsplit-tail-secret\n";
+  const fixtureHomePath = path.win32.join("C:", "Users", "fixture-reviewer", "case");
+  const terminal = `assertion failed: fixture discovery under ${fixtureHomePath} with Bearer terminal-secret ` +
+    "detail ".repeat(50) + '{"payload":"synthetic-payload"}\n';
+  // Include the lookbehind bytes in the window so the read itself starts mid-prefix.
+  const tail = tailStart + "x".repeat(48 * 1024 + 6 - tailStart.length - terminal.length - 1) + "\n" + terminal;
+  stubs.settings.runnerStderr = head + "omitted context\n".repeat(2000) + "Be" + tail;
+  stubs.settings.missingTrace = retired;
+  stubs.settings.codes = { [retired]: 7 };
+  assert.equal(await stubs.run(selected(retired)), 1);
+
+  const { dirs } = rustDiagnostics(stubs, retired);
+  assert.equal(dirs.length, 1);
+  const [dir] = dirs;
+  const stderr = fs.readFileSync(path.join(dir, "runner.stderr"), "utf8");
+  assert.ok(Buffer.byteLength(stderr) <= 64 * 1024);
+  assert.match(stderr, /^fixture discovery started with zs_<redacted>\n/);
+  assert.match(stderr, /\[diagnostic truncated\]\n<redacted>\n/);
+  assert.match(stderr, /assertion failed: fixture discovery under <home>\\case with Bearer <redacted>/);
+  assert.doesNotMatch(stderr, /initial-secret|head-split-secret|split-tail-secret|terminal-secret|fixture-reviewer|omitted context/);
+  const diagnostic = JSON.parse(fs.readFileSync(path.join(dir, "diagnostic.json"), "utf8"));
+  assert.equal(diagnostic.status, 1);
+  assert.equal(diagnostic.exitCode, 7);
+
+  const messages = consoleError.mock.calls.map(call => call.arguments.join(" "));
+  const message = messages.find(line => line.includes(path.basename(dir)));
+  assert.ok(message, "terminal message locates the diagnostics artifact");
+  assert.match(message, /assertion failed: fixture discovery under <home>\\case with Bearer <redacted>/);
+  assert.ok(message.split(". Diagnostics: ")[0].length <= 270);
+  assert.doesNotMatch(messages.join("\n"),
+    /initial-secret|head-split-secret|split-tail-secret|terminal-secret|fixture-reviewer|synthetic-payload|omitted context/);
+});
+
+test("a failed Rust command keeps redacted stdout and pending stderr with its scenario receipt", async t => {
+  const stubs = stubRunners(t);
+  const consoleError = t.mock.method(console, "error", () => {});
+  stubs.settings.commandFailure = retired;
+  stubs.settings.runnerStderr = 'git failed (Some(128)): fixture discovery failed with Bearer synthetic-header\n{"payload":"synthetic-payload"}\n';
+  stubs.settings.codes = { [retired]: 1 };
+  assert.equal(await stubs.run(selected(retired)), 1);
+
+  const { out, dirs } = rustDiagnostics(stubs, retired);
+  assert.equal(dirs.length, 1);
+  const [dir] = dirs;
+  const trace = JSON.parse(fs.readFileSync(path.join(out, `${retired}.json`), "utf8"));
+  assert.equal(trace.verdict, "fail");
+  assert.equal(trace.commands[0].stdoutBytes, undefined);
+  assert.equal(fs.readFileSync(path.join(dir, "0.stdout"), "utf8"), "command output zs_<redacted>\n");
+  assert.equal(fs.readFileSync(path.join(dir, "pending-0", "1.stderr"), "utf8"), "command diagnostic Bearer <redacted>\n");
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["0.stdout", "diagnostic.json", "pending-0", "runner.stderr", "runner.stdout"]);
+  assert.match(fs.readFileSync(path.join(dir, "runner.stderr"), "utf8"), /fixture discovery failed with Bearer <redacted>/);
+  const messages = consoleError.mock.calls.map(call => call.arguments.join(" ")).join("\n");
+  assert.match(messages, /git failed \(Some\(128\)\)\. Diagnostics: /);
+  assert.ok(messages.includes(path.basename(dir)));
+  assert.doesNotMatch(messages, /fixture discovery failed|synthetic-header|synthetic-payload/);
+});
+
+const smokeBinDir = process.argv[2] === "--smoke" && process.argv[3];
+if (process.argv[2] === "--smoke" && !smokeBinDir) throw new Error("--smoke requires the prebuilt binary directory");
+if (smokeBinDir) {
+  test("prebuilt Rust harness runs a real fake-backed scenario through the CI adapter", async t => {
+    const out = scratch(t);
+    const id = "cli-status";
+    assert.equal(await runE2e(selected(id), out, { binDir: path.resolve(smokeBinDir), env: { CI_E2E_SHARDS: "1" } }), 0);
+    const trace = JSON.parse(fs.readFileSync(path.join(out, "phase-2-shard-1", "rust", id + ".json"), "utf8"));
+    assert.equal(trace.verdict, "pass");
+    assert.ok(trace.commands.length && trace.assertions.length && trace.assertions.every(assertion => assertion.passed));
+  });
+}

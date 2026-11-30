@@ -1,6 +1,9 @@
 //! Facade entry points for a parent's code-package child.
 
-use crate::{boundary::{Exit, WORKFLOW}, code_package, control};
+use crate::{
+    boundary::{Exit, WORKFLOW},
+    code_package, control,
+};
 use serde_json::Value;
 use zodchi_core::util::Result;
 

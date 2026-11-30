@@ -1,7 +1,7 @@
 {
   "name": "zodchi-core",
-  "version": "1.0.8",
-  "description": "Common Claude Code agents and skills for the Zodchi CLI.",
+  "version": "1.0.9",
+  "description": "Use Zodchi Flow for code packages with independent review, research, design briefs, project checks, and repository or workspace audits. Includes the runner for command evidence.",
   "license": "MIT",
   "repository": "https://github.com/Inkasor/zodchi"
 }

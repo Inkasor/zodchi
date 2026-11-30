@@ -1,4 +1,6 @@
-use super::{require_workflow, Entry, Launch, ShutdownClaim, ShutdownHooks, StatusHooks, NO_STATUS};
+use super::{
+    require_workflow, Entry, Launch, ShutdownClaim, ShutdownHooks, StatusHooks, NO_STATUS,
+};
 use crate::{
     control,
     input::{self, Reply, ReplyPolicy, ReplyRun},

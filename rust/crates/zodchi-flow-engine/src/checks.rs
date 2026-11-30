@@ -6,23 +6,57 @@
 //! Known limit of this version: nothing isolates the network or the file system; a command can still reach the
 //! network and read what the user can read. Recorded in docs/flow.md.
 
-use crate::{claims, git::Git, journal::{self, Journal}};
+use crate::{
+    claims,
+    git::Git,
+    journal::{self, Journal},
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use zodchi_core::process::{command_without_window, process_start, stop_process};
-use zodchi_core::util::{fail, iso, now_ms, parse_iso_ms, pause, read_stored, sha256_hex, write_json_atomic, GatewayError, Result};
+use zodchi_core::util::{
+    fail, iso, now_ms, parse_iso_ms, pause, read_stored, sha256_hex, write_json_atomic,
+    GatewayError, Result,
+};
 
 /// What a check command may see of the caller's environment: where programs and the user's tool chains are, the
 /// temporary folder and the locale. Nothing else passes.
 pub const KEEP: [&str; 30] = [
-    "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
-    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
-    "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "USER", "USERNAME", "LOGNAME", "CARGO_HOME", "RUSTUP_HOME",
+    "PATH",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "USER",
+    "USERNAME",
+    "LOGNAME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
 ];
 
 pub const DEFAULT_BROWSER_VARIABLE: &str = "ZODCHI_ACCEPTANCE_CHROMIUM";
@@ -31,9 +65,10 @@ pub const DEFAULT_BROWSER_VARIABLE: &str = "ZODCHI_ACCEPTANCE_CHROMIUM";
 pub fn valid_browser_variable(variable: &str) -> bool {
     !variable.is_empty()
         && variable.len() <= 128
-        && variable.bytes().enumerate().all(|(i, b)| {
-            b == b'_' || b.is_ascii_uppercase() || (i > 0 && b.is_ascii_digit())
-        })
+        && variable
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_uppercase() || (i > 0 && b.is_ascii_digit()))
         && !KEEP.iter().any(|key| key.eq_ignore_ascii_case(variable))
         && variable != "ZODCHI_ACCEPTANCE_FRAMES"
 }
@@ -76,7 +111,10 @@ pub fn find_bash() -> PathBuf {
             // <git>/mingw64/libexec/git-core (or usr/libexec/git-core): bash is <git>/bin/bash.exe or <git>/usr/bin/bash.exe.
             let exec = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
             for up in exec.ancestors().skip(1).take(4) {
-                for c in [up.join("bin").join("bash.exe"), up.join("usr").join("bin").join("bash.exe")] {
+                for c in [
+                    up.join("bin").join("bash.exe"),
+                    up.join("usr").join("bin").join("bash.exe"),
+                ] {
                     if c.is_file() {
                         return c;
                     }
@@ -93,34 +131,64 @@ pub fn preflight() -> Result<()> {
         return zodchi_core::util::fail("Git Bash is required to run the configured checks. Install Git for Windows or set ZODCHI_BASH to the Bash executable.");
     }
     let mut command = command_without_window(&program);
-    command.args(["-c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+        .args(["-c", "exit 0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let status = match command.status() {
         Ok(status) if status.success() => return Ok(()),
         Ok(status) => status.to_string(),
         Err(error) => error.to_string(),
     };
-    fail(format!("The configured checks require Bash, but {} could not run ({status}).", program.display()))
+    fail(format!(
+        "The configured checks require Bash, but {} could not run ({status}).",
+        program.display()
+    ))
 }
 
 pub fn preflight_tools(tools: &[String]) -> Result<()> {
-    if tools.is_empty() { return Ok(()); }
+    if tools.is_empty() {
+        return Ok(());
+    }
     let out = command_without_window(find_bash())
-        .args(["-c", "for tool; do command -v \"$tool\" >/dev/null || printf '%s\\n' \"$tool\"; done", "zodchi-tool-check"])
-        .args(tools).stdin(Stdio::null()).output()?;
+        .args([
+            "-c",
+            "for tool; do command -v \"$tool\" >/dev/null || printf '%s\\n' \"$tool\"; done",
+            "zodchi-tool-check",
+        ])
+        .args(tools)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            GatewayError(format!(
+                "Could not inspect the verification tools on PATH: {error}"
+            ))
+        })?;
     let missing = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() { return zodchi_core::util::fail("Could not inspect the verification tools on PATH."); }
+    if !out.status.success() {
+        return zodchi_core::util::fail("Could not inspect the verification tools on PATH.");
+    }
     let missing: Vec<_> = missing.lines().collect();
     if !missing.is_empty() {
-        let hint = if cfg!(windows) && missing.iter().any(|name| matches!(*name, "dlltool" | "as")) {
+        let hint = if cfg!(windows) && missing.iter().any(|name| matches!(*name, "dlltool" | "as"))
+        {
             " Put a folder containing dlltool.exe and as.exe on PATH for the Windows GNU Rust toolchain, or use the MSVC Rust toolchain."
-        } else { " Install them and make them available on PATH." };
-        return fail(format!("Verification environment is missing required tools: {}.{hint}", missing.join(", ")));
+        } else {
+            " Install them and make them available on PATH."
+        };
+        return fail(format!(
+            "Verification environment is missing required tools: {}.{hint}",
+            missing.join(", ")
+        ));
     }
     Ok(())
 }
 
 fn slot_directory(variable: &str) -> Option<PathBuf> {
-    std::env::var_os(variable).filter(|path| !path.is_empty()).map(PathBuf::from)
+    std::env::var_os(variable)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 struct SlotFiles {
@@ -131,9 +199,16 @@ struct SlotFiles {
 fn open_slot_in(dir: &Path) -> io::Result<SlotFiles> {
     fs::create_dir_all(dir)?;
     let dir = fs::canonicalize(dir)?;
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
         .open(dir.join("check-slot.lock"))?;
-    Ok(SlotFiles { lock, receipt: dir.join("check-slot.json") })
+    Ok(SlotFiles {
+        lock,
+        receipt: dir.join("check-slot.json"),
+    })
 }
 
 fn open_check_slot() -> Result<Vec<SlotFiles>> {
@@ -148,15 +223,18 @@ fn open_default_check_slot() -> Result<Vec<SlotFiles>> {
     use std::os::windows::fs::OpenOptionsExt;
 
     // Always take the per-user lock first, including when this token can write to ProgramData.
-    let local = slot_directory("LOCALAPPDATA")
-        .ok_or_else(|| GatewayError("The per-user check slot requires LOCALAPPDATA to be set.".into()))?;
+    let local = slot_directory("LOCALAPPDATA").ok_or_else(|| {
+        GatewayError("The per-user check slot requires LOCALAPPDATA to be set.".into())
+    })?;
     let mut files = vec![open_slot_in(&local.join("zodchi/locks"))?];
     if let Some(dir) = slot_directory("ProgramData").map(|path| path.join("zodchi/locks")) {
         let shared = (|| {
             fs::create_dir_all(&dir)?;
             // The lock file can be writable even when its directory cannot publish a receipt.
             let probe = dir.join(format!(".probe-{:016x}", rand::random::<u64>()));
-            OpenOptions::new().write(true).create_new(true)
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
                 .custom_flags(0x0400_0000) // FILE_FLAG_DELETE_ON_CLOSE
                 .open(probe)?;
             open_slot_in(&dir)
@@ -164,8 +242,17 @@ fn open_default_check_slot() -> Result<Vec<SlotFiles>> {
         match shared {
             Ok(shared) if shared.receipt != files[0].receipt => files.push(shared),
             Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {}
-            Err(error) => return fail(format!("Cannot open the check slot in {}: {error}", dir.display())),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) => {}
+            Err(error) => {
+                return fail(format!(
+                    "Cannot open the check slot in {}: {error}",
+                    dir.display()
+                ))
+            }
         }
     }
     Ok(files)
@@ -187,15 +274,22 @@ fn open_default_check_slot() -> Result<Vec<SlotFiles>> {
     }
     let meta = fs::symlink_metadata(&dir)?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return fail(format!("The check slot requires a private directory owned by the current user: {}", dir.display()));
+        return fail(format!(
+            "The check slot requires a private directory owned by the current user: {}",
+            dir.display()
+        ));
     }
     Ok(vec![open_slot_in(&dir)?])
 }
 
 fn read_slot_receipt(path: &Path) -> Result<Option<Value>> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map(Some)
-            .map_err(|error| GatewayError(format!("Cannot read the check slot receipt {}: {error}", path.display()))),
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            GatewayError(format!(
+                "Cannot read the check slot receipt {}: {error}",
+                path.display()
+            ))
+        }),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -212,10 +306,15 @@ pub(crate) fn live_slot_owners() -> Result<Vec<Value>> {
 }
 
 /// Run maintenance only while every check lock is held and no orphaned child is pending.
-pub(crate) fn with_idle_slot<T>(home: &Path, work: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+pub(crate) fn with_idle_slot<T>(
+    home: &Path,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
     let mut files = open_check_slot()?;
     let legacy = open_slot_in(&home.join("locks"))?;
-    if !files.iter().any(|file| file.receipt == legacy.receipt) { files.push(legacy); }
+    if !files.iter().any(|file| file.receipt == legacy.receipt) {
+        files.push(legacy);
+    }
     for file in &files {
         match file.lock.try_lock() {
             Ok(()) => {}
@@ -241,23 +340,38 @@ impl CheckSlot {
         Self::acquire_open(home, journal, step, attempt, open_check_slot()?)
     }
 
-    fn acquire_open(home: &Path, journal: &mut Journal, step: &str, attempt: u32, opened: Vec<SlotFiles>) -> Result<Self> {
+    fn acquire_open(
+        home: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        opened: Vec<SlotFiles>,
+    ) -> Result<Self> {
         let home = std::path::absolute(home)?;
         // A default directory or override can already select this home's original slot.
         let legacy = open_slot_in(&home.join("locks"))?;
-        let legacy = (!opened.iter().any(|files| files.receipt == legacy.receipt)).then_some(legacy);
-        let locks = opened.into_iter().map(|files| (files, None))
+        let legacy =
+            (!opened.iter().any(|files| files.receipt == legacy.receipt)).then_some(legacy);
+        let locks = opened
+            .into_iter()
+            .map(|files| (files, None))
             .chain(legacy.map(|files| (files, Some(home.as_path()))));
         let mut contended = false;
         let mut waiting = false;
-        let mut take = |lock: &File, receipt: &Path, legacy_home: Option<&Path>, journal: &mut Journal| -> Result<()> {
+        let mut take = |lock: &File,
+                        receipt: &Path,
+                        legacy_home: Option<&Path>,
+                        journal: &mut Journal|
+         -> Result<()> {
             loop {
                 match lock.try_lock() {
                     Ok(()) => return Ok(()),
                     Err(TryLockError::Error(error)) => return Err(error.into()),
                     Err(TryLockError::WouldBlock) => {
                         contended = true;
-                        if let Some(mut owner) = (!waiting).then(|| read_stored(receipt)).flatten()
+                        if let Some(mut owner) = (!waiting)
+                            .then(|| read_stored(receipt))
+                            .flatten()
                             .filter(|owner| is_current_holder(owner) && owner["runId"].is_string())
                         {
                             if let Some(home) = legacy_home.filter(|_| owner["home"].is_null()) {
@@ -272,11 +386,16 @@ impl CheckSlot {
             }
         };
         let pid = std::process::id();
-        let repo = journal.read_value("run.json").and_then(|run| repo_slug(run["repo"].as_str()?).ok());
+        let repo = journal
+            .read_value("run.json")
+            .and_then(|run| repo_slug(run["repo"].as_str()?).ok());
         let owner = json!({ "runId": journal.dir.file_name().and_then(|n| n.to_str()),
             "home": home.display().to_string(), "repoSlug": repo, "step": step,
             "pid": pid, "start": process_start(pid), "child": null });
-        let mut slot = Self { files: Vec::new(), owner };
+        let mut slot = Self {
+            files: Vec::new(),
+            owner,
+        };
         let mut recover = Vec::new();
         // The home-local lock comes last. Name this run while it waits, keeping any unsettled child recoverable.
         for (files, legacy_home) in locks {
@@ -301,11 +420,20 @@ impl CheckSlot {
         if contended && !waiting {
             record_slot_wait(journal, step, attempt, None)?;
         }
-        journal.append(json!({ "kind": "check slot acquired", "step": step, "attempt": attempt }))?;
+        journal
+            .append(json!({ "kind": "check slot acquired", "step": step, "attempt": attempt }))?;
         Ok(slot)
     }
 
-    pub fn record(&mut self, journal: &mut Journal, step: &str, attempt: u32, phase: Phase, pid: u32, job: Option<&str>) -> Result<()> {
+    pub fn record(
+        &mut self,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        phase: Phase,
+        pid: u32,
+        job: Option<&str>,
+    ) -> Result<()> {
         let event = json!({ "step": step, "attempt": attempt, "pid": pid });
         match phase {
             Phase::Started => self.record_start(journal, event, pid, job),
@@ -314,7 +442,11 @@ impl CheckSlot {
     }
 
     fn set_repository(&mut self, paths: &ProjectPaths) -> Result<()> {
-        let repo = paths.parent.file_name().and_then(|name| name.to_str()).expect("repository slug");
+        let repo = paths
+            .parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("repository slug");
         if self.owner["repoSlug"] != repo {
             self.owner["repoSlug"] = json!(repo);
             self.publish_owner()?;
@@ -322,14 +454,25 @@ impl CheckSlot {
         Ok(())
     }
 
-    fn record_start(&mut self, journal: &mut Journal, mut event: Value, pid: u32, job: Option<&str>) -> Result<()> {
-        let start = process_start(pid).ok_or_else(|| GatewayError(format!("Cannot identify check process {pid} before opening its gate.")))?;
+    fn record_start(
+        &mut self,
+        journal: &mut Journal,
+        mut event: Value,
+        pid: u32,
+        job: Option<&str>,
+    ) -> Result<()> {
+        let start = process_start(pid).ok_or_else(|| {
+            GatewayError(format!(
+                "Cannot identify check process {pid} before opening its gate."
+            ))
+        })?;
         event["kind"] = json!("check started");
         event["pid"] = json!(pid);
         event["start"] = json!(start);
         event["job"] = json!(job);
         // The gate is still closed. Publish the identity before telling the child to run.
-        self.owner["child"] = json!({ "pid": pid, "start": start, "step": event["step"], "job": job });
+        self.owner["child"] =
+            json!({ "pid": pid, "start": start, "step": event["step"], "job": job });
         self.publish_owner()?;
         journal.append(event)
     }
@@ -363,15 +506,24 @@ impl CheckSlot {
     }
 
     fn release_and_sweep(&mut self, journal: &mut Journal, paths: &ProjectPaths) {
-        if !self.owner["child"].is_null() { return; }
-        for files in &self.files { let _ = fs::remove_file(&files.receipt); }
+        if !self.owner["child"].is_null() {
+            return;
+        }
+        for files in &self.files {
+            let _ = fs::remove_file(&files.receipt);
+        }
         #[cfg(unix)]
-        for files in &self.files { let _ = files.lock.unlock(); }
+        for files in &self.files {
+            let _ = files.lock.unlock();
+        }
         self.files.clear();
-        let Some(home) = self.owner["home"].as_str().map(PathBuf::from) else { return };
+        let Some(home) = self.owner["home"].as_str().map(PathBuf::from) else {
+            return;
+        };
         let limit = read_stored(&home.join("flow.json"))
             .and_then(|v| v["cacheLimitGb"].as_f64())
-            .filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(8.0);
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(8.0);
         let limit = (limit * 1024.0 * 1024.0 * 1024.0) as u64;
         let result = with_idle_slot(&home, || {
             for root in [paths.parent.join("checkout"), paths.cache.join("writer")] {
@@ -388,7 +540,10 @@ impl CheckSlot {
                     }
                     Ok(())
                 })();
-                if before.is_none() || before.is_some_and(|bytes| bytes > limit) || maintenance.is_err() {
+                if before.is_none()
+                    || before.is_some_and(|bytes| bytes > limit)
+                    || maintenance.is_err()
+                {
                     let error = maintenance.err().map(|e| e.to_string());
                     if let Err(e) = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep", "path": root,
                         "bytesBefore": before, "bytesAfter": before.map(|n| n.saturating_sub(removed)), "error": error })) {
@@ -399,20 +554,34 @@ impl CheckSlot {
             Ok(())
         });
         match result {
-            Ok(Some(())) => {},
-            Ok(None) => { let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep skipped", "reason": "check slot busy" })); },
-            Err(error) => { let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep failed", "error": error.to_string() })); },
+            Ok(Some(())) => {}
+            Ok(None) => {
+                let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep skipped", "reason": "check slot busy" }));
+            }
+            Err(error) => {
+                let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep failed", "error": error.to_string() }));
+            }
         }
     }
 }
 
-fn record_slot_wait(journal: &mut Journal, step: &str, attempt: u32, owner: Option<&Value>) -> Result<()> {
+fn record_slot_wait(
+    journal: &mut Journal,
+    step: &str,
+    attempt: u32,
+    owner: Option<&Value>,
+) -> Result<()> {
     // Status displays kind and step. Keep the actual step separately.
     let holder = owner.and_then(|owner| owner["runId"].as_str());
     let holder_home = owner.and_then(|owner| owner["home"].as_str());
-    let display = holder.map_or_else(|| step.to_string(), |holder| format!("{step} (held by {holder})"));
-    journal.append(json!({ "kind": "waiting for the check slot", "step": display,
-        "checkStep": step, "attempt": attempt, "holder": holder, "holderHome": holder_home }))
+    let display = holder.map_or_else(
+        || step.to_string(),
+        |holder| format!("{step} (held by {holder})"),
+    );
+    journal.append(
+        json!({ "kind": "waiting for the check slot", "step": display,
+        "checkStep": step, "attempt": attempt, "holder": holder, "holderHome": holder_home }),
+    )
 }
 
 fn is_current_holder(owner: &Value) -> bool {
@@ -447,10 +616,17 @@ pub(crate) const CHECKS_DIR: &str = "flow-checks";
 fn repo_slug(top: &str) -> Result<String> {
     let top = claims::norm(top)?;
     let claims_dir = claims::claims_dir(&top);
-    let name = claims_dir.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
+    let name = claims_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
     // The claims spelling is readable. A digest distinguishes paths whose punctuation folds to the same name.
     let digest = sha256_hex(claims::fold(&top, &top));
-    Ok(format!("{}-{}", &name[name.len().saturating_sub(16)..], &digest[..12]))
+    Ok(format!(
+        "{}-{}",
+        &name[name.len().saturating_sub(16)..],
+        &digest[..12]
+    ))
 }
 
 impl ProjectPaths {
@@ -469,15 +645,23 @@ impl ProjectPaths {
     /// Records the repository beside its check checkout, so cleanup can find caches of deleted repositories. Only a
     /// real checkout writes it (a dry run writes nothing), at most once a day, and a failure never stops the checks.
     fn record_repository(&self) {
-        let Some(repository) = &self.repository else { return };
+        let Some(repository) = &self.repository else {
+            return;
+        };
         let record = self.parent.join("repository.json");
         let current = repository.to_string_lossy();
         let fresh = read_stored(&record).is_some_and(|value| {
             value["path"].as_str() == Some(current.as_ref())
-                && value["lastUsed"].as_str().and_then(parse_iso_ms).is_some_and(|at| now_ms() - at < 86_400_000)
+                && value["lastUsed"]
+                    .as_str()
+                    .and_then(parse_iso_ms)
+                    .is_some_and(|at| now_ms() - at < 86_400_000)
         });
         if !fresh {
-            let _ = write_json_atomic(&record, &json!({ "path": current.as_ref(), "lastUsed": iso() }));
+            let _ = write_json_atomic(
+                &record,
+                &json!({ "path": current.as_ref(), "lastUsed": iso() }),
+            );
         }
     }
 
@@ -498,14 +682,21 @@ impl ProjectPaths {
         if !directory_path(self.check_root(), &dot_git, false)? {
             return Ok(false);
         }
-        if read_stored(&checkout.join(CHECK_WORKSPACE)).as_ref() != Some(&json!({ "id": workspace_id, "tree": tree })) {
+        if read_stored(&checkout.join(CHECK_WORKSPACE)).as_ref()
+            != Some(&json!({ "id": workspace_id, "tree": tree }))
+        {
             return Ok(false);
         }
-        Ok(Git::new(&checkout).rev("HEAD^{tree}").is_ok_and(|head| head == tree))
+        Ok(Git::new(&checkout)
+            .rev("HEAD^{tree}")
+            .is_ok_and(|head| head == tree))
     }
 
     pub fn create_env_cache(&self, env: &BTreeMap<String, String>) -> Result<()> {
-        if env.values().any(|value| value.contains(self.cache.to_string_lossy().as_ref())) {
+        if env
+            .values()
+            .any(|value| value.contains(self.cache.to_string_lossy().as_ref()))
+        {
             fs::create_dir_all(&self.cache)?;
         }
         Ok(())
@@ -514,7 +705,11 @@ impl ProjectPaths {
     /// Stage the exact tree first. Carry over only real directories that are still ignored by that tree and
     /// do not intersect its tracked paths. Discard the old checkout and any sibling fixtures before publishing.
     /// The slot must be held until the caller is finished with the published checkout.
-    pub fn checkout(&self, cache: &[String], export: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+    pub fn checkout(
+        &self,
+        cache: &[String],
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
         let root = self.check_root();
         fs::create_dir_all(root)?;
         if !directory_path(root, &self.parent, false)? {
@@ -531,11 +726,16 @@ impl ProjectPaths {
         let checkout = self.parent.join("checkout");
         let cache_receipt = ".git/zodchi-check-cache.json";
         let has_previous = directory_path(root, &checkout.join(".git"), false)?;
-        let previous = has_previous.then(|| read_stored(&checkout.join(cache_receipt))).flatten().unwrap_or(Value::Null);
+        let previous = has_previous
+            .then(|| read_stored(&checkout.join(cache_receipt)))
+            .flatten()
+            .unwrap_or(Value::Null);
         let snapshot = Git::new(staging);
         let mut eligible = Vec::new();
         for entry in cache {
-            if directory_path(staging, &staging.join(entry), true)? && ignored_cache(&snapshot, entry)? {
+            if directory_path(staging, &staging.join(entry), true)?
+                && ignored_cache(&snapshot, entry)?
+            {
                 eligible.push(entry);
             }
         }
@@ -554,7 +754,9 @@ impl ProjectPaths {
         let parked = self.parent.with_extension("cache");
         for entry in &eligible {
             let from = checkout.join(entry);
-            if previous.as_array().is_some_and(|paths| paths.iter().any(|path| path == entry.as_str()))
+            if previous
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|path| path == entry.as_str()))
                 && directory_path(&checkout, &from, false)?
             {
                 let to = parked.join(entry);
@@ -569,7 +771,12 @@ impl ProjectPaths {
                 clear_export(&path)?;
             }
         }
-        fs::rename(staging, &checkout).map_err(|e| GatewayError(format!("Cannot publish the check checkout {}: {e}", checkout.display())))?;
+        stage.rename_checkout(&checkout, pause).map_err(|e| {
+            GatewayError(format!(
+                "Cannot publish the check checkout {}: {e}",
+                checkout.display()
+            ))
+        })?;
         remove_stage_marker(staging)?;
         for entry in eligible {
             let from = parked.join(entry);
@@ -583,12 +790,20 @@ impl ProjectPaths {
 }
 
 const CHECK_WORKSPACE: &str = ".git/zodchi-check-workspace.json";
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 struct StagedExport(PathBuf);
 
 pub(crate) fn is_check_stage(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix(".p-"))
-        .is_some_and(|nonce| nonce.len() == 8 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".p-"))
+        .is_some_and(|nonce| {
+            nonce.len() == 8
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 
 fn stage_marker(path: &Path) -> PathBuf {
@@ -654,24 +869,85 @@ impl StagedExport {
             return Ok(Self(path));
         }
     }
+
+    fn rename_checkout(&self, checkout: &Path, mut wait: impl FnMut(u64)) -> io::Result<()> {
+        let parent = self.0.parent().expect("stage parent");
+        let marker = stage_marker(&self.0);
+        let mut delays = [50, 100, 150, 200, 250, 250].into_iter();
+        loop {
+            // The slot is held. Require this stage's marker and check for any new destination entry.
+            if !ordinary_directory(&fs::symlink_metadata(parent)?)
+                || !ordinary_directory(&fs::symlink_metadata(&self.0)?)
+                || !fs::symlink_metadata(&marker)?.is_file()
+            {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "the check stage is no longer owned",
+                ));
+            }
+            match fs::symlink_metadata(checkout) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "destination already exists",
+                    ))
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            match fs::rename(&self.0, checkout) {
+                Err(error)
+                    if cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
+                {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    wait(delay);
+                }
+                result => return result,
+            }
+        }
+    }
 }
 
 impl Drop for StagedExport {
-    fn drop(&mut self) { let _ = clear_repo_check_stage(&self.0); }
+    fn drop(&mut self) {
+        let _ = clear_repo_check_stage(&self.0);
+    }
 }
 
 fn move_cache(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to.parent().expect("cache parent"))?;
-    fs::rename(from, to).map_err(|e| GatewayError(format!("Cannot move the check cache {} to {}: {e}", from.display(), to.display())))
+    fs::rename(from, to).map_err(|e| {
+        GatewayError(format!(
+            "Cannot move the check cache {} to {}: {e}",
+            from.display(),
+            to.display()
+        ))
+    })
 }
 
 fn ignored_cache(snapshot: &Git, entry: &str) -> Result<bool> {
-    let out = snapshot.output(&["-c", "core.excludesFile=", "check-ignore", "--no-index", "-q", "--", &format!("{entry}/")],
-        &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?;
+    let out = snapshot.output(
+        &[
+            "-c",
+            "core.excludesFile=",
+            "check-ignore",
+            "--no-index",
+            "-q",
+            "--",
+            &format!("{entry}/"),
+        ],
+        &[("GIT_LITERAL_PATHSPECS", "0".into())],
+        None,
+    )?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => fail(format!("Git could not check whether {entry:?} is ignored: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        _ => fail(format!(
+            "Git could not check whether {entry:?} is ignored: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
     }
 }
 
@@ -679,7 +955,9 @@ fn ordinary_directory(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 { return false; } // Reparse point.
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        } // Reparse point.
     }
     meta.is_dir()
 }
@@ -687,7 +965,11 @@ fn ordinary_directory(meta: &Metadata) -> bool {
 /// An existing directory path, or a vacant path with ordinary directory ancestors.
 fn directory_path(root: &Path, path: &Path, vacant: bool) -> Result<bool> {
     let mut current = root.to_path_buf();
-    for part in path.strip_prefix(root).expect("path under root").components() {
+    for part in path
+        .strip_prefix(root)
+        .expect("path under root")
+        .components()
+    {
         current.push(part);
         match fs::symlink_metadata(&current) {
             Ok(meta) if ordinary_directory(&meta) => {}
@@ -702,9 +984,16 @@ fn directory_path(root: &Path, path: &Path, vacant: bool) -> Result<bool> {
 pub(crate) fn clear_export(path: &Path) -> Result<()> {
     match remove_entry(path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound
-            && fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound) => Ok(()),
-        Err(error) => fail(format!("Cannot clear the previous check export {}: {error}", path.display())),
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(())
+        }
+        Err(error) => fail(format!(
+            "Cannot clear the previous check export {}: {error}",
+            path.display()
+        )),
     }
 }
 
@@ -717,7 +1006,10 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
     if ordinary_directory(&meta) {
         let result = fs::remove_dir_all(path);
         #[cfg(windows)]
-        if result.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+        {
             // Git's loose objects are read-only on Windows, as some generated files can be.
             remove_read_only_files(path)?;
             return fs::remove_dir_all(path);
@@ -727,7 +1019,8 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x10 != 0 { // Directory link or junction.
+        if meta.file_attributes() & 0x10 != 0 {
+            // Directory link or junction.
             return fs::remove_dir(path);
         }
         if meta.file_attributes() & 0x400 == 0 && meta.permissions().readonly() {
@@ -757,7 +1050,12 @@ fn remove_read_only_file(path: &Path) -> std::io::Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     #[link(name = "kernel32")]
     extern "system" {
-        fn SetFileInformationByHandle(file: *mut c_void, class: i32, info: *mut u32, size: u32) -> i32;
+        fn SetFileInformationByHandle(
+            file: *mut c_void,
+            class: i32,
+            info: *mut u32,
+            size: u32,
+        ) -> i32;
     }
     const DELETE: u32 = 0x0001_0000;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
@@ -767,10 +1065,22 @@ fn remove_read_only_file(path: &Path) -> std::io::Result<()> {
     const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x02;
     const FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE: u32 = 0x10;
     // Delete this directory entry without changing the attributes of any other hardlinks to the file.
-    let file = OpenOptions::new().access_mode(DELETE | FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    let mut flags = FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
-    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FILE_DISPOSITION_INFO_EX, &mut flags, std::mem::size_of::<u32>() as u32) } == 0 {
+    let file = OpenOptions::new()
+        .access_mode(DELETE | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut flags = FILE_DISPOSITION_DELETE
+        | FILE_DISPOSITION_POSIX_SEMANTICS
+        | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX,
+            &mut flags,
+            std::mem::size_of::<u32>() as u32,
+        )
+    } == 0
+    {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -783,10 +1093,20 @@ pub enum Phase {
     Ended,
 }
 
-pub fn record_process(journal: &mut crate::journal::Journal, step: &str, attempt: u32, phase: Phase, pid: u32) -> bool {
+pub fn record_process(
+    journal: &mut crate::journal::Journal,
+    step: &str,
+    attempt: u32,
+    phase: Phase,
+    pid: u32,
+) -> bool {
     let event = match phase {
-        Phase::Started => json!({ "kind": "check started", "step": step, "attempt": attempt, "pid": pid, "start": process_start(pid) }),
-        Phase::Ended => json!({ "kind": "check ended", "step": step, "attempt": attempt, "pid": pid }),
+        Phase::Started => {
+            json!({ "kind": "check started", "step": step, "attempt": attempt, "pid": pid, "start": process_start(pid) })
+        }
+        Phase::Ended => {
+            json!({ "kind": "check ended", "step": step, "attempt": attempt, "pid": pid })
+        }
     };
     journal.append(event).is_ok()
 }
@@ -802,9 +1122,14 @@ pub fn end_group(pid: u32) -> std::result::Result<(), String> {
     #[cfg(unix)]
     {
         // Exit 1 is "no such group" (or not ours): nothing of the check runs there.
-        let status = command_without_window("kill").args(["-KILL", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
+        let status = command_without_window("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status();
         if let Err(e) = status {
-            return Err(format!("kill could not start for the process group {pid}: {e}"));
+            return Err(format!(
+                "kill could not start for the process group {pid}: {e}"
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -815,12 +1140,20 @@ pub fn end_group(pid: u32) -> std::result::Result<(), String> {
 /// Settle commands from earlier attempts before executing checks again.
 pub fn reap_unended(journal: &mut crate::journal::Journal) -> Result<()> {
     let events = journal.events();
-    let open: Vec<_> = events.iter().filter(|start| start["kind"] == "check started")
-        .filter(|start| !events.iter().any(|end| {
-            end["kind"] == "check ended" && end["step"] == start["step"]
-                && end["attempt"] == start["attempt"] && end["pid"] == start["pid"]
-                && end["seq"].as_u64().unwrap_or(0) > start["seq"].as_u64().unwrap_or(0)
-        })).cloned().collect();
+    let open: Vec<_> = events
+        .iter()
+        .filter(|start| start["kind"] == "check started")
+        .filter(|start| {
+            !events.iter().any(|end| {
+                end["kind"] == "check ended"
+                    && end["step"] == start["step"]
+                    && end["attempt"] == start["attempt"]
+                    && end["pid"] == start["pid"]
+                    && end["seq"].as_u64().unwrap_or(0) > start["seq"].as_u64().unwrap_or(0)
+            })
+        })
+        .cloned()
+        .collect();
     for event in open {
         let state = settle_process(&event, event["step"].as_str().unwrap_or("?"))?;
         journal.append(json!({ "kind": "check ended", "step": event["step"], "attempt": event["attempt"], "pid": event["pid"], "reaped": state }))?;
@@ -831,8 +1164,11 @@ pub fn reap_unended(journal: &mut crate::journal::Journal) -> Result<()> {
 fn settle_process(event: &Value, step: &str) -> Result<&'static str> {
     #[cfg(windows)]
     if let Some(name) = event["job"].as_str() {
-        windows_job::settle_named(name)
-            .map_err(|error| GatewayError(format!("Cannot settle the process job of {step} left by an earlier run: {error}.")))?;
+        windows_job::settle_named(name).map_err(|error| {
+            GatewayError(format!(
+                "Cannot settle the process job of {step} left by an earlier run: {error}."
+            ))
+        })?;
         return Ok("stopped");
     }
     let pid = event["pid"].as_i64().unwrap_or(0);
@@ -841,7 +1177,9 @@ fn settle_process(event: &Value, step: &str) -> Result<&'static str> {
     let group = match state {
         "absent" | "stopped" => end_group(pid as u32),
         "other" => Ok(()),
-        _ => Err(format!("it is still running and could not be stopped ({state})")),
+        _ => Err(format!(
+            "it is still running and could not be stopped ({state})"
+        )),
     };
     group.map_err(|why| GatewayError(format!("a check command (pid {pid}) of {step} left by an earlier run: {why}. Stop it, then resume")))?;
     Ok(state)
@@ -868,25 +1206,115 @@ struct CommandExit {
     code: Option<i32>,
     ms: u64,
     note: String,
+    excerpt: Option<String>,
 }
 
 impl CommandExit {
     fn evidence(&self, cmd: &str, source: &str, log: &Path) -> Value {
-        json!({ "command": cmd, "source": source, "exitCode": self.code, "log": log.display().to_string(),
-            "ms": self.ms, "note": self.note })
+        let mut result = json!({ "command": cmd, "source": source, "exitCode": self.code, "log": log.display().to_string(),
+            "ms": self.ms, "note": self.note });
+        if let Some(excerpt) = &self.excerpt {
+            result["safeExcerpt"] = json!(excerpt);
+        }
+        result
     }
+}
+
+/// Interpret the runner's receipt, including older receipts that record failures in the note.
+pub fn command_failure(item: &Value) -> &'static str {
+    match item["exitCode"].as_i64() {
+        // Windows STATUS_DLL_INIT_FAILED can be stored as either signed or unsigned.
+        Some(-1073741502 | 3221225794) => return "shell_start",
+        Some(code) if code != 0 => return "command_exit",
+        _ => {}
+    }
+    match item["note"].as_str().unwrap_or_default() {
+        "the log could not be created" | "the log could not be opened twice" => "log_setup",
+        note if note.starts_with("bash could not start (")
+            || note.starts_with("Cannot create the check process job:")
+            || note.starts_with("Cannot open the check gate:")
+            || note == "The check gate has no input pipe." =>
+        {
+            "process_start"
+        }
+        note if note.starts_with("stopped at its time limit") => "timeout",
+        note if note.starts_with("waiting for it failed:") => "process_wait",
+        _ => "unknown",
+    }
+}
+
+pub const STOPPED_EXCERPT_LIMIT: usize = 1024;
+
+fn stopped_excerpt(mut log: File, cwd: &Path, repo: Option<&Path>) -> Option<String> {
+    let config = zodchi_core::config::Config::new(Some(cwd)).ok()?;
+    let scrubber = crate::input_common::Scrubber::new(&config).ok()?;
+    let places =
+        crate::input_common::places(&config, &[json!({ "root": cwd }), json!({ "root": repo })]);
+    log.rewind().ok()?;
+    let mut screened = false;
+    let excerpt = read_review_output(log, STOPPED_EXCERPT_LIMIT - 80, |raw| {
+        // Control sequences can hide text from both the scrubber and the terminal reader.
+        let raw = raw.replace("\r\n", "\n");
+        if raw
+            .chars()
+            .any(|ch| ch == '\u{fffd}' || ch.is_control() && !matches!(ch, '\n' | '\t'))
+        {
+            return String::new();
+        }
+        let withheld: Vec<_> = scrubber.input_withholdings(&raw).collect();
+        let redacted = crate::input_common::Scrubber::redact_lines(&raw, &withheld);
+        let clean = scrubber.text(&redacted, &places);
+        screened = !clean.trim().is_empty();
+        clean
+    })
+    .ok()?;
+    (screened && excerpt.len() <= STOPPED_EXCERPT_LIMIT).then_some(excerpt)
 }
 
 /// Open the gate only once the child is contained and the journal has its identity.
 /// Return evidence only after the shell and anything it started have been stopped.
-fn run_one(bash: &Path, cmd: &str, cwd: &Path, log: &Path, limit: Duration, environment: &CommandEnvironment<'_>, on_start: impl FnOnce(u32, Option<&str>) -> Result<()>) -> Result<CommandExit> {
+fn run_one(
+    bash: &Path,
+    cmd: &str,
+    cwd: &Path,
+    log: &Path,
+    limit: Duration,
+    environment: &CommandEnvironment<'_>,
+    on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
+) -> Result<CommandExit> {
     let started = Instant::now();
-    let no_start = |note: String| Ok(CommandExit { note, ..CommandExit::default() });
-    let Ok(file) = fs::File::create(log) else { return no_start("the log could not be created".into()) };
+    let no_start = |note: String| {
+        Ok(CommandExit {
+            note,
+            ..CommandExit::default()
+        })
+    };
+    // Keep the new log open through settlement so a path replacement cannot redirect the excerpt.
+    let (file, owned_log) = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(log)
+    {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let Ok(file) = File::create(log) else {
+                return no_start("the log could not be created".into());
+            };
+            (file, false)
+        }
+        Err(_) => return no_start("the log could not be created".into()),
+    };
     let mut c = command_without_window(bash);
-    c.arg("-c").arg(GATE).arg("zodchi-check").arg(cmd).current_dir(cwd);
+    c.arg("-c")
+        .arg(GATE)
+        .arg("zodchi-check")
+        .arg(cmd)
+        .current_dir(cwd);
     keep_environment(&mut c);
-    if let Some(log_dir) = log.parent() { c.env("LOG_DIR", log_dir); }
+    if let Some(log_dir) = log.parent() {
+        c.env("LOG_DIR", log_dir);
+    }
     if let Some(repo) = environment.repo {
         c.env("ZODCHI_VERIFY_REPOSITORY", repo);
     }
@@ -895,13 +1323,20 @@ fn run_one(bash: &Path, cmd: &str, cwd: &Path, log: &Path, limit: Duration, envi
         c.arg(format!("{key}={value}"));
     }
     #[cfg(windows)]
-    let job = windows_job::Job::new().map_err(|error| GatewayError(format!("Cannot create the check process job: {error}.")))?;
+    let job = windows_job::Job::new()
+        .map_err(|error| GatewayError(format!("Cannot create the check process job: {error}.")))?;
     #[cfg(windows)]
-    let spawned = job.spawn(&c, &file).map(|(child, stdin)| (child, Some(stdin)));
+    let spawned = job
+        .spawn(&c, &file)
+        .map(|(child, stdin)| (child, Some(stdin)));
     #[cfg(not(windows))]
     let spawned = {
-        let Ok(err) = file.try_clone() else { return no_start("the log could not be opened twice".into()) };
-        c.stdin(Stdio::piped()).stdout(Stdio::from(file)).stderr(Stdio::from(err));
+        let (Ok(out), Ok(err)) = (file.try_clone(), file.try_clone()) else {
+            return no_start("the log could not be opened twice".into());
+        };
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err));
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -922,15 +1357,24 @@ fn run_one(bash: &Path, cmd: &str, cwd: &Path, log: &Path, limit: Duration, envi
     #[cfg(not(windows))]
     let job_name = None;
     let go = on_start(pid, job_name).and_then(|_| {
-        stdin.as_mut().ok_or_else(|| GatewayError("The check gate has no input pipe.".into()))?
-            .write_all(b"go\n").map_err(|error| GatewayError(format!("Cannot open the check gate: {error}.")))
+        stdin
+            .as_mut()
+            .ok_or_else(|| GatewayError("The check gate has no input pipe.".into()))?
+            .write_all(b"go\n")
+            .map_err(|error| GatewayError(format!("Cannot open the check gate: {error}.")))
     });
     drop(stdin);
     let (code, note, shell_ended) = if go.is_ok() {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => break (status.code(), String::new(), true),
-                Ok(None) if started.elapsed() > limit => break (None, format!("stopped at its time limit of {} s", limit.as_secs()), false),
+                Ok(None) if started.elapsed() > limit => {
+                    break (
+                        None,
+                        format!("stopped at its time limit of {} s", limit.as_secs()),
+                        false,
+                    )
+                }
                 Ok(None) => pause(100),
                 Err(e) => break (None, format!("waiting for it failed: {e}"), false),
             }
@@ -942,7 +1386,9 @@ fn run_one(bash: &Path, cmd: &str, cwd: &Path, log: &Path, limit: Duration, envi
     {
         let _ = shell_ended;
         drop(child);
-        job.settle().map_err(|error| GatewayError(format!("Cannot settle the check process job: {error}.")))?;
+        job.settle().map_err(|error| {
+            GatewayError(format!("Cannot settle the check process job: {error}."))
+        })?;
     }
     #[cfg(not(windows))]
     {
@@ -953,45 +1399,111 @@ fn run_one(bash: &Path, cmd: &str, cwd: &Path, log: &Path, limit: Duration, envi
         }
     }
     go?;
-    Ok(CommandExit { pid: Some(pid), code, ms: started.elapsed().as_millis() as u64, note })
+    let ms = started.elapsed().as_millis() as u64;
+    let excerpt = if owned_log && code != Some(0) {
+        stopped_excerpt(file, cwd, environment.repo)
+    } else {
+        None
+    };
+    Ok(CommandExit {
+        pid: Some(pid),
+        code,
+        ms,
+        note,
+        excerpt,
+    })
 }
 
 /// Runs a list of commands in order, each to its end. Every entry of the evidence holds the command, its source,
 /// its real exit code (null when it did not end by itself) and its log. `on` records the start and the end of each
 /// command; the second value is false when it could not, and then no further command starts.
-pub fn run_list(cmds: &[String], source: &str, cwd: &Path, logs: &Path, limit: Duration, on: &mut dyn FnMut(Phase, u32) -> bool) -> (Vec<Value>, bool) {
+pub fn run_list(
+    cmds: &[String],
+    source: &str,
+    cwd: &Path,
+    logs: &Path,
+    limit: Duration,
+    on: &mut dyn FnMut(Phase, u32) -> bool,
+) -> (Vec<Value>, bool) {
     run_legacy_commands(cmds, source, cwd, logs, limit, false, on)
 }
 
-pub fn run_setup(cmds: &[String], source: &str, cwd: &Path, logs: &Path, limit: Duration, on: &mut dyn FnMut(Phase, u32) -> bool) -> (Vec<Value>, bool) {
+pub fn run_setup(
+    cmds: &[String],
+    source: &str,
+    cwd: &Path,
+    logs: &Path,
+    limit: Duration,
+    on: &mut dyn FnMut(Phase, u32) -> bool,
+) -> (Vec<Value>, bool) {
     run_legacy_commands(cmds, source, cwd, logs, limit, true, on)
 }
 
-fn run_legacy_commands(cmds: &[String], source: &str, cwd: &Path, logs: &Path, limit: Duration, stop_on_failure: bool, on: &mut dyn FnMut(Phase, u32) -> bool) -> (Vec<Value>, bool) {
-    run_commands(cmds, source, cwd, logs, limit, &CommandEnvironment::default(), stop_on_failure, &mut |phase, pid, _| {
-        if on(phase, pid) { Ok(()) } else { fail("Could not record the check process.") }
-    })
+fn run_legacy_commands(
+    cmds: &[String],
+    source: &str,
+    cwd: &Path,
+    logs: &Path,
+    limit: Duration,
+    stop_on_failure: bool,
+    on: &mut dyn FnMut(Phase, u32) -> bool,
+) -> (Vec<Value>, bool) {
+    run_commands(
+        cmds,
+        source,
+        cwd,
+        logs,
+        limit,
+        &CommandEnvironment::default(),
+        stop_on_failure,
+        &mut |phase, pid, _| {
+            if on(phase, pid) {
+                Ok(())
+            } else {
+                fail("Could not record the check process.")
+            }
+        },
+    )
 }
 
+type ProcessObserver<'a> = dyn FnMut(Phase, u32, Option<&str>) -> Result<()> + 'a;
+
 #[allow(clippy::too_many_arguments)]
-pub fn run_commands(cmds: &[String], source: &str, cwd: &Path, logs: &Path, limit: Duration, environment: &CommandEnvironment<'_>, stop_on_failure: bool, on: &mut dyn FnMut(Phase, u32, Option<&str>) -> Result<()>) -> (Vec<Value>, bool) {
+pub fn run_commands(
+    cmds: &[String],
+    source: &str,
+    cwd: &Path,
+    logs: &Path,
+    limit: Duration,
+    environment: &CommandEnvironment<'_>,
+    stop_on_failure: bool,
+    on: &mut ProcessObserver<'_>,
+) -> (Vec<Value>, bool) {
     let bash = find_bash();
     let _ = fs::create_dir_all(logs);
     let mut out = Vec::new();
     for (i, cmd) in cmds.iter().enumerate() {
         let log = command_log(logs, source, i + 1);
-        let exit = run_one(&bash, cmd, cwd, &log, limit, environment, |pid, job| on(Phase::Started, pid, job));
+        let exit = run_one(&bash, cmd, cwd, &log, limit, environment, |pid, job| {
+            on(Phase::Started, pid, job)
+        });
         let exit = match exit {
             Ok(exit) => exit,
             Err(error) => {
                 // A failed start record leaves the gate closed. Keep the attempted command and its log in the evidence.
-                let failed = CommandExit { note: error.0, ..CommandExit::default() };
+                let failed = CommandExit {
+                    note: error.0,
+                    ..CommandExit::default()
+                };
                 out.push(failed.evidence(cmd, source, &log));
                 return (out, false);
             }
         };
         out.push(exit.evidence(cmd, source, &log));
-        if exit.pid.is_some_and(|pid| on(Phase::Ended, pid, None).is_err()) {
+        if exit
+            .pid
+            .is_some_and(|pid| on(Phase::Ended, pid, None).is_err())
+        {
             return (out, false);
         }
         if stop_on_failure && exit.code != Some(0) {
@@ -1102,15 +1614,52 @@ mod windows_job {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
         fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> Handle;
         fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
-        fn QueryInformationJobObject(job: Handle, class: i32, info: *mut c_void, size: u32, returned: *mut u32) -> i32;
+        fn QueryInformationJobObject(
+            job: Handle,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+            returned: *mut u32,
+        ) -> i32;
         fn TerminateJobObject(job: Handle, code: u32) -> i32;
         fn GetCurrentProcess() -> Handle;
-        fn DuplicateHandle(source: Handle, handle: Handle, target: Handle, new: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
-        fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
-        fn UpdateProcThreadAttribute(list: *mut c_void, flags: u32, attribute: usize, value: *mut c_void, size: usize, previous: *mut c_void, returned: *mut usize) -> i32;
+        fn DuplicateHandle(
+            source: Handle,
+            handle: Handle,
+            target: Handle,
+            new: *mut Handle,
+            access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            list: *mut c_void,
+            count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *mut c_void,
+            size: usize,
+            previous: *mut c_void,
+            returned: *mut usize,
+        ) -> i32;
         fn DeleteProcThreadAttributeList(list: *mut c_void);
-        fn CreateProcessW(app: *const u16, command: *mut u16, process_security: *const c_void, thread_security: *const c_void,
-            inherit: i32, flags: u32, env: *const c_void, cwd: *const u16, startup: *mut Startup, info: *mut ProcessInfo) -> i32;
+        fn CreateProcessW(
+            app: *const u16,
+            command: *mut u16,
+            process_security: *const c_void,
+            thread_security: *const c_void,
+            inherit: i32,
+            flags: u32,
+            env: *const c_void,
+            cwd: *const u16,
+            startup: *mut Startup,
+            info: *mut ProcessInfo,
+        ) -> i32;
         fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
         fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
     }
@@ -1118,7 +1667,9 @@ mod windows_job {
     struct Attributes(*mut c_void);
 
     impl Drop for Attributes {
-        fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.0) } }
+        fn drop(&mut self) {
+            unsafe { DeleteProcThreadAttributeList(self.0) }
+        }
     }
 
     pub(super) struct Child {
@@ -1127,7 +1678,9 @@ mod windows_job {
     }
 
     impl Child {
-        pub fn id(&self) -> u32 { self.id }
+        pub fn id(&self) -> u32 {
+            self.id
+        }
 
         pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
             match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
@@ -1160,44 +1713,77 @@ mod windows_job {
             }
             // Null security attributes make this handle non-inheritable.
             let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-            if error.raw_os_error() == Some(183) { // ERROR_ALREADY_EXISTS
+            if error.raw_os_error() == Some(183) {
+                // ERROR_ALREADY_EXISTS
                 return Err(error);
             }
             let mut limits = ExtendedLimits::default();
             limits.basic.flags = KILL_ON_CLOSE;
-            if unsafe { SetInformationJobObject(handle.as_raw_handle(), EXTENDED_LIMITS, (&limits as *const ExtendedLimits).cast(), size_of_val(&limits) as u32) } == 0 {
+            if unsafe {
+                SetInformationJobObject(
+                    handle.as_raw_handle(),
+                    EXTENDED_LIMITS,
+                    (&limits as *const ExtendedLimits).cast(),
+                    size_of_val(&limits) as u32,
+                )
+            } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
             Ok(Self { handle, name })
         }
 
-        pub fn name(&self) -> &str { &self.name }
+        pub fn name(&self) -> &str {
+            &self.name
+        }
 
         pub fn spawn(&self, command: &Command, log: &File) -> io::Result<(Child, PipeWriter)> {
             let (reader, writer) = io::pipe()?;
             let input = inheritable(&reader)?;
             let output = inheritable(log)?;
-            let directory = command.get_current_dir().map(|path| wide(path.as_os_str())).transpose()?;
+            let directory = command
+                .get_current_dir()
+                .map(|path| wide(path.as_os_str()))
+                .transpose()?;
             let mut argv = Vec::new();
             for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
-                if !argv.is_empty() { argv.push(b' ' as u16); }
+                if !argv.is_empty() {
+                    argv.push(b' ' as u16);
+                }
                 quote_arg(arg, &mut argv)?;
             }
             argv.push(0);
             let env = environment(command)?;
 
             let mut size = 0;
-            unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size); }
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size);
+            }
             let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
             let list = storage.as_mut_ptr().cast();
-            if size == 0 || unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0 {
+            if size == 0 || unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
             let mut handles = [input.as_raw_handle(), output.as_raw_handle()];
             let mut jobs = [self.handle.as_raw_handle()];
             let _attributes = Attributes(list);
-            for (attribute, values) in [(HANDLE_LIST, handles.as_mut_slice()), (JOB_LIST, jobs.as_mut_slice())] {
-                if unsafe { UpdateProcThreadAttribute(list, 0, attribute, values.as_mut_ptr().cast(), size_of_val(values), null_mut(), null_mut()) } == 0 {
+            for (attribute, values) in [
+                (HANDLE_LIST, handles.as_mut_slice()),
+                (JOB_LIST, jobs.as_mut_slice()),
+            ] {
+                if unsafe {
+                    UpdateProcThreadAttribute(
+                        list,
+                        0,
+                        attribute,
+                        values.as_mut_ptr().cast(),
+                        size_of_val(values),
+                        null_mut(),
+                        null_mut(),
+                    )
+                } == 0
+                {
                     return Err(io::Error::last_os_error());
                 }
             }
@@ -1209,24 +1795,58 @@ mod windows_job {
             startup.startup.stderr = output.as_raw_handle();
             startup.attributes = list;
             let mut info: ProcessInfo = unsafe { std::mem::zeroed() };
-            let flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+            let flags =
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
             let cwd = directory.as_ref().map_or(null(), |wide| wide.as_ptr());
             // Bash may itself be a launcher. The OS assigns the job before any code in it can run.
-            if unsafe { CreateProcessW(null(), argv.as_mut_ptr(), null(), null(), 1, flags, env.as_ptr().cast(), cwd, &mut startup.startup, &mut info) } == 0 {
+            if unsafe {
+                CreateProcessW(
+                    null(),
+                    argv.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    flags,
+                    env.as_ptr().cast(),
+                    cwd,
+                    &mut startup.startup,
+                    &mut info,
+                )
+            } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
             let _thread = unsafe { OwnedHandle::from_raw_handle(info.thread) };
             let process = unsafe { OwnedHandle::from_raw_handle(info.process) };
-            Ok((Child { id: info.pid, process }, writer))
+            Ok((
+                Child {
+                    id: info.pid,
+                    process,
+                },
+                writer,
+            ))
         }
 
-        pub fn settle(&self) -> io::Result<()> { settle(&self.handle) }
+        pub fn settle(&self) -> io::Result<()> {
+            settle(&self.handle)
+        }
     }
 
     fn inheritable(handle: &impl AsRawHandle) -> io::Result<OwnedHandle> {
         let me = unsafe { GetCurrentProcess() };
         let mut copy = null_mut();
-        if unsafe { DuplicateHandle(me, handle.as_raw_handle(), me, &mut copy, 0, 1, DUPLICATE_SAME_ACCESS) } == 0 {
+        if unsafe {
+            DuplicateHandle(
+                me,
+                handle.as_raw_handle(),
+                me,
+                &mut copy,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
@@ -1235,7 +1855,10 @@ mod windows_job {
     fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
         let mut wide: Vec<_> = value.encode_wide().collect();
         if wide.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "an argument contains a NUL"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an argument contains a NUL",
+            ));
         }
         wide.push(0);
         Ok(wide)
@@ -1249,8 +1872,16 @@ mod windows_job {
         let mut slashes = 0;
         for unit in arg.encode_wide() {
             match unit {
-                0 => return Err(io::Error::new(io::ErrorKind::InvalidInput, "an argument contains a NUL")),
-                BACKSLASH => { slashes += 1; continue; }
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "an argument contains a NUL",
+                    ))
+                }
+                BACKSLASH => {
+                    slashes += 1;
+                    continue;
+                }
                 QUOTE => slashes = slashes * 2 + 1,
                 _ => {}
             }
@@ -1265,13 +1896,18 @@ mod windows_job {
 
     fn environment(command: &Command) -> io::Result<Vec<u16>> {
         let mut block = Vec::new();
-        for (key, value) in command.get_envs().filter_map(|(key, value)| Some((key, value?))) {
+        for (key, value) in command
+            .get_envs()
+            .filter_map(|(key, value)| Some((key, value?)))
+        {
             let mut pair = key.to_os_string();
             pair.push("=");
             pair.push(value);
             block.extend(wide(&pair)?);
         }
-        if block.is_empty() { block.push(0); }
+        if block.is_empty() {
+            block.push(0);
+        }
         block.push(0);
         Ok(block)
     }
@@ -1282,7 +1918,11 @@ mod windows_job {
         if handle.is_null() {
             let error = io::Error::last_os_error();
             // Closing the last handle terminates the associated processes and destroys the job.
-            return if error.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(error) };
+            return if error.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(error)
+            };
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         settle(&handle)
@@ -1290,7 +1930,16 @@ mod windows_job {
 
     fn active_processes(job: Handle) -> io::Result<u32> {
         let mut info = Accounting::default();
-        if unsafe { QueryInformationJobObject(job, BASIC_ACCOUNTING, (&mut info as *mut Accounting).cast(), size_of::<Accounting>() as u32, null_mut()) } == 0 {
+        if unsafe {
+            QueryInformationJobObject(
+                job,
+                BASIC_ACCOUNTING,
+                (&mut info as *mut Accounting).cast(),
+                size_of::<Accounting>() as u32,
+                null_mut(),
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(info.active_processes)
@@ -1307,7 +1956,10 @@ mod windows_job {
         let deadline = Instant::now() + Duration::from_secs(10);
         while active_processes(handle)? != 0 {
             if Instant::now() >= deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "the job still has active processes"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the job still has active processes",
+                ));
             }
             pause(25);
         }
@@ -1329,7 +1981,10 @@ pub struct CheckBatch<'a> {
 }
 
 pub enum CheckOutcome {
-    Finished { checkout: PathBuf, evidence: Vec<Value> },
+    Finished {
+        checkout: PathBuf,
+        evidence: Vec<Value>,
+    },
     Unknown(String),
 }
 
@@ -1342,11 +1997,33 @@ pub(crate) struct AdditionalChecks<'a> {
 type CommandGroup<'a> = (&'a str, &'a [String], bool);
 
 impl CheckBatch<'_> {
-    pub fn run(&self, slot: &mut CheckSlot, journal: &mut Journal, paths: &ProjectPaths, cache: &[String], export: impl FnOnce(&Path) -> Result<()>) -> Result<CheckOutcome> {
-        self.run_prepared(slot, journal, paths, cache, AdditionalChecks::default(), export)
+    pub fn run(
+        &self,
+        slot: &mut CheckSlot,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        cache: &[String],
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<CheckOutcome> {
+        self.run_prepared(
+            slot,
+            journal,
+            paths,
+            cache,
+            AdditionalChecks::default(),
+            export,
+        )
     }
 
-    pub(crate) fn run_prepared(&self, slot: &mut CheckSlot, journal: &mut Journal, paths: &ProjectPaths, cache: &[String], additional: AdditionalChecks<'_>, export: impl FnOnce(&Path) -> Result<()>) -> Result<CheckOutcome> {
+    pub(crate) fn run_prepared(
+        &self,
+        slot: &mut CheckSlot,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        cache: &[String],
+        additional: AdditionalChecks<'_>,
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<CheckOutcome> {
         let groups = [
             ("setup", additional.setup, true),
             (self.checks.0, self.checks.1, false),
@@ -1359,7 +2036,9 @@ impl CheckBatch<'_> {
         let tree = self.tree;
         let intent = journal.last("intent", step, attempt);
         if intent.is_some_and(|event| event["tree"] != tree) {
-            return Ok(CheckOutcome::Unknown("the candidate tree changed after this check attempt began".into()));
+            return Ok(CheckOutcome::Unknown(
+                "the candidate tree changed after this check attempt began".into(),
+            ));
         }
         let mut evidence = match self.recover(journal, &groups) {
             Ok(evidence) => evidence,
@@ -1380,12 +2059,19 @@ impl CheckBatch<'_> {
                 checkout = paths.checkout(cache, |staging| {
                     export(staging)?;
                     if Git::new(staging).rev("HEAD^{tree}")? != tree {
-                        return fail("The verification checkout does not match the pinned candidate tree.");
+                        return fail(
+                            "The verification checkout does not match the pinned candidate tree.",
+                        );
                     }
-                    write_json_atomic(&staging.join(CHECK_WORKSPACE), &json!({ "id": workspace, "tree": tree }))
+                    write_json_atomic(
+                        &staging.join(CHECK_WORKSPACE),
+                        &json!({ "id": workspace, "tree": tree }),
+                    )
                 })?;
             } else {
-                let workspace = intent.and_then(|event| event["workspaceId"].as_str()).unwrap_or("");
+                let workspace = intent
+                    .and_then(|event| event["workspaceId"].as_str())
+                    .unwrap_or("");
                 if !paths.resume_checkout(workspace, tree)? {
                     return Ok(CheckOutcome::Unknown("the checkout of the completed commands was replaced or no longer matches the candidate; pending commands may need its files".into()));
                 }
@@ -1398,9 +2084,15 @@ impl CheckBatch<'_> {
             while let Some((source, cmd, number)) = next_command(&groups, &evidence) {
                 let log = command_log(self.logs, source, number);
                 let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
-                let exit = run_one(&bash, cmd, &checkout, &log, self.limit, &self.environment, |pid, job| {
-                    slot.record_start(journal, event.clone(), pid, job)
-                })?;
+                let exit = run_one(
+                    &bash,
+                    cmd,
+                    &checkout,
+                    &log,
+                    self.limit,
+                    &self.environment,
+                    |pid, job| slot.record_start(journal, event.clone(), pid, job),
+                )?;
                 let result = exit.evidence(cmd, source, &log);
                 event["pid"] = json!(exit.pid);
                 event["result"] = result.clone();
@@ -1414,15 +2106,28 @@ impl CheckBatch<'_> {
     }
 
     /// A start without a result is ambiguous even after reaping. Only replay a complete prefix of receipts.
-    fn recover(&self, journal: &Journal, groups: &[CommandGroup<'_>]) -> std::result::Result<Vec<Value>, String> {
+    fn recover(
+        &self,
+        journal: &Journal,
+        groups: &[CommandGroup<'_>],
+    ) -> std::result::Result<Vec<Value>, String> {
         let mut evidence = Vec::new();
         let mut started = None;
-        let unknown = |index| format!("check command {index} has no matching result for this candidate; inspect the logs before rerunning");
-        for event in journal.events().iter().filter(|event| event["step"] == self.step && event["attempt"] == self.attempt
-            && matches!(event["kind"].as_str(), Some("check started" | "check ended")))
-        {
+        let unknown = |index| {
+            format!("check command {index} has no matching result for this candidate; inspect the logs before rerunning")
+        };
+        for event in journal.events().iter().filter(|event| {
+            event["step"] == self.step
+                && event["attempt"] == self.attempt
+                && matches!(
+                    event["kind"].as_str(),
+                    Some("check started" | "check ended")
+                )
+        }) {
             let index = evidence.len() + 1;
-            let Some((source, cmd, number)) = next_command(groups, &evidence) else { return Err(unknown(index)) };
+            let Some((source, cmd, number)) = next_command(groups, &evidence) else {
+                return Err(unknown(index));
+            };
             if event["tree"] != self.tree || event["commandIndex"] != index {
                 return Err(unknown(index));
             }
@@ -1435,8 +2140,11 @@ impl CheckBatch<'_> {
             } else {
                 let result = &event["result"];
                 let log = command_log(self.logs, source, number);
-                if pid != started || result["command"] != cmd || result["source"] != source
-                    || result["log"] != log.display().to_string() || result.get("exitCode").is_none()
+                if pid != started
+                    || result["command"] != cmd
+                    || result["source"] != source
+                    || result["log"] != log.display().to_string()
+                    || result.get("exitCode").is_none()
                 {
                     return Err(unknown(index));
                 }
@@ -1452,11 +2160,18 @@ impl CheckBatch<'_> {
 }
 
 /// Each group needs successful results from the previous groups. Setup also stops on its first failure.
-fn next_command<'a>(groups: &[CommandGroup<'a>], mut evidence: &[Value]) -> Option<(&'a str, &'a str, usize)> {
+fn next_command<'a>(
+    groups: &[CommandGroup<'a>],
+    mut evidence: &[Value],
+) -> Option<(&'a str, &'a str, usize)> {
     for &(source, commands, stop_on_failure) in groups {
         let index = evidence.len();
         if let Some(command) = commands.get(index) {
-            return (!stop_on_failure || passed(evidence)).then_some((source, command.as_str(), index + 1));
+            return (!stop_on_failure || passed(evidence)).then_some((
+                source,
+                command.as_str(),
+                index + 1,
+            ));
         }
         if !passed(&evidence[..commands.len()]) {
             return None;
@@ -1469,7 +2184,10 @@ fn next_command<'a>(groups: &[CommandGroup<'a>], mut evidence: &[Value]) -> Opti
 /// A stable label for a command in the evidence, such as "args.verify #1".
 pub fn name(evidence: &[Value], i: usize) -> String {
     let source = evidence[i]["source"].as_str().unwrap_or("?");
-    let n = evidence[..=i].iter().filter(|e| e["source"].as_str() == Some(source)).count();
+    let n = evidence[..=i]
+        .iter()
+        .filter(|e| e["source"].as_str() == Some(source))
+        .count();
     format!("{source} #{n}")
 }
 
@@ -1480,17 +2198,43 @@ pub const LEGACY_WITHHELD_LINE: &str = "[a line that may hold a credential is le
 /// it) replaced in any spelling of the path, and every line that may hold a credential (a password, token, key,
 /// secret, cookie or a URL with a user) left out whole.
 pub fn sanitize(text: &str, places: &[(String, &str)]) -> String {
-    let lines = text.lines().map(|line| if credential_line(line) { WITHHELD_LINE } else { line });
+    let lines = text.lines().map(|line| {
+        if credential_line(line) {
+            WITHHELD_LINE
+        } else {
+            line
+        }
+    });
     screen_paths(lines, places)
 }
 
 pub(crate) fn credential_url(line: &str) -> bool {
-    line.match_indices("://").any(|(i, _)| line[i..].split_whitespace().next().is_some_and(|u| u.contains('@')))
+    line.match_indices("://").any(|(i, _)| {
+        line[i..]
+            .split_whitespace()
+            .next()
+            .is_some_and(|u| u.contains('@'))
+    })
 }
 
 pub fn credential_line(line: &str) -> bool {
-    const MARKERS: [&str; 12] = ["password", "passwd", "secret", "token", "api_key", "apikey", "api-key", "authorization", "bearer", "private key", "credential", "cookie"];
-    let low = line.to_ascii_lowercase().replace(LEGACY_WITHHELD_LINE, WITHHELD_LINE);
+    const MARKERS: [&str; 12] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "api-key",
+        "authorization",
+        "bearer",
+        "private key",
+        "credential",
+        "cookie",
+    ];
+    let low = line
+        .to_ascii_lowercase()
+        .replace(LEGACY_WITHHELD_LINE, WITHHELD_LINE);
     credential_url(&low) || MARKERS.iter().any(|m| low.contains(m))
 }
 
@@ -1505,10 +2249,16 @@ pub fn screen_paths<'a>(text: impl Iterator<Item = &'a str>, places: &[(String, 
             // Git for Windows may use the drive letter as the first folder.
             let bytes = fwd.as_bytes();
             if bytes.len() > 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-                spellings.push((format!("/{}{}", (bytes[0] as char).to_ascii_lowercase(), &fwd[2..]), *word));
+                spellings.push((
+                    format!("/{}{}", (bytes[0] as char).to_ascii_lowercase(), &fwd[2..]),
+                    *word,
+                ));
             }
         };
-        for path in [Some(path.clone()), resolved_spelling(Path::new(path))].into_iter().flatten() {
+        for path in [Some(path.clone()), resolved_spelling(Path::new(path))]
+            .into_iter()
+            .flatten()
+        {
             let forward = path.replace('\\', "/");
             let forward = forward.trim_end_matches('/');
             add(forward);
@@ -1568,7 +2318,9 @@ pub fn passed(evidence: &[Value]) -> bool {
 
 /// The end of a log, for the writer that fixes a failure.
 pub fn tail(log: &str, max: usize) -> String {
-    let text = fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let text = fs::read(log)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     tail_text(&text, max)
 }
 
@@ -1585,11 +2337,19 @@ fn tail_text(text: &str, max: usize) -> String {
 
 /// Read from the beginning so the scrubber sees multiline credentials before anything is clipped for review.
 pub fn review_output(log: &Path, budget: usize, clean: impl FnOnce(&str) -> String) -> String {
+    File::open(log)
+        .and_then(|file| read_review_output(file, budget, clean))
+        .unwrap_or_else(|_| "[log unavailable]".into())
+}
+
+fn read_review_output(
+    log: File,
+    budget: usize,
+    clean: impl FnOnce(&str) -> String,
+) -> io::Result<String> {
     const READ_LIMIT: u64 = 128 * 1024;
     let mut bytes = Vec::new();
-    if fs::File::open(log).and_then(|file| file.take(READ_LIMIT + 1).read_to_end(&mut bytes)).is_err() {
-        return "[log unavailable]".into();
-    }
+    log.take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
     let clipped = bytes.len() as u64 > READ_LIMIT;
     if clipped {
         // Keep complete lines from the bounded read. Do not expose an incomplete value at its boundary.
@@ -1597,11 +2357,24 @@ pub fn review_output(log: &Path, budget: usize, clean: impl FnOnce(&str) -> Stri
     }
     let text = clean(&String::from_utf8_lossy(&bytes));
     let excerpt = tail_text(&text, budget);
-    if clipped { format!("{excerpt}\n[remaining log omitted]") } else { excerpt }
+    Ok(if clipped {
+        format!("{excerpt}\n[remaining log omitted]")
+    } else {
+        excerpt
+    })
 }
 
 pub fn temp_dir(run: &str, tag: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("zodchi-flow-{run}-{}-{:08x}", tag.replace([' ', '.'], "-"), rand::random::<u32>()));
+    let root = std::env::temp_dir();
+    // macOS supplies TMPDIR below /var, an alias for /private/var. Use its
+    // physical path so Git's attribute checks can still reject links inside it.
+    #[cfg(unix)]
+    let root = root.canonicalize()?;
+    let dir = root.join(format!(
+        "zodchi-flow-{run}-{}-{:08x}",
+        tag.replace([' ', '.'], "-"),
+        rand::random::<u32>()
+    ));
     fs::create_dir(&dir)?;
     Ok(dir)
 }
@@ -1626,7 +2399,9 @@ mod tests {
     struct Fixture(PathBuf);
 
     impl Fixture {
-        fn new() -> Self { Self(temp_dir("test", "check-slot").unwrap()) }
+        fn new() -> Self {
+            Self(temp_dir("test", "check-slot").unwrap())
+        }
 
         fn journal(&self, id: &str) -> Journal {
             Journal::create(&self.0, id, &json!({})).unwrap()
@@ -1639,7 +2414,9 @@ mod tests {
     }
 
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = clear_export(&self.0); }
+        fn drop(&mut self) {
+            let _ = clear_export(&self.0);
+        }
     }
 
     #[test]
@@ -1649,21 +2426,67 @@ mod tests {
         let missing = fixture.0.join("missing");
         let logs = fixture.0.join("logs");
         let cases = [
-            ("success", "exit 0", &fixture.0, Duration::from_secs(15), Some(0), ""),
-            ("failure", "exit 7", &fixture.0, Duration::from_secs(15), Some(7), ""),
-            ("timeout", "sleep 15", &fixture.0, Duration::from_millis(300), None, "time limit"),
-            ("error", "exit 0", &missing, Duration::from_secs(15), None, "bash could not start"),
+            (
+                "success",
+                "exit 0",
+                &fixture.0,
+                Duration::from_secs(15),
+                Some(0),
+                "",
+            ),
+            (
+                "failure",
+                "exit 7",
+                &fixture.0,
+                Duration::from_secs(15),
+                Some(7),
+                "",
+            ),
+            (
+                "timeout",
+                "sleep 15",
+                &fixture.0,
+                Duration::from_millis(300),
+                None,
+                "time limit",
+            ),
+            (
+                "error",
+                "exit 0",
+                &missing,
+                Duration::from_secs(15),
+                None,
+                "bash could not start",
+            ),
         ];
         for (step, cmd, cwd, limit, exit, note) in cases {
             {
                 let mut slot = fixture.acquire(&mut journal, step);
-                let mut record = |phase, pid, job: Option<&str>| slot.record(&mut journal, step, 1, phase, pid, job);
-                let (evidence, recorded) = run_commands(&[cmd.into()], step, cwd, &logs, limit, &CommandEnvironment::default(), false, &mut record);
+                let mut record = |phase, pid, job: Option<&str>| {
+                    slot.record(&mut journal, step, 1, phase, pid, job)
+                };
+                let (evidence, recorded) = run_commands(
+                    &[cmd.into()],
+                    step,
+                    cwd,
+                    &logs,
+                    limit,
+                    &CommandEnvironment::default(),
+                    false,
+                    &mut record,
+                );
                 assert!(recorded);
                 assert_eq!(evidence[0]["exitCode"], json!(exit), "{evidence:?}");
-                assert!(evidence[0]["note"].as_str().unwrap().contains(note), "{evidence:?}");
+                assert!(
+                    evidence[0]["note"].as_str().unwrap().contains(note),
+                    "{evidence:?}"
+                );
             }
-            let lock = OpenOptions::new().read(true).write(true).open(fixture.0.join("locks/check-slot.lock")).unwrap();
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fixture.0.join("locks/check-slot.lock"))
+                .unwrap();
             assert!(lock.try_lock().is_ok(), "{step} did not release the slot");
         }
     }
@@ -1673,10 +2496,17 @@ mod tests {
         let fixture = Fixture::new();
         let home = fixture.0.join("home");
         let legacy_dir = home.join("locks");
-        let SlotFiles { lock: old_lock, receipt: old_receipt } = open_slot_in(&legacy_dir).unwrap();
+        let SlotFiles {
+            lock: old_lock,
+            receipt: old_receipt,
+        } = open_slot_in(&legacy_dir).unwrap();
         old_lock.try_lock().unwrap();
         let pid = std::process::id();
-        write_json_atomic(&old_receipt, &json!({ "runId": "pinned-run", "pid": pid, "start": process_start(pid) })).unwrap();
+        write_json_atomic(
+            &old_receipt,
+            &json!({ "runId": "pinned-run", "pid": pid, "start": process_start(pid) }),
+        )
+        .unwrap();
         let mut next = Journal::create(&home, "next", &json!({})).unwrap();
         let (observer, _) = Journal::open(&home, "next").unwrap();
         let files = open_slot_in(&fixture.0.join("shared")).unwrap();
@@ -1684,14 +2514,19 @@ mod tests {
         let waiter = std::thread::spawn({
             let home = home.clone();
             move || {
-                let slot = CheckSlot::acquire_open(&home, &mut next, "verify", 1, vec![files]).unwrap();
+                let slot =
+                    CheckSlot::acquire_open(&home, &mut next, "verify", 1, vec![files]).unwrap();
                 (slot, next)
             }
         });
         let until = Instant::now() + Duration::from_secs(10);
         let waiting = loop {
-            if let Some(event) = observer.snapshot().unwrap().into_iter().next() { break Some(event); }
-            if Instant::now() > until { break None; }
+            if let Some(event) = observer.snapshot().unwrap().into_iter().next() {
+                break Some(event);
+            }
+            if Instant::now() > until {
+                break None;
+            }
             pause(25);
         };
         let shared_holder = read_stored(&shared_receipt);
@@ -1700,7 +2535,10 @@ mod tests {
         let waiting = waiting.unwrap();
         assert_eq!(waiting["kind"], "waiting for the check slot");
         assert_eq!(waiting["holder"], "pinned-run");
-        assert_eq!(waiting["holderHome"], std::path::absolute(&home).unwrap().display().to_string());
+        assert_eq!(
+            waiting["holderHome"],
+            std::path::absolute(&home).unwrap().display().to_string()
+        );
         assert_eq!(shared_holder.unwrap()["runId"], "next");
         assert_eq!(next.events()[1]["kind"], "check slot acquired");
         assert_eq!(read_stored(&old_receipt).unwrap()["runId"], "next");
@@ -1722,8 +2560,15 @@ mod tests {
         write_json_atomic(&old_receipt, &previous).unwrap();
         let shared_dir = fixture.0.join("shared");
         let mut next = fixture.journal("next");
-        let error = CheckSlot::acquire_open(&fixture.0, &mut next, "verify", 1, vec![open_slot_in(&shared_dir).unwrap()])
-            .err().unwrap();
+        let error = CheckSlot::acquire_open(
+            &fixture.0,
+            &mut next,
+            "verify",
+            1,
+            vec![open_slot_in(&shared_dir).unwrap()],
+        )
+        .err()
+        .unwrap();
         assert!(error.0.contains("legacy verify"), "{error}");
         assert_eq!(read_stored(&old_receipt), Some(previous));
         assert!(!shared_dir.join("check-slot.json").exists());
@@ -1736,58 +2581,106 @@ mod tests {
         let locks = fixture.0.join("locks");
         fs::create_dir(&locks).unwrap();
         File::create(locks.join("check-slot.lock")).unwrap();
-        let owner = json!({ "runId": "stale", "pid": std::process::id(), "start": "previous process" });
+        let owner =
+            json!({ "runId": "stale", "pid": std::process::id(), "start": "previous process" });
         assert!(!is_current_holder(&owner));
         write_json_atomic(&locks.join("check-slot.json"), &owner).unwrap();
         let mut next = fixture.journal("next");
         let _slot = fixture.acquire(&mut next, "checks 1");
         assert_eq!(next.events()[0]["kind"], "check slot acquired");
-        assert_eq!(read_stored(&locks.join("check-slot.json")).unwrap()["runId"], "next");
+        assert_eq!(
+            read_stored(&locks.join("check-slot.json")).unwrap()["runId"],
+            "next"
+        );
     }
 
     #[test]
     fn a_partial_check_attempt_stops_if_a_command_is_unconfirmed_or_its_checkout_is_gone() {
         let fixture = Fixture::new();
         let mut journal = fixture.journal("run");
-        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo"), repository: None };
+        let paths = ProjectPaths {
+            cache: fixture.0.join("flow-cache/repo"),
+            parent: fixture.0.join("flow-checks/repo"),
+            repository: None,
+        };
         let logs = journal.file("logs");
         let cheap = ["check".into()];
         let verify = ["verify".into()];
         let step = "checks 1";
         let mut slot = fixture.acquire(&mut journal, step);
         let batch = CheckBatch {
-            step, attempt: 1, round: 1, tree: "tree", head: None, logs: &logs, limit: Duration::from_secs(15),
-            environment: CommandEnvironment::default(), checks: ("checks", &cheap), verify: ("args.verify", &verify),
+            step,
+            attempt: 1,
+            round: 1,
+            tree: "tree",
+            head: None,
+            logs: &logs,
+            limit: Duration::from_secs(15),
+            environment: CommandEnvironment::default(),
+            checks: ("checks", &cheap),
+            verify: ("args.verify", &verify),
         };
         journal.append(json!({ "kind": "intent", "step": step, "attempt": 1, "tree": "tree", "workspaceId": "old-checkout" })).unwrap();
         journal.append(json!({ "kind": "check started", "step": step, "attempt": 1, "tree": "tree", "commandIndex": 1, "pid": 42 })).unwrap();
-        let recovered = batch.run(&mut slot, &mut journal, &paths, &[], |_| panic!("a check with unknown outcome cannot run again")).unwrap();
-        assert!(matches!(recovered, CheckOutcome::Unknown(why) if why.contains("no matching result")));
+        let recovered = batch
+            .run(&mut slot, &mut journal, &paths, &[], |_| {
+                panic!("a check with unknown outcome cannot run again")
+            })
+            .unwrap();
+        assert!(
+            matches!(recovered, CheckOutcome::Unknown(why) if why.contains("no matching result"))
+        );
 
         journal.append(json!({ "kind": "check ended", "step": step, "attempt": 1, "tree": "tree", "commandIndex": 1, "pid": 42,
             "result": { "command": cheap[0], "source": "checks", "exitCode": 0, "log": command_log(&logs, "checks", 1) } })).unwrap();
-        let recovered = batch.run(&mut slot, &mut journal, &paths, &[], |_| panic!("pending commands need the original export")).unwrap();
-        assert!(matches!(recovered, CheckOutcome::Unknown(why) if why.contains("checkout of the completed commands was replaced")));
+        let recovered = batch
+            .run(&mut slot, &mut journal, &paths, &[], |_| {
+                panic!("pending commands need the original export")
+            })
+            .unwrap();
+        assert!(
+            matches!(recovered, CheckOutcome::Unknown(why) if why.contains("checkout of the completed commands was replaced"))
+        );
     }
 
     #[test]
     fn completed_check_receipts_survive_replacement_of_the_checkout() {
         let fixture = Fixture::new();
         let mut journal = fixture.journal("run");
-        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo"), repository: None };
+        let paths = ProjectPaths {
+            cache: fixture.0.join("flow-cache/repo"),
+            parent: fixture.0.join("flow-checks/repo"),
+            repository: None,
+        };
         let logs = journal.file("logs");
         let cheap = ["cheap".into()];
         let verify = ["verify".into()];
         let step = "checks 1";
         let mut slot = fixture.acquire(&mut journal, step);
         let batch = CheckBatch {
-            step, attempt: 1, round: 1, tree: "tree", head: None, logs: &logs, limit: Duration::from_secs(15),
-            environment: CommandEnvironment::default(), checks: ("checks", &cheap), verify: ("args.verify", &verify),
+            step,
+            attempt: 1,
+            round: 1,
+            tree: "tree",
+            head: None,
+            logs: &logs,
+            limit: Duration::from_secs(15),
+            environment: CommandEnvironment::default(),
+            checks: ("checks", &cheap),
+            verify: ("args.verify", &verify),
         };
         journal.append(json!({ "kind": "intent", "step": step, "attempt": 1, "tree": "tree", "workspaceId": "old-checkout" })).unwrap();
         let mut expected = Vec::new();
-        for (index, (command, source, code)) in [(&cheap[0], "checks", 0), (&verify[0], "args.verify", 7)].into_iter().enumerate() {
-            let result = CommandExit { code: Some(code), ..CommandExit::default() }.evidence(command, source, &command_log(&logs, source, 1));
+        for (index, (command, source, code)) in
+            [(&cheap[0], "checks", 0), (&verify[0], "args.verify", 7)]
+                .into_iter()
+                .enumerate()
+        {
+            let result = CommandExit {
+                code: Some(code),
+                ..CommandExit::default()
+            }
+            .evidence(command, source, &command_log(&logs, source, 1));
             let mut event = json!({ "kind": "check started", "step": step, "attempt": 1,
                 "tree": "tree", "commandIndex": index + 1, "pid": index + 42 });
             journal.append(event.clone()).unwrap();
@@ -1796,16 +2689,26 @@ mod tests {
             journal.append(event).unwrap();
             expected.push(result);
         }
-        let recovered = batch.run(&mut slot, &mut journal, &paths, &[], |_| panic!("all commands already have receipts")).unwrap();
-        assert!(matches!(recovered, CheckOutcome::Finished { evidence, .. } if evidence == expected));
+        let recovered = batch
+            .run(&mut slot, &mut journal, &paths, &[], |_| {
+                panic!("all commands already have receipts")
+            })
+            .unwrap();
+        assert!(
+            matches!(recovered, CheckOutcome::Finished { evidence, .. } if evidence == expected)
+        );
     }
 
     #[cfg(windows)]
     fn job_fixture(root: &Path, role: &str) -> Command {
         let mut command = command_without_window(std::env::current_exe().unwrap());
         keep_environment(&mut command);
-        command.args(["--exact", "checks::tests::check_job_fixture"]).env("ZODCHI_TEST_CHECK_JOB", role)
-            .env("ZODCHI_TEST_CHECK_JOB_ROOT", root).stdout(Stdio::null()).stderr(Stdio::null());
+        command
+            .args(["--exact", "checks::tests::check_job_fixture"])
+            .env("ZODCHI_TEST_CHECK_JOB", role)
+            .env("ZODCHI_TEST_CHECK_JOB_ROOT", root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         command
     }
 
@@ -1813,7 +2716,11 @@ mod tests {
     fn wait_for_file(path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !path.is_file() {
-            assert!(Instant::now() < deadline, "timed out waiting for {}", path.display());
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
             pause(25);
         }
     }
@@ -1821,14 +2728,21 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn check_job_fixture() {
-        let Ok(role) = std::env::var("ZODCHI_TEST_CHECK_JOB") else { return };
+        let Ok(role) = std::env::var("ZODCHI_TEST_CHECK_JOB") else {
+            return;
+        };
         let root = PathBuf::from(std::env::var_os("ZODCHI_TEST_CHECK_JOB_ROOT").unwrap());
         let ready = root.join("ready");
         if role == "leader" {
             let mut input = [0];
             std::io::stdin().read_exact(&mut input).unwrap();
             assert_eq!(input, *b"g");
-            let _worker = job_fixture(&root, "worker").stdin(Stdio::null()).spawn().unwrap();
+            // The outer test settles the job after the leader exits.
+            let _worker_handle: std::os::windows::io::OwnedHandle = job_fixture(&root, "worker")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap()
+                .into();
             wait_for_file(&ready);
         } else {
             write_json_atomic(&ready, &json!(std::process::id())).unwrap();
@@ -1856,7 +2770,10 @@ mod tests {
             pause(25);
         }
         drop(leader);
-        let worker = read_stored(&fixture.0.join("ready")).unwrap().as_u64().unwrap() as u32;
+        let worker = read_stored(&fixture.0.join("ready"))
+            .unwrap()
+            .as_u64()
+            .unwrap() as u32;
         assert!(zodchi_core::process::alive(worker));
         windows_job::settle_named(job.name()).unwrap();
         fs::write(fixture.0.join("release"), "").unwrap();
@@ -1873,18 +2790,40 @@ mod tests {
         git.run(&["init", "--quiet", "--template="]).unwrap();
         let commit = || {
             git.run(&["add", "-A"]).unwrap();
-            git.run(&["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
-                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]).unwrap();
+            git.run(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ])
+            .unwrap();
             git.rev("HEAD^{tree}").unwrap()
         };
-        fs::write(repo.join(".gitignore"), "rust/target/\ntracked-cache/\nformer-cache/\nignored-extra/\n").unwrap();
+        fs::write(
+            repo.join(".gitignore"),
+            "rust/target/\ntracked-cache/\nformer-cache/\nignored-extra/\n",
+        )
+        .unwrap();
         fs::write(repo.join("tracked.txt"), "baseline").unwrap();
         fs::write(repo.join("removed.txt"), "old revision").unwrap();
         let first = commit();
         let paths = ProjectPaths::new(&fixture.0, &git).unwrap();
         let cache = ["rust/target", "tracked-cache", "former-cache", "unignored"].map(String::from);
-        let old = paths.checkout(&cache, |staging| git.checkout_for_checks(&first, staging)).unwrap();
-        for path in ["rust/target", "tracked-cache", "former-cache", "unignored", "ignored-extra"] {
+        let old = paths
+            .checkout(&cache, |staging| git.checkout_for_checks(&first, staging))
+            .unwrap();
+        for path in [
+            "rust/target",
+            "tracked-cache",
+            "former-cache",
+            "unignored",
+            "ignored-extra",
+        ] {
             fs::create_dir_all(old.join(path)).unwrap();
             fs::write(old.join(path).join("leftover"), "previous check").unwrap();
         }
@@ -1894,19 +2833,45 @@ mod tests {
 
         fs::remove_file(repo.join("removed.txt")).unwrap();
         fs::write(repo.join("tracked.txt"), "candidate").unwrap();
-        fs::write(repo.join(".gitignore"), "rust/target/\ntracked-cache/\nignored-extra/\n").unwrap();
+        fs::write(
+            repo.join(".gitignore"),
+            "rust/target/\ntracked-cache/\nignored-extra/\n",
+        )
+        .unwrap();
         fs::create_dir(repo.join("tracked-cache")).unwrap();
         fs::write(repo.join("tracked-cache/input"), "committed input").unwrap();
-        git.run(&["add", "-f", "--", "tracked-cache/input"]).unwrap();
+        git.run(&["add", "-f", "--", "tracked-cache/input"])
+            .unwrap();
         let second = commit();
-        let checkout = paths.checkout(&cache, |staging| git.checkout_for_checks(&second, staging)).unwrap();
+        let checkout = paths
+            .checkout(&cache, |staging| git.checkout_for_checks(&second, staging))
+            .unwrap();
         assert_eq!(checkout, old);
         assert_eq!(Git::new(&checkout).rev("HEAD^{tree}").unwrap(), second);
-        assert_eq!(fs::read_to_string(checkout.join("tracked.txt")).unwrap(), "candidate");
-        assert_eq!(fs::read_to_string(checkout.join("tracked-cache/input")).unwrap(), "committed input");
-        assert_eq!(fs::read_to_string(checkout.join("rust/target/leftover")).unwrap(), "previous check");
-        for path in ["removed.txt", "untracked.txt", "tracked-cache/leftover", "former-cache", "unignored", "ignored-extra"] {
-            assert!(!checkout.join(path).exists(), "the new checkout still has {path}");
+        assert_eq!(
+            fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+            "candidate"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join("tracked-cache/input")).unwrap(),
+            "committed input"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join("rust/target/leftover")).unwrap(),
+            "previous check"
+        );
+        for path in [
+            "removed.txt",
+            "untracked.txt",
+            "tracked-cache/leftover",
+            "former-cache",
+            "unignored",
+            "ignored-extra",
+        ] {
+            assert!(
+                !checkout.join(path).exists(),
+                "the new checkout still has {path}"
+            );
         }
         assert!(!checkout.with_file_name("sibling-fixture").exists());
         assert!(Git::new(&checkout).dirty().unwrap().is_empty());
@@ -1916,8 +2881,13 @@ mod tests {
         move_cache(&checkout.join("rust/target"), &parked.join("rust/target")).unwrap();
         fs::remove_file(repo.join("tracked-cache/input")).unwrap();
         let third = commit();
-        let checkout = paths.checkout(&cache, |staging| git.checkout_for_checks(&third, staging)).unwrap();
-        assert!(!checkout.join("tracked-cache").exists(), "a previously tracked folder became a cache");
+        let checkout = paths
+            .checkout(&cache, |staging| git.checkout_for_checks(&third, staging))
+            .unwrap();
+        assert!(
+            !checkout.join("tracked-cache").exists(),
+            "a previously tracked folder became a cache"
+        );
         assert!(checkout.join("rust/target/leftover").exists());
         assert!(!parked.exists());
     }
@@ -1927,7 +2897,11 @@ mod tests {
         let fixture = Fixture::new();
         let mut journal = fixture.journal("run");
         let _slot = fixture.acquire(&mut journal, "verify");
-        let paths = ProjectPaths { cache: fixture.0.join("flow-cache/repo"), parent: fixture.0.join("flow-checks/repo"), repository: None };
+        let paths = ProjectPaths {
+            cache: fixture.0.join("flow-cache/repo"),
+            parent: fixture.0.join("flow-checks/repo"),
+            repository: None,
+        };
         let abandoned = paths.parent.join(".p-deadbeef");
         let another_repo = paths.check_root().join("another-repo/.p-deadbeef");
         for stage in [&abandoned, &another_repo] {
@@ -1945,6 +2919,76 @@ mod tests {
         });
         assert_eq!(result.unwrap_err().0, "test export error");
         assert!(!fresh.unwrap().exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_checkout_publication_retries_a_windows_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = Fixture::new();
+        let mut journal = fixture.journal("run");
+        let _slot = fixture.acquire(&mut journal, "verify");
+        let repo = fixture.0.join("flow-checks/repo");
+        fs::create_dir_all(&repo).unwrap();
+        let stage = StagedExport::new(&repo).unwrap();
+        let marker = stage_marker(&stage.0);
+        let checkout = repo.join("checkout");
+        fs::write(stage.0.join("input.txt"), "staged").unwrap();
+        // Open the directory without FILE_SHARE_DELETE to block the rename.
+        let mut handle = Some(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0x3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(&stage.0)
+                .unwrap(),
+        );
+
+        let mut delays = Vec::new();
+        let error = stage
+            .rename_checkout(&checkout, |delay| delays.push(delay))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        assert_eq!(delays, [50, 100, 150, 200, 250, 250]);
+        assert!(marker.is_file() && !checkout.exists());
+
+        let error = stage
+            .rename_checkout(&checkout, |_| {
+                fs::create_dir(&checkout).unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert!(checkout.is_dir() && !checkout.join("input.txt").exists());
+        assert_eq!(
+            fs::read_to_string(stage.0.join("input.txt")).unwrap(),
+            "staged"
+        );
+        fs::remove_dir(&checkout).unwrap();
+
+        let error = stage
+            .rename_checkout(&checkout, |_| {
+                fs::remove_file(&marker).unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(stage.0.is_dir() && !checkout.exists());
+        File::create_new(&marker).unwrap();
+
+        stage
+            .rename_checkout(&checkout, |delay| {
+                assert_eq!(delay, 50);
+                drop(handle.take().expect("only the first rename should fail"));
+            })
+            .unwrap();
+        assert!(handle.is_none() && !stage.0.exists());
+        assert_eq!(
+            fs::read_to_string(checkout.join("input.txt")).unwrap(),
+            "staged"
+        );
+        drop(stage);
+        assert!(!marker.exists());
+        assert!(checkout.is_dir());
     }
 
     #[test]

@@ -7,12 +7,12 @@ Zodchi stores Flow data in `~/.zodchi` or the directory set by `ZODCHI_HOME`.
 | `flow-writers/<run>/` | Writer copies of the repository, including installed dependencies and build output |
 | `flow-candidates/<run>/` | The isolated candidate checkout |
 | `flow-checks/<repo-slug>/` | The stable check checkout and unpublished `.p-*` exports |
-| `flows/<run>/` | Run inputs, events, results and evidence, with scratch files under `tmp/` |
+| `flows/<run>/` | Run inputs, events, results and evidence, with scratch under `tmp/` and native stand-ins under `writer-guard-bin/` |
 | `packages/<repo-slug>/` | File claims and pending application receipts |
 | `dev-builds/<commit>/` | Local development builds |
 | System temporary directory | Check exports named `zodchi-flow-<run>-...` |
 
-When a foreground or detached run has a finished event and a saved result with its claim closed, Zodchi removes its writer copies and check scratch, including `flows/<run>/tmp/`. Waiting runs keep their workspace so they can resume. The journal records the removed paths, their sizes and any cleanup errors in a `cleanup` event. Cleanup leaves the workflow result and exit code intact.
+When a foreground or detached run has a finished event and a saved result with its claim closed, Zodchi removes its writer copies, check scratch, `flows/<run>/tmp/`, and its native writer stand-ins under `writer-guard-bin/`. Waiting runs keep this scratch so they can resume. Writer tool denial receipts remain in `writer-guard-inboxes/` with the journal. The journal records the removed paths, their sizes and any cleanup errors in a `cleanup` event. Cleanup leaves the workflow result and exit code intact.
 
 ## Preview and apply
 
@@ -24,6 +24,13 @@ zodchi flow cleanup --claims --apply
 ```
 
 The default preview prints JSON. Each entry in `items` gives a path, kind, `sizeBytes` and reason. The `kept` list includes protected entries larger than 100 MB, entries skipped because their worker is live, and protected retired journals. `totalBytes` describes the listed items. With `--apply`, successfully deleted or archived entries have `removed: true`. `bytesFreed` sums the sizes of deleted entries. Cleanup skips items for runs with live workers or active run locks and leaves link targets alone.
+
+Preview lists eligible writer stand-ins as `writer-guard-bin`. Cleanup checks the directory layout and pinned tool names.
+This also covers temporary CLI copies and alias directories left before a writer intent was recorded. Cleanup reports
+linked or unexpected paths as errors. `sizeBytes` counts each file once when all its hard links are eligible for deletion.
+If a run becomes live before apply, the skipped entry keeps its size estimate. `bytesFreed` counts removal of the last link,
+including bytes reclaimed before a partial failure. The journal stays available for retry if cleanup cannot finish removing
+its stand-ins.
 
 The command removes applied candidate checkouts and unapproved candidates that have been finished longer than the retention period. It keeps a candidate while an unfinished run names it as `sourceRun`. The Git refs under `refs/zodchi/candidates/` stay available. `--retention-days` takes an integer from 1 through 365 and defaults to 14 days.
 

@@ -1,4 +1,4 @@
-// Select CI coverage from the checked-out PR merge and run the existing e2e driver.
+// Select CI coverage from the checked-out PR merge and dispatch the mixed e2e suite.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -9,7 +9,10 @@ const script = fileURLToPath(import.meta.url);
 const root = path.dirname(path.dirname(script));
 const runner = path.join(root, "scripts/e2e.mjs");
 const scenarioDir = "scripts/e2e/scenarios/";
+const rustScenarioDir = "rust/crates/zodchi-e2e/src/scenarios/";
+const oracleManifest = path.join(root, "scripts/e2e/oracle/manifest.json");
 const full = { mode: "full", scenarios: [] };
+const batchSources = ["gateway-batch", "", "gateway-batch-list-fields"];
 
 const workflowSources = new Map([
   ["acceptance", ["flow-acceptance"]],
@@ -83,9 +86,47 @@ function isDocumentation(file) {
 }
 
 const scenarioName = /^[a-z0-9][a-z0-9-]*$/;
+// Accepted parity cites the paired run, candidate commit and verification receipt.
+const parityReceipt = /^\d{4}-\d{2}-\d{2} .+ Node\/Rust paired run; .+; commit [0-9a-f]{7,40}; flow verify \S+$/;
 
-export async function selectChanges(files, versionOnly = new Set()) {
+// Programmatic callers can provide a fixture file that goes through the same manifest checks.
+export function loadCoverage(coverageManifest = oracleManifest) {
+  const { scenarios, runner: manifestRunner } = JSON.parse(fs.readFileSync(coverageManifest, "utf8"));
+  const nativeOnly = manifestRunner === "rust";
+  if (manifestRunner !== undefined && !nativeOnly) throw new Error("Unsupported e2e manifest runner");
+  const pinned = new Map();
+  const ports = new Map();
+  for (const { id, source, rust, provisional } of scenarios) {
+    if (typeof id !== "string" || !scenarioName.test(id) || pinned.has(id)) {
+      throw new Error(`Invalid or duplicate scenario in the oracle manifest: ${id}`);
+    }
+    pinned.set(id, source);
+    if (!nativeOnly && (provisional || rust?.provisional || typeof rust?.file !== "string" || !rust.file.trim() ||
+        typeof rust.parity !== "string" || !parityReceipt.test(rust.parity) ||
+        /\b(?:provisional|unproven|pending|fail(?:ed|ure)?|blocked|skip(?:ped)?)\b/i.test(rust.parity))) continue;
+    if (!/^scripts\/e2e(?:\.mjs|\/scenarios\/[a-z0-9-]+\.mjs)$/.test(source) ||
+        typeof rust?.file !== "string" || !rust.file.startsWith(rustScenarioDir) || !/^[a-z0-9_-]+\.rs$/.test(rust.file.slice(rustScenarioDir.length)) ||
+        !fs.statSync(path.join(root, rust.file), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`Invalid source mapping or missing Rust file for configured port ${id}: ${rust?.file}`);
+    }
+    ports.set(id, { source, file: rust.file });
+  }
+  return { pinned, ports, nativeOnly };
+}
+
+async function readRegistrations(file) {
+  const module = path.join(root, file);
+  if (!fs.existsSync(module)) return [];
+  const { default: register } = await import(pathToFileURL(module).href);
+  const registered = [];
+  // Scenario modules register callbacks here. The e2e driver invokes them later.
+  await register({ ROOT: root, scenario: name => registered.push(name) });
+  return registered;
+}
+
+export async function selectChanges(files, versionOnly = new Set(), readSource = readRegistrations, coverageManifest) {
   if (!files.length) return full;
+  const { pinned, ports } = loadCoverage(coverageManifest);
   const sources = new Set();
   const names = new Set();
   for (const file of files) {
@@ -100,30 +141,37 @@ export async function selectChanges(files, versionOnly = new Set()) {
       if (crate === "code-package") for (const name of inlineCodePackage) names.add(name);
       continue;
     }
+    if (file.startsWith(rustScenarioDir)) {
+      const mapped = [...ports].filter(([, port]) => port.file === file);
+      if (!mapped.length) return full;
+      for (const [id] of mapped) names.add(id);
+      continue;
+    }
     const module = file.startsWith(scenarioDir) && /^([a-z0-9-]+)\.mjs$/.exec(file.slice(scenarioDir.length));
     if (!module) return full;
-    sources.add(module[1]);
-    if (module[1] === "gateway-batch") sources.add("gateway-batch-list-fields");
+    sources.add(module[1] === "gateway-batch" ? batchSources : module[1]);
   }
-  if (!sources.size) return { mode: "skip", scenarios: [] };
-
   try {
     for (const source of sources) {
-      const [module, prefix = ""] = Array.isArray(source) ? source : [source];
-      const url = pathToFileURL(path.join(root, scenarioDir, module + ".mjs"));
-      const { default: register } = await import(url.href);
-      const registered = [];
-      // Scenario modules register callbacks here. The e2e driver invokes them later.
-      await register({ ROOT: root, scenario: name => registered.push(name) });
-      const matching = registered.filter(name => name.startsWith(prefix));
+      const [module, prefix = "", companion] = Array.isArray(source) ? source : [source];
+      const matching = [];
+      for (const name of companion ? [module, companion] : [module]) {
+        const file = scenarioDir + name + ".mjs";
+        const registered = await readSource(file);
+        matching.push(...registered.filter(id => id.startsWith(prefix)));
+        // Keep pinned IDs required even if their Node registration disappears.
+        for (const [id, pinnedSource] of pinned) {
+          if (pinnedSource === file && id.startsWith(prefix)) matching.push(id);
+        }
+      }
       if (!matching.length || !matching.every(name => scenarioName.test(name))) return full;
       for (const name of matching) names.add(name);
     }
   } catch {
-    // A deleted scenario file or an unrecognized registration runs the full suite.
+    // If a module cannot be inspected, let the full suite check coverage.
     return full;
   }
-  return { mode: "selected", scenarios: [...names].sort() };
+  return names.size ? { mode: "selected", scenarios: [...names].sort() } : { mode: "skip", scenarios: [] };
 }
 
 async function selectPullRequest() {
@@ -249,63 +297,398 @@ export function phaseShardLabel(number, index) {
   return { display: `Phase ${number}, shard ${index + 1}`, trace: `phase-${number}-shard-${index + 1}` };
 }
 
-function listAllScenarios() {
+function checkedRegistry(names, label) {
+  if (!Array.isArray(names) || !names.every(name => typeof name === "string" && scenarioName.test(name)) ||
+      new Set(names).size !== names.length) {
+    throw new Error(`Invalid or duplicate IDs in the ${label} scenario listing`);
+  }
+  return new Set(names);
+}
+
+function listNodeScenarios(node) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-list-"));
   try {
     // The runner prints its complete registry for an unknown name, before any build or scenario.
     const sentinel = ":ci-list-scenarios:";
-    const listing = spawnSync(process.execPath, [runner, "--no-build", "--out", path.join(scratch, "traces"), sentinel], {
+    const [program, ...args] = node;
+    const listing = spawnSync(program, [...args, "--no-build", "--out", path.join(scratch, "traces"), sentinel], {
       cwd: root,
       encoding: "utf8",
       env: { ...process.env, TMP: scratch, TEMP: scratch, TMPDIR: scratch },
       timeout: 30_000,
     });
-    const prefix = `No scenario ${sentinel}. Scenarios: `;
+    const prefix = `No scenario ${sentinel}. Scenarios:`;
     const message = listing.stderr?.trim();
-    if (listing.status !== 1 || !message?.startsWith(prefix)) return [];
-    const names = message.slice(prefix.length).split(", ");
-    return names.every(name => scenarioName.test(name)) ? [...new Set(names)] : [];
+    if (listing.status !== 1 || (message !== prefix && !message?.startsWith(prefix + " "))) {
+      throw new Error(`Could not list Node scenarios: ${listing.error?.code ?? listing.signal ?? `exit ${listing.status}`}`);
+    }
+    const names = message.slice(prefix.length).trim();
+    return checkedRegistry(names ? names.split(", ") : [], "Node");
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-function runShard(names, out) {
-  const args = [runner, "--cargo-profile", "dev", "--no-build", "--out", out];
-  if (process.platform === "win32") {
-    // The driver treats --bin-dir as a source and copies binaries into its own scratch directory on Windows.
-    const target = process.env.CARGO_TARGET_DIR || "rust/target";
-    args.push("--bin-dir", path.resolve(root, target, "debug"));
+function listRustScenarios([program, ...args]) {
+  const listing = spawnSync(program, [...args, "--list"], { cwd: root, encoding: "utf8", timeout: 30_000 });
+  if (listing.status !== 0) {
+    throw new Error(`Could not list Rust scenarios: ${listing.error?.code ?? listing.signal ?? `exit ${listing.status}`}`);
   }
+  let names;
+  try {
+    names = JSON.parse(listing.stdout);
+  } catch {
+    throw new Error("Could not parse the Rust scenario listing");
+  }
+  return checkedRegistry(names, "Rust");
+}
+
+const combinedStatus = codes => codes.includes(1) ? 1 : codes.includes(2) ? 2 : 0;
+const exe = name => name + (process.platform === "win32" ? ".exe" : "");
+
+function runChild([program, ...prefix], args, env = process.env, stdio = "inherit") {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, [...args, ...names], { cwd: root, stdio: "inherit" });
+    const child = spawn(program, [...prefix, ...args], { cwd: root, env, stdio, windowsHide: true });
     child.once("error", error => {
-      console.error(error.message);
-      resolve(1);
+      resolve({ status: 1, exitCode: null, signal: null, error: error.message });
     });
-    child.once("exit", code => resolve(code === 0 || code === 2 ? code : 1));
+    child.once("close", (exitCode, signal) => {
+      if (exitCode === -1073741502 || exitCode === 3221225794) {
+        const error = `${path.basename(program)} could not initialize (0xC0000142, exit ${exitCode})`;
+        resolve({ status: 2, exitCode, signal, error });
+      } else {
+        resolve({ status: exitCode === 0 || exitCode === 2 ? exitCode : 1, exitCode, signal });
+      }
+    });
   });
 }
 
-async function runE2e(plan, out) {
-  const count = shardCount(process.env.CI_E2E_SHARDS, os.availableParallelism?.() ?? os.cpus().length);
+async function runNodeShard(names, out, { node, binDir }) {
+  if (!names.length) return 0;
+  for (const name of names) fs.rmSync(path.join(out, `${name}.log`), { force: true });
+  const { status: code, error } = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, ...names]);
+  if (error) console.error(shortDiagnostic(redact(error)));
+  if (code !== 0) return code;
+  const missing = names.filter(name => !fs.existsSync(path.join(out, `${name}.log`)));
+  if (missing.length) console.error(`Missing Node traces: ${missing.join(", ")}`);
+  return missing.length ? 1 : 0;
+}
+
+const homePaths = [os.homedir(), process.env.HOME, process.env.USERPROFILE].filter(home => home && home.length > 3);
+const homePrefixes = new RegExp([
+  String.raw`[a-z]:[/\\]+Users[/\\]+[^/\\\r\n"']+`,
+  String.raw`/(?:home|Users)/[^/\r\n"']+|/root(?=/|$)`,
+  ...new Set(homePaths.map(home => home.split(/[/\\]/)
+    .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[/\\\\]+"))),
+].join("|"), "gi");
+
+const redact = text => text.replace(homePrefixes, "<home>")
+  .replace(/zs_[A-Za-z0-9_-]+/g, "zs_<redacted>").replace(/(Bearer\s+)\S+/gi, "$1<redacted>");
+
+function displayPath(file) {
+  const relative = path.relative(root, file);
+  return redact(path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep) ? file : relative);
+}
+
+function shortDiagnostic(text) {
+  return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ").trim().replace(/^(.{240}).+$/u, "$1…");
+}
+
+function runnerSummary(stderr) {
+  const lines = stderr.trimEnd().split(/\r?\n/);
+  // The harness displays an io::Error. Git errors and panics can include raw
+  // subprocess output or assertion values on subsequent lines.
+  if (lines.some(line => /^thread .* panicked at /.test(line))) return "runner panicked";
+  const git = lines.map(line => /^git(?: hash-object)? failed \((?:Some\(-?\d+\)|None)\)(?=:)/.exec(line)?.[0]).findLast(Boolean);
+  if (git) return git;
+  const terminal = lines.at(-1);
+  if (/^(?:assertion failed: |timed out waiting for |command timed out$|STATUS_DLL_INIT_FAILED$)/.test(terminal)) {
+    return shortDiagnostic(terminal.split(/[{\[]/, 1)[0]);
+  }
+  const osError = /\(os error -?\d+\)$/.exec(terminal);
+  return osError ? `runner I/O error ${osError[0]}` : "";
+}
+
+function expectedPlatformSkip(name, record) {
+  if (process.platform !== "win32") {
+    return ["cli-job-object-without-breakaway", "cli-worker-outlives-job-object"].includes(name) && record.skip === "Windows only";
+  }
+  if (name === "server-stop") return record.reason === "POSIX signals and processes only";
+  return name === "cli-worker-outlives-job-object" && [
+    "the job object around this process cannot be read",
+    "the job object around this process forbids breakaway, so no worker can leave one here",
+  ].includes(record.skip);
+}
+
+function publishRustTrace(name, raw, trace, code) {
+  const receipt = path.join(raw, `${name}.json`);
+  if (!fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory() ||
+      !fs.lstatSync(receipt, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error("missing regular scenario receipt");
+  }
+  const contents = fs.readFileSync(receipt, "utf8");
+  let record;
+  try {
+    record = JSON.parse(contents);
+  } catch {
+    throw new Error("invalid JSON in scenario receipt");
+  }
+  const platformSkip = code === 0 && record?.verdict === "skip" && expectedPlatformSkip(name, record);
+  if (record?.scenario !== name || !Array.isArray(record.commands) || !Array.isArray(record.assertions) ||
+      (!platformSkip && record.verdict !== ["pass", "fail", "blocked"][code])) {
+    throw new Error("scenario receipt disagrees with the Rust runner");
+  }
+  // Keep raw byte arrays and input snapshots for the local parity oracle.
+  const rawFields = new Set(["stdoutBytes", "stderrBytes", "inputBytes", "waveInputs"]);
+  const sanitized = JSON.stringify(record, (key, value) => {
+    if (rawFields.has(key)) return undefined;
+    return typeof value === "string" ? redact(value) : value;
+  }, 2);
+  fs.writeFileSync(trace, sanitized + "\n");
+}
+
+const logLimit = 64 * 1024;
+const headLimit = logLimit / 4;
+const tailLimit = logLimit - headLimit;
+const tailContext = 6; // Enough to see a Bearer prefix crossing the tail boundary.
+const truncationMarker = "[diagnostic truncated]\n";
+
+function boundedExcerpt(head, tail) {
+  const beginning = Buffer.from(head);
+  if (tail === undefined && beginning.length <= logLimit) return head;
+  const headWindow = beginning.subarray(0, headLimit);
+  const start = headWindow.subarray(0, headWindow.lastIndexOf(10) + 1);
+  const end = Buffer.from(tail ?? head);
+  const offset = Math.max(0, end.length - (logLimit - start.length - truncationMarker.length));
+  const tailWindow = end.subarray(offset);
+  const firstBreak = tailWindow.indexOf(10);
+  const suffix = offset === 0 || end[offset - 1] === 10
+    ? tailWindow
+    : tailWindow.subarray(firstBreak === -1 ? tailWindow.length : firstBreak + 1);
+  return start.toString("utf8") + truncationMarker + suffix.toString("utf8");
+}
+
+function publishRustLog(source, target) {
+  try {
+    const fd = fs.openSync(source, "r");
+    let excerpt;
+    try {
+      const size = fs.fstatSync(fd).size;
+      const read = (length, position) => {
+        const buffer = Buffer.alloc(length);
+        const count = fs.readSync(fd, buffer, 0, length, position);
+        return buffer.toString("utf8", 0, count);
+      };
+      if (size <= logLimit) {
+        excerpt = boundedExcerpt(redact(read(size, 0)));
+      } else {
+        const head = read(headLimit, 0);
+        const tailOffset = Math.max(headLimit, size - tailLimit - tailContext);
+        const tail = read(size - tailOffset, tailOffset);
+        const firstBreak = tail.indexOf("\n");
+        // Keep whole lines at the cuts. The discarded partial line can end with a
+        // Bearer prefix (even when split by the cut), followed by a token on the next line.
+        const before = firstBreak === -1 ? "" : tail.slice(0, firstBreak).trimEnd().toLowerCase();
+        let end = firstBreak === -1 ? "" : redact(tail.slice(firstBreak + 1));
+        if (end && (before.endsWith("bearer") || "bearer".endsWith(before))) {
+          end = end.replace(/^(\s*)\S+/, "$1<redacted>");
+        }
+        excerpt = boundedExcerpt(redact(head.slice(0, head.lastIndexOf("\n") + 1)), end);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.writeFileSync(target, excerpt);
+    return excerpt;
+  } catch (error) {
+    console.error(`Could not publish Rust log: ${shortDiagnostic(redact(error.message))}`);
+    return "";
+  }
+}
+
+function publishRustDiagnostics(name, raw, out, result, receiptError) {
+  const diagnostic = fs.mkdtempSync(path.join(out, `${name}-diagnostics-`));
+  fs.writeFileSync(path.join(diagnostic, "diagnostic.json"),
+    JSON.stringify({ scenario: name, ...result, error: result.error && redact(result.error), receiptError }, null, 2) + "\n");
+  let stderr = "";
+  if (fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory()) {
+    // The harness puts command streams in --out or a direct pending-N subdirectory.
+    // The isolated world is a sibling of --out. Only regular, known log paths are published.
+    const commandLog = /^\d+\.(?:stdout|stderr)$/;
+    for (const entry of fs.readdirSync(raw, { withFileTypes: true })) {
+      const source = path.join(raw, entry.name);
+      if (entry.isFile() && (commandLog.test(entry.name) || /^runner\.(?:stdout|stderr)$/.test(entry.name) || entry.name === `${name}.log`)) {
+        const excerpt = publishRustLog(source, path.join(diagnostic, entry.name));
+        if (entry.name === "runner.stderr") stderr = excerpt;
+      } else if (entry.isDirectory() && /^pending-\d+$/.test(entry.name)) {
+        const logs = fs.readdirSync(source, { withFileTypes: true }).filter(log => log.isFile() && commandLog.test(log.name));
+        if (!logs.length) continue;
+        const target = path.join(diagnostic, entry.name);
+        fs.mkdirSync(target);
+        for (const log of logs) publishRustLog(path.join(source, log.name), path.join(target, log.name));
+      }
+    }
+  }
+  const reason = (result.status === 0 && receiptError) || (result.error && shortDiagnostic(redact(result.error))) ||
+    runnerSummary(stderr) || receiptError || (result.status === 2 ? "runner blocked" : "runner failed");
+  console.error(`Rust ${name}: ${reason}. Diagnostics: ${displayPath(diagnostic)}`);
+}
+
+const standardUserCases = new Set([
+  "flow-ops-script", "flow-ops-script-resume", "flow-ops-script-scoped-repair",
+  "flow-ops-script-no-repair-on-tools", "flow-ops-script-recovery",
+]);
+
+async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot, hostOwnsFlowWorkers }) {
+  const raw = path.join(scratch, name, "out");
+  const world = scratchRoot || path.join(scratch, name, "world");
+  const trace = path.join(out, `${name}.json`);
+  fs.mkdirSync(raw, { recursive: true });
+  if (scratchRoot) {
+    if (fs.readdirSync(world).length) throw new Error("scratch root must be empty");
+  } else {
+    fs.mkdirSync(world);
+  }
+  fs.rmSync(trace, { force: true });
+
+  // File-backed capture avoids waiting for a detached worker to close an inherited pipe.
+  const stdout = fs.openSync(path.join(raw, "runner.stdout"), "w");
+  let result;
+  try {
+    const stderr = fs.openSync(path.join(raw, "runner.stderr"), "w");
+    try {
+      const env = { ...process.env, ZODCHI_E2E_ROOT: root };
+      if (process.platform === "win32" && hostOwnsFlowWorkers) {
+        env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS = "1";
+      }
+      const handles = ["inherit", stdout, stderr];
+      if (process.platform === "win32" && hostOwnsFlowWorkers &&
+          env.CI_E2E_WINDOWS_STANDARD_USER === "1" && standardUserCases.has(name)) {
+        result = await runChild(["pwsh"], ["-NoProfile", "-NonInteractive", "-File",
+          path.join(root, "scripts/ci-windows-ops.ps1"), "-Harness", rust[0], "-Bin", binDir,
+          "-Trace", raw, "-Scratch", world, "-Scenario", name], env, handles);
+      } else {
+        result = await runChild(rust, ["--bin-dir", binDir, "--out", raw, "--scratch-root", world, name],
+          env, handles);
+      }
+    } finally {
+      fs.closeSync(stderr);
+    }
+  } finally {
+    fs.closeSync(stdout);
+  }
+
+  const { status: code } = result;
+  let receiptError = null;
+  try {
+    publishRustTrace(name, raw, trace, code);
+    if (record) fs.copyFileSync(path.join(raw, name + ".json"), record);
+  } catch (error) {
+    receiptError = shortDiagnostic(redact(error.message));
+  }
+  if (code !== 0 || receiptError !== null) {
+    try {
+      publishRustDiagnostics(name, raw, out, result, receiptError);
+    } catch (error) {
+      console.error(`Could not publish Rust diagnostics for ${name}: ${shortDiagnostic(redact(error.message))}`);
+    }
+  }
+  console.log(`Rust ${name}: exit ${result.exitCode ?? result.signal ?? "unavailable"}`);
+  return code === 0 && receiptError !== null ? 1 : code;
+}
+
+async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers }) {
+  if (!names.length) return 0;
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-rust-"));
+  let status = 1;
+  try {
+    fs.mkdirSync(out, { recursive: true });
+    let runBinDir = binDir;
+    if (process.platform === "win32") {
+      // Detached workers can hold the executable open after the harness exits.
+      runBinDir = path.join(scratch, "bin");
+      fs.mkdirSync(runBinDir);
+      for (const name of ["zodchi", "zodchi-server", "zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow"].map(exe)) {
+        fs.copyFileSync(path.join(binDir, name), path.join(runBinDir, name));
+      }
+    }
+    const results = [];
+    for (const name of names) {
+      const result = await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot, hostOwnsFlowWorkers });
+      results.push(result);
+      if (result === 0 && !keep) removeScratchCopy(path.join(scratch, name));
+    }
+    status = combinedStatus(results);
+    return status;
+  } finally {
+    if (status === 0 && !keep) {
+      removeScratchCopy(scratch);
+    } else {
+      if (!keep && process.platform === "win32") removeScratchCopy(path.join(scratch, "bin"));
+      console.log(`Kept Rust scratch for inspection: ${displayPath(scratch)}`);
+    }
+  }
+}
+
+function removeScratchCopy(ownedPath) {
+  try {
+    fs.rmSync(ownedPath, { recursive: true, force: true, maxRetries: 5 });
+  } catch {
+    console.log(`Rust scratch still in use: ${displayPath(ownedPath)}`);
+  }
+}
+
+async function runShard(names, out, runners, ports) {
+  const node = await runNodeShard(names.filter(name => !ports.has(name)), out, runners);
+  const rust = await runRustShard(names.filter(name => ports.has(name)), path.join(out, "rust"), runners);
+  return combinedStatus([node, rust]);
+}
+
+export async function runE2e(plan, out, {
+  env = process.env,
+  binDir = path.resolve(env.CI_E2E_BIN_DIR || path.resolve(root, env.CARGO_TARGET_DIR || "rust/target", "debug")),
+  node = [process.execPath, runner],
+  rust = [path.join(binDir, exe("zodchi-e2e"))],
+  coverageManifest,
+  hostOwnsFlowWorkers = false,
+  keep = false, record, scratchRoot,
+} = {}) {
+  if (plan.mode === "skip") return 0;
+  if (!["full", "selected"].includes(plan.mode) || !Array.isArray(plan.scenarios)) {
+    throw new Error("Invalid CI e2e plan");
+  }
+  if ((record || scratchRoot) && (plan.mode !== "selected" || plan.scenarios.length !== 1 || !record)) {
+    throw new Error("Recording requires one selected scenario and a destination file");
+  }
+  const { pinned, ports, nativeOnly } = loadCoverage(coverageManifest);
+  const nodeNames = nativeOnly ? new Set() : listNodeScenarios(node);
+  const rustNames = ports.size ? listRustScenarios(rust) : new Set();
+  for (const id of ports.keys()) {
+    if (!rustNames.has(id)) throw new Error(`Configured port ${id} is missing from the Rust registry`);
+  }
+  if (nativeOnly) for (const id of rustNames) {
+    if (!pinned.has(id)) throw new Error(`Rust scenario ${id} is missing from the coverage manifest`);
+  }
+  const available = new Set([...nodeNames, ...ports.keys()]);
+  const required = plan.mode === "full" ? pinned.keys() : plan.scenarios;
+  for (const id of required) {
+    if (!available.has(id)) throw new Error(`Scenario ${id} is missing from the eligible CI registries`);
+  }
+  const names = plan.mode === "selected" ? plan.scenarios : [...available];
+  const count = shardCount(env.CI_E2E_SHARDS, os.availableParallelism?.() ?? os.cpus().length);
   const seconds = loadDurations();
   const duration = durationLookup(seconds);
-  const names = plan.mode === "selected" ? plan.scenarios : listAllScenarios();
-  if (!names.length && plan.mode !== "selected") {
-    console.warn("Scenario listing unavailable. Running the driver with its default full suite.");
-    if (process.env.CI_E2E_SHARD !== undefined) throw new Error("Cannot distribute an unavailable scenario listing");
-    return await runShard([], path.join(out, "shard-1"));
-  }
-  const index = process.env.CI_E2E_SHARD;
+  const runners = { node, rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers };
+  const traces = path.resolve(out);
+  const index = env.CI_E2E_SHARD;
   if (index !== undefined) {
-    const browserCount = browserShardCount(process.env.CI_E2E_BROWSER_SHARDS);
+    const browserCount = browserShardCount(env.CI_E2E_BROWSER_SHARDS);
     if (!/^(0|[1-9][0-9]?)$/.test(index) || Number(index) >= count + browserCount) {
       throw new Error("CI_E2E_SHARD must be from 0 to CI_E2E_BROWSER_SHARDS + CI_E2E_SHARDS - 1");
     }
     const shard = ciShardPlan(names, count, seconds, browserCount)[Number(index)];
     console.log(`CI shard ${index}: ${shard.length} scenarios: ${shard.join(", ")}`);
-    return shard.length ? await runShard(shard, path.join(out, `shard-${index}`)) : 0;
+    return await runShard(shard, path.join(traces, `shard-${index}`), runners, ports);
   }
   const phases = phasePlan(names, count, seconds);
   for (const { number, shards } of phases) for (const [i, shard] of shards.entries()) {
@@ -314,9 +697,10 @@ async function runE2e(plan, out) {
   }
   const results = [];
   for (const { number, shards } of phases) {
-    results.push(...await Promise.all(shards.map((shard, i) => runShard(shard, path.join(out, phaseShardLabel(number, i).trace)))));
+    results.push(...await Promise.all(shards.map((shard, i) =>
+      runShard(shard, path.join(traces, phaseShardLabel(number, i).trace), runners, ports))));
   }
-  return results.includes(1) ? 1 : Math.max(0, ...results);
+  return combinedStatus(results);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === script) {
@@ -327,7 +711,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === script) {
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `mode=${plan.mode}\nplan=${JSON.stringify(plan)}\n`);
   } else if (command === "run" && out) {
     const plan = JSON.parse(process.env.CI_E2E_PLAN);
-    process.exitCode = await runE2e(plan, out);
+    // The CI step waits for every Rust scenario while the runner's Windows job stays open.
+    process.exitCode = await runE2e(plan, out, { hostOwnsFlowWorkers: true });
   } else {
     throw new Error("Expected select or run <trace-directory>");
   }

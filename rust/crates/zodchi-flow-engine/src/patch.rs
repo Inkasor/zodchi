@@ -49,7 +49,14 @@ fn opt_str(v: &Value, k: &str) -> std::result::Result<Option<String>, String> {
 fn str_list(v: &Value, k: &str) -> std::result::Result<Vec<String>, String> {
     match v.get(k) {
         None | Some(Value::Null) => Ok(vec![]),
-        Some(Value::Array(a)) => a.iter().map(|x| x.as_str().map(String::from).ok_or(format!("{k} is a list of strings"))).collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(String::from)
+                    .ok_or(format!("{k} is a list of strings"))
+            })
+            .collect(),
         Some(_) => Err(format!("{k} is a list of strings")),
     }
 }
@@ -57,13 +64,21 @@ fn str_list(v: &Value, k: &str) -> std::result::Result<Vec<String>, String> {
 fn edits(value: &Value) -> std::result::Result<Option<Vec<Edit>>, String> {
     match value.get("edits") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(items)) if !items.is_empty() => {
-            items.iter().map(|item| {
-                let old = item["old"].as_str().filter(|text| !text.is_empty()).ok_or("edit old must be nonempty text")?;
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .map(|item| {
+                let old = item["old"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .ok_or("edit old must be nonempty text")?;
                 let new = item["new"].as_str().ok_or("edit new must be text")?;
-                Ok(Edit { old: old.into(), new: new.into() })
-            }).collect::<std::result::Result<_, _>>().map(Some)
-        }
+                Ok(Edit {
+                    old: old.into(),
+                    new: new.into(),
+                })
+            })
+            .collect::<std::result::Result<_, _>>()
+            .map(Some),
         _ => Err("edits is a nonempty array or null".into()),
     }
 }
@@ -74,36 +89,73 @@ pub fn parse(v: &Value) -> std::result::Result<Patch, String> {
     if !["done", "blocked"].contains(&status) {
         return Err("status is \"done\" or \"blocked\"".into());
     }
-    let Some(list) = v.get("changes").and_then(Value::as_array) else { return Err("changes is a list".into()) };
+    let Some(list) = v.get("changes").and_then(Value::as_array) else {
+        return Err("changes is a list".into());
+    };
     let mut changes = Vec::new();
     for (i, c) in list.iter().enumerate() {
         let op = c.get("op").and_then(Value::as_str).unwrap_or("");
         if !["create", "modify", "delete", "rename"].contains(&op) {
-            return Err(format!("change {}: op is create, modify, delete or rename", i + 1));
+            return Err(format!(
+                "change {}: op is create, modify, delete or rename",
+                i + 1
+            ));
         }
-        let path = c.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+        let path = c
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let change = Change {
             op: op.to_string(),
             path,
             from: opt_str(c, "from").map_err(|e| format!("change {}: {e}", i + 1))?,
             base_blob: opt_str(c, "baseBlob").map_err(|e| format!("change {}: {e}", i + 1))?,
-            content: opt_str(c, "content").map_err(|e| format!("change {}: {e}", i + 1))?.map(String::into_bytes),
+            content: opt_str(c, "content")
+                .map_err(|e| format!("change {}: {e}", i + 1))?
+                .map(String::into_bytes),
             edits: edits(c).map_err(|e| format!("change {}: {e}", i + 1))?,
         };
-        let need = |ok: bool, what: &str| if ok { Ok(()) } else { Err(format!("change {} ({op} {}): {what}", i + 1, change.path)) };
-        need(change.edits.is_none() || op == "modify", "only modify accepts edits")?;
+        let need = |ok: bool, what: &str| {
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("change {} ({op} {}): {what}", i + 1, change.path))
+            }
+        };
+        need(
+            change.edits.is_none() || op == "modify",
+            "only modify accepts edits",
+        )?;
         match op {
-            "create" => need(change.content.is_some() && change.from.is_none(), "a create has content and no from")?,
-            "modify" => need(change.content.is_some() != change.edits.is_some() && change.base_blob.is_some() && change.from.is_none(),
-                "a modify has baseBlob and exactly one of content or edits")?,
-            "delete" => need(change.content.is_none() && change.base_blob.is_some() && change.from.is_none(), "a delete has baseBlob and no content")?,
-            _ => need(change.from.is_some() && change.base_blob.is_some(), "a rename has from and baseBlob")?,
+            "create" => need(
+                change.content.is_some() && change.from.is_none(),
+                "a create has content and no from",
+            )?,
+            "modify" => need(
+                change.content.is_some() != change.edits.is_some()
+                    && change.base_blob.is_some()
+                    && change.from.is_none(),
+                "a modify has baseBlob and exactly one of content or edits",
+            )?,
+            "delete" => need(
+                change.content.is_none() && change.base_blob.is_some() && change.from.is_none(),
+                "a delete has baseBlob and no content",
+            )?,
+            _ => need(
+                change.from.is_some() && change.base_blob.is_some(),
+                "a rename has from and baseBlob",
+            )?,
         }
         changes.push(change);
     }
     Ok(Patch {
         status: status.to_string(),
-        summary: v.get("summary").and_then(Value::as_str).unwrap_or("").to_string(),
+        summary: v
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         changes,
         unverified: str_list(v, "unverified")?,
         questions: str_list(v, "questions")?,
@@ -140,41 +192,74 @@ pub struct Plan {
 
 impl Plan {
     pub fn to_json(&self) -> Value {
-        let writes: BTreeMap<_, _> = self.writes.iter().map(|(path, bytes)| {
-            let value = match bytes.as_deref() {
-                None => Value::Null,
-                Some(bytes) => match std::str::from_utf8(bytes) {
-                    Ok(text) => json!(text),
-                    Err(_) => json!({ "base64": STANDARD.encode(bytes) }),
-                },
-            };
-            (path, value)
-        }).collect();
+        let writes: BTreeMap<_, _> = self
+            .writes
+            .iter()
+            .map(|(path, bytes)| {
+                let value = match bytes.as_deref() {
+                    None => Value::Null,
+                    Some(bytes) => match std::str::from_utf8(bytes) {
+                        Ok(text) => json!(text),
+                        Err(_) => json!({ "base64": STANDARD.encode(bytes) }),
+                    },
+                };
+                (path, value)
+            })
+            .collect();
         json!({ "writes": writes, "before": self.before, "after": self.after, "exec": self.exec, "modes": self.modes })
     }
     /// A saved plan, or None when it is not one whole (a lost or damaged plan is never read as an empty one).
     pub fn from_json(v: &Value) -> Option<Plan> {
         let map = |k: &str| -> Option<BTreeMap<String, Option<String>>> {
-            v.get(k)?.as_object()?.iter().map(|(p, x)| match x {
-                Value::Null => Some((p.clone(), None)),
-                Value::String(s) => Some((p.clone(), Some(s.clone()))),
-                _ => None,
-            }).collect()
+            v.get(k)?
+                .as_object()?
+                .iter()
+                .map(|(p, x)| match x {
+                    Value::Null => Some((p.clone(), None)),
+                    Value::String(s) => Some((p.clone(), Some(s.clone()))),
+                    _ => None,
+                })
+                .collect()
         };
-        let exec = v.get("exec")?.as_array()?.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>()?;
+        let exec = v
+            .get("exec")?
+            .as_array()?
+            .iter()
+            .map(|x| x.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()?;
         // A plan without modes (none was saved: not Unix, or nothing to keep) has none; a damaged list is no plan.
         let modes = match v.get("modes") {
             None => BTreeMap::new(),
-            Some(m) => m.as_object()?.iter()
-                .map(|(p, m)| m.as_u64().filter(|m| *m <= 0o7777).map(|m| (p.clone(), m as u32)))
+            Some(m) => m
+                .as_object()?
+                .iter()
+                .map(|(p, m)| {
+                    m.as_u64()
+                        .filter(|m| *m <= 0o7777)
+                        .map(|m| (p.clone(), m as u32))
+                })
                 .collect::<Option<BTreeMap<_, _>>>()?,
         };
-        let writes = v.get("writes")?.as_object()?.iter().map(|(p, x)| match x {
-            Value::Null => Some((p.clone(), None)),
-            Value::String(s) => Some((p.clone(), Some(s.as_bytes().to_vec()))),
-            _ => Some((p.clone(), Some(STANDARD.decode(x.get("base64")?.as_str()?).ok()?))),
-        }).collect::<Option<_>>()?;
-        Some(Plan { writes, before: map("before")?, after: map("after")?, exec, modes })
+        let writes = v
+            .get("writes")?
+            .as_object()?
+            .iter()
+            .map(|(p, x)| match x {
+                Value::Null => Some((p.clone(), None)),
+                Value::String(s) => Some((p.clone(), Some(s.as_bytes().to_vec()))),
+                _ => Some((
+                    p.clone(),
+                    Some(STANDARD.decode(x.get("base64")?.as_str()?).ok()?),
+                )),
+            })
+            .collect::<Option<_>>()?;
+        Some(Plan {
+            writes,
+            before: map("before")?,
+            after: map("after")?,
+            exec,
+            modes,
+        })
     }
 }
 
@@ -183,7 +268,9 @@ fn executable(git: &Git, path: &str) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        Ok(fs::metadata(git.root.join(path)).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false))
+        Ok(fs::metadata(git.root.join(path))
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false))
     }
     #[cfg(not(unix))]
     {
@@ -196,7 +283,9 @@ fn file_mode(root: &Path, path: &str) -> Result<Option<u32>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        Ok(Some(fs::metadata(root.join(path))?.permissions().mode() & 0o7777))
+        Ok(Some(
+            fs::metadata(root.join(path))?.permissions().mode() & 0o7777,
+        ))
     }
     #[cfg(not(unix))]
     {
@@ -210,7 +299,10 @@ fn file_mode(root: &Path, path: &str) -> Result<Option<u32>> {
 fn mode_ok(root: &Path, path: &str, mode: Option<u32>) -> bool {
     match mode {
         None => true,
-        Some(want) => file_mode(root, path).ok().flatten().is_none_or(|now| now == want),
+        Some(want) => file_mode(root, path)
+            .ok()
+            .flatten()
+            .is_none_or(|now| now == want),
     }
 }
 
@@ -222,7 +314,9 @@ pub fn plain(path: &str) -> bool {
         && !path.contains('\\')
         && !path.contains(':')
         && !path.bytes().any(|b| b < 0x20)
-        && path.split('/').all(|s| !s.is_empty() && s != "." && s != ".." && !s.eq_ignore_ascii_case(".git"))
+        && path
+            .split('/')
+            .all(|s| !s.is_empty() && s != "." && s != ".." && !s.eq_ignore_ascii_case(".git"))
         && !path.to_lowercase().starts_with(".agent-tmp/")
 }
 
@@ -242,7 +336,10 @@ pub fn no_links(root: &Path, path: &str) -> bool {
 
 /// The claimed spelling of a path, when it is claimed.
 pub fn claimed_as(claimed: &[String], path: &str) -> Option<String> {
-    claimed.iter().find(|c| c.to_lowercase() == path.to_lowercase()).cloned()
+    claimed
+        .iter()
+        .find(|c| c.to_lowercase() == path.to_lowercase())
+        .cloned()
 }
 
 /// The paths of a patch that are outside the claim (both ends of a rename).
@@ -260,7 +357,9 @@ pub fn outside(patch: &Patch, claimed: &[String]) -> Vec<String> {
 
 /// Every replacement is located in the original text. Keep the file's line endings when it uses a uniform style.
 fn replace_fragments(text: &str, edits: &[Edit]) -> std::result::Result<String, String> {
-    let mut endings = text.match_indices('\n').map(|(at, _)| at > 0 && text.as_bytes()[at - 1] == b'\r');
+    let mut endings = text
+        .match_indices('\n')
+        .map(|(at, _)| at > 0 && text.as_bytes()[at - 1] == b'\r');
     let uniform = endings.next().filter(|first| endings.all(|e| e == *first));
     let fragment = |value: &str| match uniform {
         Some(false) => value.replace("\r\n", "\n"),
@@ -279,7 +378,10 @@ fn replace_fragments(text: &str, edits: &[Edit]) -> std::result::Result<String, 
         }
         let end = start + old.len();
         if splits_crlf(start) || splits_crlf(end) {
-            return Err(format!("edit {} ends or begins inside a CRLF pair", index + 1));
+            return Err(format!(
+                "edit {} ends or begins inside a CRLF pair",
+                index + 1
+            ));
         }
         spans.push((start, end, fragment(&edit.new)));
     }
@@ -299,11 +401,19 @@ fn replace_fragments(text: &str, edits: &[Edit]) -> std::result::Result<String, 
 }
 
 /// Checks a patch whole against the claim, the base and the work tree, and returns what applying it does.
-pub fn plan(git: &Git, args: &Args, base: &str, patch: &Patch, claimed: &[String]) -> Result<std::result::Result<Plan, Refusal>> {
+pub fn plan(
+    git: &Git,
+    args: &Args,
+    base: &str,
+    patch: &Patch,
+    claimed: &[String],
+) -> Result<std::result::Result<Plan, Refusal>> {
     for c in &patch.changes {
         for p in std::iter::once(&c.path).chain(c.from.iter()) {
             if !plain(p) {
-                return Ok(Err(Refusal::BadPath(format!("{p:?} is not a plain path relative to the repository"))));
+                return Ok(Err(Refusal::BadPath(format!(
+                    "{p:?} is not a plain path relative to the repository"
+                ))));
             }
         }
     }
@@ -320,17 +430,30 @@ pub fn plan(git: &Git, args: &Args, base: &str, patch: &Patch, claimed: &[String
         for p in std::iter::once(&path).chain(from.iter()) {
             let key = p.to_lowercase();
             if seen.contains(&key) {
-                return Ok(Err(Refusal::BadPath(format!("{p} appears in more than one change"))));
+                return Ok(Err(Refusal::BadPath(format!(
+                    "{p} appears in more than one change"
+                ))));
             }
-            if seen.iter().any(|other| key.strip_prefix(other.as_str()).is_some_and(|rest| rest.starts_with('/')) ||
-                other.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
-                return Ok(Err(Refusal::BadPath(format!("{p} overlaps another file path in the patch"))));
+            if seen.iter().any(|other| {
+                key.strip_prefix(other.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+                    || other
+                        .strip_prefix(key.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }) {
+                return Ok(Err(Refusal::BadPath(format!(
+                    "{p} overlaps another file path in the patch"
+                ))));
             }
             if !no_links(&git.root, p) {
-                return Ok(Err(Refusal::BadPath(format!("{p}: a link or reparse point lies on its way"))));
+                return Ok(Err(Refusal::BadPath(format!(
+                    "{p}: a link or reparse point lies on its way"
+                ))));
             }
             if git.tracked_link("HEAD", p)? {
-                return Ok(Err(Refusal::BadPath(format!("{p}: Git keeps it as a link"))));
+                return Ok(Err(Refusal::BadPath(format!(
+                    "{p}: Git keeps it as a link"
+                ))));
             }
             seen.push(key);
         }
@@ -345,10 +468,12 @@ pub fn plan(git: &Git, args: &Args, base: &str, patch: &Patch, claimed: &[String
             _ => vec![path],
         };
         for p in touched {
-            if is_protected(args, p) && !args.allow_check_changes.contains(&p.to_lowercase())
+            if is_protected(args, p)
+                && !args.allow_check_changes.contains(&p.to_lowercase())
                 && (crate::args::is_project_configuration(p) || git.exists_at(base, p)?)
             {
-                let unchanged = c.op == "modify" && git.show(base, p)?.as_deref() == c.content.as_deref();
+                let unchanged =
+                    c.op == "modify" && git.show(base, p)?.as_deref() == c.content.as_deref();
                 if !unchanged && !protected.contains(p) {
                     protected.push(p.clone());
                 }
@@ -358,13 +483,26 @@ pub fn plan(git: &Git, args: &Args, base: &str, patch: &Patch, claimed: &[String
     if !protected.is_empty() {
         return Ok(Err(Refusal::Protected(protected)));
     }
-    let mut plan = Plan { writes: BTreeMap::new(), before: BTreeMap::new(), after: BTreeMap::new(), exec: Vec::new(), modes: BTreeMap::new() };
+    let mut plan = Plan {
+        writes: BTreeMap::new(),
+        before: BTreeMap::new(),
+        after: BTreeMap::new(),
+        exec: Vec::new(),
+        modes: BTreeMap::new(),
+    };
     for (c, path, from) in &changes {
         let current_text = if c.edits.is_some() {
             match fs::read_to_string(git.root.join(path)) {
                 Ok(text) => Some(text),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {
-                    return Ok(Err(Refusal::EditConflict(format!("{path}: edits need an existing UTF-8 file"))));
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    return Ok(Err(Refusal::EditConflict(format!(
+                        "{path}: edits need an existing UTF-8 file"
+                    ))));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -378,22 +516,35 @@ pub fn plan(git: &Git, args: &Args, base: &str, patch: &Patch, claimed: &[String
         match c.op.as_str() {
             "create" => {
                 if now.is_some() {
-                    return Ok(Err(Refusal::Stale(format!("create {path}: the file exists"))));
+                    return Ok(Err(Refusal::Stale(format!(
+                        "create {path}: the file exists"
+                    ))));
                 }
             }
             "rename" => {
                 let old = from.as_ref().unwrap();
                 let was = git.blob_of_file(old)?;
                 if was.is_none() || was != c.base_blob {
-                    return Ok(Err(Refusal::Stale(format!("rename {old}: written against blob {}, the file is {}", c.base_blob.as_deref().unwrap_or("none"), was.as_deref().unwrap_or("missing")))));
+                    return Ok(Err(Refusal::Stale(format!(
+                        "rename {old}: written against blob {}, the file is {}",
+                        c.base_blob.as_deref().unwrap_or("none"),
+                        was.as_deref().unwrap_or("missing")
+                    ))));
                 }
                 if now.is_some() {
-                    return Ok(Err(Refusal::Stale(format!("rename to {path}: the file exists"))));
+                    return Ok(Err(Refusal::Stale(format!(
+                        "rename to {path}: the file exists"
+                    ))));
                 }
             }
             _ => {
                 if now.is_none() || now != c.base_blob {
-                    return Ok(Err(Refusal::Stale(format!("{} {path}: written against blob {}, the file is {}", c.op, c.base_blob.as_deref().unwrap_or("none"), now.as_deref().unwrap_or("missing")))));
+                    return Ok(Err(Refusal::Stale(format!(
+                        "{} {path}: written against blob {}, the file is {}",
+                        c.op,
+                        c.base_blob.as_deref().unwrap_or("none"),
+                        now.as_deref().unwrap_or("missing")
+                    ))));
                 }
             }
         }
@@ -418,15 +569,21 @@ pub fn plan(git: &Git, args: &Args, base: &str, patch: &Patch, claimed: &[String
                 plan.writes.insert(old.clone(), None);
                 plan.before.insert(old.clone(), c.base_blob.clone());
                 plan.after.insert(old, None);
-                plan.after.insert(path.clone(), Some(git.blob_of(&content)?));
+                plan.after
+                    .insert(path.clone(), Some(git.blob_of(&content)?));
                 plan.writes.insert(path.clone(), Some(content));
                 plan.before.insert(path.clone(), None);
             }
             _ => {
                 let bytes = match &c.edits {
-                    Some(edits) => match replace_fragments(current_text.as_deref().expect("read for edits"), edits) {
+                    Some(edits) => match replace_fragments(
+                        current_text.as_deref().expect("read for edits"),
+                        edits,
+                    ) {
                         Ok(text) => text.into_bytes(),
-                        Err(why) => return Ok(Err(Refusal::EditConflict(format!("{path}: {why}")))),
+                        Err(why) => {
+                            return Ok(Err(Refusal::EditConflict(format!("{path}: {why}"))))
+                        }
                     },
                     None => c.content.clone().expect("content or edits"),
                 };
@@ -454,7 +611,14 @@ fn write_file(root: &Path, path: &str, content: &[u8], mode: Option<u32>) -> Res
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temp = target.with_file_name(format!(".{}.zodchi-flow.{}.tmp", target.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()));
+    let temp = target.with_file_name(format!(
+        ".{}.zodchi-flow.{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file"),
+        std::process::id()
+    ));
     fs::write(&temp, content)?;
     #[cfg(unix)]
     if let Some(mode) = mode {
@@ -497,9 +661,13 @@ pub fn apply_recoverable(git: &Git, plan: &Plan) -> Result<()> {
         let now = git.blob_of_file(path)?;
         let mode = plan.modes.get(path).copied();
         let is_after = plan.after.get(path) == Some(&now);
-        if is_after && (now.is_none() || mode_ok(&git.root, path, mode)) { continue; }
+        if is_after && (now.is_none() || mode_ok(&git.root, path, mode)) {
+            continue;
+        }
         if !is_after && plan.before.get(path) != Some(&now) {
-            return fail(format!("Application would overwrite an intervening edit at {path}."));
+            return fail(format!(
+                "Application would overwrite an intervening edit at {path}."
+            ));
         }
         match content {
             Some(bytes) => write_file(&git.root, path, bytes, mode)?,

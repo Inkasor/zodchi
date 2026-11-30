@@ -26,7 +26,13 @@ fn flow_dependencies(package: &Value) -> impl Iterator<Item = &Value> {
 fn workflow_crates_depend_on_the_engine_without_siblings() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let output = match Command::new("cargo")
-        .args(["metadata", "--locked", "--format-version", "1", "--manifest-path"])
+        .args([
+            "metadata",
+            "--locked",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
         .arg(manifest)
         .output()
     {
@@ -59,7 +65,9 @@ fn workflow_crates_depend_on_the_engine_without_siblings() {
         .map(|package| (package_name(package), package))
         .collect();
 
-    let engine_dependencies: Vec<_> = flow_dependencies(packages[ENGINE]).map(package_name).collect();
+    let engine_dependencies: Vec<_> = flow_dependencies(packages[ENGINE])
+        .map(package_name)
+        .collect();
     assert!(
         engine_dependencies.is_empty(),
         "{ENGINE} depends on flow crates: {engine_dependencies:?}",
@@ -70,7 +78,11 @@ fn workflow_crates_depend_on_the_engine_without_siblings() {
         .copied()
         .filter(|&name| name.starts_with("zodchi-flow-") && name != ENGINE)
         .collect();
-    assert_eq!(workflows.len(), 15, "expected 15 workflow crates: {workflows:?}");
+    assert_eq!(
+        workflows.len(),
+        15,
+        "expected 15 workflow crates: {workflows:?}"
+    );
     for &workflow in &workflows {
         let mut has_engine = false;
         for dependency in flow_dependencies(packages[workflow]) {
@@ -81,7 +93,10 @@ fn workflow_crates_depend_on_the_engine_without_siblings() {
             );
             has_engine |= dependency["kind"].is_null();
         }
-        assert!(has_engine, "{workflow} needs a normal dependency on {ENGINE}");
+        assert!(
+            has_engine,
+            "{workflow} needs a normal dependency on {ENGINE}"
+        );
     }
 
     let mut expected = workflows;
@@ -90,5 +105,8 @@ fn workflow_crates_depend_on_the_engine_without_siblings() {
         .filter(|dependency| dependency["kind"].is_null())
         .map(package_name)
         .collect();
-    assert_eq!(facade_dependencies, expected, "{FACADE} workflow dependencies");
+    assert_eq!(
+        facade_dependencies, expected,
+        "{FACADE} workflow dependencies"
+    );
 }

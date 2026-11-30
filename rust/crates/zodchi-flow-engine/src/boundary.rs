@@ -37,12 +37,16 @@ pub fn launch(
     if journal.active() {
         return active_status(id);
     }
-    let mut args: Vec<OsString> = ["flow", "_worker", id].into_iter().map(OsString::from).collect();
+    let mut args: Vec<OsString> = ["flow", "_worker", id]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
     if let Some(step) = rerun {
         args.push(step.into());
     }
-    let keep_api_key = journal.read_value("run.json").is_some_and(|run|
-        allows_paid(&run) && run["policy"]["paid"] == true);
+    let keep_api_key = journal
+        .read_value("run.json")
+        .is_some_and(|run| allows_paid(&run) && run["policy"]["paid"] == true);
     match spawn_flow_worker(&args, keep_api_key) {
         Ok(child) => {
             let pid = child.id();
@@ -53,7 +57,10 @@ pub fn launch(
             })) {
                 receipt["note"] = json!(format!("Worker started; its process receipt could not be stored: {}", error.0));
             }
-            Ok(Exit { result: receipt, code: 0 })
+            Ok(Exit {
+                result: receipt,
+                code: 0,
+            })
         }
         Err(error) => {
             let result = json!({

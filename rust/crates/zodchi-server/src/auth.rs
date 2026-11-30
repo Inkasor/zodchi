@@ -43,7 +43,10 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub fn bearer(headers: &[(String, String)]) -> Option<&str> {
-    let value = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.trim())?;
+    let value = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v.trim())?;
     let (scheme, token) = value.split_once(' ')?;
     let token = token.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
@@ -57,7 +60,9 @@ impl Authenticator for TokenAuthenticator {
             Refusal::Unavailable("The registry of users cannot be read; nobody gets in. The server's log has the reason.".into())
         })?;
         let Some(token) = bearer(headers) else {
-            return Err(Refusal::Unauthorized("Authorization: Bearer <token> is required.".into()));
+            return Err(Refusal::Unauthorized(
+                "Authorization: Bearer <token> is required.".into(),
+            ));
         };
         let presented = registry::token_hash(token);
         // Every stored hash is compared, whatever matched before it.
@@ -70,7 +75,10 @@ impl Authenticator for TokenAuthenticator {
             }
         }
         match found {
-            Some(user) if is_user_id(&user.id) => Ok(Identity { id: user.id.clone(), name: user.name.clone() }),
+            Some(user) if is_user_id(&user.id) => Ok(Identity {
+                id: user.id.clone(),
+                name: user.name.clone(),
+            }),
             _ => Err(Refusal::Unauthorized("The token is not valid.".into())),
         }
     }

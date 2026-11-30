@@ -4,13 +4,16 @@
 #![allow(clippy::result_large_err)]
 
 mod child_package;
+mod command_help;
 mod control;
+mod guide;
 mod input;
 mod registry;
+mod release_sequence;
 mod runs;
 
-use zodchi_flow_engine::{boundary, budget, catalog, cleanup, input_common, video_media};
 pub use zodchi_flow_engine::git;
+use zodchi_flow_engine::{boundary, budget, catalog, cleanup, input_common, video_media};
 
 // Keep the facade's public imports separate from the engine API used by workflows.
 pub mod args {
@@ -19,8 +22,8 @@ pub mod args {
 
 pub mod checks {
     pub use zodchi_flow_engine::checks::{
-        end_group, find_bash, name, passed, preflight, preflight_tools, remove, result, review_output,
-        run_list, sanitize, tail, temp_dir, Phase,
+        end_group, find_bash, name, passed, preflight, preflight_tools, remove, result,
+        review_output, run_list, sanitize, tail, temp_dir, Phase,
     };
     pub(crate) use zodchi_flow_engine::checks::{reap_unended, DEFAULT_BROWSER_VARIABLE, KEEP};
 }
@@ -50,24 +53,24 @@ pub mod gateway {
 }
 
 pub mod journal {
-    pub use zodchi_flow_engine::journal::{flows_dir, is_run_id, new_run_id, Journal, RunLock};
     pub(crate) use zodchi_flow_engine::journal::{
-        finished_event, last_state_event, last_write, live_pid, safety_block, status, status_outcome,
-        unknown_model_step, StatusHooks, SHUTDOWN_REQUEST,
+        finished_event, last_state_event, last_write, live_pid, safety_block, status,
+        status_outcome, unknown_model_step, StatusHooks, SHUTDOWN_REQUEST,
     };
+    pub use zodchi_flow_engine::journal::{flows_dir, is_run_id, new_run_id, Journal, RunLock};
 }
 
 pub mod models {
     pub use zodchi_flow_engine::models::{
-        claude_enabled, codex_usable, resolve, table, ClaudeGate, Pick, CLAUDE_ENTRY, REVIEWER_ROLE,
-        WRITER_ROLE,
+        claude_enabled, codex_usable, resolve, table, ClaudeGate, Pick, CLAUDE_ENTRY,
+        REVIEWER_ROLE, WRITER_ROLE,
     };
 }
 
 pub mod patch {
     pub use zodchi_flow_engine::patch::{
-        apply, apply_recoverable, claimed_as, no_links, outside, parse, plan, reconcile, Change, Edit,
-        Patch, Plan, Refusal,
+        apply, apply_recoverable, claimed_as, no_links, outside, parse, plan, reconcile, Change,
+        Edit, Patch, Plan, Refusal,
     };
 }
 
@@ -99,14 +102,25 @@ use zodchi_core::util::{fail, GatewayError, Result};
 
 pub fn environment_keys() -> impl Iterator<Item = &'static str> {
     [
-        AGENT_ENV, "ZODCHI_BASH", "ZODCHI_CHECK_SLOT_DIR", "ZODCHI_DENYLIST",
-        "ZODCHI_FLOW_CUT", "ZODCHI_TEST_CHECK_SLOT_TMP", checks::DEFAULT_BROWSER_VARIABLE,
-    ].into_iter().chain(checks::KEEP)
+        AGENT_ENV,
+        "ZODCHI_BASH",
+        "ZODCHI_CHECK_SLOT_DIR",
+        "ZODCHI_DENYLIST",
+        "ZODCHI_FLOW_CUT",
+        "ZODCHI_TEST_CHECK_SLOT_TMP",
+        checks::DEFAULT_BROWSER_VARIABLE,
+    ]
+    .into_iter()
+    .chain(checks::KEEP)
 }
 
 pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--detach]
        zodchi flow code-package --args <file.json> --dry-run
+       zodchi flow branch-review --args <file.json> --dry-run
+       zodchi flow repo-audit --args <file.json> --dry-run
+       zodchi flow release-sequence --args <file.json> --dry-run
        zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]
+       zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]
        zodchi flow <workflow> --resume <run-id> [--args <file.json>] [--rerun <step>] [--detach]
        zodchi flow status <run-id>
        zodchi flow status <run-id> --handoff
@@ -118,13 +132,21 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow apply <run-id>
        zodchi flow integrate <run-id> --onto <ref> [--from <commit>] [--check <command> ...]
        zodchi flow integrate --status <ref>
+       zodchi flow integrate --enqueue <run-id> --onto refs/heads/<branch>
+       zodchi flow integrate --queue-status refs/heads/<branch>
+       zodchi flow integrate --drain refs/heads/<branch>
+       zodchi flow integrate --skip <run-id> --onto refs/heads/<branch> --reason <text>
+       zodchi flow integrate --replace <run-id> --with <approved-run-id> --onto refs/heads/<branch> --reason <text>
        zodchi flow land <ref> [--expect <commit>]
+       zodchi flow land <queue-ref> --onto refs/heads/<branch> --tip <commit>
        zodchi flow wave validate <plan>
        zodchi flow wave run <plan> [--detach]
        zodchi flow wave resume <wave-id> [--detach]
        zodchi flow wave status <wave-id> [--json]
        zodchi flow wave wait <wave-id> [--timeout-min N]
        zodchi flow wave retry <wave-id> <node> --reason <text>
+       zodchi flow wave retry <wave-id> --final
+       zodchi flow wave amend <wave-id> --args <file.json>
        zodchi flow wave skip <wave-id> <node> --reason <text>
        zodchi flow wave land <wave-id>
        zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]
@@ -154,7 +176,12 @@ const RUN_FLAGS: &[(&str, &str)] = &[
 ];
 
 const HELP_FLAGS: [&str; 2] = ["--help", "-h"];
-const DRY_RUN_UNSUPPORTED: &str = "--dry-run is supported only by code-package.";
+fn unsupported_preview() -> String {
+    format!(
+        "This command does not support --dry-run. Available workflows: {}.",
+        registry::preview_workflows()
+    )
+}
 
 #[derive(Default)]
 struct UsageCommand<'a> {
@@ -164,26 +191,28 @@ struct UsageCommand<'a> {
 
 impl UsageCommand<'_> {
     fn describe(self, name: &str) -> Value {
-        let flags: Vec<_> = self.flags.into_iter()
+        let flags: Vec<_> = self
+            .flags
+            .into_iter()
             .map(|(name, kind)| json!({ "name": name, "valueKind": kind }))
             .collect();
-        let subcommands: Vec<_> = self.subcommands.into_iter()
+        let subcommands: Vec<_> = self
+            .subcommands
+            .into_iter()
             .map(|(name, command)| command.describe(name))
             .collect();
         json!({ "name": name, "flags": flags, "subcommands": subcommands })
     }
 }
 
-// Controls with dedicated parsers already publish their forms in the usage diagnostic.
-fn documented_commands<'a>(usage: &'a str, prefix: &str) -> BTreeMap<&'a str, UsageCommand<'a>> {
+fn documented_commands(usage: &str) -> BTreeMap<&str, UsageCommand<'_>> {
     let mut commands = BTreeMap::new();
-    for line in usage.lines() {
-        let line = line.trim_start();
-        let line = line.strip_prefix("Usage: ").unwrap_or(line);
-        let Some(form) = line.strip_prefix(prefix) else { continue };
+    for form in usage.lines().filter_map(command_help::command_form) {
         let mut words = form.split_whitespace().peekable();
         let is_command = |word: &str| word.starts_with(|c: char| c.is_ascii_lowercase());
-        let Some(name) = words.next().filter(|word| is_command(word)) else { continue };
+        let Some(name) = words.next().filter(|word| is_command(word)) else {
+            continue;
+        };
         let mut command: &mut UsageCommand<'_> = commands.entry(name).or_default();
         while let Some(&word) = words.peek().filter(|word| is_command(word)) {
             words.next();
@@ -204,6 +233,8 @@ fn documented_commands<'a>(usage: &'a str, prefix: &str) -> BTreeMap<&'a str, Us
                 Some("<text>") if word == "--file" => "text-file",
                 Some(kind @ ("<text>" | "<name>")) => kind.trim_matches(['<', '>']),
                 Some("1,2|all") => "decision-list",
+                Some("stage") if word == "--on" => "stage",
+                Some("<cursor|start>") => "cursor|start",
                 _ => "boolean",
             };
             command.flags.insert(word, kind);
@@ -217,22 +248,42 @@ fn documented_commands<'a>(usage: &'a str, prefix: &str) -> BTreeMap<&'a str, Us
 
 /// Command and workflow options from this installation's catalog and parser.
 pub fn usage() -> Value {
-    let mut commands = documented_commands(USAGE, "zodchi flow ");
+    let mut commands = documented_commands(USAGE);
+    commands.extend(documented_commands(command_help::DETAILED_USAGE));
+    commands.extend(documented_commands(guide::USAGE));
+    let help_flags = HELP_FLAGS.map(|name| (name, "boolean"));
+    for (name, command) in &mut commands {
+        if command_help::is_control(name) {
+            command.flags.extend(help_flags);
+        }
+        if *name == "wave" {
+            for subcommand in command.subcommands.values_mut() {
+                subcommand.flags.extend(help_flags);
+            }
+        }
+    }
     for entry in registry::catalog_entries() {
         let name = entry["name"].as_str().expect("workflow name");
         let command = commands.entry(name).or_default();
         let supports_preview = registry::get(name).is_some_and(|entry| entry.dry_run.is_some());
-        command.flags.extend(RUN_FLAGS.iter().copied().filter(|(flag, _)| {
-            *flag != "--dry-run" || supports_preview
-        }));
-        command.flags.extend(HELP_FLAGS.map(|name| (name, "boolean")));
+        command.flags.extend(
+            RUN_FLAGS
+                .iter()
+                .copied()
+                .filter(|(flag, _)| *flag != "--dry-run" || supports_preview),
+        );
+        command.flags.extend(help_flags);
     }
-    commands.entry("cleanup").or_default().flags.extend(HELP_FLAGS.map(|name| (name, "boolean")));
-    let mut subcommands: Vec<_> = commands.into_iter()
+    let mut subcommands: Vec<_> = commands
+        .into_iter()
         .map(|(name, command)| command.describe(name))
         .collect();
-    subcommands.push(json!({ "name": "_worker", "flags": [], "subcommands": [], "internal": true }));
-    let flags: Vec<_> = HELP_FLAGS.iter().map(|name| json!({ "name": name, "valueKind": "boolean" })).collect();
+    subcommands
+        .push(json!({ "name": "_worker", "flags": [], "subcommands": [], "internal": true }));
+    let flags: Vec<_> = HELP_FLAGS
+        .iter()
+        .map(|name| json!({ "name": name, "valueKind": "boolean" }))
+        .collect();
     json!({ "name": "flow", "flags": flags, "subcommands": subcommands })
 }
 
@@ -249,13 +300,22 @@ fn run_options(tail: &[String]) -> Result<RunOptions<'_>> {
     let mut parsed = RunOptions::default();
     let mut options = tail.iter().map(String::as_str);
     while let Some(flag) = options.next() {
-        let value_kind = RUN_FLAGS.iter().find(|(name, _)| *name == flag).map(|(_, kind)| *kind);
+        let value_kind = RUN_FLAGS
+            .iter()
+            .find(|(name, _)| *name == flag)
+            .map(|(_, kind)| *kind);
         match (value_kind, flag) {
             (Some("boolean"), "--detach") if !parsed.detach => parsed.detach = true,
             (Some("boolean"), "--dry-run") if !parsed.dry_run => parsed.dry_run = true,
-            (Some("json-file"), _) => parsed.file = Some(options.next().ok_or_else(|| unexpected(flag))?),
-            (Some("run-id"), _) => parsed.resume = Some(options.next().ok_or_else(|| unexpected(flag))?),
-            (Some("step"), _) => parsed.rerun = Some(options.next().ok_or_else(|| unexpected(flag))?),
+            (Some("json-file"), _) => {
+                parsed.file = Some(options.next().ok_or_else(|| unexpected(flag))?)
+            }
+            (Some("run-id"), _) => {
+                parsed.resume = Some(options.next().ok_or_else(|| unexpected(flag))?)
+            }
+            (Some("step"), _) => {
+                parsed.rerun = Some(options.next().ok_or_else(|| unexpected(flag))?)
+            }
             _ => return Err(unexpected(flag)),
         }
     }
@@ -270,29 +330,42 @@ fn unexpected(flag: &str) -> GatewayError {
 }
 
 fn read_args(file: &str) -> Result<Value> {
-    let text = fs::read_to_string(file).map_err(|_| GatewayError(format!("Cannot read the args {file}")))?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|error| GatewayError(format!("The args {file} are not JSON: {error}")))
+    let text = fs::read_to_string(file)
+        .map_err(|_| GatewayError(format!("Cannot read the args {file}")))?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|error| GatewayError(format!("The args {file} are not JSON: {error}")))
 }
 
 /// Recognize a start before selecting the release that will resolve the workflow name.
 pub fn starts_run(args: &[String]) -> bool {
-    let Some((name, tail)) = args.split_first() else { return false };
+    let Some((name, tail)) = args.split_first() else {
+        return false;
+    };
     if name == zodchi_flow_engine::verify::NAME {
         return registry::verify_entry::starts_run(tail);
     }
     // The launcher may predate workflows in the next release.
     if !name.starts_with(|c: char| c.is_ascii_lowercase())
-        || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || matches!(name.as_str(),
-            "cleanup" | "runs" | "attention" | "wait" | "cancel" | "close" | "list" | "status"
-                | "apply" | "integrate" | "land" | "wave" | "budget" | "remark" | "reply")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || command_help::is_control(name)
     {
         return false;
     }
     run_options(tail).is_ok_and(|options| {
-        options.file.is_some_and(|file| !file.is_empty() && !file.starts_with("--"))
-            && options.resume.is_none() && options.rerun.is_none() && !options.dry_run
+        options
+            .file
+            .is_some_and(|file| !file.is_empty() && !file.starts_with("--"))
+            && options.resume.is_none()
+            && options.rerun.is_none()
+            && !options.dry_run
     })
+}
+
+/// Whether a Flow invocation requests help for the catalog, a command, or a wave subcommand.
+pub fn requests_help(args: &[String]) -> bool {
+    command_help::path(args).is_some()
 }
 
 /// Whether the arguments after `flow` include the preview switch. The launcher checks this before any updates.
@@ -301,7 +374,8 @@ pub fn requests_dry_run(args: &[String]) -> bool {
     while let Some(arg) = options.next() {
         match arg.as_str() {
             "--dry-run" => return true,
-            "--args" | "--resume" | "--rerun" | "--file" | "--allow-files" | "--profile" | "--repo" | "--reason" | "--only" => {
+            "--args" | "--resume" | "--rerun" | "--file" | "--allow-files" | "--profile"
+            | "--repo" | "--reason" | "--only" => {
                 options.next();
             }
             _ => {}
@@ -312,8 +386,11 @@ pub fn requests_dry_run(args: &[String]) -> bool {
 
 /// Whether a flow call opens the interactive YouTube consent prompt.
 pub fn requests_consent(args: &[String]) -> bool {
-    let Some((name, tail)) = args.split_first() else { return false };
-    registry::get(name).and_then(|entry| entry.requests_consent)
+    let Some((name, tail)) = args.split_first() else {
+        return false;
+    };
+    registry::get(name)
+        .and_then(|entry| entry.requests_consent)
         .is_some_and(|requests_consent| requests_consent(tail))
 }
 
@@ -322,7 +399,10 @@ pub fn controlling_terminal() -> io::Result<fs::File> {
     let name = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
     let terminal = fs::OpenOptions::new().read(true).write(true).open(name)?;
     if !terminal.is_terminal() {
-        return Err(io::Error::new(io::ErrorKind::NotConnected, "No controlling terminal."));
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "No controlling terminal.",
+        ));
     }
     Ok(terminal)
 }
@@ -333,40 +413,89 @@ fn wave(args: &[String]) -> Result<Exit> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["validate", plan] => zodchi_flow_code_package::validate_wave(plan),
-        ["run", plan] | ["run", plan, "--detach"] => wave::start(plan, words.len() == 3, control::launch_wave, control::WAVE_HOOKS),
+        ["run", plan] | ["run", plan, "--detach"] => wave::start(
+            plan,
+            words.len() == 3,
+            control::launch_wave,
+            control::WAVE_HOOKS,
+        ),
         ["resume", id] => wave::reconcile_locked(id, control::WAVE_HOOKS),
         ["resume", id, "--detach"] => control::resume_wave(id),
         ["status", id] | ["status", id, "--json"] => wave::status(id),
         ["wait", id] => wave::wait(id, None),
         ["wait", id, "--timeout-min", minutes] => {
-            let minutes = minutes.parse::<f64>().ok().filter(|m| m.is_finite() && *m >= 0.0).ok_or_else(|| {
-                GatewayError(format!("--timeout-min needs a finite, nonnegative duration in minutes.
-{USAGE}"))
-            })?;
+            let minutes = minutes
+                .parse::<f64>()
+                .ok()
+                .filter(|m| m.is_finite() && *m >= 0.0)
+                .ok_or_else(|| {
+                    GatewayError(format!(
+                        "--timeout-min needs a finite, nonnegative duration in minutes.
+{USAGE}"
+                    ))
+                })?;
             wave::wait(id, Some(minutes))
         }
         ["retry", id, node, "--reason", reason] => wave::retry(id, node, reason),
+        ["retry", id, "--final"] => wave::retry_final(id),
+        ["amend", id, "--args", path] => wave::amend(id, path),
         ["skip", id, node, "--reason", reason] => wave::skip(id, node, reason),
         ["land", id] => wave::land(id),
         _ => fail(USAGE),
     }
 }
 
-/// `zodchi flow <workflow> ...`: the result of the run.
+/// Return a structured result, including for commands that default to text in the terminal.
 pub fn cli(args: &[String]) -> Result<Exit> {
-    let Some(name) = args.first() else { return fail(USAGE) };
+    dispatch(args, None)
+}
+
+/// Dispatch for the terminal, which can print a requested text form in place of JSON.
+pub fn terminal_cli(args: &[String]) -> Result<(Exit, Option<String>)> {
+    let mut text = None;
+    let exit = dispatch(args, Some(&mut text))?;
+    Ok((exit, text))
+}
+
+fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
+    let Some(name) = args.first() else {
+        return fail(USAGE);
+    };
+    if name == "guide" {
+        return guide::cli(&args[1..], text);
+    }
+    if let Some(path) = command_help::path(args) {
+        return match path {
+            [] => Ok(Exit {
+                code: 0,
+                result: json!({ "usage": USAGE, "catalog": compiled_catalog() }),
+            }),
+            [name] if name == "cleanup" => cleanup::cli(&args[1..]),
+            [name] if !command_help::is_control(name) => {
+                let entry = registry::catalog_entry(name)
+                    .ok_or_else(|| GatewayError(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.")))?;
+                Ok(Exit {
+                    code: 0,
+                    result: entry.clone(),
+                })
+            }
+            _ => command_help::usage_for(path).ok_or_else(|| GatewayError(USAGE.into())),
+        };
+    }
     let entry = registry::get(name);
     let preview = entry.and_then(|entry| entry.dry_run);
     if preview.is_none() && requests_dry_run(args) {
-        return fail(DRY_RUN_UNSUPPORTED);
+        return fail(unsupported_preview());
     }
     match name.as_str() {
         "cleanup" => return cleanup::cli(&args[1..]),
-        "runs" => return runs::list(&args[1..]),
-        "attention" => return runs::attention(&args[1..]),
-        "wait" => return runs::wait(&args[1..]),
+        "runs" => return runs::list_output(&args[1..], text),
+        "attention" => return runs::attention_output(&args[1..], text),
+        "wait" => return runs::wait(&args[1..], text),
         "cancel" | "close" => {
-            let [_, id, flag, reason] = args else { return fail(USAGE) };
+            let [_, id, flag, reason] = args else {
+                return fail(USAGE);
+            };
             if flag != "--reason" {
                 return fail(USAGE);
             }
@@ -375,21 +504,48 @@ pub fn cli(args: &[String]) -> Result<Exit> {
         _ => {}
     }
     match args {
-        [flag] if HELP_FLAGS.contains(&flag.as_str()) => return Ok(Exit { code: 0, result: serde_json::json!({ "usage": USAGE, "catalog": compiled_catalog() }) }),
-        [name, flag] if HELP_FLAGS.contains(&flag.as_str()) => {
-            let entry = registry::catalog_entry(name)
-                .ok_or_else(|| GatewayError(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.")))?;
-            return Ok(Exit { code: 0, result: entry.clone() });
+        [command] if command == "list" => {
+            return Ok(Exit {
+                code: 0,
+                result: compiled_catalog(),
+            })
         }
-        [command] if command == "list" => return Ok(Exit { code: 0, result: compiled_catalog() }),
         [command, flag, root] if command == "list" && flag == "--repo" => {
-            return Ok(Exit { code: 0, result: catalog::project(std::path::Path::new(root), compiled_catalog)? });
+            return Ok(Exit {
+                code: 0,
+                result: catalog::project(std::path::Path::new(root), compiled_catalog)?,
+            });
         }
         [command, id] if command == "status" => return control::status(id),
-        [command, id, flag] if command == "status" && flag == "--handoff" => return control::handoff(id),
+        [command, id, flag] if command == "status" && flag == "--handoff" => {
+            return control::handoff(id)
+        }
+        [command, id, flag] if command == "status" && flag == "--short" => {
+            let exit = runs::short_status(id, false)?;
+            if let Some(text) = text {
+                *text = Some(control::render_run(&exit.result["run"]));
+            }
+            return Ok(exit);
+        }
+        [command, id, flag, json]
+            if command == "status" && flag == "--short" && json == "--json" =>
+        {
+            return runs::short_status(id, false);
+        }
+        [command, id, flag, mode]
+            if command == "status" && flag == "--handoff" && mode == "--text" =>
+        {
+            let exit = runs::short_status(id, true)?;
+            if let Some(text) = text {
+                *text = Some(control::render_handoff(&exit.result));
+            }
+            return Ok(exit);
+        }
         [command, id] if command == "apply" => return zodchi_flow_code_package::apply(id),
         [command, rest @ ..] if command == "wave" => return wave(rest),
-        [command, rest @ ..] if command == "integrate" => return zodchi_flow_code_package::integrate(rest),
+        [command, rest @ ..] if command == "integrate" => {
+            return zodchi_flow_code_package::integrate(rest)
+        }
         [command, rest @ ..] if command == "land" => return zodchi_flow_code_package::land(rest),
         [command, id, rest @ ..] if command == "budget" => return control::extend_budget(id, rest),
         [command, id, flag, file] if command == "remark" && flag == "--file" => {
@@ -400,13 +556,24 @@ pub fn cli(args: &[String]) -> Result<Exit> {
         [command, id, rerun] if command == "_worker" => return control::worker(id, Some(rerun)),
         _ => {}
     }
-    if let Some(result) = entry.and_then(|entry| entry.special).and_then(|special| special(&args[1..])) {
+    if let Some(result) = entry
+        .and_then(|entry| entry.special)
+        .and_then(|special| special(&args[1..]))
+    {
         return result;
     }
     if registry::catalog_entry(name).is_none() {
-        return fail(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.\n{USAGE}"));
+        return fail(format!(
+            "No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.\n{USAGE}"
+        ));
     }
-    let RunOptions { file, resume, rerun, detach, dry_run } = run_options(&args[1..])?;
+    let RunOptions {
+        file,
+        resume,
+        rerun,
+        detach,
+        dry_run,
+    } = run_options(&args[1..])?;
     let given = file.map(read_args).transpose()?;
     match (resume, given) {
         (Some(id), given) => control::resume(name, id, given.as_ref(), rerun, detach),
@@ -415,7 +582,7 @@ pub fn cli(args: &[String]) -> Result<Exit> {
                 return fail("--rerun goes with --resume <run-id>");
             }
             if dry_run {
-                let preview = preview.ok_or_else(|| GatewayError(DRY_RUN_UNSUPPORTED.into()))?;
+                let preview = preview.ok_or_else(|| GatewayError(unsupported_preview()))?;
                 return preview(&given);
             }
             let launch = detach.then_some(control::launch_start as boundary::Launch);

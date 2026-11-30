@@ -1,6 +1,6 @@
 # Waves: coordinating dependent packages
 
-Status: design for 1.0.8. Sources: a source audit of Stably AI's Orca orchestration layer (task graph, supervision, messaging, parallelism, egress, sandbox), Matt Pocock's skills `to-tickets`, `implement-spec`, `chief-of-staff` and `software-factory` (1.3.2), and two independent expert opinions (Astra 6.2 high, Fable 5.2 high) on 2026-11-28.
+Status: 1.0.8 implementation and wave tail work. Sources: a source audit of Stably AI's Orca orchestration layer (task graph, supervision, messaging, parallelism, egress, sandbox), Matt Pocock's skills `to-tickets`, `implement-spec`, `chief-of-staff` and `software-factory` (1.3.2), and two independent expert opinions (Astra 6.2 high, Fable 5.2 high) on 2026-11-28.
 
 ## Why
 
@@ -30,9 +30,9 @@ Large work runs as several `code-package` runs. Today the lead keeps the depende
     { "id": "registry", "args": "packages/registry.json", "after": ["engine", "stripe"] } ] }
 ```
 
-At start the wave freezes the resolved inputs (plan, each brief and args file, their digests, repository, target ref, base commit) into the wave journal. A change is a journaled revision (`flow wave amend`), which may add nodes and edges and replace nodes that have not started; each revision is re-validated.
+At start the wave freezes the resolved inputs (plan, each brief and args file, their digests, repository, target ref, base commit) into the wave journal.
 
-**Node states (derived):** `pending`, `ready`, `running`, `waiting(question|scope|budget|answer)`, `held(claim by <run>)`, `approved`, `integrating`, `integrated`, `failed`, `blocked-by(<id>)`, `broken` (budget exhausted).
+**Node states (derived):** `pending`, `ready`, `running`, `waiting`, `held`, `approved`, `integrating`, `integrated`, `rework`, `failed`, `blocked-by`, `broken` and `skipped`.
 
 **Attempts:** a node's attempts are package runs, linked in the wave journal by a stable `(wave, node, attempt)` key written as an intent before the launch, so a cut between intent and launch finds the run instead of starting a second one.
 
@@ -41,6 +41,26 @@ At start the wave freezes the resolved inputs (plan, each brief and args file, t
 Approved candidates go through the private integration ref `refs/zodchi/integration/<wave>` one at a time (`flow integrate`, 1.0.8 I1): overlay on the tip, run the wave's `check` on the exact tree through the check slot, move the ref by compare-and-swap only when green. A red integration blames the last candidate, which gets a rework round with the check output; dependents wait. Dependents start from a green tip that contains their dependencies. Files listed as `derived` (lockfiles) are not claimed by packages; the integration step regenerates them.
 
 The wave ends with a full check and an independent `branch-review` of the integration tip against the base, then `flow land` fast-forwards the target branch, only if the target did not move (otherwise integrate the new target first).
+
+An interrupted integration resumes from its persisted intent. The checked receipt must match the candidate commit's tree and parent before the compare-and-swap; an already moved ref is accepted only at that commit. A settled final failure can be retried with `wave retry <id> --final`, followed by `wave resume <id> --detach`. This journals a new final attempt at the same tip and runs verification and review again; an unknown review must first be inspected.
+
+For a change to the tip, use `wave amend <id> --args <file>` after a settled final failure, then resume. The wave snapshots the fix arguments and brief and starts a numbered generation based on the current checked tip, retaining its integrated dependencies. It starts the isolated fix package on that tip and integrates its approved result on the new generation's ref using the normal checks and node budgets. The changed tip must pass final verification and branch review before landing. A fix node can be inspected, retried or skipped using the normal node commands; retries consume its work budget.
+
+### Local branch queue
+
+`zodchi flow integrate --enqueue <run-id> --onto refs/heads/<branch>` adds an approved package to the local branch FIFO. `zodchi flow integrate --drain refs/heads/<branch>` checks the next package on the private epoch ref using the policy at the recorded target base. Inspect the queue with `zodchi flow integrate --queue-status refs/heads/<branch>`.
+
+From the clean checkout of the target branch, run:
+
+```text
+zodchi flow land <queue-ref> --onto refs/heads/<branch> --tip <green-commit>
+```
+
+Use `queue.batch.reference` and `tip` from the drain or queue status result. The command checks the epoch ref, exact commit and check receipts against the policy at `queue.batch.base`. The target must still be at that base. A queued tail or a settled red or conflict hold can follow the green prefix. An unresolved check or private ref update blocks publication until it is reconciled.
+
+Landing records an intent before running `git merge --ff-only`. That invocation uses its own Git hooks directory to verify the original target tip during the ref transaction and writes a unique reflog action. If interrupted, repeat the exact command. A clean target at the base can still fast-forward. A target already at the green tip needs the matching reflog entry before the command records success. If Git stopped with a dirty checkout or the branch moved independently, inspect the checkout and ref history before proceeding.
+
+Publication saves the receipt and removes the checked prefix in one queue update. The remaining packages keep their positions relative to one another, including arrivals before publication finishes. The next epoch uses the landed tip as its base and carries forward any settled hold and its check evidence. Use the existing `integrate --skip` or `integrate --replace` owner commands for those holds. The queue retains both owner decisions and landing receipts. An exact retry of a completed landing returns the recorded result while the target is still at that commit.
 
 ## Program-enforced rules
 
@@ -55,8 +75,8 @@ The wave ends with a full check and an independent `branch-review` of the integr
 
 - Package runs are independent processes, not children of the wave process. The wave process is a reconciler: kill it, `flow wave resume` picks up.
 - Signals: process identity, age of the last journal event by phase, writer diff hash (no change over K continuations = stall), review findings trend (1.0.8 H1). Stalls are notices; hard budgets stop a run at an effect boundary in a resumable state.
-- `flow wave wait <id>` is a replaceable observer; it returns when the wave finished or needs the lead, with the escalation id and the exact reply command. `flow attention` (1.0.8 A1) lists everything waiting across runs and waves.
-- Escalations are a queue in the wave journal; the first answer wins, the answerer and allowed options are recorded, unrelated nodes keep running.
+- `flow wave wait <id>` is a replaceable observer; it returns exit 2 when the wave needs the lead, 3 on timeout, and 0 when finished. Status reports escalation details; unrelated nodes keep running where possible.
+- A node's work budget allows two charged attempts after the first. Retry records a new attempt and does not reset that count; skip abandons a node and blocks its dependents.
 - A waiting node holds its claim but no model session, slot or process.
 
 ## What we do not take
@@ -67,11 +87,11 @@ What we take: from Orca the separation of the graph from attempts, compare-and-s
 
 ## Commands
 
-`zodchi flow wave validate <plan>`, `wave run <plan>`, `wave resume <id>`, `wave status <id> [--json]`, `wave wait <id>`, `wave amend <id> <plan>`, `wave retry <id> <node> --reason <text>`, `wave land <id>`, `wave import --tickets <dir>` (draft plan from `to-tickets` files).
+`zodchi flow wave validate <plan>`, `wave run <plan> [--detach]`, `wave resume <id> [--detach]`, `wave status <id> [--json]`, `wave wait <id> [--timeout-min <minutes>]`, `wave retry <id> <node> --reason <text>`, `wave retry <id> --final`, `wave amend <id> --args <file>`, `wave skip <id> <node> --reason <text>`, and `wave land <id>`.
 
 ## Build order in 1.0.8
 
 1. Done in wave 1: review ledger and not-converging stop (H1), `flow attention` (A1), integration ref with `integrate`/`land` (I1), `zodchi expert` (E1).
 2. W1: plan format, `validate` (cycles, disjointness, args), `derive` with property tests on recorded journals.
 3. W2: `run`/`resume`/`status`/`wait` with launch intents, `maxParallel`, claim holding, failure propagation, budgets.
-4. W3: integration of approved nodes through I1, rework on red, final review and `land`; `amend`, `retry`, `import`.
+4. W3: integration of approved nodes through I1, rework on red, final review and `land`; owner retry and skip.

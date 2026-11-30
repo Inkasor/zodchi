@@ -158,7 +158,13 @@ pub fn project_status(run: &Value, events: &[Value], result: &mut Value) {
     }
 }
 
-pub fn handoff(id: &str, run: &Value, current: &Value, result: &Value, result_path: &Path) -> Value {
+pub fn handoff(
+    id: &str,
+    run: &Value,
+    current: &Value,
+    result: &Value,
+    result_path: &Path,
+) -> Value {
     json!({ "runId": id, "workflow": run["workflow"], "version": run["version"],
         "status": current["status"], "step": current["step"], "journal": current["journal"],
         "question": current["question"], "reason": result.get("reason").unwrap_or(&current["infra"]),

@@ -1,933 +1,1576 @@
 {
- "about": "Protected coverage manifest of the e2e port to Rust (docs/e2e-rust-port-plan.md, part 4). Every listed scenario must reach parity before the Rust runner replaces Node. Only the release lead changes this file, in a separate commit. Scenarios added after the first pin carry their date; they must reach parity too.",
+ "about": "Rust end-to-end coverage. Each scenario maps to its native driver and its historical Node source in Git. The optional rust.parity receipt records an independently verified comparison.",
  "nodeRevision": "75ce606f0178dfb8f9f9ec23d1e4e59fe829a938",
  "scenarios": [
   {
    "id": "cli-keyed-job",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_cli_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "cli-image-job",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_cli_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "cli-dead-worker",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_cli_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "cli-three-jobs",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_cli_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "cli-commands",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/cli_commands.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; signed and unsigned homes, command and role evidence; commit afd5f569b515; flow verify 20261129-135957-e189a1"
+   },
+   "nodeReplayRevision": "3a5b5704b9f734ead98d7dfe69438faba7884298"
   },
   {
    "id": "cli-worker-outlives-job-object",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_cli_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "cli-job-object-without-breakaway",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_cli_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-auth",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-admin",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-isolation",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-results",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-admission",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-diagnostics",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-sign-in",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-threads",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "server-stop",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-seed-independence",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-round-exhaustion",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-outside-claim",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-protected",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-protected-worktree",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-cleaned-job",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-no-review-md",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-staged-after-commit",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-private-checks",
    "source": "scripts/e2e.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "cli-parallel-jobs",
    "source": "scripts/e2e/scenarios/cli-parallel-jobs.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
-   }
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "flow-candidate-acceptance",
    "source": "scripts/e2e/scenarios/flow-acceptance.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_acceptance_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-candidate-browser-actions",
    "source": "scripts/e2e/scenarios/flow-acceptance.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_acceptance_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-candidate-acceptance-fixture",
    "source": "scripts/e2e/scenarios/flow-acceptance.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_acceptance_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-release-acceptance-resume",
    "source": "scripts/e2e/scenarios/flow-acceptance.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_acceptance_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-release-acceptance-filters",
    "source": "scripts/e2e/scenarios/flow-acceptance.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_acceptance_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-release-acceptance-evidence",
    "source": "scripts/e2e/scenarios/flow-acceptance.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_acceptance_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-browser-input",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-browser-reply-redaction",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-prerequisite-superseded",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-prerequisite-module",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-prerequisite-browser",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-prerequisite-junction",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-prerequisite-separate-errors",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-setup",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-setup-failure",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-continue",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-scope",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_04.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-timeout",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_04.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-agent-scope-approved",
    "source": "scripts/e2e/scenarios/flow-agent.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_04.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-asset-round-resume",
    "source": "scripts/e2e/scenarios/flow-asset-round.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_asset_round.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-asset-round-gate",
    "source": "scripts/e2e/scenarios/flow-asset-round.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_asset_round.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-branch-review-fork-screening",
    "source": "scripts/e2e/scenarios/flow-branch-review.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_branch_review_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-branch-review-coordinator-rounds",
    "source": "scripts/e2e/scenarios/flow-branch-review.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_branch_review_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-project-domains",
    "source": "scripts/e2e/scenarios/flow-branch-review.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_branch_review_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-branch-review-resume",
    "source": "scripts/e2e/scenarios/flow-branch-review.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_branch_review_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-branch-review-omit-data",
    "source": "scripts/e2e/scenarios/flow-branch-review.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_branch_review_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-branch-review-ignore-gate",
    "source": "scripts/e2e/scenarios/flow-branch-review.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_branch_review_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-branch-review-source",
    "source": "scripts/e2e/scenarios/flow-branch-review.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_branch_review_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-package-budget",
    "source": "scripts/e2e/scenarios/flow-budget.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_budget.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-package-no-progress",
    "source": "scripts/e2e/scenarios/flow-budget.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_budget.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-fork-publish-guard",
    "source": "scripts/e2e/scenarios/flow-check-records.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_check_records.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-review-check-records",
    "source": "scripts/e2e/scenarios/flow-check-records.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_check_records.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-check-slot",
    "source": "scripts/e2e/scenarios/flow-check-slot.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_check_slot_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-check-slot-homes",
    "source": "scripts/e2e/scenarios/flow-check-slot.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_check_slot_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-branch-review-claude",
    "source": "scripts/e2e/scenarios/flow-claude-experts.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_experts_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-claude",
    "source": "scripts/e2e/scenarios/flow-claude-experts.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_experts_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-claude-writer",
    "source": "scripts/e2e/scenarios/flow-claude.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-claude-cut",
    "source": "scripts/e2e/scenarios/flow-claude.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-claude-disabled",
    "source": "scripts/e2e/scenarios/flow-claude.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-claude-missing",
    "source": "scripts/e2e/scenarios/flow-claude.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-claude-invalid",
    "source": "scripts/e2e/scenarios/flow-claude.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-claude-account",
    "source": "scripts/e2e/scenarios/flow-claude.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-cleanup-command",
    "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_cleanup.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-cleanup-interrupted",
    "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_cleanup.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-research-drain-failed-peer",
    "source": "scripts/e2e/scenarios/flow-client-plugin.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-mixed-batch",
    "source": "scripts/e2e/scenarios/flow-client-plugin.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-deferred-fixes",
    "source": "scripts/e2e/scenarios/flow-client-plugin.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-workflow-help",
    "source": "scripts/e2e/scenarios/flow-client-plugin.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-startup-release-note",
    "source": "scripts/e2e/scenarios/flow-client-plugin.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-client-plugin",
    "source": "scripts/e2e/scenarios/flow-client-plugin.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-release-bundle",
    "source": "scripts/e2e/scenarios/flow-client-plugin.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-dev-revision",
    "source": "scripts/e2e/scenarios/flow-client-plugin.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-private-word-exception",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-large-source",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-claude",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-private-jobs",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-decision",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-unsafe-evidence",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-unfit-plan",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-owner-closed",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-screened-evidence",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-design-brief-stopped-reply",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-edits-approve",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_edits_recovery.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-edits-refused",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_edits_recovery.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-index-reconcile-worktree",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_edits_recovery.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-index-rollback",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_edits_recovery.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-claim-close-error",
    "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_edits_recovery.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-entry-local",
    "source": "scripts/e2e/scenarios/flow-entry.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-entry-cut",
    "source": "scripts/e2e/scenarios/flow-entry.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-entry-cut-result",
    "source": "scripts/e2e/scenarios/flow-entry.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-entry-failing-verify",
    "source": "scripts/e2e/scenarios/flow-entry.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-entry-server",
    "source": "scripts/e2e/scenarios/flow-entry.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-entry-claude",
    "source": "scripts/e2e/scenarios/flow-entry.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-fixture-bad-adapter",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-fixture-access-in-gap",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-fixture-agent-capability",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-fixture-stale-no-deploy",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-oversized-failure",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-recovery",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-unresolved-read",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-refusals",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-answer-refused",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-ordinary-words",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-incident-triage-detached",
    "source": "scripts/e2e/scenarios/flow-incident-triage.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_03.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-isolated-apply",
    "source": "scripts/e2e/scenarios/flow-isolated.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_isolated.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; checked fixture and receipt references; commit dd1cee50d121; flow verify 20261129-124221-329588"
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "flow-isolated-stops",
    "source": "scripts/e2e/scenarios/flow-isolated.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_isolated_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-isolated-successor",
    "source": "scripts/e2e/scenarios/flow-isolated.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_isolated_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-provider-safety-block",
    "source": "scripts/e2e/scenarios/flow-isolated.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_isolated_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-method-question-resume",
    "source": "scripts/e2e/scenarios/flow-method-question.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_method_question.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-method-question-validation",
    "source": "scripts/e2e/scenarios/flow-method-question.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_method_question.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-ops-script",
    "source": "scripts/e2e/scenarios/flow-ops-script.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_ops_script_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-ops-script-refusal",
    "source": "scripts/e2e/scenarios/flow-ops-script.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_ops_script_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-ops-script-resume",
    "source": "scripts/e2e/scenarios/flow-ops-script.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_ops_script_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-ops-script-recovery",
    "source": "scripts/e2e/scenarios/flow-ops-script.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_ops_script_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-ops-script-no-repair-on-tools",
    "source": "scripts/e2e/scenarios/flow-ops-script.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_ops_script_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-ops-script-scoped-repair",
    "source": "scripts/e2e/scenarios/flow-ops-script.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_ops_script_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-project-verify",
    "source": "scripts/e2e/scenarios/flow-project-verify.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_project_verify_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-project-verify-ci",
    "source": "scripts/e2e/scenarios/flow-project-verify.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_project_verify_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-project-verify-inputs",
    "source": "scripts/e2e/scenarios/flow-project-verify.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_project_verify_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-owner-resume",
    "source": "scripts/e2e/scenarios/flow-research.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_research_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-contradicted",
    "source": "scripts/e2e/scenarios/flow-research.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_research_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-unchecked",
    "source": "scripts/e2e/scenarios/flow-research.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_research_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-unknown",
    "source": "scripts/e2e/scenarios/flow-research.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_research_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-legacy",
    "source": "scripts/e2e/scenarios/flow-research.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_research_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-lock-cuts",
    "source": "scripts/e2e/scenarios/flow-research.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_research_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-research-config-pin",
    "source": "scripts/e2e/scenarios/flow-research.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_research_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-rubric-probe-guard",
    "source": "scripts/e2e/scenarios/flow-rubric-probe.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_rubric_probe.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-rubric-probe-resume",
    "source": "scripts/e2e/scenarios/flow-rubric-probe.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_rubric_probe.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-server-approve",
    "source": "scripts/e2e/scenarios/flow-server.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_server_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-server-resume-before-post",
    "source": "scripts/e2e/scenarios/flow-server.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_server_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-server-missing-role",
    "source": "scripts/e2e/scenarios/flow-server.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_server_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-server-signed-out",
    "source": "scripts/e2e/scenarios/flow-server.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_server_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-server-busy",
    "source": "scripts/e2e/scenarios/flow-server.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_server_02.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-unity-check-resume",
    "source": "scripts/e2e/scenarios/flow-unity-check.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_unity_check_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-video-resume",
    "source": "scripts/e2e/scenarios/flow-video.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_video_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-youtube-publish-entry",
    "source": "scripts/e2e/scenarios/flow-video.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_video_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-video-fable",
    "source": "scripts/e2e/scenarios/flow-video.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_video_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-video-research",
    "source": "scripts/e2e/scenarios/flow-video.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_video_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-worker-reattach",
    "source": "scripts/e2e/scenarios/flow-worker.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_worker_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-owner-reply",
    "source": "scripts/e2e/scenarios/flow-worker.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_worker_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-workspace-audit-copies",
    "source": "scripts/e2e/scenarios/flow-workspace-audit.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_workspace_audit.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   },
   {
    "id": "flow-writer-env",
    "source": "scripts/e2e/scenarios/flow-writer-env.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_writer_env_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "gateway-batch-submit",
    "source": "scripts/e2e/scenarios/gateway-batch.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_batch.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
-   }
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "gateway-wait-many",
    "source": "scripts/e2e/scenarios/gateway-batch.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_batch.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
-   }
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "cli-submit-pipe",
    "source": "scripts/e2e/scenarios/gateway-cli-jobs.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
-   }
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "cli-status",
    "source": "scripts/e2e/scenarios/gateway-cli-jobs.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_jobs.rs",
-    "parity": "2026-11-28 e2e-pair parity (provisional: the run root is still bound everywhere in bytes and argv, not at declared locations; R4 must declare them before this counts)"
-   }
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "gateway-wait-keys-first-missing",
    "source": "scripts/e2e/scenarios/gateway-wait-keys-order.mjs",
    "rust": {
     "file": "rust/crates/zodchi-e2e/src/scenarios/gateway_wait_keys.rs",
-    "parity": "2026-11-28 e2e-pair parity, negative controls order/omit/diagnostic/cwd/executable fail (provisional: same global root binding)"
-   }
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
+   },
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "oracle-compare",
    "source": "scripts/e2e/scenarios/oracle-compare.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_oracle_compare_01.rs"
+   },
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "video-manifest-init",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_video_manifest_01.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "video-manifest-check",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_video_manifest_01.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "video-manifest-renders",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_video_manifest_02.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "video-manifest-status",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_video_manifest_02.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "video-manifest-paths",
    "source": "scripts/e2e/scenarios/video-manifest.mjs",
-   "rust": null
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_video_manifest_02.rs"
+   },
+   "nodeReplayRevision": "f03a104764f15fbab14546a5d98ceb3c45c7dd49"
   },
   {
    "id": "flow-isolated-integration",
    "source": "scripts/e2e/scenarios/flow-isolated.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_isolated_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-integration-empty-check-plan",
    "source": "scripts/e2e/scenarios/flow-isolated.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_isolated_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-review-ledger-deferred",
    "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_01.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-review-ledger-continue-once",
    "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_01.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-review-ledger-continue-accepted-gap",
    "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_01.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-review-ledger-continue-writer-gap",
    "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-review-ledger-unused-id",
    "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-review-ledger-gap-after-flat-count",
    "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-review-ledger-not-converging",
    "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_03.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-parallel",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_01.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-escalation",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_01.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-failure",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_01.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-resume",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-empty",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-validate",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_wave.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; declared field bindings; commit 056cce0e3b3b; flow verify 20261129-120154-dac6d5"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "dd1cee50d121197772cc2ec75ece78f538f01c43"
   },
   {
    "id": "cli-expert",
    "source": "scripts/e2e/scenarios/gateway-cli-jobs.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_gateway_cli_jobs_01.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-rework",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-skip-retry",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_02.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
    "id": "flow-wave-land-moved",
    "source": "scripts/e2e/scenarios/flow-wave.mjs",
-   "rust": null,
-   "added": "2026-11-28"
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_03.rs"
+   },
+   "added": "2026-11-28",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
+  },
+  {
+   "id": "flow-agent-protected-decision",
+   "source": "scripts/e2e/scenarios/flow-agent.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_04.rs"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
+  },
+  {
+   "id": "flow-apply-claim-retry",
+   "source": "scripts/e2e/scenarios/flow-edits-recovery.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_edits_recovery.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
+  },
+  {
+   "id": "flow-cleanup-build-cache",
+   "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_cleanup.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
+  },
+  {
+   "id": "flow-cleanup-under-limit",
+   "source": "scripts/e2e/scenarios/flow-cleanup.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_cleanup.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
+  },
+  {
+   "id": "flow-isolated-line-endings",
+   "source": "scripts/e2e/scenarios/flow-isolated.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_isolated_02.rs"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
+  },
+  {
+   "id": "flow-review-ledger-apply-refusal-reply",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_03.rs"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
+  },
+  {
+   "id": "flow-review-ledger-writer-question-receipt",
+   "source": "scripts/e2e/scenarios/flow-review-ledger.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_review_ledger_03.rs"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
+  },
+  {
+   "id": "flow-wave-final-amend",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_03.rs"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
+  },
+  {
+   "id": "flow-wave-final-retry",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_03.rs"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
+  },
+  {
+   "id": "flow-wave-integration-cut",
+   "source": "scripts/e2e/scenarios/flow-wave.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_03.rs"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
+  },
+  {
+   "id": "flow-workspace-audit-search",
+   "source": "scripts/e2e/scenarios/flow-workspace-audit.mjs",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_workspace_audit.rs",
+    "parity": "2026-11-29 Windows x64 Node/Rust paired run; independent pinned fixtures and checked observations; commit 0c070e5fe5ea; flow verify 20261129-174647-ef8b3e"
+   },
+   "added": "2026-11-29",
+   "nodeReplayRevision": "c7c3c321099c335d28d793608ab818d0792300f6"
   }
- ]
+ ],
+ "runner": "rust"
 }

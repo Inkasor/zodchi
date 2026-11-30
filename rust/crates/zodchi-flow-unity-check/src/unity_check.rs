@@ -36,7 +36,12 @@ pub fn start_child(raw: &Value, id: &str, require_workflow: ProjectGate) -> Resu
     start_with(raw, None, require_workflow, Some(id))
 }
 
-fn start_with(raw: &Value, launch: Option<Launch>, require_workflow: ProjectGate, id: Option<&str>) -> Result<Exit> {
+fn start_with(
+    raw: &Value,
+    launch: Option<Launch>,
+    require_workflow: ProjectGate,
+    id: Option<&str>,
+) -> Result<Exit> {
     match (prepare(raw, id, require_workflow), launch) {
         (Ok((id, journal)), Some(launch)) => launch(&journal, &id),
         (Ok((id, _)), None) => resume(&id, None, None),
@@ -85,7 +90,11 @@ fn cli_path(raw: &Value) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn prepare(raw: &Value, id: Option<&str>, require_workflow: ProjectGate) -> Result<(String, Journal)> {
+fn prepare(
+    raw: &Value,
+    id: Option<&str>,
+    require_workflow: ProjectGate,
+) -> Result<(String, Journal)> {
     if raw.as_object().is_none_or(|args| {
         args.keys()
             .any(|key| !["repo", "tmp", "steps", "cli", "note"].contains(&key.as_str()))

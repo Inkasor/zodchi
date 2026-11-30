@@ -36,7 +36,12 @@ pub fn start_child(raw: &Value, id: &str, require_workflow: ProjectGate) -> Resu
     start_with(raw, None, require_workflow, Some(id))
 }
 
-fn start_with(raw: &Value, launch: Option<Launch>, require_workflow: ProjectGate, id: Option<&str>) -> Result<Exit> {
+fn start_with(
+    raw: &Value,
+    launch: Option<Launch>,
+    require_workflow: ProjectGate,
+    id: Option<&str>,
+) -> Result<Exit> {
     match (prepare(raw, id, require_workflow), launch) {
         (Ok((id, journal)), Some(launch)) => launch(&journal, &id),
         (Ok((id, _)), None) => resume(&id, None, None),
@@ -61,7 +66,11 @@ fn plain_path(value: &Value, name: &str) -> Result<PathBuf> {
         })
 }
 
-fn prepare(raw: &Value, id: Option<&str>, require_workflow: ProjectGate) -> Result<(String, Journal)> {
+fn prepare(
+    raw: &Value,
+    id: Option<&str>,
+    require_workflow: ProjectGate,
+) -> Result<(String, Journal)> {
     let args = raw
         .as_object()
         .ok_or_else(|| GatewayError("rubric-probe needs an arguments object.".into()))?;
@@ -336,9 +345,7 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() && fs::read_to_string(&path).is_ok_and(|old| old == text) => {}
         Ok(_) => return fail("The rubric artifact has been replaced or edited."),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            publish(&path, &text, false)?
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => publish(&path, &text, false)?,
         Err(error) => return Err(error.into()),
     }
     journal.write_value("result.json", &result)?;

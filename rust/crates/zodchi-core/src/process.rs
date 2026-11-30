@@ -48,7 +48,13 @@ mod imp {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
         fn CloseHandle(handle: HANDLE) -> i32;
         fn GetExitCodeProcess(handle: HANDLE, code: *mut u32) -> i32;
-        fn GetProcessTimes(handle: HANDLE, created: *mut FILETIME, exited: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> i32;
+        fn GetProcessTimes(
+            handle: HANDLE,
+            created: *mut FILETIME,
+            exited: *mut FILETIME,
+            kernel: *mut FILETIME,
+            user: *mut FILETIME,
+        ) -> i32;
         fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32;
         fn GetSystemTimeAsFileTime(time: *mut FILETIME);
         fn GetTickCount64() -> u64;
@@ -81,12 +87,19 @@ mod imp {
         if unsafe { GetExitCodeProcess(h.0, &mut code) } == 0 {
             return Probe::Unknown;
         }
-        if code == STILL_ACTIVE { Probe::Alive } else { Probe::Absent }
+        if code == STILL_ACTIVE {
+            Probe::Alive
+        } else {
+            Probe::Absent
+        }
     }
 
     /// Creation time in 100 ns ticks since 1601, as decimal text.
     fn start_of(h: &Handle) -> Option<String> {
-        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
         if unsafe { GetProcessTimes(h.0, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
             return None;
@@ -113,17 +126,28 @@ mod imp {
         const HOUR: u64 = 3600 * 10_000_000;
         // The reference gateway stored .NET ticks (since year 1); FILETIME counts from 1601.
         const DOTNET_OFFSET: u64 = 504_911_232_000_000_000;
-        let Ok(mut recorded) = start.parse::<u64>() else { return false };
+        let Ok(mut recorded) = start.parse::<u64>() else {
+            return false;
+        };
         if recorded >= DOTNET_OFFSET {
             recorded -= DOTNET_OFFSET;
         }
-        if !matches!(open(pid, PROCESS_QUERY_LIMITED_INFORMATION), Err(Probe::Alive)) {
+        if !matches!(
+            open(pid, PROCESS_QUERY_LIMITED_INFORMATION),
+            Err(Probe::Alive)
+        ) {
             return false;
         }
-        let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut now = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         unsafe { GetSystemTimeAsFileTime(&mut now) };
         let now = ((now.dwHighDateTime as u64) << 32) | now.dwLowDateTime as u64;
-        let Some(boot) = unsafe { GetTickCount64() }.checked_mul(10_000).and_then(|uptime| now.checked_sub(uptime)) else {
+        let Some(boot) = unsafe { GetTickCount64() }
+            .checked_mul(10_000)
+            .and_then(|uptime| now.checked_sub(uptime))
+        else {
             return false;
         };
         recorded.saturating_add(HOUR) < boot
@@ -132,7 +156,10 @@ mod imp {
     /// One handle is held from the check to the kill: while it is open the system gives the pid to nobody else, so
     /// what is killed is what was checked.
     pub fn stop_process(pid: u32, start: &str) -> &'static str {
-        let h = match open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) {
+        let h = match open(
+            pid,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+        ) {
             Ok(h) => h,
             Err(Probe::Absent) => return "absent",
             Err(_) => return "unknown",
@@ -147,7 +174,10 @@ mod imp {
         const DOTNET_OFFSET: u64 = 504_911_232_000_000_000;
         match start_of(&h) {
             Some(now) => {
-                let legacy = now.parse::<u64>().ok().map(|t| (t + DOTNET_OFFSET).to_string());
+                let legacy = now
+                    .parse::<u64>()
+                    .ok()
+                    .map(|t| (t + DOTNET_OFFSET).to_string());
                 if now != start && legacy.as_deref() != Some(start) {
                     return "other";
                 }
@@ -155,7 +185,11 @@ mod imp {
             None => return "unknown",
         }
         super::kill_tree(pid);
-        if unsafe { WaitForSingleObject(h.0, 10_000) } == WAIT_OBJECT_0 { "stopped" } else { "alive" }
+        if unsafe { WaitForSingleObject(h.0, 10_000) } == WAIT_OBJECT_0 {
+            "stopped"
+        } else {
+            "alive"
+        }
     }
 }
 
@@ -191,12 +225,23 @@ mod imp {
     }
 
     pub fn process_start(pid: u32) -> Option<String> {
-        let out = Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().ok()?;
+        let out = Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
         if !out.status.success() {
             return None;
         }
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == ':' || c == ' ') { Some(text) } else { None }
+        if !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == ' ')
+        {
+            Some(text)
+        } else {
+            None
+        }
     }
 
     /// Elsewhere the check and the kill are two steps.
@@ -207,7 +252,13 @@ mod imp {
             Probe::Alive => {}
         }
         match process_start(pid) {
-            None => return if probe(pid) == Probe::Absent { "absent" } else { "unknown" },
+            None => {
+                return if probe(pid) == Probe::Absent {
+                    "absent"
+                } else {
+                    "unknown"
+                }
+            }
             Some(now) if now != start => return "other",
             _ => {}
         }
@@ -236,11 +287,16 @@ pub fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
         let taskkill = match std::env::var_os("SystemRoot") {
-            Some(root) => std::path::Path::new(&root).join("System32").join("taskkill.exe"),
+            Some(root) => std::path::Path::new(&root)
+                .join("System32")
+                .join("taskkill.exe"),
             None => std::path::PathBuf::from("taskkill.exe"),
         };
         let mut command = std::process::Command::new(taskkill);
-        command.args(["/pid", &pid.to_string(), "/t", "/f"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        command
+            .args(["/pid", &pid.to_string(), "/t", "/f"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -250,8 +306,14 @@ pub fn kill_tree(pid: u32) {
     #[cfg(not(windows))]
     {
         // Codex and the worker start their own process group, so the group goes with them.
-        let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).stderr(std::process::Stdio::null()).status();
-        let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).stderr(std::process::Stdio::null()).status();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -313,7 +375,10 @@ pub fn run(c: Command, input: &[u8], cwd: &Path, limit: Duration) -> io::Result<
 
 /// Record the child identity before sending input. If recording fails, stop the child.
 pub fn run_recorded(
-    mut c: Command, input: &[u8], cwd: &Path, limit: Duration,
+    mut c: Command,
+    input: &[u8],
+    cwd: &Path,
+    limit: Duration,
     spawned: impl FnOnce(u32) -> io::Result<()>,
 ) -> io::Result<Ran> {
     #[cfg(unix)]
@@ -321,7 +386,10 @@ pub fn run_recorded(
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
-    c.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = c.spawn()?;
     if let Err(error) = spawned(child.id()) {
         kill_tree(child.id());
@@ -352,6 +420,12 @@ pub fn run_recorded(
         }
     };
     // A grandchild that keeps a pipe open must not hold the engine: the output is taken as it is after a while.
-    let take = |rx: mpsc::Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
-    Ok(Ran { code: status.and_then(|s| s.code()), stdout: take(out), stderr: take(err), timed_out })
+    let take =
+        |rx: mpsc::Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+    Ok(Ran {
+        code: status.and_then(|s| s.code()),
+        stdout: take(out),
+        stderr: take(err),
+        timed_out,
+    })
 }

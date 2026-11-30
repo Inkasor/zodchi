@@ -304,8 +304,26 @@ struct Video {
 
 impl Video {
     fn open(id: &str) -> Result<(Self, RunLock)> {
-        let (VideoFiles { journal, run, dir, cfg, manifest }, lock) = accepted_media::open(id)?;
-        Ok((Self { journal, run, dir, cfg, manifest }, lock))
+        let (
+            VideoFiles {
+                journal,
+                run,
+                dir,
+                cfg,
+                manifest,
+            },
+            lock,
+        ) = accepted_media::open(id)?;
+        Ok((
+            Self {
+                journal,
+                run,
+                dir,
+                cfg,
+                manifest,
+            },
+            lock,
+        ))
     }
 
     fn plan(&self) -> &Value {
@@ -505,13 +523,11 @@ impl Video {
                 assert_artifact(&self.dir, &event["result"])?;
                 event["result"].clone()
             }
-            None => match self.make_render(step, attempt, &path, variant, &row) {
-                Ok(verified) => {
-                    self.journal.append(json!({ "kind": "render verified", "step": step, "attempt": attempt, "result": verified }))?;
-                    verified
-                }
-                Err(error) => return Err(error),
-            },
+            None => {
+                let verified = self.make_render(step, attempt, &path, variant, &row)?;
+                self.journal.append(json!({ "kind": "render verified", "step": step, "attempt": attempt, "result": verified }))?;
+                verified
+            }
         };
         if manifest::update_render(&mut self.manifest, &row["id"], &verified, None)? {
             self.save()?;
@@ -656,7 +672,11 @@ impl Video {
                     } }))?;
                 }
                 Err(error) => {
-                    if self.journal.last("safety blocked", &step, attempt).is_some() {
+                    if self
+                        .journal
+                        .last("safety blocked", &step, attempt)
+                        .is_some()
+                    {
                         return self.stop(&step, &error).map(Some);
                     }
                     return self.waiting(&step, "The expert request is unavailable or has no usable result. Choose a model explicitly or skip this expert step.", json!({
@@ -753,7 +773,13 @@ impl Video {
                 return Ok(done);
             }
             if status == zodchi_core::appserver::SAFETY_BLOCKED {
-                gateway::record_safety_block(&mut self.journal, step, attempt, &key, pick["provider"].as_str().unwrap_or("codex"))?;
+                gateway::record_safety_block(
+                    &mut self.journal,
+                    step,
+                    attempt,
+                    &key,
+                    pick["provider"].as_str().unwrap_or("codex"),
+                )?;
                 return fail(zodchi_core::appserver::SAFETY_MESSAGE);
             }
             if job::is_terminal(status) {
@@ -959,7 +985,10 @@ pub fn record_reply(waiting: &Value, raw: &str) -> Result<()> {
 fn status(id: &str) -> Result<Exit> {
     journal::status(
         id,
-        StatusHooks { details: Some(project_status), ..StatusHooks::default() },
+        StatusHooks {
+            details: Some(project_status),
+            ..StatusHooks::default()
+        },
     )
 }
 

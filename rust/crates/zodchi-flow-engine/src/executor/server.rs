@@ -24,7 +24,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use zodchi_core::config::{user_home, Config};
 use zodchi_core::job::{is_terminal, LIMIT_PROMPT};
-use zodchi_core::util::{fail, is_key, now_ms, parse_iso_ms, read_stored, sha256_hex, GatewayError, Result};
+use zodchi_core::util::{
+    fail, is_key, now_ms, parse_iso_ms, read_stored, sha256_hex, GatewayError, Result,
+};
 
 use super::Executor;
 use crate::boundary::{REVIEWER_GATEWAY_ROLE, WRITER_GATEWAY_ROLE};
@@ -81,13 +83,19 @@ impl Answer {
     }
     /// The public error code of the answer, or `http <status>` when it has none.
     fn code(&self) -> String {
-        self.json()["error"]["code"].as_str().filter(|c| is_code(c)).map(str::to_string).unwrap_or_else(|| format!("http {}", self.status))
+        self.json()["error"]["code"]
+            .as_str()
+            .filter(|c| is_code(c))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("http {}", self.status))
     }
 }
 
 /// A public error code as the server writes them: a-z and `_`, short. Anything else is not repeated.
 fn is_code(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 40 && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    !text.is_empty()
+        && text.len() <= 40
+        && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 /// The base URL of a server: `https://host[:port][/prefix]`, or `http://` for a loopback host only (the token would
@@ -96,7 +104,11 @@ fn is_code(text: &str) -> bool {
 fn base_url(raw: &str) -> std::result::Result<(String, bool), String> {
     let url = raw.trim().trim_end_matches('/');
     // The rejected value is not repeated: a URL refused for a user or a query may hold a credential.
-    let bad = |why: &str| Err(format!("The flow server named in flow.json (\"server\") is not usable: {why}."));
+    let bad = |why: &str| {
+        Err(format!(
+            "The flow server named in flow.json (\"server\") is not usable: {why}."
+        ))
+    };
     let (secure, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, rest)
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -104,7 +116,10 @@ fn base_url(raw: &str) -> std::result::Result<(String, bool), String> {
     } else {
         return bad("it starts with https://");
     };
-    if url.bytes().any(|b| b <= b' ' || b >= 0x7f || matches!(b, b'"' | b'\'' | b'\\' | b'?' | b'#')) {
+    if url
+        .bytes()
+        .any(|b| b <= b' ' || b >= 0x7f || matches!(b, b'"' | b'\'' | b'\\' | b'?' | b'#'))
+    {
         return bad("a URL without spaces, quotes, a query or a fragment");
     }
     let authority = rest.split('/').next().unwrap_or("");
@@ -112,14 +127,28 @@ fn base_url(raw: &str) -> std::result::Result<(String, bool), String> {
         return bad("it names no host");
     }
     if authority.contains('@') {
-        return bad("a URL with a user in it would carry a credential; the token goes in tokenFile");
+        return bad(
+            "a URL with a user in it would carry a credential; the token goes in tokenFile",
+        );
     }
     let host = if authority.starts_with('[') {
-        authority.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+        authority
+            .split(']')
+            .next()
+            .map(|h| format!("{h}]"))
+            .unwrap_or_default()
     } else {
-        authority.split(':').next().unwrap_or("").to_ascii_lowercase()
+        authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
     };
-    let loopback = host == "localhost" || host == "[::1]" || (host.starts_with("127.") && host.split('.').count() == 4 && host.split('.').all(|p| p.parse::<u8>().is_ok()));
+    let loopback = host == "localhost"
+        || host == "[::1]"
+        || (host.starts_with("127.")
+            && host.split('.').count() == 4
+            && host.split('.').all(|p| p.parse::<u8>().is_ok()));
     if !secure && !loopback {
         return bad("plain http is for a server on this machine (127.0.0.1, localhost); a server elsewhere is https://, behind its reverse proxy");
     }
@@ -129,7 +158,10 @@ fn base_url(raw: &str) -> std::result::Result<(String, bool), String> {
 /// A token as a header can carry it: printable ASCII without spaces.
 fn check_token(text: &str) -> std::result::Result<String, String> {
     let token = text.trim();
-    if token.is_empty() || token.len() > LIMIT_TOKEN || !token.bytes().all(|b| (0x21..0x7f).contains(&b)) {
+    if token.is_empty()
+        || token.len() > LIMIT_TOKEN
+        || !token.bytes().all(|b| (0x21..0x7f).contains(&b))
+    {
         return Err("it holds one token, printable characters without spaces".into());
     }
     Ok(token.to_string())
@@ -141,20 +173,47 @@ fn token_path(home: &Path, raw: &str) -> PathBuf {
         return user_home().join(rest);
     }
     let path = PathBuf::from(raw);
-    if path.is_absolute() { path } else { home.join(path) }
+    if path.is_absolute() {
+        path
+    } else {
+        home.join(path)
+    }
 }
 
 fn setup(cfg: &Config, server: &str) -> std::result::Result<Setup, String> {
     let (base, loopback) = base_url(server)?;
     let file = cfg.home.join("flow.json");
-    let settings: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    let Some(raw) = settings.get("tokenFile").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+    let settings: Value = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    let Some(raw) = settings
+        .get("tokenFile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Err(format!("{} names a flow server and no tokenFile: put your token for {base} in a file only you can read and name it there as \"tokenFile\".", file.display()));
     };
     let token_file = token_path(&cfg.home, raw);
-    let text = std::fs::read_to_string(&token_file).map_err(|_| format!("The token file {} of flow.json cannot be read.", token_file.display()))?;
-    let token = check_token(&text).map_err(|why| format!("The token file {} of flow.json is not usable: {why}.", token_file.display()))?;
-    Ok(Setup { base, token_file, token, loopback })
+    let text = std::fs::read_to_string(&token_file).map_err(|_| {
+        format!(
+            "The token file {} of flow.json cannot be read.",
+            token_file.display()
+        )
+    })?;
+    let token = check_token(&text).map_err(|why| {
+        format!(
+            "The token file {} of flow.json is not usable: {why}.",
+            token_file.display()
+        )
+    })?;
+    Ok(Setup {
+        base,
+        token_file,
+        token,
+        loopback,
+    })
 }
 
 /// The text of a job that ended without a result, written here from its public code: the server's own words are not
@@ -178,10 +237,20 @@ fn sign_in_text(base: &str) -> String {
 /// Splits what curl printed: the body, then `\n<content type>\n<status>` from `-w`.
 fn split_output(stdout: &[u8]) -> Option<Answer> {
     let at_status = stdout.iter().rposition(|&b| b == b'\n')?;
-    let status = std::str::from_utf8(&stdout[at_status + 1..]).ok()?.trim().parse::<u16>().ok()?;
+    let status = std::str::from_utf8(&stdout[at_status + 1..])
+        .ok()?
+        .trim()
+        .parse::<u16>()
+        .ok()?;
     let at_type = stdout[..at_status].iter().rposition(|&b| b == b'\n')?;
-    let content_type = String::from_utf8_lossy(&stdout[at_type + 1..at_status]).trim().to_ascii_lowercase();
-    Some(Answer { status, content_type, body: stdout[..at_type].to_vec() })
+    let content_type = String::from_utf8_lossy(&stdout[at_type + 1..at_status])
+        .trim()
+        .to_ascii_lowercase();
+    Some(Answer {
+        status,
+        content_type,
+        body: stdout[..at_type].to_vec(),
+    })
 }
 
 /// The answer of a finished job as the engine reads it: status, model-turn start, an error text of ours, and the
@@ -191,7 +260,11 @@ fn final_job(key: &str, job: &Value, data: Option<Value>, base: &str) -> Value {
     let error = if status == "succeeded" {
         Value::Null
     } else {
-        let code = job["error"]["code"].as_str().filter(|c| is_code(c)).unwrap_or(&status).to_string();
+        let code = job["error"]["code"]
+            .as_str()
+            .filter(|c| is_code(c))
+            .unwrap_or(&status)
+            .to_string();
         json!(job_error_text(&code, base))
     };
     let mut out = json!({ "key": key, "status": status, "error": error, "turnStartedAt": job.get("turnStartedAt").cloned().unwrap_or(Value::Null) });
@@ -206,7 +279,8 @@ fn final_job(key: &str, job: &Value, data: Option<Value>, base: &str) -> Value {
 /// starts the key (`flow-<run>-...`) and whose events name the key in an intent of the server executor.
 fn journaled(home: &Path, key: &str) -> std::result::Result<(Value, Value, bool), String> {
     let dir = flows_dir(home);
-    let entries = std::fs::read_dir(&dir).map_err(|_| "the journal folder of the runs cannot be read".to_string())?;
+    let entries = std::fs::read_dir(&dir)
+        .map_err(|_| "the journal folder of the runs cannot be read".to_string())?;
     let mut found = None;
     for entry in entries.flatten() {
         let id = entry.file_name().to_string_lossy().into_owned();
@@ -214,12 +288,23 @@ fn journaled(home: &Path, key: &str) -> std::result::Result<(Value, Value, bool)
             continue;
         }
         let text = std::fs::read_to_string(entry.path().join("events.jsonl")).unwrap_or_default();
-        let events: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-        let Some(intent) = events.iter().rev().find(|e| e["kind"] == json!("intent") && e["key"] == json!(key)) else { continue };
+        let events: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let Some(intent) = events
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == json!("intent") && e["key"] == json!(key))
+        else {
+            continue;
+        };
         if found.is_some() {
             return Err("more than one run of the journal names the key".into());
         }
-        let submitted = events.iter().any(|e| e["kind"] == json!("submitted") && e["key"] == json!(key));
+        let submitted = events
+            .iter()
+            .any(|e| e["kind"] == json!("submitted") && e["key"] == json!(key));
         found = Some((entry.path(), intent.clone(), submitted));
     }
     let (run, intent, submitted) = found.ok_or("no run of the journal has an intent of the key")?;
@@ -228,10 +313,17 @@ fn journaled(home: &Path, key: &str) -> std::result::Result<(Value, Value, bool)
     }
     let file = intent["request"].as_str().unwrap_or("");
     let name = file.strip_prefix("requests/").unwrap_or("");
-    if name.is_empty() || !name.ends_with(".json") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) || name.contains("..") {
+    if name.is_empty()
+        || !name.ends_with(".json")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        || name.contains("..")
+    {
         return Err("its intent names no stored request".into());
     }
-    let stored = read_stored(&run.join("requests").join(name)).ok_or("its stored request is missing")?;
+    let stored =
+        read_stored(&run.join("requests").join(name)).ok_or("its stored request is missing")?;
     if intent["digest"].as_str() != Some(sha256_hex(stored.to_string()).as_str()) {
         return Err("its stored request does not match the digest of its intent".into());
     }
@@ -240,7 +332,13 @@ fn journaled(home: &Path, key: &str) -> std::result::Result<(Value, Value, bool)
 
 impl Server {
     pub fn new(cfg: Config, server: String) -> Server {
-        Server { setup: setup(&cfg, &server), checked: Default::default(), home: cfg.home.clone(), user: Default::default(), stop: Default::default() }
+        Server {
+            setup: setup(&cfg, &server),
+            checked: Default::default(),
+            home: cfg.home.clone(),
+            user: Default::default(),
+            stop: Default::default(),
+        }
     }
 
     fn setup(&self) -> Result<&Setup> {
@@ -249,12 +347,29 @@ impl Server {
 
     /// One request through the system curl. The token goes to curl's stdin as a header; the body, when there is one,
     /// is a temporary file of this process that holds no token and is removed when curl has ended.
-    fn http(&self, method: &str, route: &str, body: Option<&[u8]>, max_time: u64) -> Result<Answer> {
+    fn http(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        max_time: u64,
+    ) -> Result<Answer> {
         let s = self.setup()?;
         let url = format!("{}{route}", s.base);
         let mut command = Command::new("curl");
         // --disable first: no curlrc of the user (retries, tracing, its own headers) takes part.
-        command.args(["--disable", "-sS", "--proto", "=http,https", "--max-redirs", "0", "--connect-timeout", "15", "--max-time"])
+        command
+            .args([
+                "--disable",
+                "-sS",
+                "--proto",
+                "=http,https",
+                "--max-redirs",
+                "0",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+            ])
             .arg(max_time.to_string())
             .args(["-X", method])
             .arg(&url)
@@ -264,7 +379,11 @@ impl Server {
         }
         let file = match body {
             Some(bytes) => {
-                let file = std::env::temp_dir().join(format!("zodchi-flow-{}-{:08x}.json", std::process::id(), rand::random::<u32>()));
+                let file = std::env::temp_dir().join(format!(
+                    "zodchi-flow-{}-{:08x}.json",
+                    std::process::id(),
+                    rand::random::<u32>()
+                ));
                 let mut options = std::fs::OpenOptions::new();
                 options.write(true).create_new(true);
                 #[cfg(unix)]
@@ -277,12 +396,17 @@ impl Server {
                     let _ = std::fs::remove_file(&file);
                     return fail(format!("The request to the flow server could not be prepared ({e}); nothing was sent."));
                 }
-                command.args(["-H", "content-type: application/json", "--data-binary"]).arg(format!("@{}", file.display()));
+                command
+                    .args(["-H", "content-type: application/json", "--data-binary"])
+                    .arg(format!("@{}", file.display()));
                 Some(file)
             }
             None => None,
         };
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -299,7 +423,11 @@ impl Server {
             let _ = std::fs::remove_file(file);
         }
         let output = output.map_err(|e| GatewayError(format!("curl could not be started for the flow server ({e}); curl is needed on PATH. Nothing was sent.")))?;
-        let answer = if output.status.success() { split_output(&output.stdout) } else { None };
+        let answer = if output.status.success() {
+            split_output(&output.stdout)
+        } else {
+            None
+        };
         answer.ok_or_else(|| {
             let said = String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("").trim().chars().take(300).collect::<String>();
             GatewayError(format!("{method} {url}: the flow server could not be reached or did not answer in time (curl exit {}: {said}).", output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "none".into())))
@@ -325,7 +453,11 @@ impl Server {
     /// subscription there is signed in and has limit left (`GET /v1/account`). Nothing is submitted; a failure names
     /// what to do. The gate of a run can call this before it claims anything.
     pub fn preflight(&self, roles: &[&str]) -> Result<()> {
-        let missing: Vec<&str> = roles.iter().copied().filter(|r| !self.checked.borrow().iter().any(|c| c == r)).collect();
+        let missing: Vec<&str> = roles
+            .iter()
+            .copied()
+            .filter(|r| !self.checked.borrow().iter().any(|c| c == r))
+            .collect();
         if missing.is_empty() {
             return Ok(());
         }
@@ -352,7 +484,10 @@ impl Server {
         let account = account.json();
         if let Some(code) = account["error"]["code"].as_str() {
             let code = if is_code(code) { code } else { "error" };
-            return fail(format!("The flow server {} cannot read your sign-in now ({code}). Nothing was submitted.", s.base));
+            return fail(format!(
+                "The flow server {} cannot read your sign-in now ({code}). Nothing was submitted.",
+                s.base
+            ));
         }
         if account["connected"] != json!(true) {
             return fail(sign_in_text(&s.base));
@@ -361,8 +496,13 @@ impl Server {
             return fail(format!("Your ChatGPT subscription on the flow server {} has no limit left now; resume after it resets. Nothing was submitted.", s.base));
         }
         // The account the requests of this run are made for: a resume posts a request again only under the same one.
-        *self.user.borrow_mut() = account["user"].as_str().filter(|u| !u.is_empty()).map(str::to_string);
-        self.checked.borrow_mut().extend(missing.iter().map(|r| r.to_string()));
+        *self.user.borrow_mut() = account["user"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        self.checked
+            .borrow_mut()
+            .extend(missing.iter().map(|r| r.to_string()));
         Ok(())
     }
 
@@ -370,15 +510,26 @@ impl Server {
     fn poll(&self, key: &str) -> Result<Value> {
         let mut tries = 0;
         loop {
-            match self.http("GET", &format!("/v1/jobs/{key}?waitSec={WAIT_SEC}"), None, WAIT_SEC + 60) {
+            match self.http(
+                "GET",
+                &format!("/v1/jobs/{key}?waitSec={WAIT_SEC}"),
+                None,
+                WAIT_SEC + 60,
+            ) {
                 Ok(a) if a.status == 200 => {
                     let job = a.json()["job"].clone();
                     if job["key"] != json!(key) {
-                        return fail(format!("GET /v1/jobs/{key}: the flow server answered without the job."));
+                        return fail(format!(
+                            "GET /v1/jobs/{key}: the flow server answered without the job."
+                        ));
                     }
                     return Ok(job);
                 }
-                Ok(a) if a.status == 404 => return fail(format!("The job {key} is not on the flow server (any more).")),
+                Ok(a) if a.status == 404 => {
+                    return fail(format!(
+                        "The job {key} is not on the flow server (any more)."
+                    ))
+                }
                 Ok(a) => return Err(self.refusal(&format!("GET /v1/jobs/{key}"), &a)),
                 Err(e) => {
                     tries += 1;
@@ -407,7 +558,10 @@ impl Server {
             return Err(self.refusal("GET /v1/account", &account).0);
         }
         let journaled_user = role["user"].as_str().filter(|u| !u.is_empty());
-        let user = account.json()["user"].as_str().filter(|u| !u.is_empty()).map(str::to_string);
+        let user = account.json()["user"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
         if journaled_user.is_none() || journaled_user != user.as_deref() {
             return Err(format!("The request of {key} was made for the account {} on the flow server {}, and the token in {} is of the account {}: its job is not looked up under it. Put the request's token back, or run the step again with --rerun.", journaled_user.unwrap_or("(not named)"), s.base, s.token_file.display(), user.as_deref().unwrap_or("(not named)")));
         }
@@ -423,9 +577,14 @@ impl Server {
         let s = self.setup()?;
         let (intent, stored, submitted) = journaled(&self.home, key).map_err(GatewayError)?;
         if submitted {
-            return fail("the journal records it as submitted, so its job was taken and is gone now");
+            return fail(
+                "the journal records it as submitted, so its job was taken and is gone now",
+            );
         }
-        let at = intent["at"].as_str().and_then(parse_iso_ms).ok_or_else(|| GatewayError("its intent has no time".into()))?;
+        let at = intent["at"]
+            .as_str()
+            .and_then(parse_iso_ms)
+            .ok_or_else(|| GatewayError("its intent has no time".into()))?;
         if now_ms() - at > REPLAY_WINDOW_MS {
             return fail("its intent is older than six days, so a job of it may have run and been removed by the server");
         }
@@ -434,14 +593,19 @@ impl Server {
             return fail("its request was made for another flow server");
         }
         let Some(user) = role["user"].as_str().filter(|u| !u.is_empty()) else {
-            return fail("its request does not name the account it was made for (the server did not say it)");
+            return fail(
+                "its request does not name the account it was made for (the server did not say it)",
+            );
         };
         let account = self.http("GET", "/v1/account", None, 60)?;
         if account.status != 200 {
             return Err(self.refusal("GET /v1/account", &account));
         }
         if account.json()["user"].as_str() != Some(user) {
-            return fail(format!("the token in {} is not the one of the account the request was made for", s.token_file.display()));
+            return fail(format!(
+                "the token in {} is not the one of the account the request was made for",
+                s.token_file.display()
+            ));
         }
         self.submit(key, &stored)
     }
@@ -459,7 +623,9 @@ impl Executor for Server {
         }
         self.preflight(&needed)?;
         let user = self.user.borrow().clone();
-        Ok(json!({ "name": name, "model": pick.model, "effort": pick.effort, "outputSchema": schema, "server": s.base, "user": user }))
+        Ok(
+            json!({ "name": name, "model": pick.model, "effort": pick.effort, "outputSchema": schema, "server": s.base, "user": user }),
+        )
     }
 
     /// `POST /v1/jobs` with the stored request. The same key and request give the same job (200), so asking again
@@ -473,7 +639,10 @@ impl Executor for Server {
         }
         let prompt = stored["prompt"].as_str().unwrap_or("");
         if prompt.trim().is_empty() || prompt.trim_end().len() + 1 > LIMIT_PROMPT {
-            return fail(format!("The request of {key} is empty or over the server's {} KB; nothing was submitted.", LIMIT_PROMPT / 1024));
+            return fail(format!(
+                "The request of {key} is empty or over the server's {} KB; nothing was submitted.",
+                LIMIT_PROMPT / 1024
+            ));
         }
         let body = json!({ "key": key, "role": role["name"], "prompt": prompt, "model": role["model"], "effort": role["effort"], "schema": role["outputSchema"] });
         let body = body.to_string().into_bytes();
@@ -515,7 +684,8 @@ impl Executor for Server {
             *self.stop.borrow_mut() = Some(why);
             return true;
         }
-        if !matches!(self.http("GET", &format!("/v1/jobs/{key}"), None, 60), Ok(a) if a.status == 404) {
+        if !matches!(self.http("GET", &format!("/v1/jobs/{key}"), None, 60), Ok(a) if a.status == 404)
+        {
             return true;
         }
         match self.replay(key) {
@@ -556,7 +726,11 @@ impl Executor for Server {
                 return Err(self.refusal(&format!("GET /v1/jobs/{key}/result"), &answer));
             }
             // A JSON result is the model's answer by the schema; anything else is not, and the engine says so.
-            let data = if answer.content_type.starts_with("application/json") { answer.json() } else { Value::Null };
+            let data = if answer.content_type.starts_with("application/json") {
+                answer.json()
+            } else {
+                Value::Null
+            };
             return Ok(final_job(key, &job, Some(data), &base));
         }
     }
@@ -577,13 +751,28 @@ mod tests {
 
     #[test]
     fn base_urls() {
-        assert_eq!(base_url("https://gw.example.org/zodchi/").unwrap(), ("https://gw.example.org/zodchi".to_string(), false));
-        assert_eq!(base_url("http://127.0.0.1:8787").unwrap(), ("http://127.0.0.1:8787".to_string(), true));
+        assert_eq!(
+            base_url("https://gw.example.org/zodchi/").unwrap(),
+            ("https://gw.example.org/zodchi".to_string(), false)
+        );
+        assert_eq!(
+            base_url("http://127.0.0.1:8787").unwrap(),
+            ("http://127.0.0.1:8787".to_string(), true)
+        );
         assert!(base_url("http://localhost:1").unwrap().1);
         assert!(base_url("http://[::1]:1").unwrap().1);
-        assert!(base_url("http://gw.example.org").is_err(), "plain http to another machine");
-        assert!(base_url("http://127.0.0.1.example.org").is_err(), "not a loopback address");
-        assert!(base_url(&format!("https://user:pw{}gw.example.org", "@")).is_err(), "a credential in the URL");
+        assert!(
+            base_url("http://gw.example.org").is_err(),
+            "plain http to another machine"
+        );
+        assert!(
+            base_url("http://127.0.0.1.example.org").is_err(),
+            "not a loopback address"
+        );
+        assert!(
+            base_url(&format!("https://user:pw{}gw.example.org", "@")).is_err(),
+            "a credential in the URL"
+        );
         assert!(base_url("https://gw.example.org/?a=1").is_err(), "a query");
         assert!(base_url("ftp://gw.example.org").is_err());
         assert!(base_url("https://").is_err());
@@ -591,19 +780,35 @@ mod tests {
 
     #[test]
     fn a_refused_url_is_not_repeated() {
-        for url in [format!("https://user:SECRET1{}gw.example.org", "@"), "https://gw.example.org/?token=SECRET1".into(), "http://gw.example.org/SECRET1".into(), "SECRET1".into()] {
+        for url in [
+            format!("https://user:SECRET1{}gw.example.org", "@"),
+            "https://gw.example.org/?token=SECRET1".into(),
+            "http://gw.example.org/SECRET1".into(),
+            "SECRET1".into(),
+        ] {
             let why = base_url(&url).unwrap_err();
-            assert!(!why.contains("SECRET1") && why.contains("flow.json"), "{why}");
+            assert!(
+                !why.contains("SECRET1") && why.contains("flow.json"),
+                "{why}"
+            );
         }
     }
 
     #[test]
     fn journaled_requests() {
-        let home = std::env::temp_dir().join(format!("zodchi-flow-test-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+        let home = std::env::temp_dir().join(format!(
+            "zodchi-flow-test-{}-{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
         let run = flows_dir(&home).join("r1");
         std::fs::create_dir_all(run.join("requests")).unwrap();
         let stored = json!({ "role": { "name": "flow-patch", "server": "http://127.0.0.1:1", "user": "u1" }, "prompt": "p" });
-        std::fs::write(run.join("requests").join("flow-r1-write.json"), serde_json::to_string_pretty(&stored).unwrap()).unwrap();
+        std::fs::write(
+            run.join("requests").join("flow-r1-write.json"),
+            serde_json::to_string_pretty(&stored).unwrap(),
+        )
+        .unwrap();
         let intent = |key: &str, extra: Value| {
             let mut e = json!({ "kind": "intent", "step": "write", "effect": "gateway job", "key": key, "request": "requests/flow-r1-write.json", "digest": sha256_hex(stored.to_string()), "executor": "server", "at": "2026-01-01T00:00:00Z" });
             for (k, v) in extra.as_object().unwrap() {
@@ -611,20 +816,47 @@ mod tests {
             }
             e.to_string()
         };
-        let events = |lines: &[String]| std::fs::write(run.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+        let events = |lines: &[String]| {
+            std::fs::write(run.join("events.jsonl"), lines.join("\n") + "\n").unwrap()
+        };
         events(&[intent("flow-r1-write", json!({}))]);
         let (i, s, submitted) = journaled(&home, "flow-r1-write").unwrap();
-        assert_eq!((i["key"].as_str(), &s, submitted), (Some("flow-r1-write"), &stored, false));
-        assert!(journaled(&home, "flow-r2-write").is_err(), "no run of that id");
-        assert!(journaled(&home, "flow-r1-review-1").is_err(), "no intent of that key");
+        assert_eq!(
+            (i["key"].as_str(), &s, submitted),
+            (Some("flow-r1-write"), &stored, false)
+        );
+        assert!(
+            journaled(&home, "flow-r2-write").is_err(),
+            "no run of that id"
+        );
+        assert!(
+            journaled(&home, "flow-r1-review-1").is_err(),
+            "no intent of that key"
+        );
         events(&[intent("flow-r1-write", json!({})), json!({ "kind": "submitted", "step": "write", "key": "flow-r1-write", "created": true }).to_string()]);
-        assert!(journaled(&home, "flow-r1-write").unwrap().2, "a submitted record is seen");
+        assert!(
+            journaled(&home, "flow-r1-write").unwrap().2,
+            "a submitted record is seen"
+        );
         events(&[intent("flow-r1-write", json!({ "digest": "0" }))]);
-        assert!(journaled(&home, "flow-r1-write").unwrap_err().contains("digest"));
-        events(&[intent("flow-r1-write", json!({ "request": "requests/../../x.json" }))]);
-        assert!(journaled(&home, "flow-r1-write").unwrap_err().contains("no stored request"));
-        events(&[intent("flow-r1-write", json!({ "executor": "local-gateway" }))]);
-        assert!(journaled(&home, "flow-r1-write").is_err(), "a local gateway job is not the server's to post");
+        assert!(journaled(&home, "flow-r1-write")
+            .unwrap_err()
+            .contains("digest"));
+        events(&[intent(
+            "flow-r1-write",
+            json!({ "request": "requests/../../x.json" }),
+        )]);
+        assert!(journaled(&home, "flow-r1-write")
+            .unwrap_err()
+            .contains("no stored request"));
+        events(&[intent(
+            "flow-r1-write",
+            json!({ "executor": "local-gateway" }),
+        )]);
+        assert!(
+            journaled(&home, "flow-r1-write").is_err(),
+            "a local gateway job is not the server's to post"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -633,7 +865,10 @@ mod tests {
         assert_eq!(check_token("zs_abc\n").unwrap(), "zs_abc");
         assert!(check_token("").is_err());
         assert!(check_token("a b").is_err());
-        assert!(check_token("a\nb").is_err(), "a second line would be a second header");
+        assert!(
+            check_token("a\nb").is_err(),
+            "a second line would be a second header"
+        );
     }
 
     #[test]
@@ -644,17 +879,36 @@ mod tests {
         let text = fin["error"].as_str().unwrap();
         assert!(text.contains("/v1/login") && !text.contains("SERVER WORDS"));
         assert!(fin.get("account").is_none() && fin.get("result").is_none());
-        let odd = final_job("k", &json!({ "status": "failed", "error": { "code": "Not A Code <x>" } }), None, "b");
-        assert!(odd["error"].as_str().unwrap().starts_with("job_failed"), "a code that is not one falls back to the status");
+        let odd = final_job(
+            "k",
+            &json!({ "status": "failed", "error": { "code": "Not A Code <x>" } }),
+            None,
+            "b",
+        );
+        assert!(
+            odd["error"].as_str().unwrap().starts_with("job_failed"),
+            "a code that is not one falls back to the status"
+        );
     }
 
     #[test]
     fn death_before_the_turn() {
-        let s = Server { setup: Err("none".into()), checked: Default::default(), home: PathBuf::new(), user: Default::default(), stop: Default::default() };
+        let s = Server {
+            setup: Err("none".into()),
+            checked: Default::default(),
+            home: PathBuf::new(),
+            user: Default::default(),
+            stop: Default::default(),
+        };
         assert!(s.died_before_turn(&json!({ "status": "failed", "turnStartedAt": null })));
-        assert!(!s.died_before_turn(&json!({ "status": "failed", "turnStartedAt": "2026-01-01T00:00:00Z" })));
+        assert!(!s.died_before_turn(
+            &json!({ "status": "failed", "turnStartedAt": "2026-01-01T00:00:00Z" })
+        ));
         assert!(!s.died_before_turn(&json!({ "status": "auth_required" })));
         assert!(!s.exists("not a key"));
-        assert!(s.exists("k1"), "a server that cannot be asked is not proof that the job is missing");
+        assert!(
+            s.exists("k1"),
+            "a server that cannot be asked is not proof that the job is missing"
+        );
     }
 }

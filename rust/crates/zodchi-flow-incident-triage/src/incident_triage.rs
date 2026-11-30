@@ -5,7 +5,8 @@
 
 use crate::{incident_adapter, incident_draft};
 use engine::{
-    boundary::Launch, catalog::ProjectGate,
+    boundary::Launch,
+    catalog::ProjectGate,
     checks, executor, gateway,
     input_common::Scrubber,
     journal::{self, Journal},
@@ -48,18 +49,20 @@ fn classifier_pick(
     scrubber: &Scrubber,
     codex: impl Fn() -> std::result::Result<(), String>,
 ) -> Result<Pick> {
-    claude.one_shot(table, role, None, skipped, |pick| {
-        if incident_adapter::is_private(&pick.model, scrubber) {
-            return Err("The classifier model name contains private material.".into());
-        }
-        if pick.provider == "codex" {
-            if !EFFORTS.contains(&pick.effort.as_str()) {
-                return Err("The classifier needs a supported Codex effort.".into());
+    claude
+        .one_shot(table, role, None, skipped, |pick| {
+            if incident_adapter::is_private(&pick.model, scrubber) {
+                return Err("The classifier model name contains private material.".into());
             }
-            return codex();
-        }
-        Ok(())
-    }).map_err(|reason| GatewayError(incident_adapter::redact(&reason, scrubber)))
+            if pick.provider == "codex" {
+                if !EFFORTS.contains(&pick.effort.as_str()) {
+                    return Err("The classifier needs a supported Codex effort.".into());
+                }
+                return codex();
+            }
+            Ok(())
+        })
+        .map_err(|reason| GatewayError(incident_adapter::redact(&reason, scrubber)))
 }
 
 fn classifier_executor_pin(cfg: &Config, pick: &Pick) -> String {
@@ -233,8 +236,10 @@ fn stop_unresolved_read(journal: &mut Journal, step: &str, attempt: u32) -> Resu
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("<run-id>");
-    let what = format!("The {step} was interrupted. Its outcome is unresolved and it was not repeated.");
-    let next = format!("Run `zodchi flow {NAME} --resume {id} --rerun \"{step}\"` to repeat this read.");
+    let what =
+        format!("The {step} was interrupted. Its outcome is unresolved and it was not repeated.");
+    let next =
+        format!("Run `zodchi flow {NAME} --resume {id} --rerun \"{step}\"` to repeat this read.");
     journal.append(json!({
         "kind":"stop","step":step,"attempt":attempt,"stoppedAt":step,
         "reason":UNRESOLVED_READ,"what":format!("{what} {next}"),"next":next
@@ -280,7 +285,10 @@ fn collect_recorded(
             let saved: Value = serde_json::from_str(&text)
                 .map_err(|_| GatewayError("A saved read receipt is not JSON.".into()))?;
             if saved.get("result").is_some() {
-                if saved["id"] != id || saved["planSha256"] != plan_hash || saved["result"]["id"] != id {
+                if saved["id"] != id
+                    || saved["planSha256"] != plan_hash
+                    || saved["result"]["id"] != id
+                {
                     return fail("A saved read receipt does not match its plan.");
                 }
                 saved["result"].clone()
@@ -295,7 +303,10 @@ fn collect_recorded(
                     match fs::read_to_string(&pending) {
                         Ok(text) => (text, true),
                         Err(error)
-                            if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) =>
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::NotFound | ErrorKind::InvalidData
+                            ) =>
                         {
                             return stop_unresolved_read(journal, &step, attempt);
                         }
@@ -309,15 +320,19 @@ fn collect_recorded(
             }
             let saved = serde_json::from_str::<Value>(&text).ok().filter(|receipt| {
                 // Existing first-attempt receipts may predate the attempt field.
-                let same_attempt = receipt.get("attempt").map_or(attempt == 1, |v| v == attempt);
+                let same_attempt = receipt
+                    .get("attempt")
+                    .map_or(attempt == 1, |v| v == attempt);
                 same_attempt
                     && receipt["id"] == id
                     && receipt["planSha256"] == plan_hash
                     && receipt["result"]["id"] == id
                     && receipt["result"]["source"] == item["source"]
                     && receipt["result"]["untrusted"] == true
-                    && matches!(receipt["result"]["outcome"].as_str(),
-                        Some("ok" | "empty" | "failed" | "refused" | "timeout" | "skipped"))
+                    && matches!(
+                        receipt["result"]["outcome"].as_str(),
+                        Some("ok" | "empty" | "failed" | "refused" | "timeout" | "skipped")
+                    )
             });
             let Some(saved) = saved else {
                 if staged {
@@ -360,7 +375,10 @@ fn collect_recorded(
             lock.verify()?;
             let text = format!(
                 "{}\n",
-                serde_json::to_string_pretty(&json!({"id":id,"attempt":attempt,"planSha256":plan_hash,"result":result})).expect("JSON value")
+                serde_json::to_string_pretty(
+                    &json!({"id":id,"attempt":attempt,"planSha256":plan_hash,"result":result})
+                )
+                .expect("JSON value")
             );
             fs::create_dir_all(journal.file("reads"))?;
             let mut receipt = OpenOptions::new()
@@ -609,8 +627,18 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
     let table = models::table(&cfg, &repo, overrides).map_err(GatewayError)?;
     let mut claude = models::ClaudeGate::of(&table);
     let mut skipped = Vec::new();
-    let codex = models::local_codex(&cfg, "incident-triage requires the local Codex gateway for Codex candidates.");
-    let pick = classifier_pick(&table, &mut claude, model_role, &mut skipped, &scrubber, codex)?;
+    let codex = models::local_codex(
+        &cfg,
+        "incident-triage requires the local Codex gateway for Codex candidates.",
+    );
+    let pick = classifier_pick(
+        &table,
+        &mut claude,
+        model_role,
+        &mut skipped,
+        &scrubber,
+        codex,
+    )?;
     let role = load_role(
         &cfg,
         GATEWAY_ROLE,
@@ -639,7 +667,10 @@ fn prepare(raw: &Value, require_workflow: ProjectGate) -> Result<(String, Journa
     let executor_pin = classifier_executor_pin(&cfg, &pick);
     let mut pair = json!({"classifier":pick.to_json(),"role":model_role});
     if !skipped.is_empty() {
-        pair["skipped"] = json!(skipped.iter().map(|reason| incident_adapter::redact(reason, &scrubber)).collect::<Vec<_>>());
+        pair["skipped"] = json!(skipped
+            .iter()
+            .map(|reason| incident_adapter::redact(reason, &scrubber))
+            .collect::<Vec<_>>());
     }
     let run = json!({"runId":id,"workflow":NAME,"version":VERSION,"release":env!("CARGO_PKG_VERSION"),"createdAt":iso(),
         "repo":repo,"incident":incident,"tmp":tmp,"adapterDir":cwd,"adapterHash":sha256_hex(&adapter_bytes),"lockToken":token,
@@ -675,7 +706,11 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
         let tombstone = IncidentLock::tombstone(&tmp, token)?;
         let released = tombstone.exists();
         if released && !already_finished {
-            IncidentLock { dir: tombstone.clone(), token: token.to_owned() }.verify()?;
+            IncidentLock {
+                dir: tombstone.clone(),
+                token: token.to_owned(),
+            }
+            .verify()?;
         }
         if !already_finished && !released && tmp.join(".lock").exists() {
             match IncidentLock::resume(&tmp, token) {
@@ -725,12 +760,20 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     // loads the role and chooses the executor again when it builds a new request.
     let cfg = Config::new(run["repo"].as_str().map(Path::new))?;
     let pick = Pick::from_json(&run["pair"]["classifier"]);
-    let role = load_role(&cfg, GATEWAY_ROLE, &Overrides {
-        model: Some(pick.model.clone()), effort: Some(pick.effort.clone()), ..Default::default()
-    })?;
+    let role = load_role(
+        &cfg,
+        GATEWAY_ROLE,
+        &Overrides {
+            model: Some(pick.model.clone()),
+            effort: Some(pick.effort.clone()),
+            ..Default::default()
+        },
+    )?;
     let executor_pin = classifier_executor_pin(&cfg, &pick);
-    if run["roleSha256"] != sha256_hex(role.to_string()) || run["executorSha256"] != executor_pin
-        || (pick.provider == "codex" && executor::flow_server(&cfg).is_some()) {
+    if run["roleSha256"] != sha256_hex(role.to_string())
+        || run["executorSha256"] != executor_pin
+        || (pick.provider == "codex" && executor::flow_server(&cfg).is_some())
+    {
         return fail("The pinned classifier or local executor configuration changed; restore it before resuming.");
     }
     fs::create_dir_all(&tmp)?;
@@ -738,7 +781,10 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     let opening = journal.last("revision", "open", 1).is_none();
     if opening && !tmp.join(".lock").exists() {
         let previous = read_incident(&tmp, incident)?;
-        if previous.as_ref().is_some_and(|v| matches!(v["state"].as_str(), Some("collecting" | "classified"))) {
+        if previous
+            .as_ref()
+            .is_some_and(|v| matches!(v["state"].as_str(), Some("collecting" | "classified")))
+        {
             return fail("The existing incident has an incomplete revision.");
         }
     }
@@ -751,7 +797,10 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     };
     if opening && !recorded_lock {
         let valid = read_incident(&tmp, incident).and_then(|previous| {
-            if previous.as_ref().is_some_and(|v| matches!(v["state"].as_str(), Some("collecting" | "classified"))) {
+            if previous
+                .as_ref()
+                .is_some_and(|v| matches!(v["state"].as_str(), Some("collecting" | "classified")))
+            {
                 return fail("The existing incident has an incomplete revision.");
             }
             Ok(())
@@ -1025,11 +1074,16 @@ struct IncidentLock {
 
 impl IncidentLock {
     fn token_valid(token: &str) -> bool {
-        (16..=64).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        (16..=64).contains(&token.len())
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     }
 
     fn tombstone(tmp: &Path, token: &str) -> Result<PathBuf> {
-        if !Self::token_valid(token) { return fail("Invalid incident lock token."); }
+        if !Self::token_valid(token) {
+            return fail("Invalid incident lock token.");
+        }
         Ok(tmp.join(format!(".lock-released-{token}")))
     }
 
@@ -1044,7 +1098,9 @@ impl IncidentLock {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        if !fs::symlink_metadata(&stage)?.file_type().is_dir() { return fail("Invalid incident lock staging directory."); }
+        if !fs::symlink_metadata(&stage)?.file_type().is_dir() {
+            return fail("Invalid incident lock staging directory.");
+        }
         // Only the run holding its journal lock can use this token. A partial staged
         // owner can be discarded, but unknown entries or links are never followed.
         for entry in fs::read_dir(&stage)? {
@@ -1137,11 +1193,19 @@ impl IncidentLock {
     }
 
     fn clean_tombstone(dir: &Path, token: &str) -> Result<()> {
-        if !dir.exists() { return Ok(()); }
-        if !fs::symlink_metadata(dir)?.file_type().is_dir() { return fail("Invalid released incident lock."); }
+        if !dir.exists() {
+            return Ok(());
+        }
+        if !fs::symlink_metadata(dir)?.file_type().is_dir() {
+            return fail("Invalid released incident lock.");
+        }
         let owner = dir.join("owner");
         if owner.exists() {
-            Self { dir: dir.to_owned(), token: token.to_owned() }.verify()?;
+            Self {
+                dir: dir.to_owned(),
+                token: token.to_owned(),
+            }
+            .verify()?;
             fs::remove_file(owner)?;
         }
         engine::boundary::cut("incident lock cleanup");
@@ -1168,7 +1232,9 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
-    extern "system" { fn MoveFileW(existing: *const u16, new: *const u16) -> i32; }
+    extern "system" {
+        fn MoveFileW(existing: *const u16, new: *const u16) -> i32;
+    }
     let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
     // MoveFileW fails if the destination already exists, including an empty directory.
@@ -1181,7 +1247,10 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn rename_no_replace(_from: &Path, _to: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(ErrorKind::Unsupported, "atomic lock publication is unavailable"))
+    Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "atomic lock publication is unavailable",
+    ))
 }
 
 #[cfg(test)]
@@ -1194,17 +1263,27 @@ mod tests {
         for enabled in [true, false] {
             let (table, mut gate) = models::test_one_shot_gate(&["architect"], enabled);
             let mut skipped = Vec::new();
-            let pick = classifier_pick(&table, &mut gate, "architect", &mut skipped, &scrubber, || {
-                assert!(!enabled, "a Claude classifier does not need Codex");
-                Ok(())
-            }).unwrap();
+            let pick = classifier_pick(
+                &table,
+                &mut gate,
+                "architect",
+                &mut skipped,
+                &scrubber,
+                || {
+                    assert!(!enabled, "a Claude classifier does not need Codex");
+                    Ok(())
+                },
+            )
+            .unwrap();
             if enabled {
                 assert_eq!(pick.provider, "claude");
                 assert_eq!(pick.account, "claude-0123456789abcdef");
                 assert!(skipped.is_empty());
             } else {
                 assert_eq!(pick.provider, "codex");
-                assert!(skipped[0].contains("architect claude/opus: Claude is not an executor of this run: not enabled"));
+                assert!(skipped[0].contains(
+                    "architect claude/opus: Claude is not an executor of this run: not enabled"
+                ));
             }
         }
     }
@@ -1212,7 +1291,10 @@ mod tests {
     #[test]
     fn classifier_answer_accepts_plain_words_and_checks_private_material() {
         let scrubber = Scrubber::with_private_words("fixture-private-word\n");
-        let places = [(concat!("C:", r"\scratch\token-service").to_owned(), "<incident>")];
+        let places = [(
+            concat!("C:", r"\scratch\token-service").to_owned(),
+            "<incident>",
+        )];
         let answer = json!({
             "facts": "The API token expired during a disk-full incident.\r\n",
             "reply": "Run a basic check.\n",
@@ -1245,7 +1327,10 @@ mod tests {
             r#"The command was `client --api-key "fixture value"`."#,
         ] {
             let answer = json!({"reply": reply});
-            assert!(validate_classifier_answer(&answer, &scrubber, &[]).is_err(), "{reply:?}");
+            assert!(
+                validate_classifier_answer(&answer, &scrubber, &[]).is_err(),
+                "{reply:?}"
+            );
         }
         for reply in [
             "The password expired.",
@@ -1254,7 +1339,10 @@ mod tests {
             r#"The command was `mysql --password ""`."#,
         ] {
             let answer = json!({"reply": reply});
-            assert!(validate_classifier_answer(&answer, &scrubber, &[]).is_ok(), "{reply:?}");
+            assert!(
+                validate_classifier_answer(&answer, &scrubber, &[]).is_ok(),
+                "{reply:?}"
+            );
         }
     }
 
@@ -1265,7 +1353,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.code, 2);
-        assert_eq!(result.result["refused"], "Unknown incident-triage argument.");
+        assert_eq!(
+            result.result["refused"],
+            "Unknown incident-triage argument."
+        );
     }
 
     #[test]
@@ -1316,7 +1407,10 @@ mod tests {
     fn empty_legacy_lock_is_not_replaced() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../.agent-tmp")
-            .join(format!("incident-legacy-lock-{:016x}", rand::random::<u64>()));
+            .join(format!(
+                "incident-legacy-lock-{:016x}",
+                rand::random::<u64>()
+            ));
         fs::create_dir_all(root.join(".lock")).unwrap();
         assert!(IncidentLock::acquire(&root, "0123456789abcdef01234567").is_err());
         assert!(root.join(".lock").is_dir());
@@ -1435,15 +1529,33 @@ mod tests {
         assert!(!root.join("jobs/missing-job").exists());
         let job = root.join("jobs/missing-job");
         fs::create_dir_all(&job).unwrap();
-        fs::write(job.join("final.json"), serde_json::to_vec(&json!({"key":"missing-job","status":"failed","error":"before turn"})).unwrap()).unwrap();
+        fs::write(
+            job.join("final.json"),
+            serde_json::to_vec(
+                &json!({"key":"missing-job","status":"failed","error":"before turn"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         for _ in 0..2 {
             let result = gateway::ask_without_resubmission(
-                &mut journal, &cfg,
-                gateway::Call { id:"run", step:"classify", round:1, role:GATEWAY_ROLE,
-                    pick:&pick, schema:&schema, prompt:String::new(), writer_workspace:None },
+                &mut journal,
+                &cfg,
+                gateway::Call {
+                    id: "run",
+                    step: "classify",
+                    round: 1,
+                    role: GATEWAY_ROLE,
+                    pick: &pick,
+                    schema: &schema,
+                    prompt: String::new(),
+                    writer_workspace: None,
+                },
                 |_| Ok(()),
             );
-            assert!(matches!(result, Err(gateway::CallError::Stop { at, .. }) if at == "gateway failed at classify"));
+            assert!(
+                matches!(result, Err(gateway::CallError::Stop { at, .. }) if at == "gateway failed at classify")
+            );
             assert_eq!(journal.all("intent", "classify", 1).len(), 1);
         }
         fs::remove_file(job.join("final.json")).unwrap();

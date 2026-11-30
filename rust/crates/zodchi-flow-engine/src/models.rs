@@ -26,7 +26,8 @@ pub struct Pick {
 
 impl Pick {
     pub fn to_json(&self) -> Value {
-        let mut v = json!({ "provider": self.provider, "model": self.model, "effort": self.effort });
+        let mut v =
+            json!({ "provider": self.provider, "model": self.model, "effort": self.effort });
         if !self.account.is_empty() {
             v["account"] = json!(self.account);
         }
@@ -34,7 +35,12 @@ impl Pick {
     }
     pub fn from_json(v: &Value) -> Pick {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-        Pick { provider: s("provider"), model: s("model"), effort: s("effort"), account: s("account") }
+        Pick {
+            provider: s("provider"),
+            model: s("model"),
+            effort: s("effort"),
+            account: s("account"),
+        }
     }
     #[doc(hidden)]
     pub fn name(&self) -> String {
@@ -47,44 +53,119 @@ pub const REVIEWER_ROLE: &str = "reviewer";
 
 /// The entry of the role table that carries this machine's Claude setting to `resolve`; not a role.
 pub const CLAUDE_ENTRY: &str = "@claude";
+/// The winning source of each effective role, populated by `table`.
+const SOURCES_ENTRY: &str = "@sources";
 
 fn roles_of(file: &Path) -> Result<Map<String, Value>, String> {
-    let Ok(text) = std::fs::read_to_string(file) else { return Ok(Map::new()) };
-    let v: Value = serde_json::from_str(&text).map_err(|_| format!("{} is not JSON", file.display()))?;
-    Ok(v.get("roles").and_then(Value::as_object).cloned().unwrap_or_default())
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Ok(Map::new());
+    };
+    let v: Value =
+        serde_json::from_str(&text).map_err(|_| format!("{} is not JSON", file.display()))?;
+    Ok(v.get("roles")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default())
 }
 
 /// The role table of the run: shipped defaults, home, repository and args; later sources replace whole roles. Whether Claude may
 /// run comes from the person's own `flow.json`, never from a table or the args: whatever a table says under
 /// `CLAUDE_ENTRY` is replaced.
-pub fn table(cfg: &Config, repo: &Path, args_models: &Map<String, Value>) -> Result<Map<String, Value>, String> {
-    let defaults: Value = serde_json::from_str(include_str!("../../../../models.json")).expect("the shipped role table is JSON");
-    let mut t = defaults["roles"].as_object().expect("the shipped role table has roles").clone();
-    t.extend(roles_of(&cfg.home.join("models.json"))?);
-    t.extend(roles_of(&repo.join(".zodchi").join("models.json"))?);
+pub fn table(
+    cfg: &Config,
+    repo: &Path,
+    args_models: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let defaults: Value = serde_json::from_str(include_str!("../../../../models.json"))
+        .expect("the shipped role table is JSON");
+    let mut t = defaults["roles"]
+        .as_object()
+        .expect("the shipped role table has roles")
+        .clone();
+    let mut sources: Map<String, Value> = t
+        .keys()
+        .map(|role| (role.clone(), json!("shipped models.json")))
+        .collect();
+    for (file, source) in [
+        (
+            cfg.home.join("models.json"),
+            "models.json in the Zodchi home",
+        ),
+        (
+            repo.join(".zodchi").join("models.json"),
+            ".zodchi/models.json",
+        ),
+    ] {
+        let roles = roles_of(&file)?;
+        for role in roles.keys() {
+            sources.insert(role.clone(), json!(source));
+        }
+        t.extend(roles);
+    }
+    for role in args_models.keys() {
+        sources.insert(role.clone(), json!(format!("args.models.{role}")));
+    }
     t.extend(args_models.clone());
-    t.insert(CLAUDE_ENTRY.into(), json!({ "enabled": claude_enabled(cfg), "home": cfg.home.to_string_lossy() }));
+    t.insert(SOURCES_ENTRY.into(), Value::Object(sources));
+    t.insert(
+        CLAUDE_ENTRY.into(),
+        json!({ "enabled": claude_enabled(cfg), "home": cfg.home.to_string_lossy() }),
+    );
     Ok(t)
 }
 
 pub use zodchi_core::claude::enabled as claude_enabled;
 
+fn role_source<'a>(table: &'a Map<String, Value>, role: &str) -> &'a str {
+    table
+        .get(SOURCES_ENTRY)
+        .and_then(|sources| sources.get(role))
+        .and_then(Value::as_str)
+        .unwrap_or("the provided role table")
+}
+
+fn candidate_reason(role: &str, pick: &Pick, reason: &str, source: &str) -> String {
+    format!("{role} {}: {reason} (role source: {source})", pick.name())
+}
+
+fn empty_role(table: &Map<String, Value>, role: &str) -> String {
+    format!("No candidate for {role}. {} supplies an empty candidates list. Configure args.models.{role}.candidates.", role_source(table, role))
+}
+
+fn candidate_shape(pick: &Pick) -> Result<(), String> {
+    if !matches!(pick.provider.as_str(), "codex" | "claude") {
+        return Err("not a Codex or Claude candidate: provider must be codex or claude".into());
+    }
+    if pick.model.is_empty() {
+        return Err("candidate is missing a model name".into());
+    }
+    Ok(())
+}
+
 pub fn candidates(table: &Map<String, Value>, role: &str) -> Result<Vec<Pick>, String> {
-    let Some(list) = table.get(role).and_then(|r| r.get("candidates")).and_then(Value::as_array) else {
-        return Err(format!("Role {role} is not in the role table (~/.zodchi/models.json, .zodchi/models.json or args.models)"));
+    let Some(entry) = table.get(role) else {
+        return Err(format!("Role {role} is missing from the effective role table. Configure args.models.{role}.candidates."));
     };
-    Ok(list.iter().map(|c| {
-        let mut p = Pick::from_json(c);
-        p.account = String::new(); // only the gate binds an account, never a table
-        if p.effort.is_empty() {
-            p.effort = if p.provider == "claude" && zodchi_core::claude::is_haiku(&p.model) {
-                "high"
-            } else {
-                "medium"
-            }.into();
-        }
-        p
-    }).collect())
+    let Some(list) = entry.get("candidates").and_then(Value::as_array) else {
+        let source = role_source(table, role);
+        return Err(format!("Role {role} from {source} needs a candidates array. Correct that entry or set args.models.{role}.candidates."));
+    };
+    Ok(list
+        .iter()
+        .map(|c| {
+            let mut p = Pick::from_json(c);
+            p.account = String::new(); // only the gate binds an account, never a table
+            if p.effort.is_empty() {
+                p.effort = if p.provider == "claude" && zodchi_core::claude::is_haiku(&p.model) {
+                    "high"
+                } else {
+                    "medium"
+                }
+                .into();
+            }
+            p
+        })
+        .collect())
 }
 
 /// Whether the Codex subscription can take calls now, from `zodchi account`: signed in, ordinary usage allowed and
@@ -92,10 +173,20 @@ pub fn candidates(table: &Map<String, Value>, role: &str) -> Result<Vec<Pick>, S
 pub fn codex_usable(account: &Value) -> Result<(), String> {
     let used = |w: &Value| w.get("usedPercent").and_then(Value::as_f64).unwrap_or(0.0);
     if account["connected"] != json!(true) {
-        return Err("Codex is not signed in (zodchi account)".into());
+        let reason = if account["accounts"].as_array().is_some_and(Vec::is_empty) {
+            "no Codex subscription is configured. Check `zodchi account`"
+        } else if account["error"].is_string() {
+            "the Codex account status could not be read. Check `zodchi account` for the gateway error"
+        } else {
+            "Codex is not signed in (zodchi account)"
+        };
+        return Err(reason.into());
     }
-    if account["ordinaryUsageAllowed"] == json!(false) || used(&account["primary"]) >= 100.0 || used(&account["secondary"]) >= 100.0 {
-        return Err("the Codex subscription has no limit left (zodchi account)".into());
+    if account["ordinaryUsageAllowed"] == json!(false)
+        || used(&account["primary"]) >= 100.0
+        || used(&account["secondary"]) >= 100.0
+    {
+        return Err("the Codex subscription has no limit left. Check `zodchi account` and wait for the limit to reset".into());
     }
     Ok(())
 }
@@ -105,26 +196,34 @@ pub fn codex_usable(account: &Value) -> Result<(), String> {
 pub fn local_codex_usable(cfg: &Config) -> Result<(), String> {
     let account = zodchi_core::job::account(cfg);
     let usable = codex_usable(&account);
-    if usable.is_err() && account["connected"] == json!(true) && crate::executor::flow_credits(cfg) {
+    if usable.is_err() && account["connected"] == json!(true) && crate::executor::flow_credits(cfg)
+    {
         let wallet = &account["credits"];
         if wallet["hasCredits"] == json!(true) || wallet["unlimited"] == json!(true) {
             return Ok(());
         }
-        return Err("the Codex subscription has no limit left and no credits (zodchi account)".into());
+        return Err("the Codex subscription has no limit left and no credits. Check `zodchi account` and wait for the limit to reset".into());
     }
     usable
 }
 
 /// Check the local subscription only if the walk reaches a Codex candidate, at most once per gate.
-pub fn local_codex<'a>(cfg: &'a Config, server_refusal: &'static str) -> impl Fn() -> Result<(), String> + 'a {
+pub fn local_codex<'a>(
+    cfg: &'a Config,
+    server_refusal: &'static str,
+) -> impl Fn() -> Result<(), String> + 'a {
     let availability = std::cell::OnceCell::new();
-    move || availability.get_or_init(|| {
-        if crate::executor::flow_server(cfg).is_some() {
-            Err(server_refusal.into())
-        } else {
-            local_codex_usable(cfg)
-        }
-    }).clone()
+    move || {
+        availability
+            .get_or_init(|| {
+                if crate::executor::flow_server(cfg).is_some() {
+                    Err(server_refusal.into())
+                } else {
+                    local_codex_usable(cfg)
+                }
+            })
+            .clone()
+    }
 }
 
 /// How long a passed preflight of one CLI version, model and effort is taken as it is.
@@ -168,7 +267,12 @@ impl ClaudeGate {
         let entry = table.get(CLAUDE_ENTRY);
         ClaudeGate {
             enabled: entry.and_then(|e| e.get("enabled")) == Some(&json!(true)),
-            home: PathBuf::from(entry.and_then(|e| e.get("home")).and_then(Value::as_str).unwrap_or("")),
+            home: PathBuf::from(
+                entry
+                    .and_then(|e| e.get("home"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ),
             dry_run: false,
             program: None,
             picks: HashMap::new(),
@@ -186,33 +290,38 @@ impl ClaudeGate {
         skipped: &mut Vec<String>,
         mut check: impl FnMut(&Pick) -> Result<(), String>,
     ) -> Result<Pick, String> {
-        let candidates = match fallback {
-            Some(installed) if !table.contains_key(role) => vec![Pick::from_json(&json!({
-                "provider": "codex", "model": installed["model"], "effort": installed["effort"],
-            }))],
-            _ => candidates(table, role)?,
+        let (candidates, source) = match fallback {
+            Some(installed) if !table.contains_key(role) => (
+                vec![Pick::from_json(&json!({
+                    "provider": "codex", "model": installed["model"], "effort": installed["effort"],
+                }))],
+                "the installed Codex role",
+            ),
+            _ => (candidates(table, role)?, role_source(table, role)),
         };
+        if candidates.is_empty() {
+            return Err(empty_role(table, role));
+        }
         let first_skip = skipped.len();
         for mut pick in candidates {
-            let usable = check(&pick).and_then(|()| match pick.provider.as_str() {
-                "claude" => self.usable(&pick),
-                "codex" if !pick.model.is_empty() => Ok(String::new()),
-                _ => Err("needs a Codex or Claude candidate with a model".into()),
-            });
+            let usable = candidate_shape(&pick)
+                .and_then(|()| check(&pick))
+                .and_then(|()| {
+                    if pick.provider == "claude" {
+                        self.usable(&pick)
+                    } else {
+                        Ok(String::new())
+                    }
+                });
             match usable {
                 Ok(account) => {
                     pick.account = account;
                     return Ok(pick);
                 }
-                Err(reason) => skipped.push(format!("{role} {}: {reason}", pick.name())),
+                Err(reason) => skipped.push(candidate_reason(role, &pick, &reason, source)),
             }
         }
-        let reasons = &skipped[first_skip..];
-        if reasons.is_empty() {
-            Err(format!("No candidate for {role}."))
-        } else {
-            Err(format!("No available candidate for {role}. {}", reasons.join("; ")))
-        }
+        Err(format!("No available candidate for {role}. {}. For a different candidate, configure args.models.{role}.candidates.", skipped[first_skip..].join("; ")))
     }
 
     /// Whether a Claude candidate may run: the account it is bound to, or the reason when it may not.
@@ -222,13 +331,22 @@ impl ClaudeGate {
 
     fn check_candidate(&mut self, p: &Pick) -> Result<String, ResolveError> {
         if !self.enabled || self.home.as_os_str().is_empty() {
-            return Err(ResolveError::Unavailable("Claude is not an executor of this run: not enabled (\"claude\": true in ~/.zodchi/flow.json)".into()));
+            return Err(ResolveError::Unavailable(
+                "Claude is not an executor of this run: not enabled (\"claude\": true in flow.json in the Zodchi home)".into(),
+            ));
         }
         // The model goes into the request's role, which takes a plain model name: anything else would pass the
         // preflight and fail only at the first step.
-        let plain = |s: &str| s.len() <= 64 && s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c));
+        let plain = |s: &str| {
+            s.len() <= 64
+                && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+        };
         if !plain(&p.model) {
-            return Err(ResolveError::Unavailable("a Claude candidate needs a plain model name (letters, digits, . - _)".into()));
+            return Err(ResolveError::Unavailable(
+                "a Claude candidate needs a plain model name (letters, digits, . - _)".into(),
+            ));
         }
         let k = (p.model.clone(), p.effort.clone());
         if let Some(r) = self.picks.get(&k) {
@@ -240,7 +358,11 @@ impl ClaudeGate {
     }
 
     fn scratch(&self) -> Result<PathBuf, String> {
-        let dir = self.home.join("claude-preflight").join(format!("{}-{:08x}", std::process::id(), rand::random::<u32>()));
+        let dir = self.home.join("claude-preflight").join(format!(
+            "{}-{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         Ok(dir)
     }
@@ -250,8 +372,13 @@ impl ClaudeGate {
         if self.program.is_none() {
             let found = claude::find_program().and_then(|program| {
                 // Version and sign-in are read-only probes. A preview runs them outside the checkout without scratch.
-                let dir = if self.dry_run { std::env::temp_dir() } else { self.scratch()? };
-                let r = claude::version(&program, &dir).and_then(|v| claude::signed_in(&program, &dir).map(|a| (v, a)));
+                let dir = if self.dry_run {
+                    std::env::temp_dir()
+                } else {
+                    self.scratch()?
+                };
+                let r = claude::version(&program, &dir)
+                    .and_then(|v| claude::signed_in(&program, &dir).map(|a| (v, a)));
                 if !self.dry_run {
                     let _ = std::fs::remove_dir_all(&dir);
                 }
@@ -259,10 +386,15 @@ impl ClaudeGate {
             });
             self.program = Some(found);
         }
-        let (program, version, account) = self.program.clone().expect("set above").map_err(unavailable)?;
+        let (program, version, account) = self
+            .program
+            .clone()
+            .expect("set above")
+            .map_err(unavailable)?;
         let cache = self.home.join("claude-preflight.json");
         let id = format!("{version}|{account}|{}|{}", p.model, p.effort);
-        let passed = read_stored(&cache).and_then(|c| c.get(&id).and_then(Value::as_str).and_then(parse_iso_ms));
+        let passed = read_stored(&cache)
+            .and_then(|c| c.get(&id).and_then(Value::as_str).and_then(parse_iso_ms));
         if passed.is_some_and(|at| (0..PREFLIGHT_FRESH_MS).contains(&(now_ms() - at))) {
             return Ok(account);
         }
@@ -275,16 +407,30 @@ impl ClaudeGate {
         let dir = self.scratch().map_err(unavailable)?;
         let schema = json!({ "type": "object", "additionalProperties": false, "required": ["ok"], "properties": { "ok": { "type": "boolean", "const": true } } });
         let text = claude::message("", PREFLIGHT_PROMPT, &schema);
-        let r = claude::call(&program, &dir, &p.model, &p.effort, &text, &schema, PREFLIGHT_LIMIT, || Ok(()));
+        let r = claude::call(
+            &program,
+            &dir,
+            &p.model,
+            &p.effort,
+            &text,
+            &schema,
+            PREFLIGHT_LIMIT,
+            || Ok(()),
+        );
         let _ = std::fs::remove_dir_all(&dir);
         match r {
             Ok(_) => {
-                let mut c = read_stored(&cache).filter(Value::is_object).unwrap_or_else(|| json!({}));
+                let mut c = read_stored(&cache)
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
                 c[id.as_str()] = json!(iso());
                 let _ = write_json_atomic(&cache, &c);
                 Ok(account)
             }
-            Err((_, why, _)) => Err(unavailable(format!("{} with effort {} did not answer a tiny structured call: {why}", p.model, p.effort))),
+            Err((_, why, _)) => Err(unavailable(format!(
+                "{} with effort {} did not answer a tiny structured call: {why}",
+                p.model, p.effort
+            ))),
         }
     }
 }
@@ -294,15 +440,24 @@ impl ClaudeGate {
 pub fn test_one_shot_gate(roles: &[&str], enabled: bool) -> (Map<String, Value>, ClaudeGate) {
     let mut table = Map::new();
     for role in roles {
-        table.insert((*role).into(), json!({ "candidates": [
+        table.insert(
+            (*role).into(),
+            json!({ "candidates": [
             { "provider": "claude", "model": "opus", "effort": "high", "account": "untrusted" },
             { "provider": "codex", "model": "fallback" },
-        ] }));
+        ] }),
+        );
     }
-    table.insert(CLAUDE_ENTRY.into(), json!({ "enabled": enabled, "home": "test-home" }));
+    table.insert(
+        CLAUDE_ENTRY.into(),
+        json!({ "enabled": enabled, "home": "test-home" }),
+    );
     let mut gate = ClaudeGate::of(&table);
     // Exercise the real gate's opt-in and ordering with a cached result, without spawning a program.
-    gate.picks.insert(("opus".into(), "high".into()), Ok("claude-0123456789abcdef".into()));
+    gate.picks.insert(
+        ("opus".into(), "high".into()),
+        Ok("claude-0123456789abcdef".into()),
+    );
     (table, gate)
 }
 
@@ -310,65 +465,128 @@ pub fn test_one_shot_gate(roles: &[&str], enabled: bool) -> (Map<String, Value>,
 /// A Codex candidate needs the Codex subscription usable (`codex`); a Claude candidate needs Claude enabled and its
 /// preflight passed, run only for the candidates the walk reaches; a Claude pick comes back bound to the account of
 /// its preflight. Returns the pair and every candidate skipped with its reason, or the refusal with those reasons.
-pub fn resolve(table: &Map<String, Value>, codex: &Result<(), String>, writer_role: &str, local_writer: bool, prior_writers: &[String]) -> Result<(Pick, Pick, Vec<String>), String> {
-    resolve_pair(table, codex, writer_role, local_writer, prior_writers, false).map_err(ResolveError::reason)
+pub fn resolve(
+    table: &Map<String, Value>,
+    codex: &Result<(), String>,
+    writer_role: &str,
+    local_writer: bool,
+    prior_writers: &[String],
+) -> Result<(Pick, Pick, Vec<String>), String> {
+    resolve_pair(
+        table,
+        codex,
+        writer_role,
+        local_writer,
+        prior_writers,
+        false,
+    )
+    .map_err(ResolveError::reason)
 }
 
 pub fn resolve_pair(
-    table: &Map<String, Value>, codex: &Result<(), String>, writer_role: &str, local_writer: bool,
-    prior_writers: &[String], dry_run: bool,
+    table: &Map<String, Value>,
+    codex: &Result<(), String>,
+    writer_role: &str,
+    local_writer: bool,
+    prior_writers: &[String],
+    dry_run: bool,
 ) -> Result<(Pick, Pick, Vec<String>), ResolveError> {
     let writers = candidates(table, writer_role).map_err(ResolveError::Unavailable)?;
+    if writers.is_empty() {
+        return Err(ResolveError::Unavailable(empty_role(table, writer_role)));
+    }
     let reviewers = candidates(table, REVIEWER_ROLE).map_err(ResolveError::Unavailable)?;
+    if reviewers.is_empty() {
+        return Err(ResolveError::Unavailable(empty_role(table, REVIEWER_ROLE)));
+    }
+    let writer_source = role_source(table, writer_role);
+    let reviewer_source = role_source(table, REVIEWER_ROLE);
     let mut gate = ClaudeGate::of(table);
     gate.dry_run = dry_run;
     let mut skipped = Vec::new();
     let mut usable = |p: &Pick| -> Result<String, ResolveError> {
-        match p.provider.as_str() {
-            "claude" => gate.check_candidate(p),
-            "codex" if !p.model.is_empty() => codex.clone().map(|_| String::new()).map_err(ResolveError::Unavailable),
-            _ => Err(ResolveError::Unavailable("not a Codex or Claude candidate with a model".into())),
+        candidate_shape(p).map_err(ResolveError::Unavailable)?;
+        if p.provider == "claude" {
+            gate.check_candidate(p)
+        } else {
+            codex
+                .clone()
+                .map(|_| String::new())
+                .map_err(ResolveError::Unavailable)
         }
     };
     for w in &writers {
         if local_writer && w.provider != "codex" {
-            skipped.push(format!("{writer_role} {}: agent mode uses the local Codex workspace", w.name()));
+            skipped.push(candidate_reason(
+                writer_role,
+                w,
+                "agent mode uses the local Codex workspace",
+                writer_source,
+            ));
             continue;
         }
         let w_account = match usable(w) {
             Ok(a) => a,
             Err(ResolveError::Unavailable(why)) => {
-                skipped.push(format!("{writer_role} {}: {why}", w.name()));
+                skipped.push(candidate_reason(writer_role, w, &why, writer_source));
                 continue;
             }
-            Err(required @ ResolveError::PreflightRequired(_)) => return Err(required),
+            Err(ResolveError::PreflightRequired(why)) => {
+                return Err(ResolveError::PreflightRequired(candidate_reason(
+                    writer_role,
+                    w,
+                    &why,
+                    writer_source,
+                )))
+            }
         };
         let mut reasons = Vec::new();
         for r in &reviewers {
             if r.provider == w.provider && r.model == w.model {
-                reasons.push(format!("{REVIEWER_ROLE} {}: the same model as the writer", r.name()));
+                reasons.push(candidate_reason(
+                    REVIEWER_ROLE,
+                    r,
+                    "the same model as the writer",
+                    reviewer_source,
+                ));
                 continue;
             }
-            if prior_writers.contains(&format!("{}/{}", r.provider, r.model)) {
-                reasons.push(format!("{REVIEWER_ROLE} {}: authored part of the inherited candidate", r.name()));
+            if prior_writers.contains(&r.name()) {
+                reasons.push(candidate_reason(
+                    REVIEWER_ROLE,
+                    r,
+                    "authored part of the inherited candidate",
+                    reviewer_source,
+                ));
                 continue;
             }
             let r_account = match usable(r) {
                 Ok(a) => a,
                 Err(ResolveError::Unavailable(why)) => {
-                    reasons.push(format!("{REVIEWER_ROLE} {}: {why}", r.name()));
+                    reasons.push(candidate_reason(REVIEWER_ROLE, r, &why, reviewer_source));
                     continue;
                 }
-                Err(required @ ResolveError::PreflightRequired(_)) => return Err(required),
+                Err(ResolveError::PreflightRequired(why)) => {
+                    return Err(ResolveError::PreflightRequired(candidate_reason(
+                        REVIEWER_ROLE,
+                        r,
+                        &why,
+                        reviewer_source,
+                    )))
+                }
             };
             skipped.extend(reasons);
             let (mut w, mut r) = (w.clone(), r.clone());
             (w.account, r.account) = (w_account, r_account);
             return Ok((w, r, skipped));
         }
-        skipped.push(format!("{writer_role} {}: no independent reviewer ({})", w.name(), reasons.join("; ")));
+        let why = format!("no independent reviewer ({})", reasons.join("; "));
+        skipped.push(candidate_reason(writer_role, w, &why, writer_source));
     }
-    Err(ResolveError::Unavailable(format!("No writer/reviewer pair of distinct models: {}", skipped.join("; "))))
+    Err(ResolveError::Unavailable(format!(
+        "No writer/reviewer pair of distinct models: {}. To choose different models, configure args.models.{writer_role}.candidates or args.models.{REVIEWER_ROLE}.candidates.",
+        skipped.join("; "),
+    )))
 }
 
 #[cfg(test)]
@@ -389,8 +607,19 @@ mod tests {
         let mut t = table();
         t.insert("reviewer".into(), json!({ "candidates": [{ "provider": "codex", "model": "w" }, { "provider": "other", "model": "x" }] }));
         let why = resolve(&t, &Ok(()), WRITER_ROLE, false, &[]).unwrap_err();
-        assert!(why.starts_with("No writer/reviewer pair of distinct models") && why.contains("not a Codex or Claude candidate"), "{why}");
-        let why = resolve(&table(), &Err("Codex is not signed in".into()), WRITER_ROLE, false, &[]).unwrap_err();
+        assert!(
+            why.starts_with("No writer/reviewer pair of distinct models")
+                && why.contains("not a Codex or Claude candidate"),
+            "{why}"
+        );
+        let why = resolve(
+            &table(),
+            &Err("Codex is not signed in".into()),
+            WRITER_ROLE,
+            false,
+            &[],
+        )
+        .unwrap_err();
         assert!(why.contains("codex/w: Codex is not signed in"), "{why}");
     }
 
@@ -405,10 +634,16 @@ mod tests {
     #[test]
     fn a_claude_model_the_role_cannot_carry_is_skipped_before_any_program_runs() {
         let mut t = table();
-        t.insert(CLAUDE_ENTRY.into(), json!({ "enabled": true, "home": "unused-home" }));
+        t.insert(
+            CLAUDE_ENTRY.into(),
+            json!({ "enabled": true, "home": "unused-home" }),
+        );
         t.insert(WRITER_ROLE.into(), json!({ "candidates": [{ "provider": "claude", "model": "opus[1m]" }, { "provider": "codex", "model": "w" }] }));
         let (w, _, skipped) = resolve(&t, &Ok(()), WRITER_ROLE, false, &[]).unwrap();
         assert_eq!(w.provider, "codex");
-        assert!(skipped[0].contains("claude/opus[1m]: a Claude candidate needs a plain model name"), "{skipped:?}");
+        assert!(
+            skipped[0].contains("claude/opus[1m]: a Claude candidate needs a plain model name"),
+            "{skipped:?}"
+        );
     }
 }

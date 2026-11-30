@@ -52,7 +52,8 @@ pub fn iso() -> String {
 
 /// Milliseconds since the Unix epoch of an ISO time stamp, or None when it does not parse.
 pub fn parse_iso_ms(text: &str) -> Option<i128> {
-    let parsed = time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
+    let parsed =
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
     Some(parsed.unix_timestamp_nanos() / 1_000_000)
 }
 
@@ -103,8 +104,16 @@ pub fn write_atomic(file: &Path, content: &[u8]) -> Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let (temp, mut handle) = loop {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let temp = file.with_extension(format!("json.{}.{n}.{:08x}.tmp", std::process::id(), rand::random::<u32>()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let temp = file.with_extension(format!(
+            "json.{}.{n}.{:08x}.tmp",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
             Ok(handle) => break (temp, handle),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
@@ -132,7 +141,11 @@ pub fn write_atomic(file: &Path, content: &[u8]) -> Result<()> {
 /// Puts a file in place together with its content, unless the name is taken. A hard link appears whole or not at
 /// all, so of several processes exactly one gets the name and nobody reads half a file.
 pub fn publish(file: &Path, text: &str) -> Result<bool> {
-    let temp = file.with_extension(format!("{}.{}.tmp", std::process::id(), rand::random::<u32>()));
+    let temp = file.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
     fs::write(&temp, text)?;
     let linked = fs::hard_link(&temp, file);
     let _ = fs::remove_file(&temp);
@@ -164,13 +177,19 @@ pub fn is_key(text: &str) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 96
         && bytes[0].is_ascii_alphanumeric()
-        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// A user of the server: 1-40 characters a-z 0-9 -, checked before the id becomes part of a path.
 pub fn is_user_id(text: &str) -> bool {
     let bytes = text.as_bytes();
-    !bytes.is_empty() && bytes.len() <= 40 && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    !bytes.is_empty()
+        && bytes.len() <= 40
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 pub fn is_role_name(text: &str) -> bool {
@@ -178,5 +197,7 @@ pub fn is_role_name(text: &str) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 48
         && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }

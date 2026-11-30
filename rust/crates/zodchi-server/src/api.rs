@@ -17,9 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zodchi_core::appserver::image_type;
 use zodchi_core::config::Config;
-use zodchi_core::job::{self, compose_prompt, is_terminal, read_job, Request, LIMIT_IMAGES, LIMIT_IMAGE_BYTES, LIMIT_PROMPT};
+use zodchi_core::job::{
+    self, compose_prompt, is_terminal, read_job, Request, LIMIT_IMAGES, LIMIT_IMAGE_BYTES,
+    LIMIT_PROMPT,
+};
 use zodchi_core::role::{check_role, load_role, roles, Overrides, LIMIT_SCHEMA};
-use zodchi_core::util::{fail, is_key, is_role_name, is_user_id, pretty, sha256_hex, GatewayError, Result};
+use zodchi_core::util::{
+    fail, is_key, is_role_name, is_user_id, pretty, sha256_hex, GatewayError, Result,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The largest request body.
@@ -40,7 +45,13 @@ pub struct Options {
 
 impl Options {
     pub fn new(data: PathBuf) -> Options {
-        Options { data, listen: "127.0.0.1:8787".into(), threads: 16, max_user_jobs: 4, max_jobs: 16 }
+        Options {
+            data,
+            listen: "127.0.0.1:8787".into(),
+            threads: 16,
+            max_user_jobs: 4,
+            max_jobs: 16,
+        }
     }
 }
 
@@ -54,7 +65,11 @@ pub struct Reply {
 
 impl Reply {
     pub fn json(status: u16, value: &Value) -> Reply {
-        Reply { status, content_type: "application/json", body: (pretty(value) + "\n").into_bytes() }
+        Reply {
+            status,
+            content_type: "application/json",
+            body: (pretty(value) + "\n").into_bytes(),
+        }
     }
     /// A public error: `{"error": {code, message}}`. The message is fixed text, or composed from the client's own
     /// request; never a server value (see `public`).
@@ -119,7 +134,12 @@ fn content_type(file: &str) -> &'static str {
 
 /// An output image of a job is `out-<n>.<ext>` in the job folder and nothing else.
 fn is_output_file(name: &str) -> bool {
-    name.starts_with("out-") && name.len() < 40 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') && !name.contains("..")
+    name.starts_with("out-")
+        && name.len() < 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !name.contains("..")
 }
 
 /// A JSON body field the server refuses, with the reason.
@@ -131,7 +151,17 @@ fn refused_field(name: &str) -> Option<&'static str> {
     })
 }
 
-const FIELDS: [&str; 9] = ["key", "role", "prompt", "images", "model", "effort", "timeoutMin", "credits", "schema"];
+const FIELDS: [&str; 9] = [
+    "key",
+    "role",
+    "prompt",
+    "images",
+    "model",
+    "effort",
+    "timeoutMin",
+    "credits",
+    "schema",
+];
 
 /// The deepest nesting of a `schema` sent with a job.
 const MAX_SCHEMA_DEPTH: usize = 32;
@@ -147,17 +177,25 @@ fn check_schema(schema: &Value) -> std::result::Result<(), String> {
             _ => 0,
         }
     }
-    let Value::Object(map) = schema else { return Err("schema is a JSON Schema: a JSON object.".into()) };
+    let Value::Object(map) = schema else {
+        return Err("schema is a JSON Schema: a JSON object.".into());
+    };
     if schema.to_string().len() > LIMIT_SCHEMA {
         return Err(format!("schema is larger than {} KB.", LIMIT_SCHEMA / 1024));
     }
     if depth(schema) > MAX_SCHEMA_DEPTH {
-        return Err(format!("schema is nested deeper than {MAX_SCHEMA_DEPTH} levels."));
+        return Err(format!(
+            "schema is nested deeper than {MAX_SCHEMA_DEPTH} levels."
+        ));
     }
     if map.get("type").and_then(Value::as_str) != Some("object") {
         return Err("schema describes a JSON object: its \"type\" is \"object\".".into());
     }
-    if map.get("properties").is_some_and(|p| !p.is_object()) || map.get("required").is_some_and(|r| !r.as_array().is_some_and(|a| a.iter().all(Value::is_string))) {
+    if map.get("properties").is_some_and(|p| !p.is_object())
+        || map
+            .get("required")
+            .is_some_and(|r| !r.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+    {
         return Err("schema: \"properties\" is an object and \"required\" a list of names.".into());
     }
     Ok(())
@@ -177,14 +215,20 @@ struct JobRequest {
 }
 
 fn job_request(body: &[u8]) -> std::result::Result<JobRequest, String> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| "The body is not JSON.".to_string())?;
-    let Value::Object(map) = value else { return Err("The body is a JSON object.".into()) };
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| "The body is not JSON.".to_string())?;
+    let Value::Object(map) = value else {
+        return Err("The body is a JSON object.".into());
+    };
     for name in map.keys() {
         if let Some(reason) = refused_field(name) {
             return Err(reason.into());
         }
         if !FIELDS.contains(&name.as_str()) {
-            return Err(format!("Unknown field \"{name}\". A job takes {}.", FIELDS.join(", ")));
+            return Err(format!(
+                "Unknown field \"{name}\". A job takes {}.",
+                FIELDS.join(", ")
+            ));
         }
     }
     let text = |name: &str| -> std::result::Result<Option<String>, String> {
@@ -213,7 +257,10 @@ fn job_request(body: &[u8]) -> std::result::Result<JobRequest, String> {
     // prompt the core would refuse is a 400 of the client, never a 500 of the server's storage.
     let composed = compose_prompt(&prompt, &[]).map_err(|e| e.0)?;
     if composed.len() > LIMIT_PROMPT {
-        return Err(format!("The prompt is larger than {} KB.", LIMIT_PROMPT / 1024));
+        return Err(format!(
+            "The prompt is larger than {} KB.",
+            LIMIT_PROMPT / 1024
+        ));
     }
     let mut images = Vec::new();
     let mut image_hashes = Vec::new();
@@ -224,15 +271,22 @@ fn job_request(body: &[u8]) -> std::result::Result<JobRequest, String> {
                 return Err(format!("At most {LIMIT_IMAGES} images."));
             }
             for (index, item) in list.iter().enumerate() {
-                let Some(encoded) = item.as_str() else { return Err(format!("Image {}: a base64 string.", index + 1)) };
+                let Some(encoded) = item.as_str() else {
+                    return Err(format!("Image {}: a base64 string.", index + 1));
+                };
                 let encoded = match encoded.split_once(";base64,") {
                     Some((head, rest)) if head.starts_with("data:") => rest,
                     _ => encoded,
                 };
-                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.trim())
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(encoded.trim())
                     .map_err(|_| format!("Image {}: not base64.", index + 1))?;
                 if image_type(&bytes).is_none() || bytes.len() > LIMIT_IMAGE_BYTES {
-                    return Err(format!("Image {}: PNG, JPEG or WebP up to {} MB.", index + 1, LIMIT_IMAGE_BYTES / 1024 / 1024));
+                    return Err(format!(
+                        "Image {}: PNG, JPEG or WebP up to {} MB.",
+                        index + 1,
+                        LIMIT_IMAGE_BYTES / 1024 / 1024
+                    ));
                 }
                 image_hashes.push(sha256_hex(&bytes));
                 images.push(bytes);
@@ -268,11 +322,29 @@ fn job_request(body: &[u8]) -> std::result::Result<JobRequest, String> {
         canonical["schema"] = json!(sha256_hex(s.to_string()));
     }
     let fingerprint = format!("client:{}", sha256_hex(canonical.to_string()));
-    Ok(JobRequest { key, role, prompt, images, overrides: Overrides { model, effort, timeout_min, questions: None }, credits, schema, fingerprint })
+    Ok(JobRequest {
+        key,
+        role,
+        prompt,
+        images,
+        overrides: Overrides {
+            model,
+            effort,
+            timeout_min,
+            questions: None,
+        },
+        credits,
+        schema,
+        fingerprint,
+    })
 }
 
 fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v))
+    query.split('&').find_map(|pair| {
+        pair.split_once('=')
+            .filter(|(k, _)| *k == name)
+            .map(|(_, v)| v)
+    })
 }
 
 impl App {
@@ -298,11 +370,23 @@ impl App {
 
     /// One request. `body` is read only by the routes that take one. Every error in the answer is a public error
     /// (see `public`): a code and a fixed message, never a server value.
-    pub fn handle(&self, method: &str, url: &str, headers: &[(String, String)], body: &mut dyn Read) -> Reply {
+    pub fn handle(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &mut dyn Read,
+    ) -> Reply {
         self.route(method, url, headers, body)
     }
 
-    fn route(&self, method: &str, url: &str, headers: &[(String, String)], body: &mut dyn Read) -> Reply {
+    fn route(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &mut dyn Read,
+    ) -> Reply {
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
         let parts: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
         if parts == ["health"] {
@@ -321,7 +405,11 @@ impl App {
                 return Reply::error(500, "unavailable", "The server cannot tell who is calling now; nobody gets in. The server's operator has the details.");
             }
         };
-        let sign_in = |outcome: std::result::Result<Value, PublicError>| outcome.map(|v| Reply::json(200, &v)).unwrap_or_else(|e| Reply::public(&e));
+        let sign_in = |outcome: std::result::Result<Value, PublicError>| {
+            outcome
+                .map(|v| Reply::json(200, &v))
+                .unwrap_or_else(|e| Reply::public(&e))
+        };
         match (method, parts.as_slice()) {
             ("POST", ["v1", "login"]) => sign_in(self.logins.start(&who.id)),
             ("GET", ["v1", "login"]) => sign_in(self.logins.status(&who.id)),
@@ -333,7 +421,11 @@ impl App {
             ("GET", ["v1", "jobs", key, "result"]) => self.result(&who, key, None),
             ("GET", ["v1", "jobs", key, "result", index]) => self.result(&who, key, Some(index)),
             (_, ["v1", "login"] | ["v1", "account"] | ["v1", "roles"] | ["v1", "jobs", ..]) => {
-                Reply::error(405, "method_not_allowed", format!("{method} is not a method of {path}."))
+                Reply::error(
+                    405,
+                    "method_not_allowed",
+                    format!("{method} is not a method of {path}."),
+                )
             }
             _ => Reply::error(404, "not_found", format!("No route {path}.")),
         }
@@ -358,8 +450,15 @@ impl App {
             if let Some(m) = v.as_object_mut() {
                 m.shift_remove("codexHome");
                 m.shift_remove("hint");
-                if let Some(raw) = m.get("error").map(|e| e.as_str().map(String::from).unwrap_or_else(|| e.to_string())) {
-                    log(&format!("Codex cannot read the account of {}.", who.id), &raw);
+                if let Some(raw) = m.get("error").map(|e| {
+                    e.as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| e.to_string())
+                }) {
+                    log(
+                        &format!("Codex cannot read the account of {}.", who.id),
+                        &raw,
+                    );
                     m.insert("error".into(), error_value("codex_unavailable", "Codex cannot read this sign-in now. The server's operator has the details.", None));
                 }
             }
@@ -382,8 +481,13 @@ impl App {
             Ok(cfg) => cfg,
             Err(e) => return storage_error(&e.0),
         };
-        let callable: Vec<Value> = roles(&cfg).into_iter()
-            .filter(|r| r.get("error").is_none() && r.get("mode").and_then(Value::as_str) == Some("expert") && r.get("kind").and_then(Value::as_str) != Some("decisions"))
+        let callable: Vec<Value> = roles(&cfg)
+            .into_iter()
+            .filter(|r| {
+                r.get("error").is_none()
+                    && r.get("mode").and_then(Value::as_str) == Some("expert")
+                    && r.get("kind").and_then(Value::as_str) != Some("decisions")
+            })
             .map(|mut r| {
                 if let Some(m) = r.as_object_mut() {
                     m.shift_remove("source");
@@ -404,28 +508,57 @@ impl App {
             match fs::read_dir(dir) {
                 Ok(entries) => Ok(Some(entries)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => fail(format!("The unfinished jobs cannot be counted: {} cannot be read: {e}", dir.display())),
+                Err(e) => fail(format!(
+                    "The unfinished jobs cannot be counted: {} cannot be read: {e}",
+                    dir.display()
+                )),
             }
         };
         let users_dir = self.data.join("users");
-        let Some(users) = listing(&users_dir)? else { return Ok((0, 0)) };
+        let Some(users) = listing(&users_dir)? else {
+            return Ok((0, 0));
+        };
         for user in users {
-            let user = user.map_err(|e| GatewayError(format!("The unfinished jobs cannot be counted: {}: {e}", users_dir.display())))?;
+            let user = user.map_err(|e| {
+                GatewayError(format!(
+                    "The unfinished jobs cannot be counted: {}: {e}",
+                    users_dir.display()
+                ))
+            })?;
             let id = user.file_name().to_string_lossy().into_owned();
             // Only user folders hold jobs; anything else in users/ is not the server's.
-            let Ok(cfg) = Config::tenant(&self.data, &id) else { continue };
+            let Ok(cfg) = Config::tenant(&self.data, &id) else {
+                continue;
+            };
             let jobs_dir = user.path().join("jobs");
-            let Some(jobs) = listing(&jobs_dir)? else { continue };
+            let Some(jobs) = listing(&jobs_dir)? else {
+                continue;
+            };
             for entry in jobs {
-                let entry = entry.map_err(|e| GatewayError(format!("The unfinished jobs cannot be counted: {}: {e}", jobs_dir.display())))?;
+                let entry = entry.map_err(|e| {
+                    GatewayError(format!(
+                        "The unfinished jobs cannot be counted: {}: {e}",
+                        jobs_dir.display()
+                    ))
+                })?;
                 let key = entry.file_name().to_string_lossy().into_owned();
-                let is_dir = entry.file_type().map_err(|e| GatewayError(format!("The unfinished jobs cannot be counted: {}: {e}", entry.path().display())))?.is_dir();
+                let is_dir = entry
+                    .file_type()
+                    .map_err(|e| {
+                        GatewayError(format!(
+                            "The unfinished jobs cannot be counted: {}: {e}",
+                            entry.path().display()
+                        ))
+                    })?
+                    .is_dir();
                 if !is_key(&key) || !is_dir {
                     continue;
                 }
                 let open = match read_job(&entry.path()) {
                     Some(found) if is_terminal(status_of(&found)) => false,
-                    Some(_) => job::job(&cfg, &key).map(|j| !is_terminal(status_of(&j))).unwrap_or(true),
+                    Some(_) => job::job(&cfg, &key)
+                        .map(|j| !is_terminal(status_of(&j)))
+                        .unwrap_or(true),
                     None => true,
                 };
                 if open {
@@ -441,11 +574,19 @@ impl App {
 
     fn submit(&self, who: &Identity, body: &mut dyn Read) -> Reply {
         let mut bytes = Vec::new();
-        if body.take(LIMIT_BODY as u64 + 1).read_to_end(&mut bytes).is_err() {
+        if body
+            .take(LIMIT_BODY as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
             return Reply::error(400, "bad_request", "The body could not be read.");
         }
         if bytes.len() > LIMIT_BODY {
-            return Reply::error(400, "bad_request", format!("The body is larger than {} MB.", LIMIT_BODY / 1024 / 1024));
+            return Reply::error(
+                400,
+                "bad_request",
+                format!("The body is larger than {} MB.", LIMIT_BODY / 1024 / 1024),
+            );
         }
         let req = match job_request(&bytes) {
             Ok(r) => r,
@@ -455,19 +596,37 @@ impl App {
             Ok(c) => c,
             Err(e) => return storage_error(&e.0),
         };
-        let dir = cfg.jobs_dir.as_ref().expect("a tenant has a job root").join(&req.key);
+        let dir = cfg
+            .jobs_dir
+            .as_ref()
+            .expect("a tenant has a job root")
+            .join(&req.key);
         let created = {
             let _admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
             // A repeat of an existing key is answered from its job and never refused by admission.
             if dir.exists() {
                 let Some(found) = read_job(&dir) else {
-                    return Reply::public(&PublicError::new(409, "key_conflict", format!("The folder of job {} exists without a job; use a new key.", req.key)).field("key"));
+                    return Reply::public(
+                        &PublicError::new(
+                            409,
+                            "key_conflict",
+                            format!(
+                                "The folder of job {} exists without a job; use a new key.",
+                                req.key
+                            ),
+                        )
+                        .field("key"),
+                    );
                 };
-                if found.get("requestSha256").and_then(Value::as_str) != Some(req.fingerprint.as_str()) {
+                if found.get("requestSha256").and_then(Value::as_str)
+                    != Some(req.fingerprint.as_str())
+                {
                     return Reply::public(&PublicError::new(409, "key_conflict", format!("Key {} already belongs to a different request. A new request needs a new key.", req.key)).field("key"));
                 }
                 return match job::job(&cfg, &req.key) {
-                    Ok(current) => Reply::json(200, &json!({ "job": job_view(&current), "created": false })),
+                    Ok(current) => {
+                        Reply::json(200, &json!({ "job": job_view(&current), "created": false }))
+                    }
                     Err(e) => storage_error(&e.0),
                 };
             }
@@ -477,15 +636,29 @@ impl App {
                 Ok(r) => r,
                 // The folders looked in and the text of the failure are the server's own business: they go to the log.
                 Err(e) if e.0.starts_with("No role ") => {
-                    return Reply::public(&PublicError::new(400, "role_not_found", format!("No role {} is installed on this server; GET /v1/roles lists them.", req.role)).field("role"))
+                    return Reply::public(
+                        &PublicError::new(
+                            400,
+                            "role_not_found",
+                            format!(
+                                "No role {} is installed on this server; GET /v1/roles lists them.",
+                                req.role
+                            ),
+                        )
+                        .field("role"),
+                    )
                 }
                 Err(e) => {
                     let public = format!("Role {} is installed but cannot be loaded. The server's operator has the details.", req.role);
                     log(&public, &e.0);
-                    return Reply::public(&PublicError::new(400, "role_invalid", public).field("role"));
+                    return Reply::public(
+                        &PublicError::new(400, "role_invalid", public).field("role"),
+                    );
                 }
             };
-            let overridden = req.overrides.model.is_some() || req.overrides.effort.is_some() || req.overrides.timeout_min.is_some();
+            let overridden = req.overrides.model.is_some()
+                || req.overrides.effort.is_some()
+                || req.overrides.timeout_min.is_some();
             let role = if !overridden {
                 installed
             } else {
@@ -509,9 +682,14 @@ impl App {
             if let Some(schema) = &req.schema {
                 role["outputSchema"] = schema.clone();
                 if let Err(e) = check_role(&role) {
-                    let public = format!("schema is not accepted for role {}: only a text role answers by a schema.", req.role);
+                    let public = format!(
+                        "schema is not accepted for role {}: only a text role answers by a schema.",
+                        req.role
+                    );
                     log(&public, &e.0);
-                    return Reply::public(&PublicError::new(400, "bad_request", public).field("schema"));
+                    return Reply::public(
+                        &PublicError::new(400, "bad_request", public).field("schema"),
+                    );
                 }
             }
             let (mine, all) = match self.unfinished(&who.id) {
@@ -521,39 +699,96 @@ impl App {
             };
             if mine >= self.max_user_jobs {
                 // The counts and the limits are the server's business: they go to the log, never to the caller.
-                log("A user is over the unfinished-job limit.", &format!("user {}: {mine} unfinished, at most {}", who.id, self.max_user_jobs));
+                log(
+                    "A user is over the unfinished-job limit.",
+                    &format!(
+                        "user {}: {mine} unfinished, at most {}",
+                        who.id, self.max_user_jobs
+                    ),
+                );
                 return Reply::error(429, "busy", format!("You have too many unfinished jobs; wait for one to finish. The key {} is still free.", req.key));
             }
             if all >= self.max_jobs {
-                log("The server is over the unfinished-job limit.", &format!("user {}: {all} unfinished on the server, at most {}", who.id, self.max_jobs));
-                return Reply::error(429, "busy", format!("The server is busy; try again later. The key {} is still free.", req.key));
+                log(
+                    "The server is over the unfinished-job limit.",
+                    &format!(
+                        "user {}: {all} unfinished on the server, at most {}",
+                        who.id, self.max_jobs
+                    ),
+                );
+                return Reply::error(
+                    429,
+                    "busy",
+                    format!(
+                        "The server is busy; try again later. The key {} is still free.",
+                        req.key
+                    ),
+                );
             }
             let prompt = match compose_prompt(&req.prompt, &[]) {
                 Ok(p) => p,
-                Err(e) => return storage(format!("The prompt could not be composed. The key {} is still free.", req.key), &e.0),
+                Err(e) => {
+                    return storage(
+                        format!(
+                            "The prompt could not be composed. The key {} is still free.",
+                            req.key
+                        ),
+                        &e.0,
+                    )
+                }
             };
-            let request = Request { key: req.key.clone(), role, prompt, images: req.images, credits: req.credits, paid: false,
-                resume: None, keep_thread: None, fingerprint: Some(req.fingerprint.clone()) };
+            let request = Request {
+                key: req.key.clone(),
+                role,
+                prompt,
+                images: req.images,
+                credits: req.credits,
+                paid: false,
+                resume: None,
+                keep_thread: None,
+                fingerprint: Some(req.fingerprint.clone()),
+            };
             // What the client could get wrong was checked above (the request, the role, the images, the prompt), so a
             // failure here is the server's: its folders and files. The core removes a half-made job, so the key is free.
             match job::submit(&cfg, &request, false) {
                 Ok((current, created)) => (current, created),
-                Err(e) => return storage(format!("The job could not be stored; nothing was spent. The key {} is still free.", req.key), &e.0),
+                Err(e) => {
+                    return storage(
+                        format!(
+                        "The job could not be stored; nothing was spent. The key {} is still free.",
+                        req.key
+                    ),
+                        &e.0,
+                    )
+                }
             }
         };
         let (current, is_new) = created;
         if is_new {
             if let Err(e) = self.spawn_worker(&who.id, &req.key) {
                 // The job stays queued; without a worker it is settled as failed, nothing spent.
-                eprintln!("zodchi-server: no worker for job {} of {}: {e}", req.key, who.id);
+                eprintln!(
+                    "zodchi-server: no worker for job {} of {}: {e}",
+                    req.key, who.id
+                );
             }
         }
-        Reply::json(if is_new { 201 } else { 200 }, &json!({ "job": job_view(&current), "created": is_new }))
+        Reply::json(
+            if is_new { 201 } else { 200 },
+            &json!({ "job": job_view(&current), "created": is_new }),
+        )
     }
 
     fn spawn_worker(&self, user: &str, key: &str) -> Result<()> {
-        let args: Vec<std::ffi::OsString> =
-            vec!["work".into(), "--data".into(), self.data.clone().into(), "--user".into(), user.into(), "--key".into(), key.into()];
+        let args: Vec<std::ffi::OsString> = vec![
+            "work".into(),
+            "--data".into(),
+            self.data.clone().into(),
+            "--user".into(),
+            user.into(),
+            "--key".into(),
+            key.into(),
+        ];
         let mut child = job::spawn_detached(&args, false)?;
         // The server outlives its workers: each one is waited on, so a finished worker is reaped, not a zombie.
         std::thread::spawn(move || {
@@ -568,7 +803,13 @@ impl App {
             return Err(missing());
         }
         let cfg = self.tenant(who).map_err(|e| storage_error(&e.0))?;
-        if !cfg.jobs_dir.as_ref().expect("a tenant has a job root").join(key).is_dir() {
+        if !cfg
+            .jobs_dir
+            .as_ref()
+            .expect("a tenant has a job root")
+            .join(key)
+            .is_dir()
+        {
             return Err(missing());
         }
         match job::job(&cfg, key) {
@@ -585,7 +826,9 @@ impl App {
         let seconds = match wait.map(str::parse::<u64>) {
             None => 0,
             Some(Ok(n)) => n.min(MAX_WAIT_SEC),
-            Some(Err(_)) => return Reply::error(400, "bad_request", "waitSec is a whole number of seconds."),
+            Some(Err(_)) => {
+                return Reply::error(400, "bad_request", "waitSec is a whole number of seconds.")
+            }
         };
         if seconds > 0 && !is_terminal(status_of(&current)) {
             // At most half of the threads wait; over that the job is answered as it is.
@@ -611,7 +854,10 @@ impl App {
     fn enter_poll(&self) -> Option<Poll<'_>> {
         let mut now = self.polls.load(Ordering::SeqCst);
         while now < self.max_polls {
-            match self.polls.compare_exchange(now, now + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            match self
+                .polls
+                .compare_exchange(now, now + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
                 Ok(_) => return Some(Poll(&self.polls)),
                 Err(seen) => now = seen,
             }
@@ -626,16 +872,29 @@ impl App {
         };
         let status = status_of(&done);
         if !is_terminal(status) {
-            return Reply::json(409, &json!({ "status": status, "error": error_value("not_final", "The job is not final yet.", None) }));
+            return Reply::json(
+                409,
+                &json!({ "status": status, "error": error_value("not_final", "The job is not final yet.", None) }),
+            );
         }
         if status != "succeeded" {
             // The stored error is dropped: the public one is mapped from the status.
-            let error = job_error(status).unwrap_or_else(|| error_value("job_failed", "The job failed. The server's operator has the details.", None));
+            let error = job_error(status).unwrap_or_else(|| {
+                error_value(
+                    "job_failed",
+                    "The job failed. The server's operator has the details.",
+                    None,
+                )
+            });
             return Reply::json(422, &json!({ "status": status, "error": error }));
         }
         let result = done.get("result").cloned().unwrap_or(Value::Null);
         if done.get("kind").and_then(Value::as_str) == Some("image") {
-            let images = result.get("images").and_then(Value::as_array).cloned().unwrap_or_default();
+            let images = result
+                .get("images")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             let Some(index) = index else {
                 let list: Vec<Value> = images.iter().enumerate().map(|(i, image)| {
                     let file = image.get("file").and_then(Value::as_str).unwrap_or("");
@@ -644,12 +903,30 @@ impl App {
                 }).collect();
                 return Reply::json(200, &json!({ "images": list }));
             };
-            let file = index.parse::<usize>().ok().and_then(|i| images.get(i)).and_then(|image| image.get("file")).and_then(Value::as_str);
-            let Some(file) = file.filter(|f| is_output_file(f)) else { return Reply::error(404, "not_found", format!("Job {key} has no image {index}.")) };
-            let dir = cfg.jobs_dir.as_ref().expect("a tenant has a job root").join(key);
+            let file = index
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| images.get(i))
+                .and_then(|image| image.get("file"))
+                .and_then(Value::as_str);
+            let Some(file) = file.filter(|f| is_output_file(f)) else {
+                return Reply::error(404, "not_found", format!("Job {key} has no image {index}."));
+            };
+            let dir = cfg
+                .jobs_dir
+                .as_ref()
+                .expect("a tenant has a job root")
+                .join(key);
             return match fs::read(dir.join(file)) {
-                Ok(bytes) => Reply { status: 200, content_type: content_type(file), body: bytes },
-                Err(e) => storage(format!("The image of job {key} cannot be read."), &e.to_string()),
+                Ok(bytes) => Reply {
+                    status: 200,
+                    content_type: content_type(file),
+                    body: bytes,
+                },
+                Err(e) => storage(
+                    format!("The image of job {key} cannot be read."),
+                    &e.to_string(),
+                ),
             };
         }
         if index.is_some() {
@@ -659,28 +936,51 @@ impl App {
         if !data.is_null() {
             return Reply::json(200, &data);
         }
-        let text = result.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-        Reply { status: 200, content_type: "text/plain; charset=utf-8", body: text.into_bytes() }
+        let text = result
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Reply {
+            status: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: text.into_bytes(),
+        }
     }
 }
 
 fn respond(app: &App, mut request: tiny_http::Request) {
-    let headers: Vec<(String, String)> =
-        request.headers().iter().map(|h| (h.field.as_str().as_str().to_string(), h.value.as_str().to_string())).collect();
+    let headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .map(|h| {
+            (
+                h.field.as_str().as_str().to_string(),
+                h.value.as_str().to_string(),
+            )
+        })
+        .collect();
     let method = request.method().as_str().to_string();
     let url = request.url().to_string();
     let too_large = request.body_length().is_some_and(|n| n > LIMIT_BODY);
     let reply = if too_large {
-        Reply::error(400, "bad_request", format!("The body is larger than {} MB.", LIMIT_BODY / 1024 / 1024))
+        Reply::error(
+            400,
+            "bad_request",
+            format!("The body is larger than {} MB.", LIMIT_BODY / 1024 / 1024),
+        )
     } else {
         app.handle(&method, &url, &headers, request.as_reader())
     };
     let mut response = tiny_http::Response::from_data(reply.body).with_status_code(reply.status);
-    if let Ok(header) = tiny_http::Header::from_bytes(&b"Content-Type"[..], reply.content_type.as_bytes()) {
+    if let Ok(header) =
+        tiny_http::Header::from_bytes(&b"Content-Type"[..], reply.content_type.as_bytes())
+    {
         response = response.with_header(header);
     }
     if reply.status == 401 {
-        if let Ok(header) = tiny_http::Header::from_bytes(&b"WWW-Authenticate"[..], &b"Bearer"[..]) {
+        if let Ok(header) = tiny_http::Header::from_bytes(&b"WWW-Authenticate"[..], &b"Bearer"[..])
+        {
             response = response.with_header(header);
         }
     }
@@ -698,34 +998,52 @@ pub fn serve(opts: &Options, auth: Box<dyn Authenticator>) -> Result<()> {
 /// Serves until `stop` returns true. `ready` gets the address once the server listens. On stop, in this order:
 /// sign-in admission is closed and every open sign-in cancelled and stopped; the HTTP threads finish the request
 /// at hand and are joined; only then is `server.lock` released, when this returns.
-pub fn serve_until(opts: &Options, auth: Box<dyn Authenticator>, ready: &dyn Fn(&str), stop: &dyn Fn() -> bool) -> Result<()> {
+pub fn serve_until(
+    opts: &Options,
+    auth: Box<dyn Authenticator>,
+    ready: &dyn Fn(&str),
+    stop: &dyn Fn() -> bool,
+) -> Result<()> {
     if opts.threads < MIN_THREADS {
         return fail(format!("--threads is at least {MIN_THREADS}: a long poll holds one HTTP thread, and one more must stay free for every other request."));
     }
     let data = std::path::absolute(&opts.data)?;
     fs::create_dir_all(&data)?;
     let Some(_lock) = PidLock::try_acquire(&data.join("server.lock"))? else {
-        return fail(format!("Another zodchi-server serves {} (server.lock is held by a live process).", data.display()));
+        return fail(format!(
+            "Another zodchi-server serves {} (server.lock is held by a live process).",
+            data.display()
+        ));
     };
     registry::ensure(&data)?;
-    let http = tiny_http::Server::http(opts.listen.as_str()).map_err(|e| GatewayError(format!("Cannot listen on {}: {e}", opts.listen)))?;
-    let address = http.server_addr().to_ip().map(|a| a.to_string()).unwrap_or_else(|| opts.listen.clone());
+    let http = tiny_http::Server::http(opts.listen.as_str())
+        .map_err(|e| GatewayError(format!("Cannot listen on {}: {e}", opts.listen)))?;
+    let address = http
+        .server_addr()
+        .to_ip()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| opts.listen.clone());
     let app = Arc::new(App::new(&data, auth, opts)?);
     let http = Arc::new(http);
-    let handlers: Vec<_> = (0..opts.threads).map(|_| {
-        let (app, http) = (Arc::clone(&app), Arc::clone(&http));
-        std::thread::spawn(move || {
-            // A short wait for the next request, so a stopping server is seen between requests.
-            while !app.stopping.load(Ordering::SeqCst) {
-                match http.recv_timeout(Duration::from_millis(200)) {
-                    Ok(Some(request)) => respond(&app, request),
-                    Ok(None) => {}
-                    Err(_) => break,
+    let handlers: Vec<_> = (0..opts.threads)
+        .map(|_| {
+            let (app, http) = (Arc::clone(&app), Arc::clone(&http));
+            std::thread::spawn(move || {
+                // A short wait for the next request, so a stopping server is seen between requests.
+                while !app.stopping.load(Ordering::SeqCst) {
+                    match http.recv_timeout(Duration::from_millis(200)) {
+                        Ok(Some(request)) => respond(&app, request),
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
                 }
-            }
+            })
         })
-    }).collect();
-    println!("zodchi-server {VERSION} listening on http://{address} (data {})", data.display());
+        .collect();
+    println!(
+        "zodchi-server {VERSION} listening on http://{address} (data {})",
+        data.display()
+    );
     use std::io::Write;
     let _ = std::io::stdout().flush();
     ready(&address);
@@ -755,32 +1073,48 @@ mod tests {
 
     #[test]
     fn a_request_without_schema_keeps_its_fingerprint() {
-        let req = request(json!({ "key": "k1", "role": "ask", "prompt": "hello" })).expect("accepted");
+        let req =
+            request(json!({ "key": "k1", "role": "ask", "prompt": "hello" })).expect("accepted");
         let canonical = json!({ "role": "ask", "prompt": "hello", "images": Vec::<String>::new(), "model": null, "effort": null,
             "timeoutMin": null, "credits": false });
-        assert_eq!(req.fingerprint, format!("client:{}", sha256_hex(canonical.to_string())));
+        assert_eq!(
+            req.fingerprint,
+            format!("client:{}", sha256_hex(canonical.to_string()))
+        );
         assert!(req.schema.is_none());
     }
 
     #[test]
     fn a_schema_is_accepted_and_enters_the_fingerprint() {
         let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"], "additionalProperties": false });
-        let plain = request(json!({ "key": "k1", "role": "ask", "prompt": "hello" })).expect("plain");
-        let with = request(json!({ "key": "k1", "role": "ask", "prompt": "hello", "schema": schema })).expect("with schema");
+        let plain =
+            request(json!({ "key": "k1", "role": "ask", "prompt": "hello" })).expect("plain");
+        let with =
+            request(json!({ "key": "k1", "role": "ask", "prompt": "hello", "schema": schema }))
+                .expect("with schema");
         let other = request(json!({ "key": "k1", "role": "ask", "prompt": "hello", "schema": { "type": "object" } })).expect("other schema");
         assert_ne!(plain.fingerprint, with.fingerprint);
         assert_ne!(with.fingerprint, other.fingerprint);
-        let again = request(json!({ "key": "k1", "role": "ask", "prompt": "hello", "schema": schema })).expect("again");
+        let again =
+            request(json!({ "key": "k1", "role": "ask", "prompt": "hello", "schema": schema }))
+                .expect("again");
         assert_eq!(with.fingerprint, again.fingerprint);
     }
 
     #[test]
     fn a_wrong_schema_is_refused() {
-        let refused = |schema: Value| request(json!({ "key": "k1", "role": "ask", "prompt": "hello", "schema": schema })).err().expect("refused");
+        let refused = |schema: Value| {
+            request(json!({ "key": "k1", "role": "ask", "prompt": "hello", "schema": schema }))
+                .err()
+                .expect("refused")
+        };
         assert!(refused(json!("text")).contains("JSON object"));
         assert!(refused(json!({ "type": "string" })).contains("\"object\""));
         assert!(refused(json!({ "type": "object", "properties": [] })).contains("properties"));
-        assert!(refused(json!({ "type": "object", "description": "x".repeat(LIMIT_SCHEMA) })).contains("KB"));
+        assert!(
+            refused(json!({ "type": "object", "description": "x".repeat(LIMIT_SCHEMA) }))
+                .contains("KB")
+        );
         let mut deep = json!({ "type": "string" });
         for _ in 0..40 {
             deep = json!({ "type": "object", "properties": { "a": deep } });

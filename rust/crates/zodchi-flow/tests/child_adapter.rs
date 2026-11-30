@@ -5,7 +5,6 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -19,42 +18,9 @@ fn checkout() -> &'static Path {
         .unwrap()
 }
 
-fn cli_binary() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let output = Command::new(env!("CARGO"))
-            .current_dir(checkout().join("rust"))
-            .args([
-                "build",
-                "--offline",
-                "--locked",
-                "-p",
-                "zodchi-cli",
-                "--bin",
-                "zodchi",
-                "--message-format=json",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find_map(|row| {
-                if row["reason"] == "compiler-artifact" && row["target"]["name"] == "zodchi" {
-                    row["executable"].as_str().map(PathBuf::from)
-                } else {
-                    None
-                }
-            })
-            .expect("Cargo reported the sibling CLI binary")
-    })
-}
+#[path = "support/fixture_binaries.rs"]
+mod fixture_binaries;
+use fixture_binaries::binaries;
 
 struct Fixture {
     root: PathBuf,
@@ -91,10 +57,6 @@ impl Fixture {
             .env("ZODCHI_HOME", self.root.join("zodchi"))
             .env("CODEX_HOME", self.root.join("codex"))
             .env("ZODCHI_ROLES", checkout().join("roles"))
-            .env(
-                "ZODCHI_CODEX_BIN",
-                checkout().join("scripts/e2e/fake-codex-flow.mjs"),
-            )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Flow fixture")
             .env("GIT_AUTHOR_EMAIL", concat!("fixture", "@", "example.test"))
@@ -145,10 +107,12 @@ impl Fixture {
     }
 
     fn flow(&self, args: &[&str]) -> Command {
-        let mut command = self.command(cli_binary());
+        let binaries = binaries();
+        let mut command = self.command(&binaries.cli);
         command
             .arg("flow")
             .args(args)
+            .env("ZODCHI_CODEX_BIN", &binaries.flow_codex)
             .env("GIT_TRACE2_EVENT", self.root.join("git-trace.jsonl"));
         command
     }
@@ -335,7 +299,10 @@ fn asset_child_reenters_through_control_after_context_cut() {
     let resumed = result(&fixture.run_flow(fixture.flow(&resume), 2));
     assert_eq!(resumed["status"], "waiting");
     assert!(resumed["stoppedAt"].is_null());
-    assert_eq!(fixture.runs("code-package"), [child.clone()]);
+    assert_eq!(
+        fixture.runs("code-package").as_slice(),
+        std::slice::from_ref(&child)
+    );
     assert_eq!(fixture.child_starts(), 1);
     assert_eq!(fs::read(journal).unwrap(), frozen);
     assert_eq!(

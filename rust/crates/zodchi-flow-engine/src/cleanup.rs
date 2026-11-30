@@ -4,6 +4,7 @@ use crate::{
     boundary::Exit,
     checks,
     journal::{self, Journal},
+    writer_guard,
 };
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +17,7 @@ use std::{
 };
 use zodchi_core::{
     config::{is_source_commit, user_home},
+    job::has_unobserved_flow_responses,
     util::{fail, iso, now_ms, parse_iso_ms, sha256_hex, GatewayError, Result},
 };
 
@@ -69,9 +71,15 @@ impl Options {
                     days_set = true;
                 }
                 "--retention-hours" if !hours_set => {
-                    options.retention_hours = args.next().and_then(|n| n.parse().ok())
+                    options.retention_hours = args
+                        .next()
+                        .and_then(|n| n.parse().ok())
                         .filter(|n| (1..=8760).contains(n))
-                        .ok_or_else(|| GatewayError("--retention-hours needs an integer from 1 to 8760.".into()))?;
+                        .ok_or_else(|| {
+                            GatewayError(
+                                "--retention-hours needs an integer from 1 to 8760.".into(),
+                            )
+                        })?;
                     hours_set = true;
                 }
                 _ => return fail(format!("Unexpected argument {arg:?}.\n{USAGE}")),
@@ -140,7 +148,7 @@ fn linked(meta: &Metadata) -> bool {
 }
 
 /// Check the ancestors before looking at the leaf. symlink_metadata alone only checks the leaf.
-fn checked(path: &Path) -> Result<Option<Metadata>> {
+pub(crate) fn checked(path: &Path) -> Result<Option<Metadata>> {
     let mut current = PathBuf::new();
     let mut leaf = None;
     for part in path.components() {
@@ -169,7 +177,7 @@ fn checked(path: &Path) -> Result<Option<Metadata>> {
     Ok(leaf)
 }
 
-fn entries(path: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn entries(path: &Path) -> Result<Vec<PathBuf>> {
     if checked(path)?.is_none() {
         return Ok(Vec::new());
     }
@@ -189,16 +197,27 @@ pub(crate) struct CacheScan {
 }
 
 fn tracked_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
-    if checked(&root.join(".git"))?.is_none() { return Ok(BTreeSet::new()); }
+    if checked(&root.join(".git"))?.is_none() {
+        return Ok(BTreeSet::new());
+    }
     // The engine's Git clears inherited repository variables and opens no console window.
     let output = crate::git::Git::new(root).output(&["ls-files", "-z", "--cached"], &[], None)?;
     if !output.status.success() {
-        return fail(format!("Cannot list tracked files in {}: {}", root.display(), String::from_utf8_lossy(&output.stderr)));
+        return fail(format!(
+            "Cannot list tracked files in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
     // Git emits UTF-8 paths on Windows; reject undecodable names instead of risking deletion.
     let mut paths = BTreeSet::new();
-    for part in output.stdout.split(|byte| *byte == 0).filter(|part| !part.is_empty()) {
-        let path = std::str::from_utf8(part).map_err(|_| GatewayError("Non-UTF-8 tracked path in cache".into()))?;
+    for part in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+    {
+        let path = std::str::from_utf8(part)
+            .map_err(|_| GatewayError("Non-UTF-8 tracked path in cache".into()))?;
         paths.insert(root.join(path));
     }
     Ok(paths)
@@ -206,9 +225,16 @@ fn tracked_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
 
 fn artifact_dir(relative: &Path) -> bool {
     let parts: Vec<_> = relative.components().collect();
-    let offset = if parts.first().is_some_and(|p| p.as_os_str() == "rust") { 1 } else { 0 };
-    parts.len() >= offset + 3 && parts[offset].as_os_str() == "target"
-        && ["build", "deps", "incremental", ".fingerprint"].iter().any(|name| parts[offset + 2].as_os_str() == *name)
+    let offset = if parts.first().is_some_and(|p| p.as_os_str() == "rust") {
+        1
+    } else {
+        0
+    };
+    parts.len() >= offset + 3
+        && parts[offset].as_os_str() == "target"
+        && ["build", "deps", "incremental", ".fingerprint"]
+            .iter()
+            .any(|name| parts[offset + 2].as_os_str() == *name)
 }
 
 /// The later of the last write and the last access.
@@ -217,8 +243,14 @@ fn last_use(meta: &Metadata) -> Option<SystemTime> {
 }
 
 pub(crate) fn scan_build_cache(root: &Path) -> Result<CacheScan> {
-    let mut scan = CacheScan { before: 0, files: Vec::new(), dirs: Vec::new() };
-    if !checked(root)?.is_some_and(|meta| meta.is_dir()) { return Ok(scan); }
+    let mut scan = CacheScan {
+        before: 0,
+        files: Vec::new(),
+        dirs: Vec::new(),
+    };
+    if !checked(root)?.is_some_and(|meta| meta.is_dir()) {
+        return Ok(scan);
+    }
     let tracked = tracked_paths(root)?;
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -227,25 +259,39 @@ pub(crate) fn scan_build_cache(root: &Path) -> Result<CacheScan> {
             let path = entry?.path();
             children.push(path.clone());
             let meta = fs::symlink_metadata(&path)?;
-            if linked(&meta) { continue; }
-            let relative = path.strip_prefix(root).map_err(|e| GatewayError(e.to_string()))?;
+            if linked(&meta) {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|e| GatewayError(e.to_string()))?;
             if meta.is_dir() {
-                if tracked.contains(&path) { continue; }
+                if tracked.contains(&path) {
+                    continue;
+                }
                 dirs.push(path);
             } else if meta.is_file() {
                 scan.before = scan.before.saturating_add(meta.len());
-                if artifact_dir(relative) && relative.components().count() > if relative.starts_with("rust") { 4 } else { 3 } && !tracked.contains(&path) {
+                if artifact_dir(relative)
+                    && relative.components().count()
+                        > if relative.starts_with("rust") { 4 } else { 3 }
+                    && !tracked.contains(&path)
+                {
                     if let Some(time) = last_use(&meta) {
                         scan.files.push((path, meta.len(), time));
                     }
                 }
             }
         }
-        let relative = dir.strip_prefix(root).map_err(|e| GatewayError(e.to_string()))?;
-        if artifact_dir(relative) && relative.components().count() > if relative.starts_with("rust") { 4 } else { 3 } {
+        let relative = dir
+            .strip_prefix(root)
+            .map_err(|e| GatewayError(e.to_string()))?;
+        if artifact_dir(relative)
+            && relative.components().count() > if relative.starts_with("rust") { 4 } else { 3 }
+        {
             // A folder a running build has just created or changed is as fresh as a file it writes. Listing a folder
             // refreshes its access time, so only its last change counts.
-            if let Some(time) = fs::symlink_metadata(&dir).and_then(|meta| meta.modified()).ok() {
+            if let Ok(time) = fs::symlink_metadata(&dir).and_then(|meta| meta.modified()) {
                 scan.dirs.push((dir, children, time));
             }
         }
@@ -255,10 +301,21 @@ pub(crate) fn scan_build_cache(root: &Path) -> Result<CacheScan> {
 
 impl CacheScan {
     fn eligible(&self, age: Duration) -> Result<(u64, bool)> {
-        let cutoff = SystemTime::now().checked_sub(age).ok_or_else(|| GatewayError("Invalid cache retention interval".into()))?;
-        let files: Vec<_> = self.files.iter().filter(|(_, _, time)| *time < cutoff).collect();
-        let mut removable: BTreeSet<PathBuf> = files.iter().map(|(path, _, _)| path.clone()).collect();
-        let mut dirs: Vec<_> = self.dirs.iter().filter(|(_, _, time)| *time < cutoff).collect();
+        let cutoff = SystemTime::now()
+            .checked_sub(age)
+            .ok_or_else(|| GatewayError("Invalid cache retention interval".into()))?;
+        let files: Vec<_> = self
+            .files
+            .iter()
+            .filter(|(_, _, time)| *time < cutoff)
+            .collect();
+        let mut removable: BTreeSet<PathBuf> =
+            files.iter().map(|(path, _, _)| path.clone()).collect();
+        let mut dirs: Vec<_> = self
+            .dirs
+            .iter()
+            .filter(|(_, _, time)| *time < cutoff)
+            .collect();
         dirs.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
         let mut empty_dir = false;
         for (path, children, _) in dirs {
@@ -267,31 +324,49 @@ impl CacheScan {
                 empty_dir = true;
             }
         }
-        Ok((files.iter().fold(0u64, |n, (_, size, _)| n.saturating_add(*size)), !files.is_empty() || empty_dir))
+        Ok((
+            files
+                .iter()
+                .fold(0u64, |n, (_, size, _)| n.saturating_add(*size)),
+            !files.is_empty() || empty_dir,
+        ))
     }
     pub(crate) fn remove(&self, age: Duration, removed: &mut u64) -> Result<()> {
-        let cutoff = SystemTime::now().checked_sub(age).ok_or_else(|| GatewayError("Invalid cache retention interval".into()))?;
+        let cutoff = SystemTime::now()
+            .checked_sub(age)
+            .ok_or_else(|| GatewayError("Invalid cache retention interval".into()))?;
         for (path, _, time) in &self.files {
-            if *time >= cutoff { continue; }
+            if *time >= cutoff {
+                continue;
+            }
             // Recheck metadata immediately before unlinking; never follow a replacement link.
             let meta = match fs::symlink_metadata(path) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
-            if linked(&meta) || !meta.is_file() || !last_use(&meta).is_some_and(|t| t < cutoff) { continue; }
+            if linked(&meta) || !meta.is_file() || !last_use(&meta).is_some_and(|t| t < cutoff) {
+                continue;
+            }
             checked(path)?;
             fs::remove_file(path)?;
             *removed = removed.saturating_add(meta.len());
         }
         // Removing entries refreshes a folder's own time, so the folder is judged by its time before the sweep.
-        let mut dirs: Vec<_> = self.dirs.iter().filter(|(_, _, time)| *time < cutoff).collect();
+        let mut dirs: Vec<_> = self
+            .dirs
+            .iter()
+            .filter(|(_, _, time)| *time < cutoff)
+            .collect();
         dirs.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
         for (dir, _, _) in dirs {
-            if checked(&dir)?.is_none() { continue; }
-            match fs::remove_dir(&dir) {
-                Ok(()) => {},
-                Err(e) if matches!(e.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound) => {},
+            if checked(dir)?.is_none() {
+                continue;
+            }
+            match fs::remove_dir(dir) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound) => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -301,7 +376,9 @@ impl CacheScan {
 
 pub(crate) fn sweep_build_cache(root: &Path, age: Duration, apply: bool) -> Result<u64> {
     let scan = scan_build_cache(root)?;
-    if !apply { return Ok(scan.eligible(age)?.0); }
+    if !apply {
+        return Ok(scan.eligible(age)?.0);
+    }
     let mut removed = 0;
     scan.remove(age, &mut removed)?;
     Ok(removed)
@@ -320,7 +397,7 @@ fn read_json(path: &Path) -> Result<Option<Value>> {
     }
 }
 
-fn size(path: &Path, meta: Metadata) -> io::Result<u64> {
+fn size(path: &Path, meta: Metadata, excluded: Option<&Path>) -> io::Result<u64> {
     if !meta.is_dir() {
         return Ok(meta.len());
     }
@@ -329,6 +406,9 @@ fn size(path: &Path, meta: Metadata) -> io::Result<u64> {
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
+            if excluded.is_some_and(|path| path == entry.path().as_path()) {
+                continue;
+            }
             let meta = entry.metadata()?;
             if linked(&meta) {
                 continue;
@@ -394,6 +474,7 @@ enum Kind {
     CheckCache,
     BuildCache,
     JournalTemp,
+    WriterGuard,
     Journal,
     RetiredJournal,
     DevBuild,
@@ -406,6 +487,10 @@ impl Kind {
         matches!(self, Self::Writer | Self::Candidate | Self::CheckTemp)
     }
 
+    fn blocks_retirement_on_failure(self) -> bool {
+        self.is_external_scratch() || self == Self::WriterGuard
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Writer => "writer-workspace",
@@ -415,6 +500,7 @@ impl Kind {
             Self::CheckCache => "check-cache",
             Self::BuildCache => "build-cache",
             Self::JournalTemp => "journal-temp",
+            Self::WriterGuard => "writer-guard-bin",
             Self::Journal => "journal",
             Self::RetiredJournal => "retired-journal",
             Self::DevBuild => "dev-build",
@@ -440,6 +526,7 @@ impl Item {
         kind: Kind,
         run: Option<&str>,
         reason: &'static str,
+        excluded: Option<&Path>,
     ) -> Result<Option<Self>> {
         let Some(meta) = checked(&path)? else {
             return Ok(None);
@@ -453,7 +540,7 @@ impl Item {
         if let Some(expected) = expected {
             return fail(format!("Expected a {expected}: {}", path.display()));
         }
-        let bytes = size(&path, meta)
+        let bytes = size(&path, meta, excluded)
             .map_err(|e| GatewayError(format!("Cannot measure {}: {e}", path.display())))?;
         Ok(Some(Self {
             path,
@@ -507,7 +594,18 @@ impl Report {
             Decision::Remove(reason) => (reason, true),
             Decision::Keep(reason) => (reason, false),
         };
-        let item = match Item::measure(path, kind, run, reason) {
+        // A separately planned guard is removed before its enclosing journal.
+        let excluded = self
+            .items
+            .last()
+            .filter(|item| {
+                remove
+                    && kind == Kind::Journal
+                    && item.kind == Kind::WriterGuard
+                    && item.run.as_deref() == run
+            })
+            .map(|item| item.path.as_path());
+        let item = match Item::measure(path, kind, run, reason, excluded) {
             Ok(Some(item)) => item,
             Ok(None) => return,
             Err(error) => {
@@ -526,6 +624,48 @@ impl Report {
             || matches!(reason, LIVE | SCRATCH_INCOMPLETE | AMBIGUOUS_HOME)
         {
             self.kept.push(item);
+        }
+    }
+
+    fn record_writer_guard(&mut self, dir: &Path, id: &str, run: &Run, decision: Decision) {
+        let Decision::Remove(reason) = decision else {
+            return;
+        };
+        let path = dir.join(writer_guard::BIN);
+        match writer_guard::Scratch::scan(&path, run.writer_blocked_tools.as_ref()) {
+            Ok(Some(scratch)) => self.items.push(Item {
+                path,
+                kind: Kind::WriterGuard,
+                run: Some(id.to_owned()),
+                bytes: scratch.bytes,
+                reason,
+                removed: false,
+                moved_to: None,
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                self.incomplete_scratch.insert(id_key(id));
+                self.errors.push(error.0);
+            }
+        }
+    }
+
+    fn record_removal(&mut self, index: usize, result: Result<()>, guard_bytes_freed: Option<u64>) {
+        let item = &mut self.items[index];
+        item.removed = result.is_ok();
+        if let Some(bytes) = guard_bytes_freed {
+            item.bytes = bytes;
+            self.freed = self.freed.saturating_add(bytes);
+        } else if item.removed && item.moved_to.is_none() {
+            self.freed = self.freed.saturating_add(item.bytes);
+        }
+        if let Err(error) = result {
+            if item.kind.blocks_retirement_on_failure() {
+                self.incomplete_scratch
+                    .insert(id_key(item.run.as_deref().expect("run-owned scratch")));
+            }
+            self.errors
+                .push(format!("{}: {}", item.path.display(), error.0));
         }
     }
 
@@ -548,7 +688,7 @@ enum Decision {
 }
 
 const LIVE: &str = "run has a live worker or lock owner";
-const SCRATCH_INCOMPLETE: &str = "some external run scratch could not be checked or removed";
+const SCRATCH_INCOMPLETE: &str = "some run scratch could not be checked or removed";
 const AMBIGUOUS_HOME: &str = "owning journal home is unconfirmed for this package record";
 
 #[derive(Default)]
@@ -657,6 +797,7 @@ fn workers(dir: &Path, ignore_pid: Option<u32>, inspect_build: bool) -> Result<W
 
 struct Run {
     finished: bool,
+    unobserved_gateway: bool,
     finished_at: Option<i128>,
     approved: Option<bool>,
     applied: bool,
@@ -665,6 +806,7 @@ struct Run {
     pin: Option<String>,
     sources: BTreeSet<String>,
     dependencies: BTreeSet<String>,
+    writer_blocked_tools: Option<Value>,
 }
 
 fn run_state(
@@ -714,6 +856,7 @@ fn run_state(
     }
     Ok(Run {
         finished: end.is_some(),
+        unobserved_gateway: has_unobserved_flow_responses(&events),
         finished_at: end.and_then(|event| parse_iso_ms(event["at"].as_str()?)),
         approved,
         applied,
@@ -722,6 +865,7 @@ fn run_state(
         pin: run["buildCommit"].as_str().map(String::from),
         sources: journal::source_ids(run).map(id_key).collect(),
         dependencies,
+        writer_blocked_tools: run["verificationPlan"].get("writerBlockedTools").cloned(),
     })
 }
 
@@ -820,10 +964,16 @@ fn run_decision(
     if run.workers.active {
         return Keep(LIVE);
     }
+    if run.unobserved_gateway {
+        return Keep("local gateway outcome has not been recorded");
+    }
     if !run.finished {
         return Keep("run has not finished");
     }
-    if matches!(kind, Kind::Writer | Kind::JournalTemp | Kind::CheckTemp) {
+    if matches!(
+        kind,
+        Kind::Writer | Kind::JournalTemp | Kind::CheckTemp | Kind::WriterGuard
+    ) {
         return Remove("run finished");
     }
     if kind == Kind::Journal && !journals {
@@ -985,12 +1135,14 @@ fn collect_check_stages(
         return;
     };
     for stage in stages {
-        if report.items.iter().any(|item| item.kind == Kind::CheckCache && stage.starts_with(&item.path)) {
+        if report
+            .items
+            .iter()
+            .any(|item| item.kind == Kind::CheckCache && stage.starts_with(&item.path))
+        {
             continue;
         }
-        if let Some(false) =
-            report.scanned(check_stage_busy(&root, &stage, &owners).map(Some))
-        {
+        if let Some(false) = report.scanned(check_stage_busy(&root, &stage, &owners).map(Some)) {
             report.record(
                 stage,
                 Kind::CheckStage,
@@ -1011,7 +1163,11 @@ fn cache_decision(home: &Path, slug: &str, owners: &[Value]) -> Result<Decision>
     }
     match read_json(&check.join("repository.json"))? {
         Some(record) => {
-            let Some(path) = record["path"].as_str().map(Path::new).filter(|path| path.is_absolute()) else {
+            let Some(path) = record["path"]
+                .as_str()
+                .map(Path::new)
+                .filter(|path| path.is_absolute())
+            else {
                 return Ok(Decision::Keep("invalid repository record"));
             };
             if path.try_exists()? {
@@ -1023,7 +1179,12 @@ fn cache_decision(home: &Path, slug: &str, owners: &[Value]) -> Result<Decision>
         None => {
             for path in [&check, &cache] {
                 if let Some(meta) = checked(path)? {
-                    if !meta.is_dir() || meta.modified()?.elapsed().map_or(true, |age| age.as_secs() < 30 * 86_400) {
+                    if !meta.is_dir()
+                        || meta
+                            .modified()?
+                            .elapsed()
+                            .map_or(true, |age| age.as_secs() < 30 * 86_400)
+                    {
                         return Ok(Decision::Keep("cache was recently modified"));
                     }
                 }
@@ -1033,25 +1194,47 @@ fn cache_decision(home: &Path, slug: &str, owners: &[Value]) -> Result<Decision>
     }
 }
 
-fn collect_check_caches(home: &Path, report: &mut Report, slot_owners: &impl Fn() -> Result<Vec<Value>>) {
+fn collect_check_caches(
+    home: &Path,
+    report: &mut Report,
+    slot_owners: &impl Fn() -> Result<Vec<Value>>,
+) {
     let root = home.join(checks::CHECKS_DIR);
     let cache_root = home.join("flow-cache");
     let mut slugs = BTreeSet::new();
-    for path in report.scanned(entries(&root)).into_iter().chain(report.scanned(entries(&cache_root))) {
+    for path in report
+        .scanned(entries(&root))
+        .into_iter()
+        .chain(report.scanned(entries(&cache_root)))
+    {
         if !report.scanned(ordinary_dir(&path).map_err(Into::into)) {
             continue;
         }
-        if let Some(slug) = name(&path).filter(|slug| !slug.starts_with('.') && !slug.ends_with(".cache")) {
+        if let Some(slug) =
+            name(&path).filter(|slug| !slug.starts_with('.') && !slug.ends_with(".cache"))
+        {
             slugs.insert(slug.to_owned());
         }
     }
-    let candidates: Vec<_> = slugs.into_iter().filter(|slug| {
-        matches!(report.scanned(cache_decision(home, slug, &[]).map(Some)), Some(Decision::Remove(_)))
-    }).collect();
-    if candidates.is_empty() { return; }
-    let Some(owners) = report.scanned(slot_owners().map(Some)) else { return; };
+    let candidates: Vec<_> = slugs
+        .into_iter()
+        .filter(|slug| {
+            matches!(
+                report.scanned(cache_decision(home, slug, &[]).map(Some)),
+                Some(Decision::Remove(_))
+            )
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(owners) = report.scanned(slot_owners().map(Some)) else {
+        return;
+    };
     for slug in candidates {
-        let Some(decision) = report.scanned(cache_decision(home, &slug, &owners).map(Some)) else { continue; };
+        let Some(decision) = report.scanned(cache_decision(home, &slug, &owners).map(Some)) else {
+            continue;
+        };
         // Remove the writer cache first, retaining the repository record for the second recheck.
         let writer = cache_root.join(&slug);
         let errors_before_writer = report.errors.len();
@@ -1447,7 +1630,11 @@ fn retired_decision(path: &Path, packages: &Packages) -> Result<Decision> {
         }
         RetiredJournal::Unidentified => {
             let flows = path.parent().expect("retirement within flows");
-            for id in packages.references.iter().filter(|id| journal::is_run_id(id)) {
+            for id in packages
+                .references
+                .iter()
+                .filter(|id| journal::is_run_id(id))
+            {
                 if !checked(&flows.join(id).join("run.json"))?.is_some_and(|meta| meta.is_file()) {
                     return Ok(Decision::Keep(
                         "retired journal may belong to an unresolved package record",
@@ -1526,8 +1713,11 @@ fn collect(
             report.record(path.clone(), Kind::RetiredJournal, None, decision);
         }
     }
-    for (id, _) in runs.by_id.values() {
+    for (id, run) in runs.by_id.values() {
         let path = journal::flows_dir(home).join(id);
+        if let Some(run) = run {
+            report.record_writer_guard(&path, id, run, decide(Kind::WriterGuard, id));
+        }
         let mut decision = decide(Kind::Journal, id);
         if matches!(decision, Decision::Remove(_))
             && (report.external_scan_failed || report.incomplete_scratch.contains(&id_key(id)))
@@ -1578,15 +1768,35 @@ fn collect_build_caches(home: &Path, options: &Options, report: &mut Report) {
     let age = Duration::from_secs(u64::from(options.retention_hours) * 3600);
     for (base, leaf) in [(checks::CHECKS_DIR, "checkout"), ("flow-cache", "writer")] {
         for parent in report.scanned(entries(&home.join(base))) {
-            let parent_meta = report.scanned(fs::symlink_metadata(&parent).map_err(Into::into).map(Some));
-            if !parent_meta.is_some_and(|meta| !linked(&meta) && meta.is_dir()) { continue; }
+            let parent_meta =
+                report.scanned(fs::symlink_metadata(&parent).map_err(Into::into).map(Some));
+            if !parent_meta.is_some_and(|meta| !linked(&meta) && meta.is_dir()) {
+                continue;
+            }
             // Whole-cache cleanup already accounts for these bytes.
-            if report.items.iter().any(|item| item.kind == Kind::CheckCache && item.path == parent) { continue; }
+            if report
+                .items
+                .iter()
+                .any(|item| item.kind == Kind::CheckCache && item.path == parent)
+            {
+                continue;
+            }
             let root = parent.join(leaf);
-            let candidate = report.scanned(scan_build_cache(&root).and_then(|scan| scan.eligible(age)).map(Some));
+            let candidate = report.scanned(
+                scan_build_cache(&root)
+                    .and_then(|scan| scan.eligible(age))
+                    .map(Some),
+            );
             if let Some((bytes, true)) = candidate {
-                report.items.push(Item { path: root, kind: Kind::BuildCache, run: None, bytes,
-                    reason: "inactive build artifacts", removed: false, moved_to: None });
+                report.items.push(Item {
+                    path: root,
+                    kind: Kind::BuildCache,
+                    run: None,
+                    bytes,
+                    reason: "inactive build artifacts",
+                    removed: false,
+                    moved_to: None,
+                });
             }
         }
     }
@@ -1611,22 +1821,28 @@ fn apply(
     report: &mut Report,
     slot_owners: &impl Fn() -> Result<Vec<Value>>,
 ) {
-    // The plan lists external workspaces and check temps before their journals.
+    // The plan lists external workspaces, check temps and writer stand-ins before their journals.
     let mut failed_writer_caches = BTreeSet::new();
-    for item in &mut report.items {
+    for index in 0..report.items.len() {
+        let item = &mut report.items[index];
+        let mut guard_bytes_freed = None;
         let result = match item.kind {
             Kind::BuildCache => {
                 let age = Duration::from_secs(u64::from(options.retention_hours) * 3600);
                 match checks::with_idle_slot(home, || sweep_build_cache(&item.path, age, true)) {
-                    Ok(Some(bytes)) => { item.bytes = bytes; Ok(()) }
+                    Ok(Some(bytes)) => {
+                        item.bytes = bytes;
+                        Ok(())
+                    }
                     Ok(None) => fail("the check slot is busy or has an unsettled child"),
                     Err(error) => Err(error),
                 }
             }
             Kind::DevBuild => remove_build(home, &item.path),
             Kind::CheckStage => remove_check_stage(home, &item.path, slot_owners),
-            Kind::CheckCache if item.path.parent() == Some(home.join(checks::CHECKS_DIR).as_path())
-                && name(&item.path).is_some_and(|slug| failed_writer_caches.contains(slug)) =>
+            Kind::CheckCache
+                if item.path.parent() == Some(home.join(checks::CHECKS_DIR).as_path())
+                    && name(&item.path).is_some_and(|slug| failed_writer_caches.contains(slug)) =>
             {
                 fail("writer cache removal failed; preserving repository record")
             }
@@ -1643,44 +1859,45 @@ fn apply(
             {
                 fail(SCRATCH_INCOMPLETE)
             }
-            _ => remove_run_item(home, profile_packages, item, cutoff, options.journals),
+            _ => remove_run_item(
+                home,
+                profile_packages,
+                item,
+                cutoff,
+                options.journals,
+                &mut guard_bytes_freed,
+            ),
         };
-        match result {
-            Ok(()) => {
-                item.removed = true;
-                if item.moved_to.is_none() {
-                    report.freed = report.freed.saturating_add(item.bytes);
-                }
-            }
-            Err(e) => {
-                if item.kind == Kind::CheckCache && item.path.parent() == Some(home.join("flow-cache").as_path()) {
-                    if let Some(slug) = name(&item.path) {
-                        failed_writer_caches.insert(slug.to_owned());
-                    }
-                }
-                if item.kind.is_external_scratch() {
-                    report
-                        .incomplete_scratch
-                        .insert(id_key(item.run.as_deref().expect("run-owned scratch")));
-                }
-                report
-                    .errors
-                    .push(format!("{}: {}", item.path.display(), e.0));
+        if result.is_err()
+            && item.kind == Kind::CheckCache
+            && item.path.parent() == Some(home.join("flow-cache").as_path())
+        {
+            if let Some(slug) = name(&item.path) {
+                failed_writer_caches.insert(slug.to_owned());
             }
         }
+        report.record_removal(index, result, guard_bytes_freed);
     }
 }
 
-fn remove_check_cache(home: &Path, path: &Path, slot_owners: &impl Fn() -> Result<Vec<Value>>) -> Result<()> {
+fn remove_check_cache(
+    home: &Path,
+    path: &Path,
+    slot_owners: &impl Fn() -> Result<Vec<Value>>,
+) -> Result<()> {
     let check_root = home.join(checks::CHECKS_DIR);
     let cache_root = home.join("flow-cache");
     if path.parent() != Some(check_root.as_path()) && path.parent() != Some(cache_root.as_path()) {
         return fail("cache is outside the check and writer cache roots");
     }
-    let Some(slug) = name(path).filter(|slug| !slug.starts_with('.') && !slug.ends_with(".cache")) else {
+    let Some(slug) = name(path).filter(|slug| !slug.starts_with('.') && !slug.ends_with(".cache"))
+    else {
         return fail("invalid cache slug");
     };
-    if !matches!(cache_decision(home, slug, &slot_owners()?)?, Decision::Remove(_)) {
+    if !matches!(
+        cache_decision(home, slug, &slot_owners()?)?,
+        Decision::Remove(_)
+    ) {
         return fail("cache is no longer eligible for cleanup");
     }
     if !ordinary_dir(path)? {
@@ -1731,6 +1948,7 @@ fn remove_run_item(
     item: &Item,
     cutoff: i128,
     journals: bool,
+    guard_bytes_freed: &mut Option<u64>,
 ) -> Result<()> {
     let id = item.run.as_deref().expect("run-owned item");
     let (journal, record) = open_run(home, id)?;
@@ -1765,14 +1983,37 @@ fn remove_run_item(
     ) {
         return fail(reason);
     }
+    if item.kind == Kind::WriterGuard {
+        return remove_writer_guard(item, &journal, &run, guard_bytes_freed);
+    }
     if item.kind != Kind::Journal {
         return remove_tree(&item.path);
+    }
+    if checked(&journal.file(writer_guard::BIN))?.is_some() {
+        return fail(SCRATCH_INCOMPLETE);
     }
     let retired = retire_journal(home, id, &mut lock)?;
     crate::boundary::cut("journal retired");
     drop(lock);
     remove_tree(&retired)
         .map_err(|e| GatewayError(format!("Retired journal at {}: {}", retired.display(), e.0)))
+}
+
+fn remove_writer_guard(
+    item: &Item,
+    journal: &Journal,
+    run: &Run,
+    guard_bytes_freed: &mut Option<u64>,
+) -> Result<()> {
+    let path = journal.file(writer_guard::BIN);
+    if item.path != path {
+        return fail("writer stand-ins are outside the run's guard directory");
+    }
+    let Some(scratch) = writer_guard::Scratch::scan(&path, run.writer_blocked_tools.as_ref())?
+    else {
+        return fail("writer stand-in directory no longer exists");
+    };
+    scratch.remove(guard_bytes_freed.insert(0))
 }
 
 fn retire_journal(home: &Path, id: &str, lock: &mut journal::RunLock) -> Result<PathBuf> {
@@ -1801,7 +2042,20 @@ fn remove_build(home: &Path, path: &Path) -> Result<()> {
 pub struct ClaimLock {
     dir: PathBuf,
     directory_id: String,
-    owner: File,
+    owner: ClaimReceiptLease,
+}
+
+struct ClaimReceiptLease {
+    file: File,
+}
+
+#[cfg(unix)]
+impl Drop for ClaimReceiptLease {
+    fn drop(&mut self) {
+        // A concurrently forked child can still hold a duplicate descriptor.
+        // Release the receipt even when the directory is busy and no ClaimLock was created.
+        let _ = self.file.unlock();
+    }
 }
 
 impl ClaimLock {
@@ -1828,12 +2082,20 @@ impl ClaimLock {
     fn try_acquire(repo: &Path) -> Result<ClaimLockAttempt> {
         // Keep .lock empty so ordinary claim writers can still reclaim it after their ten-minute lease.
         // The adjacent receipt serializes archival and ties the recorded pid to this instance of .lock.
-        let mut owner = open_lock(&repo.join(".cleanup-claim-owner"))?;
+        let owner = open_lock(&repo.join(".cleanup-claim-owner"))?;
         match owner.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(ClaimLockAttempt::Busy("the claim lock is busy".into())),
+            Err(TryLockError::WouldBlock) => {
+                return Ok(ClaimLockAttempt::Busy(
+                    "the claim lock is busy (archive receipt is locked)".into(),
+                ))
+            }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
+        Self::acquire_directory(repo, ClaimReceiptLease { file: owner })
+    }
+
+    fn acquire_directory(repo: &Path, mut owner: ClaimReceiptLease) -> Result<ClaimLockAttempt> {
         let dir = repo.join(".lock");
         match fs::create_dir(&dir) {
             Ok(()) => {}
@@ -1843,18 +2105,22 @@ impl ClaimLock {
                 };
                 let identity = claim_lock_identity(&meta);
                 let mut receipt = Vec::new();
-                owner.read_to_end(&mut receipt)?;
+                owner.file.read_to_end(&mut receipt)?;
                 let receipt = serde_json::from_slice::<Value>(&receipt).unwrap_or(Value::Null);
                 if receipt["directory"] == identity && journal::owner_pid(&receipt).is_some() {
                     if let Some(pid) = journal::live_pid(&receipt) {
-                        return Ok(ClaimLockAttempt::Busy(format!("the claim lock is held by pid {pid}")));
+                        return Ok(ClaimLockAttempt::Busy(format!(
+                            "the claim lock is held by pid {pid}"
+                        )));
                     }
                 } else if !meta
                     .modified()?
                     .elapsed()
                     .is_ok_and(|age| age.as_secs() > 600)
                 {
-                    return Ok(ClaimLockAttempt::Busy("the claim lock is busy".into()));
+                    return Ok(ClaimLockAttempt::Busy(
+                        "the claim lock is busy (existing directory has an active lease)".into(),
+                    ));
                 }
                 if !checked(&dir)?
                     .is_some_and(|meta| meta.is_dir() && claim_lock_identity(&meta) == identity)
@@ -1875,10 +2141,10 @@ impl ClaimLock {
         let pid = std::process::id();
         let receipt = json!({ "pid": pid, "start": zodchi_core::process::process_start(pid),
             "directory": lock.directory_id });
-        lock.owner.set_len(0)?;
-        lock.owner.rewind()?;
-        lock.owner.write_all(receipt.to_string().as_bytes())?;
-        lock.owner.sync_all()?;
+        lock.owner.file.set_len(0)?;
+        lock.owner.file.rewind()?;
+        lock.owner.file.write_all(receipt.to_string().as_bytes())?;
+        lock.owner.file.sync_all()?;
         Ok(ClaimLockAttempt::Acquired(lock))
     }
 }
@@ -1900,10 +2166,24 @@ fn claim_lock_identity(meta: &Metadata) -> String {
         // macOS can change a fresh folder's ctime (an added extended attribute), so its birth time names the folder
         // there. Older ctime receipts are intentionally unrecognised and use the ten-minute recovery rule. Without a
         // birth time (Linux, or a file system that has none) the ctime form stays.
-        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
         if let Ok(created) = meta.created() {
-            let since = created.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            return format!("{}:{}:born:{}:{}", meta.dev(), meta.ino(), since.as_secs(), since.subsec_nanos());
+            let since = created
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            return format!(
+                "{}:{}:born:{}:{}",
+                meta.dev(),
+                meta.ino(),
+                since.as_secs(),
+                since.subsec_nanos()
+            );
         }
         format!(
             "{}:{}:{}:{}",
@@ -1922,7 +2202,7 @@ impl Drop for ClaimLock {
             .is_ok_and(|meta| claim_lock_identity(&meta) == self.directory_id)
             && fs::remove_dir(&self.dir).is_ok()
         {
-            let _ = self.owner.set_len(0);
+            let _ = self.owner.file.set_len(0);
         }
     }
 }
@@ -2020,10 +2300,10 @@ fn clean_finished(home: &Path, temp: &Path, id: &str) -> Result<()> {
     // A detached worker owns its worker receipt until it exits. Its workflow has already returned.
     let me = Some(std::process::id());
     if let Some(run) = report.scanned(run_state(&journal, &record, me, false).map(Some)) {
-        if !run.finished || run.workers.active {
+        if !run.finished || run.workers.active || run.unobserved_gateway {
             return Ok(());
         }
-        clean_scratch(home, temp, id, &journal, &mut report);
+        clean_scratch(home, temp, id, &journal, &run, &mut report);
     }
     if !report.items.is_empty() || !report.errors.is_empty() {
         let mut event = report.json(true);
@@ -2033,7 +2313,14 @@ fn clean_finished(home: &Path, temp: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn clean_scratch(home: &Path, temp: &Path, id: &str, journal: &Journal, report: &mut Report) {
+fn clean_scratch(
+    home: &Path,
+    temp: &Path,
+    id: &str,
+    journal: &Journal,
+    run: &Run,
+    report: &mut Report,
+) {
     let decision = Decision::Remove("run finished");
     report.record(
         home.join(WRITERS).join(id),
@@ -2042,6 +2329,7 @@ fn clean_scratch(home: &Path, temp: &Path, id: &str, journal: &Journal, report: 
         decision,
     );
     report.record(journal.file("tmp"), Kind::JournalTemp, Some(id), decision);
+    report.record_writer_guard(&journal.dir, id, run, decision);
     match entries(&journal::flows_dir(home)).and_then(|dirs| {
         let ids: BTreeSet<_> = dirs
             .iter()
@@ -2059,16 +2347,15 @@ fn clean_scratch(home: &Path, temp: &Path, id: &str, journal: &Journal, report: 
         }
         Err(e) => report.errors.push(e.0),
     }
-    for item in &mut report.items {
-        match remove_tree(&item.path) {
-            Ok(()) => {
-                item.removed = true;
-                report.freed = report.freed.saturating_add(item.bytes);
-            }
-            Err(e) => report
-                .errors
-                .push(format!("{}: {}", item.path.display(), e.0)),
-        }
+    for index in 0..report.items.len() {
+        let item = &report.items[index];
+        let mut guard_bytes_freed = None;
+        let result = if item.kind == Kind::WriterGuard {
+            remove_writer_guard(item, journal, run, &mut guard_bytes_freed)
+        } else {
+            remove_tree(&item.path)
+        };
+        report.record_removal(index, result, guard_bytes_freed);
     }
 }
 
@@ -2154,24 +2441,360 @@ mod tests {
         report.items.iter().any(|item| item.path == path)
     }
 
+    const GUARD_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    const STAND_IN: &[u8] = b"stand-in";
+
+    fn guard_fixture(f: &Fixture, id: &str, finished: bool) -> (PathBuf, PathBuf) {
+        f.json(
+            &format!("flows/{id}/run.json"),
+            json!({
+                "verificationPlan": {"writerBlockedTools": ["cargo", "rustc", "git"]},
+            }),
+        );
+        let intent = json!({
+            "kind": "intent", "step": "write", "round": 1, "attempt": 1,
+            "writerBuildGuard": {"mode": "native", "token": GUARD_TOKEN, "sinceMs": 0},
+        });
+        let end = if finished {
+            f.json(
+                &format!("flows/{id}/result.json"),
+                json!({"approved": false}),
+            );
+            json!({"kind": "finished", "verdict": "changes_requested", "at": OLD})
+        } else {
+            json!({"kind": "waiting", "reason": "outside claim"})
+        };
+        f.file(
+            &format!("flows/{id}/events.jsonl"),
+            format!("{intent}\n{end}\n").as_bytes(),
+        );
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let source = f.file(
+            &format!("flows/{id}/{}/.stand-in{suffix}", writer_guard::BIN),
+            STAND_IN,
+        );
+        let base = source.parent().unwrap();
+        let token_dir = base.join(GUARD_TOKEN);
+        fs::create_dir(&token_dir).unwrap();
+        for alias in ["cargo", "rustc"] {
+            fs::hard_link(&source, token_dir.join(format!("{alias}{suffix}"))).unwrap();
+        }
+        fs::copy(&source, token_dir.join(format!("git{suffix}"))).unwrap();
+        let receipt = f.json(
+            &format!("flows/{id}/writer-guard-inboxes/{GUARD_TOKEN}/{GUARD_TOKEN}.json"),
+            json!({"tool": "cargo", "invokedAtMs": 1}),
+        );
+        (base.to_owned(), receipt)
+    }
+
+    #[test]
+    fn finished_run_cleanup_reclaims_stand_ins_and_keeps_evidence() {
+        let f = Fixture::new();
+        let (automatic, automatic_receipt) = guard_fixture(&f, "automatic", true);
+        let (manual, manual_receipt) = guard_fixture(&f, "manual", true);
+        let bytes = 2 * STAND_IN.len() as u64;
+
+        clean_finished(&f.home, &f.temp, "automatic").unwrap();
+        assert!(!automatic.exists() && automatic_receipt.is_file());
+        let (journal, _) = Journal::open(&f.home, "automatic").unwrap();
+        let events = journal.snapshot().unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == writer_guard::DENIAL));
+        let cleanup = events.last().unwrap();
+        assert_eq!(cleanup["kind"], "cleanup");
+        assert_eq!(cleanup["bytesFreed"], bytes);
+        assert_eq!(cleanup["items"][0]["kind"], "writer-guard-bin");
+        assert_eq!(cleanup["items"][0]["removed"], true);
+
+        let preview = f.report(Options::default());
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        assert_eq!(preview.items.len(), 1);
+        assert!(planned(&preview, &manual));
+        assert_eq!(preview.items[0].bytes, bytes);
+        assert_eq!(preview.freed, 0);
+        assert!(manual.is_dir());
+        let applied = f.report(Options {
+            apply: true,
+            ..Options::default()
+        });
+        assert!(applied.errors.is_empty(), "{:?}", applied.errors);
+        assert_eq!(applied.freed, bytes);
+        assert!(applied.items[0].removed);
+        assert!(!manual.exists() && manual_receipt.is_file());
+        assert!(f.home.join("flows/manual/result.json").is_file());
+        assert!(f.report(Options::default()).items.is_empty());
+    }
+
+    #[test]
+    fn finished_runs_reclaim_guard_files_left_before_the_first_intent() {
+        let f = Fixture::new();
+        let partial = b"partial copy";
+        for id in ["interrupted-copy", "interrupted-aliases"] {
+            f.expired(id);
+            f.json(
+                &format!("flows/{id}/run.json"),
+                json!({"verificationPlan": {"writerBlockedTools": ["cargo", "rustc"]}}),
+            );
+            f.file(
+                &format!("flows/{id}/{}/.{GUARD_TOKEN}.tmp", writer_guard::BIN),
+                partial,
+            );
+        }
+
+        clean_finished(&f.home, &f.temp, "interrupted-copy").unwrap();
+        let (journal, _) = Journal::open(&f.home, "interrupted-copy").unwrap();
+        assert!(!journal.file(writer_guard::BIN).exists());
+        let events = journal.snapshot().unwrap();
+        assert_eq!(events.last().unwrap()["bytesFreed"], partial.len() as u64);
+
+        let id = "interrupted-aliases";
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let source = f.file(
+            &format!("flows/{id}/{}/.stand-in{suffix}", writer_guard::BIN),
+            STAND_IN,
+        );
+        let base = source.parent().unwrap();
+        let token = base.join("11111111111111111111111111111111");
+        fs::create_dir(&token).unwrap();
+        fs::hard_link(&source, token.join(format!("cargo{suffix}"))).unwrap();
+
+        let bytes = (partial.len() + STAND_IN.len()) as u64;
+        let preview = f.report(Options::default());
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        assert_eq!(preview.items.len(), 1);
+        assert!(planned(&preview, base));
+        assert_eq!(preview.items[0].bytes, bytes);
+
+        let applied = f.report(Options {
+            apply: true,
+            journals: true,
+            ..Options::default()
+        });
+        assert!(applied.errors.is_empty(), "{:?}", applied.errors);
+        assert!(applied
+            .items
+            .iter()
+            .any(|item| { item.path == base && item.removed && item.bytes == bytes }));
+        assert!(!base.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn guard_cleanup_rejects_unexpected_aliases_in_unjournaled_token_directories() {
+        let f = Fixture::new();
+        let id = "unknown-alias";
+        f.expired(id);
+        f.json(
+            &format!("flows/{id}/run.json"),
+            json!({"verificationPlan": {"writerBlockedTools": ["cargo"]}}),
+        );
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let alias = f.file(
+            &format!(
+                "flows/{id}/{}/{GUARD_TOKEN}/custom{suffix}",
+                writer_guard::BIN
+            ),
+            b"unrelated file",
+        );
+
+        let report = f.report(Options {
+            apply: true,
+            journals: true,
+            ..Options::default()
+        });
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| { error.contains("Unexpected writer stand-in alias") }));
+        assert_eq!(report.freed, 0);
+        assert!(alias.is_file() && f.home.join(format!("flows/{id}/result.json")).is_file());
+    }
+
+    #[test]
+    fn apply_keeps_the_guard_estimate_if_the_run_becomes_live() {
+        let f = Fixture::new();
+        let id = "new-worker";
+        let (base, _) = guard_fixture(&f, id, true);
+        let mut report = f.report(Options::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.items.len(), 1);
+        let bytes = report.items[0].bytes;
+        assert!(bytes > 0);
+
+        f.json(
+            &format!("flows/{id}/worker.json"),
+            json!({"pid": std::process::id()}),
+        );
+        let options = Options {
+            apply: true,
+            ..Options::default()
+        };
+        apply(&f.home, None, &options, 0, &mut report, &|| Ok(Vec::new()));
+        assert!(report.errors.iter().any(|error| error.contains(LIVE)));
+        let json = report.json(true);
+        assert_eq!(json["items"][0]["removed"], false);
+        assert_eq!(json["items"][0]["sizeBytes"], bytes);
+        assert_eq!(json["totalBytes"], bytes);
+        assert_eq!(json["bytesFreed"], 0);
+        assert!(base.is_dir());
+    }
+
+    #[test]
+    fn waiting_live_and_open_claim_runs_keep_writer_stand_ins() {
+        let f = Fixture::new();
+        let (waiting, _) = guard_fixture(&f, "waiting", false);
+        let (live, _) = guard_fixture(&f, "live", true);
+        let (locked, _) = guard_fixture(&f, "locked", true);
+        let (open, _) = guard_fixture(&f, "open-claim", true);
+        f.json("flows/live/worker.json", json!({"pid": std::process::id()}));
+        f.json(
+            "flows/locked/lock/owner.json",
+            json!({"pid": std::process::id()}),
+        );
+        f.json(
+            "flows/open-claim/result.json",
+            json!({"claimLeftOpen": "claim.json"}),
+        );
+        for id in ["waiting", "open-claim"] {
+            clean_finished(&f.home, &f.temp, id).unwrap();
+        }
+        let report = f.report(Options {
+            apply: true,
+            journals: true,
+            ..Options::default()
+        });
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.items.is_empty());
+        for path in [waiting, live, locked, open] {
+            assert!(path.join(GUARD_TOKEN).is_dir());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn linked_guard_paths_block_removal_and_allow_retry_after_restoring_ownership() {
+        for link_base in [true, false] {
+            let f = Fixture::new();
+            let (base, receipt) = guard_fixture(&f, "linked", true);
+            let link = if link_base {
+                base.clone()
+            } else {
+                base.join(GUARD_TOKEN)
+            };
+            let outside = f.root.join("outside");
+            fs::rename(&link, &outside).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            #[cfg(windows)]
+            create_junction(&link, &outside).expect("junction fixture unavailable");
+
+            let failed = f.report(Options {
+                apply: true,
+                journals: true,
+                ..Options::default()
+            });
+            assert!(failed
+                .errors
+                .iter()
+                .any(|error| error.contains("link or reparse point")));
+            assert!(failed.items.is_empty());
+            assert_eq!(failed.freed, 0);
+            assert!(receipt.is_file() && fs::read_dir(&outside).unwrap().count() > 0);
+
+            #[cfg(unix)]
+            fs::remove_file(&link).unwrap();
+            #[cfg(windows)]
+            fs::remove_dir(&link).unwrap();
+            fs::rename(&outside, &link).unwrap();
+            let retried = f.report(Options {
+                apply: true,
+                ..Options::default()
+            });
+            assert!(retried.errors.is_empty(), "{:?}", retried.errors);
+            assert_eq!(retried.freed, 2 * STAND_IN.len() as u64);
+            assert!(!base.exists() && receipt.is_file());
+        }
+    }
+
+    #[test]
+    fn journal_retirement_counts_guard_files_once_and_ignores_external_hard_link_bytes() {
+        let f = Fixture::new();
+        let (base, receipt) = guard_fixture(&f, "old", true);
+        let suffix = std::env::consts::EXE_SUFFIX;
+        // The first alias has already been removed. An external link still names the source.
+        fs::remove_file(base.join(GUARD_TOKEN).join(format!("cargo{suffix}"))).unwrap();
+        let outside = f.root.join("outside-stand-in");
+        fs::hard_link(base.join(format!(".stand-in{suffix}")), &outside).unwrap();
+        let journal = base.parent().unwrap();
+        let journal_bytes = [
+            journal.join("run.json"),
+            journal.join("result.json"),
+            journal.join("events.jsonl"),
+            receipt,
+        ]
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().len())
+        .sum::<u64>();
+        let bytes = journal_bytes + STAND_IN.len() as u64;
+
+        let preview = f.report(Options {
+            journals: true,
+            ..Options::default()
+        });
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        assert_eq!(preview.items.len(), 2);
+        assert_eq!(preview.items[0].bytes, STAND_IN.len() as u64);
+        assert_eq!(preview.json(false)["totalBytes"], bytes);
+        let applied = f.report(Options {
+            apply: true,
+            journals: true,
+            ..Options::default()
+        });
+        assert!(applied.errors.is_empty(), "{:?}", applied.errors);
+        assert_eq!(applied.freed, bytes);
+        assert!(!journal.exists());
+        assert_eq!(fs::read(outside).unwrap().as_slice(), STAND_IN);
+    }
+
     #[test]
     fn build_sweep_only_removes_inactive_artifacts() {
         let f = Fixture::new();
         let root = f.home.join("flow-cache/repo/writer");
         let old = f.file("flow-cache/repo/writer/target/debug/deps/old", b"old");
-        let recent_access = f.file("flow-cache/repo/writer/target/debug/build/recent", b"recent");
-        let fresh = f.file("flow-cache/repo/writer/target/debug/incremental/fresh", b"fresh");
+        let recent_access = f.file(
+            "flow-cache/repo/writer/target/debug/build/recent",
+            b"recent",
+        );
+        let fresh = f.file(
+            "flow-cache/repo/writer/target/debug/incremental/fresh",
+            b"fresh",
+        );
         let source = f.file("flow-cache/repo/writer/src/lib.rs", b"source");
         let receipt = f.file("flow-cache/repo/writer/.git/receipt", b"receipt");
         let outside_output = f.file("flow-cache/repo/writer/target/debug/other/old", b"other");
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
         for path in [&old, &recent_access, &source, &receipt, &outside_output] {
             let times = fs::FileTimes::new().set_modified(past).set_accessed(past);
-            File::options().write(true).open(path).unwrap().set_times(times).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
         }
-        File::options().write(true).open(&recent_access).unwrap()
-            .set_times(fs::FileTimes::new().set_accessed(SystemTime::now())).unwrap();
-        assert!(std::process::Command::new("git").arg("init").arg(&root).output().unwrap().status.success());
+        File::options()
+            .write(true)
+            .open(&recent_access)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_accessed(SystemTime::now()))
+            .unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg(&root)
+            .output()
+            .unwrap()
+            .status
+            .success());
         let age = Duration::from_secs(24 * 3600);
         assert_eq!(sweep_build_cache(&root, age, false).unwrap(), 3);
         assert!(old.exists());
@@ -2186,14 +2809,37 @@ mod tests {
     fn build_sweep_preserves_tracked_artifacts() {
         let f = Fixture::new();
         let root = f.home.join("flow-cache/repo/writer");
-        let tracked = f.file("flow-cache/repo/writer/target/debug/build/tracked", b"tracked");
-        let generated = f.file("flow-cache/repo/writer/target/debug/build/generated", b"generated");
-        assert!(std::process::Command::new("git").arg("init").arg(&root).output().unwrap().status.success());
-        assert!(std::process::Command::new("git").arg("-C").arg(&root).args(["add", "-f", "target/debug/build/tracked"]).output().unwrap().status.success());
+        let tracked = f.file(
+            "flow-cache/repo/writer/target/debug/build/tracked",
+            b"tracked",
+        );
+        let generated = f.file(
+            "flow-cache/repo/writer/target/debug/build/generated",
+            b"generated",
+        );
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg(&root)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["add", "-f", "target/debug/build/tracked"])
+            .output()
+            .unwrap()
+            .status
+            .success());
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
         for path in [&tracked, &generated] {
-            File::options().write(true).open(path).unwrap().set_times(
-                fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(past).set_accessed(past))
+                .unwrap();
         }
         let age = Duration::from_secs(24 * 3600);
         assert_eq!(sweep_build_cache(&root, age, false).unwrap(), 9);
@@ -2206,27 +2852,72 @@ mod tests {
     fn build_sweep_preserves_initialized_submodule() {
         let f = Fixture::new();
         let root = f.home.join("flow-cache/repo/writer");
-        let generated = f.file("flow-cache/repo/writer/target/debug/build/generated", b"generated");
+        let generated = f.file(
+            "flow-cache/repo/writer/target/debug/build/generated",
+            b"generated",
+        );
         let source = f.file("submodule-source/checked-in", b"keep");
         let source_root = source.parent().unwrap();
         let git = |dir: &Path, args: &[&str]| {
-            let output = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         git(source_root, &["init"]);
         git(source_root, &["add", "checked-in"]);
-        git(source_root, &["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-m", "fixture"]);
+        git(
+            source_root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@localhost",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        );
         git(&root, &["init"]);
         // Git rejects a verbatim \\?\ path as a submodule URL; give it the plain drive spelling.
-        let url = source_root.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
-        git(&root, &["-c", "protocol.file.allow=always", "submodule", "add", "-f", &url, "target/debug/build/module"]);
+        let url = source_root
+            .to_str()
+            .unwrap()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/");
+        git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-f",
+                &url,
+                "target/debug/build/module",
+            ],
+        );
         let module = root.join("target/debug/build/module");
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
         for path in [&generated, &module.join("checked-in"), &module.join(".git")] {
-            File::options().write(true).open(path).unwrap().set_times(
-                fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(past).set_accessed(past))
+                .unwrap();
         }
-        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 9);
+        assert_eq!(
+            sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(),
+            9
+        );
         assert!(!generated.exists());
         assert!(module.join("checked-in").exists());
         assert!(module.join(".git").exists());
@@ -2237,24 +2928,43 @@ mod tests {
         let f = Fixture::new();
         let file = f.file("flow-cache/repo/writer/target/debug/build", b"keep");
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
-        File::options().write(true).open(&file).unwrap().set_times(
-            fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past).set_accessed(past))
+            .unwrap();
         let root = f.home.join("flow-cache/repo/writer");
-        assert_eq!(scan_build_cache(&root).unwrap().eligible(Duration::from_secs(24 * 3600)).unwrap(), (0, false));
-        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 0);
+        assert_eq!(
+            scan_build_cache(&root)
+                .unwrap()
+                .eligible(Duration::from_secs(24 * 3600))
+                .unwrap(),
+            (0, false)
+        );
+        assert_eq!(
+            sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(),
+            0
+        );
         assert!(file.exists());
     }
 
     #[test]
     fn build_cache_listing_skips_directories_with_only_fresh_files() {
         let f = Fixture::new();
-        f.file("flow-cache/repo/writer/target/debug/build/nested/fresh", b"fresh");
+        f.file(
+            "flow-cache/repo/writer/target/debug/build/nested/fresh",
+            b"fresh",
+        );
         let root = f.home.join("flow-cache/repo/writer");
         assert!(!planned(&f.report(Options::default()), &root));
         fs::create_dir_all(root.join("target/debug/build/empty/deeper")).unwrap();
         // A folder made just now can belong to a running build.
         assert!(!planned(&f.report(Options::default()), &root));
-        for dir in ["target/debug/build/empty/deeper", "target/debug/build/empty"] {
+        for dir in [
+            "target/debug/build/empty/deeper",
+            "target/debug/build/empty",
+        ] {
             age_dir(&root.join(dir));
         }
         assert!(planned(&f.report(Options::default()), &root));
@@ -2270,7 +2980,11 @@ mod tests {
         #[cfg(not(windows))]
         options.read(true);
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
-        options.open(dir).unwrap().set_times(fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        options
+            .open(dir)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past).set_accessed(past))
+            .unwrap();
     }
 
     #[test]
@@ -2278,8 +2992,12 @@ mod tests {
         let f = Fixture::new();
         let file = f.file("flow-cache/repo/writer/target/debug/deps/empty", b"");
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
-        File::options().write(true).open(&file).unwrap().set_times(
-            fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past).set_accessed(past))
+            .unwrap();
         let report = f.report(Options::default());
         assert!(planned(&report, &f.home.join("flow-cache/repo/writer")));
     }
@@ -2296,19 +3014,36 @@ mod tests {
     fn build_sweep_handles_both_targets_and_removes_empty_subdirectories() {
         let f = Fixture::new();
         let root = f.home.join("flow-cache/repo/writer");
-        let first = f.file("flow-cache/repo/writer/target/release/.fingerprint/crate/old", b"one");
-        let second = f.file("flow-cache/repo/writer/rust/target/debug/build/crate/out/old", b"two");
+        let first = f.file(
+            "flow-cache/repo/writer/target/release/.fingerprint/crate/old",
+            b"one",
+        );
+        let second = f.file(
+            "flow-cache/repo/writer/rust/target/debug/build/crate/out/old",
+            b"two",
+        );
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
         for path in [&first, &second] {
-            File::options().write(true).open(path).unwrap().set_times(
-                fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(past).set_accessed(past))
+                .unwrap();
         }
         let fresh = root.join("rust/target/debug/build/fresh/out");
         fs::create_dir_all(&fresh).unwrap();
-        for dir in [first.parent().unwrap(), second.parent().unwrap(), second.parent().unwrap().parent().unwrap()] {
+        for dir in [
+            first.parent().unwrap(),
+            second.parent().unwrap(),
+            second.parent().unwrap().parent().unwrap(),
+        ] {
             age_dir(dir);
         }
-        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 6);
+        assert_eq!(
+            sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(),
+            6
+        );
         assert!(fresh.is_dir(), "a fresh empty folder stays");
         assert!(!first.parent().unwrap().exists());
         assert!(!second.parent().unwrap().exists());
@@ -2324,12 +3059,19 @@ mod tests {
         let root = f.home.join("flow-cache/repo/writer");
         let outside = f.file("outside/old", b"protected");
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
-        File::options().write(true).open(&outside).unwrap().set_times(
-            fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        File::options()
+            .write(true)
+            .open(&outside)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past).set_accessed(past))
+            .unwrap();
         let deps = root.join("target/debug/deps");
         fs::create_dir_all(&deps).unwrap();
         symlink(outside.parent().unwrap(), deps.join("link")).unwrap();
-        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 0);
+        assert_eq!(
+            sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(),
+            0
+        );
         assert!(outside.exists());
     }
 
@@ -2340,12 +3082,20 @@ mod tests {
         let root = f.home.join("flow-cache/repo/writer");
         let outside = f.file("outside/old", b"protected");
         let past = SystemTime::now() - Duration::from_secs(48 * 3600);
-        File::options().write(true).open(&outside).unwrap().set_times(
-            fs::FileTimes::new().set_modified(past).set_accessed(past)).unwrap();
+        File::options()
+            .write(true)
+            .open(&outside)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past).set_accessed(past))
+            .unwrap();
         let deps = root.join("target/debug/deps");
         fs::create_dir_all(&deps).unwrap();
-        create_junction(&deps.join("link"), outside.parent().unwrap()).expect("junction fixture unavailable");
-        assert_eq!(sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(), 0);
+        create_junction(&deps.join("link"), outside.parent().unwrap())
+            .expect("junction fixture unavailable");
+        assert_eq!(
+            sweep_build_cache(&root, Duration::from_secs(24 * 3600), true).unwrap(),
+            0
+        );
         assert!(outside.exists());
     }
 
@@ -2495,6 +3245,41 @@ mod tests {
         ] {
             assert!(path.is_file(), "{}", path.display());
         }
+    }
+
+    #[test]
+    fn cleanup_keeps_local_gateway_evidence_until_the_attempt_is_observed() {
+        let f = Fixture::new();
+        let id = "pending-answer";
+        f.expired(id);
+        let (mut journal, _) = Journal::open(&f.home, id).unwrap();
+        journal.load().unwrap();
+        let key = "flow-pending-answer-write";
+        journal
+            .append(json!({
+                "kind": "intent", "step": "write", "attempt": 1, "key": key,
+                "effect": "gateway job", "executor": "local-gateway",
+            }))
+            .unwrap();
+        let writer = f.file("flow-writers/pending-answer/writer/payload", b"writer");
+        let cleanup = || Options {
+            journals: true,
+            apply: true,
+            ..Options::default()
+        };
+        clean_finished(&f.home, &f.temp, id).unwrap();
+        let report = f.report(cleanup());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(writer.is_file() && journal.dir.is_dir());
+
+        journal
+            .append(json!({
+                "kind": "done", "step": "write", "attempt": 1, "key": key, "result": {},
+            }))
+            .unwrap();
+        let report = f.report(cleanup());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!writer.exists() && !journal.dir.exists());
     }
 
     #[test]
@@ -2754,7 +3539,10 @@ mod tests {
         let reclaimed = collect();
         assert!(reclaimed.errors.is_empty(), "{:?}", reclaimed.errors);
         assert_eq!(reclaimed.items.len(), 1);
-        assert_eq!(reclaimed.freed, b"remaining journal evidence\n".len() as u64);
+        assert_eq!(
+            reclaimed.freed,
+            b"remaining journal evidence\n".len() as u64
+        );
         assert!(reclaimed.items[0].removed && !remaining.exists());
     }
 
@@ -2765,12 +3553,19 @@ mod tests {
         let live = f.root.join("live-repository");
         fs::create_dir(&live).unwrap();
         for (slug, repo) in [("busy", &missing), ("gone", &missing), ("live", &live)] {
-            f.json(&format!("flow-checks/{slug}/repository.json"), json!({"path": repo}));
+            f.json(
+                &format!("flow-checks/{slug}/repository.json"),
+                json!({"path": repo}),
+            );
             f.file(&format!("flow-cache/{slug}/payload"), b"cache");
         }
-        let report = f.report_with_slot(Options { apply: true, ..Options::default() }, || {
-            Ok(vec![json!({"repoSlug":"busy"})])
-        });
+        let report = f.report_with_slot(
+            Options {
+                apply: true,
+                ..Options::default()
+            },
+            || Ok(vec![json!({"repoSlug":"busy"})]),
+        );
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         for slug in ["busy", "live"] {
             assert!(f.home.join("flow-checks").join(slug).exists());
@@ -2793,7 +3588,10 @@ mod tests {
             ..Options::default()
         };
         let report = f.report_with_slot(options(), || {
-            Ok(vec![json!({"repoSlug":"unrelated"}), json!({"repoSlug":"live"})])
+            Ok(vec![
+                json!({"repoSlug":"unrelated"}),
+                json!({"repoSlug":"live"}),
+            ])
         });
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.items.len(), 1);
@@ -2853,8 +3651,8 @@ mod tests {
         let pid = std::process::id();
         let start = zodchi_core::process::process_start(pid).unwrap();
         let mut guard = ClaimLock::acquire(repo).unwrap();
-        guard.owner.rewind().unwrap();
-        let written: Value = serde_json::from_reader(&guard.owner).unwrap();
+        guard.owner.file.rewind().unwrap();
+        let written: Value = serde_json::from_reader(&guard.owner.file).unwrap();
         assert_eq!(written["pid"], pid);
         assert_eq!(written["start"], start);
         drop(guard);
@@ -2875,6 +3673,20 @@ mod tests {
             .iter()
             .any(|e| e.contains(&format!("held by pid {pid}"))));
         assert!(claim.is_file() && lock.is_dir());
+
+        #[cfg(unix)]
+        {
+            // Model a fork holding a duplicate descriptor during the live-owner refusal.
+            let file = open_lock(&repo.join(".cleanup-claim-owner")).unwrap();
+            file.try_lock().unwrap();
+            let inherited = file.try_clone().unwrap();
+            let attempt = ClaimLock::acquire_directory(repo, ClaimReceiptLease { file }).unwrap();
+            assert!(matches!(attempt, ClaimLockAttempt::Busy(_)));
+            let next = open_lock(&repo.join(".cleanup-claim-owner")).unwrap();
+            next.try_lock().unwrap();
+            next.unlock().unwrap();
+            drop(inherited);
+        }
 
         // The old process is gone even though its pid now identifies this test.
         f.json(

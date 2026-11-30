@@ -3,7 +3,7 @@ name: Checks
 on:
   workflow_dispatch:
   push:
-    branches: [main, 'codex/zodchi-v*']
+    branches: [main]
     tags: ['**']
   pull_request:
 
@@ -18,6 +18,7 @@ env:
 
 jobs:
   select:
+    name: select${{ github.event_name == 'push' && ' (push)' || '' }}
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.coverage.outputs.mode }}
@@ -39,6 +40,7 @@ jobs:
         run: node -e 'require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "shards=" + JSON.stringify(Array.from({length:Number(process.env.CI_E2E_SHARDS)+Number(process.env.CI_E2E_BROWSER_SHARDS)}, (_,i)=>i)) + "\n")'
 
   build-windows:
+    name: build-windows${{ github.event_name == 'push' && ' (push)' || '' }}
     needs: select
     runs-on: windows-latest
     defaults:
@@ -66,13 +68,64 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
-      - name: Build the two gateway binaries in the test profile
+      - name: Build the gateway binaries and Rust e2e harness in the test profile
         if: needs.select.outputs.mode != 'skip'
-        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
+        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server -p zodchi-e2e --bins
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
-      - name: Upload gateway binaries
+      - &checkout-pinned-gateway-wire-oracle
+        name: Check out the pinned gateway wire oracle
+        if: needs.select.outputs.mode != 'skip'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Inkasor/zodchi
+          ref: 2ed39929707e66f5ea7874395b7bb20063aaa417
+          path: .agent-tmp/pinned-gateway-wire-oracle
+          fetch-depth: 1
+          sparse-checkout: scripts/e2e/fake-codex.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - &setup-pinned-gateway-wire-node
+        name: Set up Node for the pinned gateway wire test
+        if: needs.select.outputs.mode != 'skip'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.19.0'
+      - &run-pinned-gateway-wire
+        name: Pinned native gateway wire differential
+        if: needs.select.outputs.mode != 'skip'
+        # Run this block locally with Node 24.19.0 and the path to an independent oracle checkout.
+        run: |
+          node --input-type=module - .agent-tmp/pinned-gateway-wire-oracle <<'NODE'
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          import { resolve } from "node:path";
+
+          const result = spawnSync("cargo", [
+            "test", "--profile", "dev", "--locked", "--manifest-path", "rust/Cargo.toml",
+            "-p", "zodchi-e2e", "--test", "fake_codex_wire",
+            "--", "--ignored", "--exact", "pinned_gateway_wire", "--color", "never",
+          ], {
+            encoding: "utf8",
+            stdio: ["inherit", "pipe", "inherit"],
+            env: {
+              ...process.env,
+              ZODCHI_FAKE_CODEX_ORACLE_REPO: resolve(process.argv[2]),
+              ZODCHI_FAKE_CODEX_NODE: process.execPath,
+            },
+          });
+          process.stdout.write(result.stdout ?? "");
+          if (result.error) throw result.error;
+          if (result.signal) throw new Error(`Cargo terminated by ${result.signal}`);
+          if (result.status !== 0) {
+            process.exitCode = result.status ?? 1;
+          } else {
+            assert.match(result.stdout, /^test pinned_gateway_wire \.\.\. ok\r?$/m);
+            assert.match(result.stdout, /^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;/m);
+          }
+          NODE
+      - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -81,9 +134,13 @@ jobs:
           path: |
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex-flow${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-windows:
+    name: e2e-windows (${{ matrix.shard }}${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-windows]
     if: needs.select.outputs.mode != 'skip'
     strategy:
@@ -107,12 +164,17 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e rust/target/debug/zodchi-e2e-fake-codex rust/target/debug/zodchi-e2e-fake-codex-flow
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
+        shell: pwsh
         env:
+          CI_E2E_BIN_DIR: rust/target/debug
           CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
           CI_E2E_SHARD: ${{ matrix.shard }}
-        run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          CI_E2E_WINDOWS_STANDARD_USER: '1'
+        run: node scripts/ci-select.mjs run (Join-Path $env:RUNNER_TEMP 'e2e-traces')
       - name: Keep the traces of the end-to-end suite
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -122,7 +184,7 @@ jobs:
           if-no-files-found: ignore
 
   test-windows:
-    name: test (windows-latest)
+    name: test (windows-latest${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-windows, e2e-windows]
     if: always()
     runs-on: windows-latest
@@ -131,6 +193,7 @@ jobs:
         if: ${{ needs.select.result != 'success' || needs.build-windows.result != 'success' || (needs.e2e-windows.result != 'success' && !(needs.select.outputs.mode == 'skip' && needs.e2e-windows.result == 'skipped')) }}
         run: exit 1
   build-macos:
+    name: build-macos${{ github.event_name == 'push' && ' (push)' || '' }}
     needs: select
     runs-on: macos-latest
     defaults:
@@ -139,6 +202,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
+      - &macos-temp-root
+        name: Use the physical temporary directory for Git fixtures
+        run: |
+          physical_tmp=$(cd "$TMPDIR" && pwd -P)
+          printf 'TMPDIR=%s\n' "$physical_tmp" >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -158,13 +226,30 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
-      - name: Build the two gateway binaries in the test profile
+      - name: Build the gateway binaries and Rust e2e harness in the test profile
         if: needs.select.outputs.mode != 'skip'
-        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
+        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server -p zodchi-e2e --bins
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
-      - name: Upload gateway binaries
+      - *checkout-pinned-gateway-wire-oracle
+      - *setup-pinned-gateway-wire-node
+      - *run-pinned-gateway-wire
+      - &run-posix-server-stop
+        name: Verify native server shutdown with POSIX signals
+        if: needs.select.outputs.mode != 'skip'
+        run: |
+          trace="$RUNNER_TEMP/native-server-stop"
+          ZODCHI_E2E_ROOT="$GITHUB_WORKSPACE" rust/target/debug/zodchi-e2e --bin-dir rust/target/debug --out "$trace" server-stop
+          node --input-type=module - "$trace/server-stop.json" <<'NODE'
+          import assert from "node:assert/strict";
+          import fs from "node:fs";
+          const receipt = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          assert.equal(receipt.scenario, "server-stop");
+          assert.equal(receipt.verdict, "pass");
+          assert.ok(receipt.assertions.length && receipt.assertions.every(item => item.passed === true));
+          NODE
+      - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -173,9 +258,13 @@ jobs:
           path: |
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex-flow${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-macos:
+    name: e2e-macos (${{ matrix.shard }}${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-macos]
     if: needs.select.outputs.mode != 'skip'
     strategy:
@@ -187,6 +276,7 @@ jobs:
       run:
         shell: bash
     steps:
+      - *macos-temp-root
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -199,9 +289,10 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e rust/target/debug/zodchi-e2e-fake-codex rust/target/debug/zodchi-e2e-fake-codex-flow
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
         env:
+          CI_E2E_BIN_DIR: rust/target/debug
           CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
           CI_E2E_SHARD: ${{ matrix.shard }}
         run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
@@ -214,7 +305,7 @@ jobs:
           if-no-files-found: ignore
 
   test-macos:
-    name: test (macos-latest)
+    name: test (macos-latest${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-macos, e2e-macos]
     if: always()
     runs-on: macos-latest
@@ -223,6 +314,7 @@ jobs:
         if: ${{ needs.select.result != 'success' || needs.build-macos.result != 'success' || (needs.e2e-macos.result != 'success' && !(needs.select.outputs.mode == 'skip' && needs.e2e-macos.result == 'skipped')) }}
         run: exit 1
   build-ubuntu:
+    name: build-ubuntu${{ github.event_name == 'push' && ' (push)' || '' }}
     needs: select
     runs-on: ubuntu-latest
     defaults:
@@ -250,13 +342,22 @@ jobs:
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref_type == 'branch' }}
-      - name: Build the two gateway binaries in the test profile
+      - name: Build the gateway binaries and Rust e2e harness in the test profile
         if: needs.select.outputs.mode != 'skip'
-        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server --bins
+        run: cargo build --profile dev --locked --manifest-path rust/Cargo.toml -p zodchi-cli -p zodchi-server -p zodchi-e2e --bins
+      - name: Check Rust formatting and Clippy
+        if: needs.select.outputs.mode != 'skip'
+        run: |
+          cargo fmt --all --manifest-path rust/Cargo.toml -- --check
+          cargo clippy --workspace --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
       - name: Rust tests
         if: needs.select.outputs.mode != 'skip'
         run: cargo test --workspace --profile dev --locked --manifest-path rust/Cargo.toml
-      - name: Upload gateway binaries
+      - *checkout-pinned-gateway-wire-oracle
+      - *setup-pinned-gateway-wire-node
+      - *run-pinned-gateway-wire
+      - *run-posix-server-stop
+      - name: Upload gateway binaries and Rust e2e harness
         if: needs.select.outputs.mode != 'skip'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -265,9 +366,13 @@ jobs:
           path: |
             rust/target/debug/zodchi${{ runner.os == 'Windows' && '.exe' || '' }}
             rust/target/debug/zodchi-server${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex${{ runner.os == 'Windows' && '.exe' || '' }}
+            rust/target/debug/zodchi-e2e-fake-codex-flow${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
 
   e2e-ubuntu:
+    name: e2e-ubuntu (${{ matrix.shard }}${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-ubuntu]
     if: needs.select.outputs.mode != 'skip'
     strategy:
@@ -291,9 +396,10 @@ jobs:
           path: rust/target/debug
       - name: Restore executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server
+        run: chmod +x rust/target/debug/zodchi rust/target/debug/zodchi-server rust/target/debug/zodchi-e2e rust/target/debug/zodchi-e2e-fake-codex rust/target/debug/zodchi-e2e-fake-codex-flow
       - name: End-to-end suite of the gateway (fake Codex, no model spend)
         env:
+          CI_E2E_BIN_DIR: rust/target/debug
           CI_E2E_PLAN: ${{ needs.select.outputs.plan }}
           CI_E2E_SHARD: ${{ matrix.shard }}
         run: node scripts/ci-select.mjs run "$RUNNER_TEMP/e2e-traces"
@@ -306,7 +412,7 @@ jobs:
           if-no-files-found: ignore
 
   test-ubuntu:
-    name: test (ubuntu-latest)
+    name: test (ubuntu-latest${{ github.event_name == 'push' && ', push' || '' }})
     needs: [select, build-ubuntu, e2e-ubuntu]
     if: always()
     runs-on: ubuntu-latest
