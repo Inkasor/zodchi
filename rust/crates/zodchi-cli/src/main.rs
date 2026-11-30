@@ -471,6 +471,99 @@ fn parse(command: Option<Command>, args: &[String]) -> Result<Options> {
     Ok(o)
 }
 
+// Follow the gateway parsers' argument boundaries so a help-looking value stays a value.
+fn gateway_help(name: &str, command: Command, args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if HELP_ALIASES.contains(&arg.as_str()) {
+            let mut text = format!("Usage: zodchi {name} [options]");
+            let mut section = "";
+            let mut header = None;
+            for line in USAGE.lines() {
+                if matches!(line, "Job options (run, submit):" | "Result options (run, wait):" | "Anywhere:")
+                    || line.starts_with("Expert options:")
+                {
+                    section = if line.starts_with("Job options") { "job" }
+                        else if line.starts_with("Result options") { "result" }
+                        else if line.starts_with("Expert options") { "expert" }
+                        else { "anywhere" };
+                    header = Some(line);
+                    // The expert header also contains its first option descriptions.
+                    if section != "expert" || command != Command::Expert {
+                        continue;
+                    }
+                } else if line == "Exit codes:" {
+                    break;
+                }
+                let include = match section {
+                    "" => command == Command::Status && line.starts_with("  status "),
+                    "job" => {
+                        let option_line = line.starts_with("  --")
+                            || (command == Command::Submit && line.starts_with("  submit --list "));
+                        matches!(command, Command::Run | Command::Submit | Command::Wait | Command::Job | Command::Work | Command::Check)
+                            && option_line && line.split("--").skip(1).all(|part| {
+                            let flag: String = part.chars()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                                .collect();
+                            command.flag_kind(&flag).is_some()
+                        })
+                    }
+                    "result" => matches!(command, Command::Run | Command::Wait)
+                        && (line.starts_with("  --")
+                            || (command == Command::Wait
+                                && (line.starts_with("  wait (") || line.starts_with("                           wait for ")))),
+                    "expert" => command == Command::Expert,
+                    "anywhere" => line.starts_with("  --"),
+                    _ => false,
+                };
+                if include {
+                    if let Some(heading) = header.take() {
+                        if heading != line {
+                            text.push('\n');
+                            text.push_str(heading);
+                        }
+                    }
+                    text.push('\n');
+                    text.push_str(line);
+                }
+            }
+            return Some(text);
+        }
+        let kind = arg.strip_prefix("--").and_then(|flag| command.flag_kind(flag));
+        if command == Command::Status {
+            if kind == Some("directory") {
+                // Status accepts -h as a directory, but rejects a value beginning with --.
+                if args.get(i + 1).is_none_or(|value| value.is_empty() || value.starts_with("--")) {
+                    return None;
+                }
+                i += 2;
+            } else if kind == Some("boolean") || is_key(arg) {
+                i += 1;
+            } else {
+                return None;
+            }
+        } else {
+            let flag = arg.strip_prefix("--")?;
+            if command == Command::Expert && kind.is_none()
+                || command == Command::Wait && kind.is_none()
+            {
+                return None;
+            }
+            if kind == Some("boolean") || JOB_FLAGS.contains(&(flag, "boolean")) {
+                i += 1;
+            } else {
+                let value = args.get(i + 1)?;
+                if command == Command::Expert && value.starts_with("--") {
+                    return None;
+                }
+                i += 2;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod parse_tests {
     use super::*;
@@ -483,6 +576,81 @@ mod parse_tests {
             Some("--notes.md")
         );
         assert!(parse(Some(Command::Expert), &args).is_err());
+    }
+
+    #[test]
+    fn submit_help_uses_all_flags_from_usage() {
+        let entry = usage()["commands"].as_array().unwrap().iter()
+            .find(|entry| entry["name"] == "submit").unwrap().clone();
+        for alias in HELP_ALIASES {
+            let args = vec!["submit".to_string(), alias.to_string()];
+            assert!(matches!(main_inner(&args, false), Ok(0)));
+            let text = gateway_help("submit", Command::Submit, &args[1..]).unwrap();
+            for flag in entry["flags"].as_array().unwrap() {
+                let flag = flag["name"].as_str().unwrap();
+                assert!(text.contains(flag), "missing {flag} from {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_help_keeps_options_in_their_own_sections() {
+        for alias in HELP_ALIASES {
+            let args = vec![alias.to_string()];
+            for (name, command) in [("submit", Command::Submit), ("job", Command::Job), ("work", Command::Work)] {
+                let text = gateway_help(name, command, &args).unwrap();
+                assert!(text.contains("Job options (run, submit):"));
+                assert!(text.contains("--key"));
+                for unrelated in ["--frame", "--detach", "Expert options:", "wait (--any"] {
+                    assert!(!text.contains(unrelated), "{name} includes {unrelated}: {text}");
+                }
+            }
+            let expert = gateway_help("expert", Command::Expert, &args).unwrap();
+            assert!(expert.contains("Expert options:"));
+            assert!(expert.contains("--frame"));
+            assert!(!expert.contains("Job options (run, submit):"));
+            assert!(!expert.contains("wait (--any"));
+            let wait = gateway_help("wait", Command::Wait, &args).unwrap();
+            assert!(wait.contains("Result options (run, wait):"));
+            assert!(wait.contains("wait (--any | --all)"));
+            assert!(wait.contains("wait for any or all selected jobs"));
+            let run = gateway_help("run", Command::Run, &args).unwrap();
+            assert!(!run.contains("--quiet"));
+            assert!(!run.contains("wait (--any"));
+        }
+    }
+
+    #[test]
+    fn gateway_help_preserves_values_and_unknown_errors() {
+        for alias in HELP_ALIASES {
+            let args = vec!["--prompt".to_string(), alias.to_string()];
+            assert!(gateway_help("submit", Command::Submit, &args).is_none());
+            assert_eq!(parse(Some(Command::Submit), &args).unwrap().get("prompt"), Some(alias));
+        }
+        let args = vec!["--quiet".to_string(), "--help".to_string()];
+        assert!(gateway_help("submit", Command::Submit, &args).is_some());
+        let args = vec!["--unknown".to_string()];
+        assert!(gateway_help("submit", Command::Submit, &args).is_none());
+        assert_eq!(parse(Some(Command::Submit), &args).err().unwrap().0, "Unexpected argument: --unknown");
+    }
+
+    #[test]
+    fn gateway_commands_offer_their_own_help() {
+        for &(name, command) in COMMANDS {
+            if matches!(command, Command::Flow | Command::Release | Command::Help) {
+                continue;
+            }
+            for alias in HELP_ALIASES {
+                let args = vec![name.to_string(), alias.to_string()];
+                assert!(matches!(main_inner(&args, false), Ok(0)), "{name} {alias}");
+                let text = gateway_help(name, command, &args[1..]).unwrap();
+                assert!(text.starts_with(&format!("Usage: zodchi {name} ")));
+            }
+        }
+        for alias in HELP_ALIASES {
+            let args = vec!["release".to_string(), alias.to_string()];
+            assert!(matches!(main_inner(&args, false), Ok(0)));
+        }
     }
 }
 
@@ -1008,6 +1176,13 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
     }
     let command = Command::named(name);
     if command == Some(Command::Release) {
+        if matches!(&args[1..], [flag] if HELP_ALIASES.contains(&flag.as_str())) {
+            // The release parser already owns its usage text.
+            if let Err(diagnostic) = release::cli(&[]) {
+                println!("{diagnostic}");
+                return Ok(0);
+            }
+        }
         match release::cli(&args[1..])? {
             release::Output::Json(value) => print(&value),
             release::Output::Text(text) => println!("{text}"),
@@ -1034,6 +1209,12 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
             }
         }
         return Ok(exit.code);
+    }
+    if let Some(command) = command.filter(|command| *command != Command::Help) {
+        if let Some(text) = gateway_help(name, command, &args[1..]) {
+            println!("{text}");
+            return Ok(0);
+        }
     }
     if command == Some(Command::Status) {
         return status(&args[1..], agent);
