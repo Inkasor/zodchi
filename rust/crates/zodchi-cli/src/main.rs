@@ -270,21 +270,26 @@ impl Failure {
         Self { code, ..self }
     }
 
+    fn agent_error(&self) -> Value {
+        let (kind, mut message, mut hint) = self.kind.details();
+        if let Some(diagnostic) = self.diagnostic.as_ref() {
+            if diagnostic.0 == expert::MODEL_DIAGNOSTIC {
+                hint = expert::MODEL_DIAGNOSTIC;
+            } else if diagnostic.0.starts_with("No job ") {
+                hint = "Job keys are looked up in the repository of the current directory. Check the key or use --root <dir>.";
+                if diagnostic.0.contains(" was submitted in ")
+                    && diagnostic.0.ends_with("; run the command there or with --root <dir>.")
+                {
+                    message = &diagnostic.0;
+                }
+            }
+        }
+        json!({ "error": { "kind": kind, "message": message, "hint": hint, "exitCode": self.code } })
+    }
+
     fn print(self, agent: bool) -> u8 {
         if agent {
-            // Only these fixed strings enter the envelope. Errors and request arguments can contain private data.
-            let (kind, message, mut hint) = self.kind.details();
-            if self
-                .diagnostic
-                .as_ref()
-                .is_some_and(|d| d.0 == expert::MODEL_DIAGNOSTIC)
-            {
-                hint = expert::MODEL_DIAGNOSTIC;
-            }
-            eprintln!(
-                "{}",
-                json!({ "error": { "kind": kind, "message": message, "hint": hint, "exitCode": self.code } })
-            );
+            eprintln!("{}", self.agent_error());
         } else if let Some(diagnostic) = self.diagnostic {
             eprintln!("{diagnostic}");
         }
@@ -608,6 +613,38 @@ fn gateway_help(name: &str, command: Command, args: &[String]) -> Option<String>
 #[cfg(test)]
 mod parse_tests {
     use super::*;
+
+    #[test]
+    fn agent_wait_reports_the_repository_of_an_indexed_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = |name: &str| {
+            let root = temp.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            assert!(std::process::Command::new("git").arg("init").arg("-q").arg(&root).status().unwrap().success());
+            std::fs::write(root.join(".gitignore"), ".agent-tmp/\n").unwrap();
+            Config { jobs_dir: Some(root.join(".agent-tmp/gateway")), root: Some(root), home: home.clone(),
+                roles_dir: home.clone(), codex_bin: temp.path().join("unused"), accounts: vec![],
+                max_parallel_jobs: 1, standalone: false }
+        };
+        let first = config("first");
+        let second = config("second");
+        let request = Request { key: "elsewhere".into(),
+            role: json!({ "name": "expert", "mode": "expert", "kind": "text", "model": "model", "effort": "medium" }),
+            prompt: "hello".into(), images: vec![], credits: false, paid: false, resume: None,
+            keep_thread: None, fingerprint: None };
+        job::submit(&first, &request, false).unwrap();
+        let failure = Failure::from(job::wait(&second, "elsewhere", Duration::ZERO).unwrap_err());
+        let output = failure.agent_error();
+        assert_eq!(output["error"]["kind"], "not-found");
+        assert_eq!(output["error"]["exitCode"], 1);
+        let message = output["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&first.root.as_ref().unwrap().display().to_string()));
+        assert!(message.contains("--root <dir>"));
+        let missing = Failure::from(job::job(&second, "missing").unwrap_err()).agent_error();
+        assert_eq!(missing["error"]["kind"], "not-found");
+        assert!(missing["error"]["hint"].as_str().unwrap().contains("repository of the current directory"));
+    }
 
     #[test]
     fn option_looking_values_remain_valid_for_other_commands() {

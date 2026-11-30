@@ -64,6 +64,65 @@ mod suspect_tests {
     use super::*;
 
     #[test]
+    fn repository_job_index_is_local_first_and_cleans_up() {
+        let base = std::env::temp_dir().join(format!("gateway-index-{}-{}", std::process::id(), rand::random::<u64>()));
+        let home = base.join("home");
+        let config = |name: &str| {
+            let root = base.join(name);
+            fs::create_dir_all(&root).unwrap();
+            assert!(command_without_window("git").arg("init").arg("-q").arg(&root).status().unwrap().success());
+            fs::write(root.join(".gitignore"), ".agent-tmp/\n").unwrap();
+            Config {
+                jobs_dir: Some(root.join(".agent-tmp/gateway")), root: Some(root), home: home.clone(),
+                roles_dir: home.clone(), codex_bin: base.join("unused"), accounts: vec![],
+                max_parallel_jobs: 1, standalone: false,
+            }
+        };
+        let first = config("first");
+        let second = config("second");
+        let request = |key: &str| Request {
+            key: key.into(), role: json!({ "name": "expert", "mode": "expert", "kind": "text", "model": "model", "effort": "medium" }),
+            prompt: "hello".into(), images: vec![], credits: false, paid: false, resume: None,
+            keep_thread: None, fingerprint: None,
+        };
+        let (created, is_new) = submit(&first, &request("shared"), false).unwrap();
+        assert!(is_new);
+        let index = index_file(&first, "shared").unwrap();
+        let record = read_stored(&index).unwrap();
+        assert_eq!(record["key"], "shared");
+        assert_eq!(record["createdAt"], created["createdAt"]);
+        let error = job(&second, "shared").unwrap_err().0;
+        assert!(error.contains(&first.root.as_ref().unwrap().display().to_string()));
+        assert!(error.contains("--root <dir>"));
+        assert!(job(&second, "missing").unwrap_err().0.starts_with("No job missing in "));
+        submit(&second, &request("shared"), false).unwrap();
+        for cfg in [&first, &second] {
+            assert_eq!(job(cfg, "shared").unwrap()["root"], cfg.root.as_ref().unwrap().display().to_string());
+        }
+        fs::remove_dir_all(first.jobs_dir.as_ref().unwrap().join("shared")).unwrap();
+        assert!(job(&first, "shared").unwrap_err().0.contains(&second.root.as_ref().unwrap().display().to_string()));
+        assert!(!index.exists());
+
+        let dir = second.jobs_dir.as_ref().unwrap().join("shared");
+        let mut old = read_stored(&dir.join("job.json")).unwrap();
+        old["status"] = json!("succeeded");
+        old["finishedAt"] = json!("2000-01-01T00:00:00.000Z");
+        write_job(&dir, &old).unwrap();
+        let second_index = index_file(&second, "shared").unwrap();
+        sweep_at(&second, now_ms());
+        assert!(!dir.exists());
+        assert!(!second_index.exists());
+
+        let blocked_home = base.join("not-a-directory");
+        fs::write(&blocked_home, "file").unwrap();
+        let mut unwritable = first.clone();
+        unwritable.home = blocked_home;
+        assert!(submit(&unwritable, &request("unindexed"), false).unwrap().1);
+        assert_eq!(job(&unwritable, "unindexed").unwrap()["key"], "unindexed");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn short_question_requires_work_and_twenty_commands() {
         let role = json!({ "mode": "work" });
         let text = "I followed the instructions. What task should I do?";
@@ -353,6 +412,64 @@ fn write_job(dir: &Path, job: &Value) -> Result<Value> {
     Ok(job.clone())
 }
 
+// Repository jobs alone are indexed: standalone server tenants share the Zodchi home and must not
+// expose one another's jobs. The hashes make both the key and folder safe as file names.
+fn index_jobs_path(jobs: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(jobs).or_else(|_| std::path::absolute(jobs))
+}
+
+fn index_file(cfg: &Config, key: &str) -> Option<PathBuf> {
+    if cfg.standalone {
+        return None;
+    }
+    let jobs = index_jobs_path(cfg.jobs_dir.as_ref()?).ok()?;
+    Some(cfg.home.join("job-index").join(sha256_hex(key.as_bytes())).join(format!(
+        "{}.json", sha256_hex(jobs.to_string_lossy().as_bytes())
+    )))
+}
+
+fn index_job(cfg: &Config, key: &str, created_at: &Value) {
+    let Some(file) = index_file(cfg, key) else { return };
+    let (Some(root), Some(jobs), Some(parent)) = (&cfg.root, &cfg.jobs_dir, file.parent()) else { return };
+    let (Ok(root), Ok(jobs)) = (std::path::absolute(root), index_jobs_path(jobs)) else { return };
+    if fs::create_dir_all(parent).is_ok() {
+        let _ = write_json_atomic(&file, &json!({ "key": key, "jobsDir": jobs, "root": root, "createdAt": created_at }));
+    }
+}
+
+fn other_job_root(cfg: &Config, key: &str) -> Option<PathBuf> {
+    if cfg.standalone {
+        return None;
+    }
+    let entries = fs::read_dir(cfg.home.join("job-index").join(sha256_hex(key.as_bytes()))).ok()?;
+    let current = cfg.jobs_dir.as_ref().and_then(|dir| index_jobs_path(dir).ok());
+    let mut found = None;
+    for entry in entries.flatten() {
+        let Some(record) = read_stored(&entry.path()) else { continue };
+        if record["key"].as_str() != Some(key) {
+            continue;
+        }
+        let (Some(jobs), Some(root)) = (record["jobsDir"].as_str(), record["root"].as_str()) else { continue };
+        let jobs = PathBuf::from(jobs);
+        if !jobs.is_absolute() || !Path::new(root).is_absolute() {
+            continue;
+        }
+        let dir = jobs.join(key);
+        let absent = ["final.json", "job.json"].iter().all(|name| {
+            fs::metadata(dir.join(name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        });
+        if absent {
+            let _ = fs::remove_file(entry.path());
+        } else if current.as_ref() != Some(&jobs)
+            && read_job(&dir).is_some_and(|job| job["key"].as_str() == Some(key))
+            && found.is_none()
+        {
+            found = Some(PathBuf::from(root));
+        }
+    }
+    found
+}
+
 /// A job ends once: the first final.json stands, and whoever comes later gets that one. job.json follows it, and
 /// only from what final.json holds.
 fn finish(dir: &Path, job: &Value, status: &str, fields: &Value) -> Result<Value> {
@@ -498,10 +615,13 @@ pub fn job(cfg: &Config, key: &str) -> Result<Value> {
     let dir = job_dir(cfg, key)?;
     match settle(&dir, read_job(&dir))? {
         Some(found) => Ok(found),
-        None => fail(format!(
-            "No job {key} in {}.",
-            cfg.jobs_dir.as_ref().unwrap().display()
-        )),
+        None => match other_job_root(cfg, key) {
+            Some(root) => fail(format!("No job {key} in this repository. Job {key} was submitted in {}; run the command there or with --root <dir>.", root.display())),
+            None => fail(format!(
+                "No job {key} in {}.",
+                cfg.jobs_dir.as_ref().unwrap().display()
+            )),
+        },
     }
 }
 
@@ -777,7 +897,11 @@ pub fn sweep_at(cfg: &Config, now: i128) {
         }) {
             continue;
         }
-        let _ = fs::remove_dir_all(&dir);
+        if fs::remove_dir_all(&dir).is_ok() {
+            if let Some(file) = index_file(cfg, key) {
+                let _ = fs::remove_file(file);
+            }
+        }
     }
 }
 
@@ -1099,6 +1223,7 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             return Err(error);
         }
     };
+    index_job(cfg, &req.key, &job["createdAt"]);
     sweep_at(cfg, now_ms());
     if spawn_worker {
         spawn_detached_worker(cfg, &req.key, &kind)?;
