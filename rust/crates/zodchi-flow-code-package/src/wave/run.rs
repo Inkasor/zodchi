@@ -56,7 +56,7 @@ pub fn start(
 
 /// One integration generation: the first is based on the frozen base; a
 /// resume after the target moved starts another on a new ref from the new
-/// target, and re-integrates every node there before a new final review.
+/// target, and re-integrates every node there before the final gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Generation {
     pub number: u64,
@@ -149,22 +149,35 @@ fn review_rounds(events: &[Value]) -> Vec<Value> {
             "runId": e["runId"], "verdict": e["verdict"]})).collect()
 }
 
-// A finished wave can be retargeted when its target branch moves. Its new tip
-// needs one review even after the owner-round limit, just as an expert fix does.
-// Neither exception permits another review after a settled result or a retry.
+// At the limit, only the recorded expert amendment gets one further review.
 fn final_review_allowed(events: &[Value], generation: u64) -> bool {
     if review_rounds(events).len() < FINAL_REVIEW_LIMIT {
         return true;
     }
-    let exceptional_generation = events.iter().any(|e| {
-        in_generation(e, "wave-retarget", generation)
-            || (in_generation(e, "wave-amend", generation) && e["expert"] == true)
-    });
+    let exceptional_generation = events.iter().find(|e| e["kind"] == "wave-amend" && e["expert"] == true)
+        .is_some_and(|e| in_generation(e, "wave-amend", generation));
     exceptional_generation
         && !events.iter().any(|e| {
             in_generation(e, "wave-review-done", generation)
                 || in_generation(e, "wave-final-retry", generation)
         })
+}
+
+// Called only after the current tip's verification passed and no review intent exists.
+fn review_allowed_or_stop(journal: &mut Journal, generation: u64, tip: &str, already_stopped: bool) -> Result<bool> {
+    if final_review_allowed(journal.events(), generation) {
+        return Ok(true);
+    }
+    if !already_stopped {
+        journal.append(json!({"kind":"wave-final-limit", "generation":generation, "tip":tip}))?;
+    }
+    Ok(false)
+}
+
+fn missing_retarget_review(events: &[Value], generation: u64, tip: &str) -> bool {
+    events.iter().any(|e| in_generation(e, "wave-retarget", generation))
+        && !final_events(events, generation, tip).iter().any(|e|
+            in_generation(e, "wave-review-intent", generation) && e["tip"] == tip)
 }
 
 fn review_findings(home: &Path, review: &Value) -> Option<Vec<Value>> {
@@ -196,10 +209,11 @@ fn final_decision_refusal(events: &[Value], wave: &str, expert: bool) -> Option<
     reason.map(|reason| format!("{reason} {}", final_commands(wave)))
 }
 
-fn accept_refusal(facts: &FinalFacts, complete: bool) -> Option<&'static str> {
+fn accept_refusal(facts: &FinalFacts, complete: bool, missing_retarget_review: bool) -> Option<&'static str> {
     if !complete || !facts.verify.as_ref().is_some_and(|v| v["verdict"] == "passed")
-        || !facts.review.as_ref().is_some_and(|r| matches!(r["verdict"].as_str(), Some("changes_requested" | "blocked"))) {
-        Some("Only a settled non-approving final review with passing final verification can be accepted.")
+        || !(facts.review.as_ref().is_some_and(|r| matches!(r["verdict"].as_str(), Some("changes_requested" | "blocked")))
+            || (missing_retarget_review && facts.limit_stop && facts.review.is_none() && facts.review_unknown.is_none())) {
+        Some("Only a settled non-approving review, or a retarget stopped at the review limit, with passing final verification can be accepted.")
     } else { None }
 }
 
@@ -245,6 +259,7 @@ pub(crate) struct Projection {
     pub integrated: HashMap<String, (String, String)>,
     pub final_facts: FinalFacts,
     pub rounds: Vec<Value>,
+    pub expert_used: bool,
 }
 
 /// Decide which effects a tick may perform from one projection. Waiting nodes
@@ -530,8 +545,8 @@ fn escalate(
     journal.append(json!({"kind": "wave-escalated", "escalations": result["escalations"]}))?;
     result["runId"] = json!(wave);
     result["result"] = json!("escalated");
-    result["next"] = if result["escalations"].as_array().is_some_and(|items| items.iter().any(|e| e["kind"] == "review-limit")) {
-        json!(final_commands(wave))
+    result["next"] = if let Some(limit) = result["escalations"].as_array().and_then(|items| items.iter().find(|e| e["kind"] == "review-limit")) {
+        limit["reply"].clone()
     } else {
         json!(format!("No node can change without the owner. Act on the escalations, then run zodchi flow wave resume {wave} --detach."))
     };
@@ -875,7 +890,8 @@ fn final_stage(
         .iter()
         .any(|e| in_generation(e, "wave-amend", g.number));
     let reference = final_reference(wave, journal.events(), g.number);
-    if tip != g.base || amended {
+    let retargeted = journal.events().iter().any(|e| in_generation(e, "wave-retarget", g.number));
+    if tip != g.base || amended || retargeted {
         if crate::integrate::recorded_tip(home, repo, &reference)?.as_deref() != Some(tip.as_str())
         {
             return Err(GatewayError(format!(
@@ -992,10 +1008,7 @@ fn final_stage(
                     journal.append(done.clone())?;
                     done
                 } else {
-                    if !final_review_allowed(journal.events(), g.number) {
-                        if !projection.final_facts.limit_stop {
-                            journal.append(json!({"kind":"wave-final-limit", "generation":g.number, "tip":tip}))?;
-                        }
+                    if !review_allowed_or_stop(journal, g.number, &tip, projection.final_facts.limit_stop)? {
                         return Ok(None);
                     }
                     let args = review_args(
@@ -1066,6 +1079,30 @@ fn truncate_review_text(text: &str, limit: usize) -> String {
     }
     let keep = limit.saturating_sub(REVIEW_TRUNCATED.chars().count());
     format!("{}{}", text.chars().take(keep).collect::<String>(), REVIEW_TRUNCATED)
+}
+
+// Screen the entire paragraph before cutting it, so a secret crossing the limit
+// cannot escape the same screening used for recorded owner answers.
+fn amendment_reason(brief: &str, scrubber: &zodchi_flow_engine::input_common::Scrubber, places: &[(String, &str)]) -> Option<String> {
+    let mut lines = brief.lines();
+    let goal = lines.by_ref().find(|line| {
+        let line = line.trim();
+        let heading = line.trim_start_matches('#');
+        heading.len() < line.len() && heading.starts_with(' ')
+            && heading.trim().trim_end_matches('#').trim().eq_ignore_ascii_case("goal")
+    });
+    goal?;
+    let paragraph: Vec<_> = lines.skip_while(|line| line.trim().is_empty())
+        .take_while(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect();
+    if paragraph.is_empty() { return None; }
+    Some(truncate_review_text(&scrubber.text(&paragraph.join("\n"), places), REVIEW_ANSWER_CHARS))
+}
+
+fn amendment_event(mut event: Value, fix: Value, scrubber: &zodchi_flow_engine::input_common::Scrubber, places: &[(String, &str)]) -> Value {
+    event["reason"] = json!(amendment_reason(fix["brief"].as_str().unwrap_or(""), scrubber, places));
+    event["fix"] = fix;
+    event
 }
 
 /// Use only a green integration whose committed tip and receipt agree.
@@ -1659,6 +1696,7 @@ pub(crate) fn project_wave(
         integrated,
         final_facts,
         rounds,
+        expert_used: events.iter().any(|e| e["kind"] == "wave-amend" && e["expert"] == true),
     })
 }
 
@@ -1843,9 +1881,13 @@ pub(crate) fn report(wave: &str, plan: &Plan, projection: &Projection) -> Value 
             ).collect::<Vec<_>>().join("; ")).unwrap_or_else(|| "unreadable".into());
             format!("round {}: review {id}, findings: {findings}", i + 1)
         }).collect();
+        let expert = if projection.expert_used { String::new() } else {
+            format!("zodchi flow wave amend {wave} --args <file.json> --expert; ")
+        };
         result["escalations"].as_array_mut().unwrap().push(json!({"node": null, "kind": "review-limit",
-            "cause": format!("Three final reviews did not approve. {}", details.join(" | ")),
-            "question": "The owner must decide how to proceed.", "reply": final_commands(wave)}));
+            "cause": format!("The final review limit is reached for this wave. Three final reviews did not approve. {}", details.join(" | ")),
+            "question": "The owner must decide how to proceed; acceptance requires passing final verification.",
+            "reply": format!("{expert}zodchi flow wave accept {wave} --reason <text>; zodchi flow wave status {wave}")}));
     }
     result
 }
@@ -2007,8 +2049,9 @@ pub fn amend_expert(id: &str, args_path: &str) -> Result<Exit> {
 }
 
 fn amend_with_mode(id: &str, args_path: &str, expert: bool) -> Result<Exit> {
-    let home = Config::new(None)?.home;
-    let (mut journal, run, _lock) = owner_journal(&home, id)?;
+    let config = Config::new(None)?;
+    let home = &config.home;
+    let (mut journal, run, _lock) = owner_journal(home, id)?;
     if finished_result(&journal, journal.events()).is_some() {
         return Ok(refused(id, "The wave has finished.".into()));
     }
@@ -2017,7 +2060,7 @@ fn amend_with_mode(id: &str, args_path: &str, expert: bool) -> Result<Exit> {
     }
     let frozen = super::journal::with_fixes(&run["inputs"], journal.events())?;
     let plan = super::journal::restore(&frozen)?;
-    let p = project_wave(&home, id, &frozen, &plan, journal.events())?;
+    let p = project_wave(home, id, &frozen, &plan, journal.events())?;
     let failed = p
         .final_facts
         .verify
@@ -2037,6 +2080,8 @@ fn amend_with_mode(id: &str, args_path: &str, expert: bool) -> Result<Exit> {
         ));
     }
     let fix = super::journal::freeze_fix(Path::new(args_path), &plan.repo, expert)?;
+    let scrubber = zodchi_flow_engine::input_common::Scrubber::new(&config)?;
+    let places = zodchi_flow_engine::input_common::places(&config, &[json!({"root": plan.repo})]);
     let mut number = 1;
     let node = loop {
         let candidate = format!("amend-{number}");
@@ -2061,10 +2106,11 @@ fn amend_with_mode(id: &str, args_path: &str, expert: bool) -> Result<Exit> {
         .iter()
         .map(|(node, (run, commit))| (node.clone(), json!({"runId":run, "commit":commit})))
         .collect();
-    journal.append(
+    journal.append(amendment_event(
         json!({"kind":"wave-amend", "node":node, "after":after, "tip":p.tip,
-        "base":p.tip, "generation":generation, "integrated":integrated, "fix":fix, "expert":expert}),
-    )?;
+        "base":p.tip, "generation":generation, "integrated":integrated, "expert":expert}),
+        fix, &scrubber, &places,
+    ))?;
     Ok(Exit {
         code: 0,
         result: json!({"runId":id, "status":"amend recorded", "node":node, "next":format!("zodchi flow wave resume {id} --detach")}),
@@ -2102,13 +2148,15 @@ pub fn accept(id: &str, reason: &str) -> Result<Exit> {
     let frozen = super::journal::with_fixes(&run["inputs"], journal.events())?;
     let plan = super::journal::restore(&frozen)?;
     let p = project_wave(&home, id, &frozen, &plan, journal.events())?;
-    if let Some(why) = accept_refusal(&p.final_facts, p.state.complete()) {
+    let missing_review = missing_retarget_review(journal.events(), p.generation.number, &p.tip);
+    if let Some(why) = accept_refusal(&p.final_facts, p.state.complete(), missing_review) {
         return Ok(refused(id, why.into()));
     }
-    let review = p.final_facts.review.as_ref().unwrap();
+    let review = p.final_facts.review.as_ref();
     // Preserve the uncertainty instead of silently recording an empty list.
-    let findings = review_findings(&home, review)
+    let findings = review.and_then(|review| review_findings(&home, review))
         .map_or(json!("unreadable"), |items| json!(items));
+    let review_run_id = review.map_or(Value::Null, |review| review["runId"].clone());
     let reference = final_reference(id, journal.events(), p.generation.number);
     if crate::integrate::recorded_tip(&home, Path::new(&plan.repo), &reference)?.as_deref() != Some(p.tip.as_str()) {
         return Ok(refused(id, format!("{reference} is not at its recorded tip {}.", p.tip)));
@@ -2119,7 +2167,7 @@ pub fn accept(id: &str, reason: &str) -> Result<Exit> {
     result["escalations"] = json!([]);
     result["runId"] = json!(id);
     result["verdict"] = json!("accepted by the owner");
-    result["ownerAcceptance"] = json!({"reason":reason, "reviewRunId":review["runId"], "openFindings":findings});
+    result["ownerAcceptance"] = json!({"reason":reason, "reviewRunId":review_run_id, "openFindings":findings});
     result["tip"] = json!(p.tip);
     result["base"] = json!(p.generation.base);
     result["targetBase"] = target_base;
@@ -2128,7 +2176,7 @@ pub fn accept(id: &str, reason: &str) -> Result<Exit> {
     result["targetBranch"] = frozen["targetBranch"].clone();
     result["next"] = json!(format!("zodchi flow wave land {id}"));
     journal.append(json!({"kind":"wave-owner-accepted", "generation":p.generation.number,
-        "tip":p.tip, "reason":reason, "reviewRunId":review["runId"], "openFindings":findings, "result":result}))?;
+        "tip":p.tip, "reason":reason, "reviewRunId":review_run_id, "openFindings":findings, "result":result}))?;
     finish_owner_acceptance(&mut journal)?;
     Ok(Exit { code: 0, result })
 }
@@ -2498,6 +2546,36 @@ mod tests {
     }
 
     #[test]
+    fn amendment_records_screened_goal_paragraph_and_old_events_keep_placeholder() {
+        let home = std::env::temp_dir().join(format!("wave-amend-reason-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let config = Config { root: None, jobs_dir: None, home: home.clone(), roles_dir: home.clone(),
+            codex_bin: Default::default(), accounts: vec![], max_parallel_jobs: 1, standalone: false };
+        let scrubber = zodchi_flow_engine::input_common::Scrubber::new(&config).unwrap();
+        let mut journal = Journal::create(&home, "amend-reason", &json!({"workflow":"wave"})).unwrap();
+        let secret = ["sk-", "abcdefghijklmnop1234567890"].concat();
+        let brief = format!("# Fix\n\n## Goal\n\nRepair the gate.\napi_key = \"{secret}\"\n\nSecond paragraph.\n\n## Done\nOther text.");
+        let event = amendment_event(json!({"kind":"wave-amend", "node":"amend-1"}),
+            json!({"brief":brief}), &scrubber, &[]);
+        journal.append(event).unwrap();
+        journal.append(json!({"kind":"wave-amend", "node":"old"})).unwrap();
+        let reason = journal.events()[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("Repair the gate."));
+        assert!(!reason.contains(&secret));
+        assert!(!reason.contains("Second paragraph"));
+        let section = decisions_section(journal.events(), &[]);
+        assert!(section.contains("Amendment amend-1: Repair the gate."));
+        assert!(section.contains("Amendment old: reason not recorded"));
+        assert!(!section.contains(&secret));
+        let long = format!("## Goal\n\n{}", "x".repeat(REVIEW_ANSWER_CHARS + 50));
+        let reason = amendment_reason(&long, &scrubber, &[]).unwrap();
+        assert_eq!(reason.chars().count(), REVIEW_ANSWER_CHARS);
+        assert!(reason.ends_with(REVIEW_TRUNCATED));
+        assert!(amendment_reason("# Brief\n\nNo goal section", &scrubber, &[]).is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn final_decisions_cut_each_answer_and_the_whole_section_on_character_boundaries() {
         let long = "я".repeat(REVIEW_ANSWER_CHARS + 200);
         let events = vec![json!({"kind":"rerun", "step":"write", "ownerAnswer":long})];
@@ -2590,7 +2668,7 @@ mod tests {
     }
 
     #[test]
-    fn retarget_after_finished_wave_gets_one_review_at_the_limit() {
+    fn retarget_after_finished_wave_stops_at_the_limit() {
         for verdict in ["approved", "accepted by the owner"] {
             let mut events = vec![
                 failed_review(1, "a", "r1", "blocked"),
@@ -2604,21 +2682,63 @@ mod tests {
                 json!({"kind":"wave-retarget", "generation":4, "base":"moved", "previousTip":"c"}),
                 json!({"kind":"wave-verify-done", "generation":4, "tip":"d", "verdict":"passed"}),
             ];
-            assert!(final_review_allowed(&events, 4));
-            // Also recover a retarget that the old guard already stopped.
+            assert!(!final_review_allowed(&events, 4));
             events.push(json!({"kind":"wave-final-limit", "generation":4, "tip":"d"}));
-            assert!(final_review_allowed(&events, 4));
-            events.push(failed_review(4, "d", "retarget-review", "blocked"));
             assert!(!final_review_allowed(&events, 4));
             assert!(final_decision_refusal(&events, "w", false).is_some());
             assert!(final_decision_refusal(&events, "w", true).is_some());
             let facts = FinalFacts {
                 verify: Some(json!({"verdict":"passed"})),
-                review: events.last().cloned(),
+                limit_stop: true,
                 ..Default::default()
             };
-            assert!(accept_refusal(&facts, true).is_none());
+            assert!(accept_refusal(&facts, true, true).is_none());
+            assert!(accept_refusal(&facts, true, false).is_some());
+            assert!(!events.iter().any(|e| in_generation(e, "wave-review-intent", 4)));
         }
+    }
+
+    #[test]
+    fn retarget_review_gate_journals_a_stop_after_passing_verification() {
+        let home = std::env::temp_dir().join(format!("wave-retarget-limit-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        for used in [false, true] {
+            let mut journal = Journal::create(&home, if used { "used" } else { "unused" }, &json!({"workflow":"wave"})).unwrap();
+            for i in 1..=3 {
+                journal.append(failed_review(1, "old", &format!("r{i}"), "blocked")).unwrap();
+            }
+            if used {
+                journal.append(json!({"kind":"wave-amend", "generation":2, "base":"old", "expert":true})).unwrap();
+                journal.append(json!({"kind":"wave-review-done", "generation":2, "tip":"old2", "verdict":"approved"})).unwrap();
+            }
+            let generation = if used { 3 } else { 2 };
+            journal.append(json!({"kind":"wave-retarget", "generation":generation, "base":"moved"})).unwrap();
+            journal.append(json!({"kind":"wave-integrate-done", "generation":generation, "node":"a", "runId":"r", "commit":"new",
+                "outcome":"green", "tree":"tree", "receipt":{"ok":true, "tree":"tree"}})).unwrap();
+            journal.append(json!({"kind":"wave-verify-done", "generation":generation, "tip":"new", "verdict":"passed"})).unwrap();
+            assert!(!review_allowed_or_stop(&mut journal, generation, "new", false).unwrap());
+            assert!(!review_allowed_or_stop(&mut journal, generation, "new", true).unwrap());
+            assert_eq!(journal.events().iter().filter(|e| e["kind"] == "wave-final-limit").count(), 1);
+            assert!(!journal.events().iter().any(|e| e["kind"] == "wave-review-intent"));
+            let plan = plan_of(vec![], vec![], 1);
+            let p = project_wave(&home, "wave", &frozen(), &plan, journal.events()).unwrap();
+            assert_eq!(p.tip, "new");
+            assert_eq!(p.final_facts.verify.as_ref().unwrap()["verdict"], "passed");
+            assert!(p.final_facts.limit_stop && p.final_facts.review.is_none());
+            assert!(accept_refusal(&p.final_facts, p.state.complete(), missing_retarget_review(journal.events(), generation, "new")).is_none());
+            let output = report("wave", &plan, &p);
+            assert!(output["escalations"].as_array().unwrap().iter().any(|e| e["kind"] == "review-limit"));
+            journal.append(json!({"kind":"wave-review-intent", "generation":generation, "tip":"new"})).unwrap();
+            assert!(accept_refusal(&p.final_facts, true, missing_retarget_review(journal.events(), generation, "new")).is_some());
+        }
+        let mut journal = Journal::create(&home, "below", &json!({"workflow":"wave"})).unwrap();
+        journal.append(failed_review(1, "old", "r1", "blocked")).unwrap();
+        journal.append(failed_review(1, "old", "r2", "blocked")).unwrap();
+        journal.append(json!({"kind":"wave-retarget", "generation":2, "base":"moved"})).unwrap();
+        journal.append(json!({"kind":"wave-verify-done", "generation":2, "tip":"new", "verdict":"passed"})).unwrap();
+        assert!(review_allowed_or_stop(&mut journal, 2, "new", false).unwrap());
+        assert!(!journal.events().iter().any(|e| e["kind"] == "wave-final-limit"));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2634,7 +2754,7 @@ mod tests {
         events.push(json!({"kind":"wave-review-done", "generation":2, "tip":"b", "verdict":null}));
         assert!(!final_review_allowed(&events, 2));
         events.push(json!({"kind":"wave-retarget", "generation":3}));
-        assert!(final_review_allowed(&events, 3));
+        assert!(!final_review_allowed(&events, 3));
         events.push(json!({"kind":"wave-final-retry", "generation":3, "tip":"c"}));
         assert!(!final_review_allowed(&events, 3));
     }
@@ -2642,15 +2762,19 @@ mod tests {
     #[test]
     fn owner_acceptance_requires_a_settled_review_and_passing_verification() {
         let mut facts = FinalFacts::default();
-        assert!(accept_refusal(&facts, true).is_some());
+        assert!(accept_refusal(&facts, true, false).is_some());
         facts.verify = Some(json!({"verdict":"failed"}));
         facts.review = Some(failed_review(1, "a", "r", "blocked"));
-        assert!(accept_refusal(&facts, true).is_some());
+        assert!(accept_refusal(&facts, true, false).is_some());
         facts.verify = Some(json!({"verdict":"passed"}));
-        assert!(accept_refusal(&facts, false).is_some());
-        assert!(accept_refusal(&facts, true).is_none());
+        assert!(accept_refusal(&facts, false, false).is_some());
+        assert!(accept_refusal(&facts, true, false).is_none());
         facts.review = Some(json!({"verdict":null, "approved":false}));
-        assert!(accept_refusal(&facts, true).is_some());
+        assert!(accept_refusal(&facts, true, true).is_some());
+        facts.review = None;
+        facts.limit_stop = true;
+        facts.review_unknown = Some(json!({"cause":"unknown"}));
+        assert!(accept_refusal(&facts, true, true).is_some());
     }
 
     #[test]
@@ -2682,6 +2806,15 @@ mod tests {
         assert!(limit["cause"].as_str().unwrap().contains("Broken gate"));
         assert!(limit["cause"].as_str().unwrap().contains("unreadable"));
         assert!(limit["reply"].as_str().unwrap().contains("wave accept w --reason"));
+        assert!(limit["reply"].as_str().unwrap().contains("--expert"));
+        p.expert_used = true;
+        p.final_facts.review = None;
+        p.final_facts.limit_stop = true;
+        let stopped = report("w", &plan, &p);
+        let limit = stopped["escalations"].as_array().unwrap().iter().find(|e| e["kind"] == "review-limit").unwrap();
+        assert!(limit["cause"].as_str().unwrap().contains("review limit is reached for this wave"));
+        assert!(limit["reply"].as_str().unwrap().contains("wave accept w --reason"));
+        assert!(!limit["reply"].as_str().unwrap().contains("--expert"));
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -2746,6 +2879,7 @@ mod tests {
             },
             final_facts: FinalFacts::default(),
             rounds: vec![],
+            expert_used: false,
         }
     }
     fn detail(outcome: Outcome, approved_at: Option<&str>) -> PackageFact {
