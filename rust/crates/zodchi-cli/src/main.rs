@@ -591,9 +591,7 @@ fn gateway_help(name: &str, command: Command, args: &[String]) -> Option<String>
             }
         } else {
             let flag = arg.strip_prefix("--")?;
-            if command == Command::Expert && kind.is_none()
-                || command == Command::Wait && kind.is_none()
-            {
+            if kind.is_none() {
                 return None;
             }
             if kind == Some("boolean") || JOB_FLAGS.contains(&(flag, "boolean")) {
@@ -719,6 +717,18 @@ mod parse_tests {
                 parse(Some(Command::Submit), &args).unwrap().get("prompt"),
                 Some(alias)
             );
+            let args = vec!["submit".into(), "--unknown".into(), "value".into(), alias.into()];
+            assert!(gateway_help("submit", Command::Submit, &args[1..]).is_none());
+            let failure = match main_inner(&args, false) {
+                Err(failure) => failure,
+                Ok(code) => panic!("unknown option followed by {alias} returned {code}"),
+            };
+            assert_ne!(failure.code, 0);
+            assert!(failure.diagnostic.unwrap().0.starts_with("Unexpected argument:"));
+
+            let args = vec!["submit".into(), "--prompt".into(), "value".into(), alias.into()];
+            assert!(gateway_help("submit", Command::Submit, &args[1..]).is_some());
+            assert!(matches!(main_inner(&args, false), Ok(0)));
         }
         let args = vec!["--quiet".to_string(), "--help".to_string()];
         assert!(gateway_help("submit", Command::Submit, &args).is_some());

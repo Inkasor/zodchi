@@ -67,7 +67,11 @@ fn add_form_limits(result: &mut Value) {
     if form.get("closeCommand").is_none_or(Value::is_null) {
         form["closeCommand"] = json!(["zodchi", "flow", "close", id, "--reason", "<text>"]);
     }
-    if decision_flags && form.get("flags").is_none() {
+    if decision_flags
+        && form
+            .get("flags")
+            .is_none_or(|flags| flags.as_array().is_some_and(Vec::is_empty))
+    {
         form["flags"] = json!(["--answered <numbers|all>", "--no-new-decisions"]);
     }
     if !policy.is_some_and(|policy| policy.media_decision.is_some() || policy.read_text.is_some())
@@ -1086,6 +1090,26 @@ pub(crate) fn render_handoff(result: &Value) -> String {
 #[cfg(test)]
 mod rendering_tests {
     use super::*;
+
+    #[test]
+    fn empty_form_flags_receive_default_decision_flags_in_json_and_text() {
+        let expected = json!(["--answered <numbers|all>", "--no-new-decisions"]);
+        let mut result = json!({ "workflow": "design-brief", "runId": "run",
+            "ownerDecisions": [{"question": "What next?"}],
+            "answerForm": {"kind": "choices", "flags": []} });
+        add_form_limits(&mut result);
+        assert_eq!(result["answerForm"]["flags"], expected);
+        let mut text = String::new();
+        render_questions(&mut text, &json!({ "questions": [{
+            "question": "What next?", "answerForm": result["answerForm"]
+        }] }));
+        assert!(text.contains("--answered <numbers|all>"));
+        assert!(text.contains("--no-new-decisions"));
+
+        result["answerForm"]["flags"] = json!(["--custom"]);
+        add_form_limits(&mut result);
+        assert_eq!(result["answerForm"]["flags"], json!(["--custom"]));
+    }
 
     #[test]
     fn answer_form_limits_and_commands_match_text_and_json() {

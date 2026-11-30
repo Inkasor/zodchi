@@ -302,13 +302,37 @@ fn revise_replays_one_extra_pair_for_nits_and_important_findings() {
 
 #[test]
 fn existing_accept_and_stop_finish_without_extra_pair() {
-    for (answer, code, approved) in [("Accept with clarifications", 0, true), ("Stop", 2, false)] {
+    for (answer, code, approved) in [
+        ("Accept with clarifications", 0, true),
+        ("Stop", 2, false),
+        ("\n\nAccept with clarifications\n\n", 0, true),
+        ("\n\naccept\n\n", 0, true),
+        ("\n\nStop\n\n", 2, false),
+    ] {
         let f = Fixture::new("nit");
         let id = f.start();
         f.reply(&id, answer.as_bytes(), 0);
         let result = f.flow(&["design-brief", "--resume", &id], None, code);
         assert_eq!(result["approved"], approved);
         assert!(!f.turns().iter().any(|turn| turn["step"] == "fix 2"));
+    }
+}
+
+#[test]
+fn structured_revision_accepts_outer_blank_lines_and_bom() {
+    for answer in [
+        "revise\nanswer: Use ten.\n\n",
+        "\n\nrevise\nanswer: Use ten.",
+        "\u{feff}revise\nanswer: Use ten.\n",
+    ] {
+        let f = Fixture::new("nit");
+        let id = f.start();
+        f.reply(&id, answer.as_bytes(), 0);
+        let events = f.events(&id);
+        let event = events.iter().rev().find(|event| event["kind"] == "rerun").unwrap();
+        assert_eq!(event["ownerAnswer"], "revise\nanswer: Use ten.");
+        assert_eq!(event["parsedOwnerAnswer"]["choice"], "revise");
+        assert_eq!(event["parsedOwnerAnswer"]["fields"]["answer"][0], "Use ten.");
     }
 }
 

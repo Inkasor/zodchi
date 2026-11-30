@@ -135,10 +135,11 @@ fn handle_reply(journal: &mut Journal, target: &ReplyRun<'_>, reply: &Reply<'_>)
     }
     let form = answer_form(target.id, target.run, waiting.unwrap()).expect("review form");
     let raw = input::read_input(file, false)?;
-    let normalized = if raw.trim() == "Accept with clarifications" {
+    let trimmed = input::trim_reply(&raw);
+    let normalized = if trimmed == "Accept with clarifications" {
         "accept"
     } else {
-        raw.as_str()
+        trimmed
     };
     form.parse(
         normalized.as_bytes(),
@@ -147,7 +148,7 @@ fn handle_reply(journal: &mut Journal, target: &ReplyRun<'_>, reply: &Reply<'_>)
     )?;
     let text = input::scrub(
         target.config,
-        normalized.trim(),
+        normalized,
         &input::private_places(target.config, target.run),
     )?;
     let parsed = form.parse(

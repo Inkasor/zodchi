@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::Path;
 use zodchi_core::config::Config;
 use zodchi_core::util::{fail, iso, GatewayError, Result};
+use zodchi_flow_engine::answer_form::AnswerForm;
 
 #[allow(unused_imports)]
 pub(crate) use crate::input_common::{args_digest, args_match, model_context, scrub, Scrubber};
@@ -15,6 +16,16 @@ pub(crate) use crate::input_common::{args_digest, args_match, model_context, scr
 pub(crate) const MAX_INPUT_BYTES: usize = 32_768;
 pub(crate) const MAX_TEXT_CHARS: usize = 8_000;
 const MAX_MEDIA_INPUT_BYTES: usize = 8_192;
+
+pub(crate) fn trim_reply(raw: &str) -> &str {
+    raw.trim().trim_start_matches('\u{feff}').trim()
+}
+
+fn validate_form_input<'a>(raw: &'a str, form: &AnswerForm) -> Result<&'a str> {
+    let text = trim_reply(raw);
+    form.parse(text.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES)?;
+    Ok(text)
+}
 
 pub(crate) fn read_input(file: &str, media_reply: bool) -> Result<String> {
     read_input_from(fs::File::open(file)?, media_reply)
@@ -281,17 +292,14 @@ pub(crate) fn record_standard_reply(
         .and_then(|hook| hook(id, run, waiting));
     let raw = if form.is_some() && policy.read_text.is_none() && policy.media_decision.is_none() {
         let raw = read_input(file, false)?;
-        form.as_ref()
-            .unwrap()
-            .parse(raw.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES)?;
-        Some(raw)
+        Some(validate_form_input(&raw, form.as_ref().unwrap())?.to_owned())
     } else {
         None
     };
     let text = if let Some(read_text) = policy.read_text {
         read_text(journal, config, run, Path::new(file))?
     } else if let Some(raw) = &raw {
-        scrub(config, raw.trim(), &private_places(config, run))?
+        scrub(config, raw, &private_places(config, run))?
     } else {
         sanitized(config, run, file, policy.media_decision.is_some())?
     };
@@ -399,6 +407,44 @@ pub(crate) fn record_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zodchi_flow_engine::answer_form::{Choice, Field, FieldType};
+
+    #[test]
+    fn structured_input_uses_the_same_trimmed_text_for_validation_and_storage() {
+        let form = AnswerForm {
+            choices: vec![Choice {
+                name: "revise".into(),
+                description: "Revise".into(),
+                argument: None,
+                fields: vec![Field {
+                    name: "answer".into(),
+                    description: "Instruction".into(),
+                    kind: FieldType::Text,
+                    required: true,
+                    repeated: false,
+                }],
+            }],
+            command: vec![],
+            flags: vec![],
+            close_command: None,
+        };
+        let expected = "revise\nanswer: Use ten.";
+        for raw in [
+            "revise\nanswer: Use ten.\n\n",
+            "\n\nrevise\nanswer: Use ten.",
+            "\u{feff}revise\nanswer: Use ten.\n",
+            "\n\u{feff}\nrevise\nanswer: Use ten.\n\n",
+        ] {
+            let raw = read_input_from(raw.as_bytes(), false).unwrap();
+            let stored = validate_form_input(&raw, &form).unwrap();
+            assert_eq!(stored, expected);
+            let parsed = form.parse(stored.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES).unwrap();
+            assert_eq!(parsed.choice, "revise");
+            assert_eq!(parsed.fields["answer"][0], "Use ten.");
+        }
+        let oversized = format!("{}{}", " ".repeat(MAX_TEXT_CHARS), expected);
+        assert!(read_input_from(oversized.as_bytes(), false).is_err());
+    }
 
     #[test]
     fn reports_byte_limit_when_lookahead_splits_a_character() {
