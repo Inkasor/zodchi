@@ -22,6 +22,7 @@ Run it inside the repository the call is for: jobs are stored in its .agent-tmp/
   run      submit a job and wait for it        submit   submit and return at once
   expert   ask one or more independent experts
   wait     wait for a submitted job            job      print a job as it is now
+  accept <key>  explicitly accept a terminal job (no model call)
   status <key> [<key>...] [--json]             print status and elapsed time in seconds for each key
   roles    the roles a call from this repository can name
   check    open the thread of a role and print its sandbox and MCP servers (no model call)
@@ -42,6 +43,7 @@ Job options (run, submit):
   --model <id>  --effort low|medium|high|xhigh|max|ultra  --timeout-min <n>   replace what the role says
   --keep-thread / --no-keep-thread   keep (or not) the Codex thread of a work call so --resume can continue it
   --resume <key>           continue the thread of an earlier work job that kept it
+                           re-ask: zodchi run --resume <prior-key> --key <new-key> --prompt <file>
   --credits                let the call spend ChatGPT credits when every subscription's limit is used up
   --questions <file.json>  the questions of a decisions call; they replace those of the role
   --paid                   let a decisions call spend from the OpenAI API key
@@ -76,6 +78,7 @@ enum Command {
     Submit,
     Wait,
     Job,
+    Accept,
     Status,
     Work,
     Roles,
@@ -92,6 +95,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("submit", Command::Submit),
     ("wait", Command::Wait),
     ("job", Command::Job),
+    ("accept", Command::Accept),
     ("status", Command::Status),
     ("work", Command::Work),
     ("roles", Command::Roles),
@@ -316,6 +320,7 @@ impl Command {
             Self::Submit => &[CONFIG_FLAGS, ROLE_FLAGS, KEY_FLAG, JOB_FLAGS, SUBMIT_FLAGS],
             Self::Wait => &[CONFIG_FLAGS, KEY_FLAG, RESULT_FLAGS, WAIT_FLAGS],
             Self::Job | Self::Work => &[CONFIG_FLAGS, KEY_FLAG],
+            Self::Accept => &[CONFIG_FLAGS],
             Self::Check => &[CONFIG_FLAGS, ROLE_FLAGS],
             Self::Status => &[CONFIG_FLAGS, STATUS_FLAGS],
             Self::Roles | Self::Account => &[CONFIG_FLAGS],
@@ -350,6 +355,9 @@ fn usage() -> Value {
                 }
                 if command == Command::Work {
                     entry["internal"] = json!(true);
+                }
+                if command == Command::Accept {
+                    entry["arguments"] = json!([{ "name": "key", "valueKind": "job-key", "required": true }]);
                 }
                 entry
             }
@@ -477,17 +485,28 @@ fn gateway_help(name: &str, command: Command, args: &[String]) -> Option<String>
     while i < args.len() {
         let arg = &args[i];
         if HELP_ALIASES.contains(&arg.as_str()) {
-            let mut text = format!("Usage: zodchi {name} [options]");
+            let mut text = if command == Command::Accept {
+                format!("Usage: zodchi {name} <key> [options]\nExplicitly accept a terminal job; acceptance does not change its status.")
+            } else {
+                format!("Usage: zodchi {name} [options]")
+            };
             let mut section = "";
             let mut header = None;
             for line in USAGE.lines() {
-                if matches!(line, "Job options (run, submit):" | "Result options (run, wait):" | "Anywhere:")
-                    || line.starts_with("Expert options:")
+                if matches!(
+                    line,
+                    "Job options (run, submit):" | "Result options (run, wait):" | "Anywhere:"
+                ) || line.starts_with("Expert options:")
                 {
-                    section = if line.starts_with("Job options") { "job" }
-                        else if line.starts_with("Result options") { "result" }
-                        else if line.starts_with("Expert options") { "expert" }
-                        else { "anywhere" };
+                    section = if line.starts_with("Job options") {
+                        "job"
+                    } else if line.starts_with("Result options") {
+                        "result"
+                    } else if line.starts_with("Expert options") {
+                        "expert"
+                    } else {
+                        "anywhere"
+                    };
                     header = Some(line);
                     // The expert header also contains its first option descriptions.
                     if section != "expert" || command != Command::Expert {
@@ -501,18 +520,31 @@ fn gateway_help(name: &str, command: Command, args: &[String]) -> Option<String>
                     "job" => {
                         let option_line = line.starts_with("  --")
                             || (command == Command::Submit && line.starts_with("  submit --list "));
-                        matches!(command, Command::Run | Command::Submit | Command::Wait | Command::Job | Command::Work | Command::Check)
-                            && option_line && line.split("--").skip(1).all(|part| {
-                            let flag: String = part.chars()
-                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-                                .collect();
-                            command.flag_kind(&flag).is_some()
-                        })
+                        matches!(
+                            command,
+                            Command::Run
+                                | Command::Submit
+                                | Command::Wait
+                                | Command::Job
+                                | Command::Work
+                                | Command::Check
+                        ) && option_line
+                            && line.split("--").skip(1).all(|part| {
+                                let flag: String = part
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                                    .collect();
+                                command.flag_kind(&flag).is_some()
+                            })
                     }
-                    "result" => matches!(command, Command::Run | Command::Wait)
-                        && (line.starts_with("  --")
-                            || (command == Command::Wait
-                                && (line.starts_with("  wait (") || line.starts_with("                           wait for ")))),
+                    "result" => {
+                        matches!(command, Command::Run | Command::Wait)
+                            && (line.starts_with("  --")
+                                || (command == Command::Wait
+                                    && (line.starts_with("  wait (")
+                                        || line
+                                            .starts_with("                           wait for "))))
+                    }
                     "expert" => command == Command::Expert,
                     "anywhere" => line.starts_with("  --"),
                     _ => false,
@@ -527,14 +559,23 @@ fn gateway_help(name: &str, command: Command, args: &[String]) -> Option<String>
                     text.push('\n');
                     text.push_str(line);
                 }
+                if command == Command::Run && line.trim_start().starts_with("re-ask:") {
+                    text.push('\n');
+                    text.push_str(line);
+                }
             }
             return Some(text);
         }
-        let kind = arg.strip_prefix("--").and_then(|flag| command.flag_kind(flag));
-        if command == Command::Status {
+        let kind = arg
+            .strip_prefix("--")
+            .and_then(|flag| command.flag_kind(flag));
+        if command == Command::Status || command == Command::Accept {
             if kind == Some("directory") {
                 // Status accepts -h as a directory, but rejects a value beginning with --.
-                if args.get(i + 1).is_none_or(|value| value.is_empty() || value.starts_with("--")) {
+                if args
+                    .get(i + 1)
+                    .is_none_or(|value| value.is_empty() || value.starts_with("--"))
+                {
                     return None;
                 }
                 i += 2;
@@ -580,8 +621,13 @@ mod parse_tests {
 
     #[test]
     fn submit_help_uses_all_flags_from_usage() {
-        let entry = usage()["commands"].as_array().unwrap().iter()
-            .find(|entry| entry["name"] == "submit").unwrap().clone();
+        let entry = usage()["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "submit")
+            .unwrap()
+            .clone();
         for alias in HELP_ALIASES {
             let args = vec!["submit".to_string(), alias.to_string()];
             assert!(matches!(main_inner(&args, false), Ok(0)));
@@ -597,12 +643,19 @@ mod parse_tests {
     fn gateway_help_keeps_options_in_their_own_sections() {
         for alias in HELP_ALIASES {
             let args = vec![alias.to_string()];
-            for (name, command) in [("submit", Command::Submit), ("job", Command::Job), ("work", Command::Work)] {
+            for (name, command) in [
+                ("submit", Command::Submit),
+                ("job", Command::Job),
+                ("work", Command::Work),
+            ] {
                 let text = gateway_help(name, command, &args).unwrap();
                 assert!(text.contains("Job options (run, submit):"));
                 assert!(text.contains("--key"));
                 for unrelated in ["--frame", "--detach", "Expert options:", "wait (--any"] {
-                    assert!(!text.contains(unrelated), "{name} includes {unrelated}: {text}");
+                    assert!(
+                        !text.contains(unrelated),
+                        "{name} includes {unrelated}: {text}"
+                    );
                 }
             }
             let expert = gateway_help("expert", Command::Expert, &args).unwrap();
@@ -625,13 +678,19 @@ mod parse_tests {
         for alias in HELP_ALIASES {
             let args = vec!["--prompt".to_string(), alias.to_string()];
             assert!(gateway_help("submit", Command::Submit, &args).is_none());
-            assert_eq!(parse(Some(Command::Submit), &args).unwrap().get("prompt"), Some(alias));
+            assert_eq!(
+                parse(Some(Command::Submit), &args).unwrap().get("prompt"),
+                Some(alias)
+            );
         }
         let args = vec!["--quiet".to_string(), "--help".to_string()];
         assert!(gateway_help("submit", Command::Submit, &args).is_some());
         let args = vec!["--unknown".to_string()];
         assert!(gateway_help("submit", Command::Submit, &args).is_none());
-        assert_eq!(parse(Some(Command::Submit), &args).err().unwrap().0, "Unexpected argument: --unknown");
+        assert_eq!(
+            parse(Some(Command::Submit), &args).err().unwrap().0,
+            "Unexpected argument: --unknown"
+        );
     }
 
     #[test]
@@ -651,6 +710,135 @@ mod parse_tests {
             let args = vec!["release".to_string(), alias.to_string()];
             assert!(matches!(main_inner(&args, false), Ok(0)));
         }
+    }
+
+    #[test]
+    fn resume_acceptance_and_suspect_use_the_gateway_contract() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(".agent-tmp")
+            .join(format!("cli-resume-{}-{}", std::process::id(), now_ms()));
+        let jobs = root.join("jobs");
+        let prior = jobs.join("prior");
+        std::fs::create_dir_all(&prior).unwrap();
+        let cfg = Config {
+            root: None,
+            jobs_dir: Some(jobs.clone()),
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let previous = json!({
+            "key": "prior", "status": "suspect", "mode": "work", "keepThread": true,
+            "threadId": "thread-1", "account": "account-1",
+            "result": { "text": "What task?" },
+            "suspectReason": { "rule": "short_question_after_work", "commands": 20, "characters": 10 },
+            "executionSettings": {
+                "role": { "name": "worker", "mode": "work", "kind": "text", "model": "model-1",
+                          "effort": "medium", "sandbox": "read-only" },
+                "credits": true, "paid": false, "keepThread": true
+            }
+        });
+        std::fs::write(prior.join("final.json"), previous.to_string()).unwrap();
+        let prompt = root.join("prompt.md");
+        std::fs::write(&prompt, "Continue the task").unwrap();
+        let options = |key: &str, predecessor: &str| {
+            let mut o = Options::default();
+            o.values.insert("key".into(), key.into());
+            o.values.insert("resume".into(), predecessor.into());
+            o.values
+                .insert("prompt".into(), prompt.to_string_lossy().into_owned());
+            o
+        };
+        let args = vec![
+            "--resume".into(),
+            "prior".into(),
+            "--key".into(),
+            "next".into(),
+            "--prompt".into(),
+            prompt.to_string_lossy().into_owned(),
+            "--wait-sec".into(),
+            "0".into(),
+        ];
+        let o = parse(Some(Command::Run), &args).unwrap();
+        let req = request(&cfg, &o).unwrap();
+        assert_eq!(req.role, json!({}));
+        assert!(req.credits);
+        assert!(matches!(
+            run_command(&cfg, &o, false, false),
+            Ok(STILL_RUNNING)
+        ));
+        let created = job::job(&cfg, "next").unwrap();
+        assert_eq!(created["resumedFrom"], "prior");
+        assert_eq!(created["keepThread"], true);
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(jobs.join("next").join("request.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["resume"]["threadId"], "thread-1");
+        assert_eq!(stored["role"]["model"], "model-1");
+        assert_eq!(stored["role"]["effort"], "medium");
+        assert_eq!(stored["role"]["sandbox"], "read-only");
+        assert_eq!(stored["prompt"], "Continue the task\n");
+        assert_eq!(stored["credits"], true);
+        assert!(matches!(
+            run_command(&cfg, &o, false, false),
+            Ok(STILL_RUNNING)
+        ));
+        assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 2);
+        assert!(job::job(&cfg, "prior").unwrap()["acceptedAt"].is_null());
+
+        let mut overridden = options("override", "prior");
+        overridden.values.insert("effort".into(), "high".into());
+        let req = request(&cfg, &overridden).unwrap();
+        job::submit(&cfg, &req, false).unwrap();
+        assert_eq!(
+            job::job_settings(&cfg, "override").unwrap()["role"]["effort"],
+            "high"
+        );
+
+        assert!(is_terminal("suspect"));
+        assert_eq!(report_code(&previous), NOT_APPROVED);
+        let waited = job::wait(&cfg, "prior", Duration::ZERO).unwrap();
+        assert_eq!(report_code(&waited), NOT_APPROVED);
+        assert_eq!(waited["suspectReason"]["commands"], 20);
+        let first = job::accept(&cfg, "prior").unwrap();
+        assert!(first["acceptedAt"].as_str().is_some());
+        assert_eq!(first["status"], "suspect");
+        assert_eq!(job::accept(&cfg, "prior").unwrap(), first);
+        assert_eq!(first["result"], previous["result"]);
+        assert_eq!(first["threadId"], "thread-1");
+        assert!(accept_args(&["prior".into()]).is_ok());
+        assert!(accept_args(&["../bad".into()]).is_err());
+        assert!(gateway_help("accept", Command::Accept, &["--help".into()])
+            .unwrap()
+            .contains("accept <key>"));
+
+        assert!(request(&cfg, &options("missing", "absent")).is_err());
+        assert!(request(&cfg, &options("bad/key", "prior")).is_err());
+        let mut ineligible = previous.clone();
+        ineligible["status"] = json!("failed");
+        std::fs::write(prior.join("final.json"), ineligible.to_string()).unwrap();
+        let rejected = request(&cfg, &options("rejected", "prior")).unwrap();
+        assert!(job::submit(&cfg, &rejected, false).is_err());
+        assert!(!jobs.join("rejected").exists());
+        assert!(!jobs.join("missing").exists());
+        let mut no_thread = previous.clone();
+        no_thread["threadId"] = Value::Null;
+        std::fs::write(prior.join("final.json"), no_thread.to_string()).unwrap();
+        let rejected = request(&cfg, &options("no-thread", "prior")).unwrap();
+        assert!(job::submit(&cfg, &rejected, false).is_err());
+        assert!(!jobs.join("no-thread").exists());
+        let mut no_settings = previous.clone();
+        no_settings["executionSettings"] = Value::Null;
+        std::fs::write(prior.join("final.json"), no_settings.to_string()).unwrap();
+        assert!(request(&cfg, &options("no-settings", "prior")).is_err());
+        assert!(!jobs.join("no-settings").exists());
+        std::fs::remove_dir_all(&prior).unwrap();
+        assert!(!submit_one(&cfg, &o, false).unwrap().2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -685,6 +873,34 @@ fn role(cfg: &Config, o: &Options) -> Result<Value> {
     )
 }
 
+// A resume supplies only explicit role overrides; core merges them into the stored role.
+fn resume_role(cfg: &Config, o: &Options) -> Result<Value> {
+    if o.get("role").is_some() {
+        return role(cfg, o);
+    }
+    let mut overrides = serde_json::Map::new();
+    for name in ["model", "effort"] {
+        if let Some(value) = o.get(name) {
+            overrides.insert(name.into(), json!(value));
+        }
+    }
+    if let Some(value) = o.get("timeout-min") {
+        let minutes = value
+            .parse::<f64>()
+            .map_err(|_| GatewayError(format!("--timeout-min is a number: {value}")))?;
+        if !minutes.is_finite() {
+            return fail("--timeout-min must be finite");
+        }
+        overrides.insert("timeoutMin".into(), json!(minutes));
+    }
+    if let Some(file) = o.get("questions") {
+        let questions: Value = serde_json::from_slice(&read_file(file, "the questions")?)
+            .map_err(|_| GatewayError(format!("The questions are not JSON: {file}")))?;
+        overrides.insert("questions".into(), questions);
+    }
+    Ok(Value::Object(overrides))
+}
+
 fn request(cfg: &Config, o: &Options) -> Result<Request> {
     let Some(prompt) = o.get("prompt") else {
         return fail("--prompt <file> is required");
@@ -692,6 +908,34 @@ fn request(cfg: &Config, o: &Options) -> Result<Request> {
     if o.has("keep-thread") && o.has("no-keep-thread") {
         return fail("--keep-thread and --no-keep-thread exclude each other");
     }
+    let (role, credits, paid) = if let Some(previous) = o.get("resume") {
+        let key = o.get("key").unwrap_or("");
+        if !is_key(key) || !is_key(previous) {
+            return fail("--resume and --key require valid job keys");
+        }
+        // A replay can use its own settings even after the predecessor is reclaimed.
+        let settings_key = match job::job(cfg, key) {
+            Ok(existing) if existing["resumedFrom"].as_str() == Some(previous) => key,
+            _ => previous,
+        };
+        let settings = job::job_settings(cfg, settings_key)?;
+        if !settings["role"].is_object() {
+            return fail(format!("Job {settings_key} has no stored role."));
+        }
+        let inherited_credits = settings["credits"].as_bool().ok_or_else(|| {
+            GatewayError(format!("Job {settings_key} has no stored credits setting."))
+        })?;
+        let inherited_paid = settings["paid"].as_bool().ok_or_else(|| {
+            GatewayError(format!("Job {settings_key} has no stored paid setting."))
+        })?;
+        (
+            resume_role(cfg, o)?,
+            o.has("credits") || inherited_credits,
+            o.has("paid") || inherited_paid,
+        )
+    } else {
+        (role(cfg, o)?, o.has("credits"), o.has("paid"))
+    };
     let mut attachments = Vec::new();
     for file in &o.attach {
         attachments.push((file.replace('\\', "/"), read_file(file, "the attachment")?));
@@ -699,15 +943,15 @@ fn request(cfg: &Config, o: &Options) -> Result<Request> {
     let text = String::from_utf8_lossy(&read_file(prompt, "the prompt")?).into_owned();
     Ok(Request {
         key: o.get("key").unwrap_or("").to_string(),
-        role: role(cfg, o)?,
+        role,
         prompt: compose_prompt(&text, &attachments)?,
         images: o
             .image
             .iter()
             .map(|f| read_file(f, "the image"))
             .collect::<Result<_>>()?,
-        credits: o.has("credits"),
-        paid: o.has("paid"),
+        credits,
+        paid,
         resume: o.get("resume").map(String::from),
         keep_thread: if o.has("keep-thread") {
             Some(true)
@@ -727,6 +971,16 @@ fn provider(options: &Options) -> Result<&str> {
         "claude" => fail("--provider claude needs an explicit --model."),
         _ => fail("--provider must be codex or claude."),
     }
+}
+
+fn submit_one(
+    cfg: &Config,
+    options: &Options,
+    spawn_worker: bool,
+) -> Result<(Request, Value, bool)> {
+    let req = request(cfg, options)?;
+    let (current, created) = job::submit_for(cfg, &req, spawn_worker, provider(options)?)?;
+    Ok((req, current, created))
 }
 
 fn read_list(file: &str) -> Result<Value> {
@@ -1009,7 +1263,12 @@ fn wait_batch(cfg: &Config, options: &Options) -> Result<u8> {
         } else {
             pending.push(key);
         }
-        jobs.push(json!({ "key": key, "status": status, "elapsedSeconds": elapsed_seconds(&job), "written": written }));
+        let mut row = json!({ "key": key, "status": status, "elapsedSeconds": elapsed_seconds(&job), "written": written });
+        if status == "suspect" {
+            row["result"] = job["result"].clone();
+            row["suspectReason"] = job["suspectReason"].clone();
+        }
+        jobs.push(row);
     }
     let timed_out = if all {
         !pending.is_empty()
@@ -1043,11 +1302,44 @@ fn report(current: &Value, extra: Value) -> u8 {
         }
     }
     print(&out);
+    report_code(current)
+}
+
+fn report_code(current: &Value) -> u8 {
     match current.get("status").and_then(Value::as_str).unwrap_or("") {
         "succeeded" => 0,
         s if is_terminal(s) => NOT_APPROVED,
         _ => STILL_RUNNING,
     }
+}
+
+fn accept_args(args: &[String]) -> Result<(String, Options)> {
+    let mut options = Options::default();
+    let mut key = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(name) = args[i].strip_prefix("--") {
+            if !matches!(name, "root" | "context") || options.get(name).is_some() {
+                return fail(format!("Unexpected accept option: --{name}"));
+            }
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| GatewayError(format!("--{name} requires a directory")))?;
+            options.values.insert(name.into(), value.clone());
+            i += 2;
+        } else {
+            if key.is_some() || !is_key(&args[i]) {
+                return fail("accept needs exactly one valid job key");
+            }
+            key = Some(args[i].clone());
+            i += 1;
+        }
+    }
+    Ok((
+        key.ok_or_else(|| GatewayError("accept needs a job key".into()))?,
+        options,
+    ))
 }
 
 fn wait_and_report(
@@ -1074,6 +1366,11 @@ fn wait_and_report(
         }
     }
     Ok(code)
+}
+
+fn run_command(cfg: &Config, options: &Options, agent: bool, spawn_worker: bool) -> CliResult<u8> {
+    let (req, _, created) = submit_one(cfg, options, spawn_worker)?;
+    wait_and_report(cfg, options, &req.key, json!({ "created": created }), agent)
 }
 
 #[derive(Default)]
@@ -1219,6 +1516,18 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
     if command == Some(Command::Status) {
         return status(&args[1..], agent);
     }
+    if command == Some(Command::Accept) {
+        let (key, o) =
+            accept_args(&args[1..]).map_err(|error| Failure::wrong_call(error, COMMAND_FAILED))?;
+        let cfg = Config::for_cli(
+            o.get("root").map(Path::new),
+            o.get("context").map(Path::new),
+            agent,
+        )?;
+        let accepted = job::accept(&cfg, &key)?;
+        print(&json!({ "accepted": true, "job": accepted }));
+        return Ok(0);
+    }
     if agent && command.is_none() {
         return Err(Failure::wrong_call(
             GatewayError(USAGE.into()),
@@ -1234,15 +1543,10 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
     )?;
     match command {
         Some(Command::Expert) => expert::run(&cfg, &o, agent),
-        Some(Command::Run) => {
-            let req = request(&cfg, &o)?;
-            let (_, created) = job::submit_for(&cfg, &req, true, provider(&o)?)?;
-            wait_and_report(&cfg, &o, &req.key, json!({ "created": created }), agent)
-        }
+        Some(Command::Run) => run_command(&cfg, &o, agent, true),
         Some(Command::Submit) if o.get("list").is_some() => Ok(submit_list(&cfg, &o)?),
         Some(Command::Submit) => {
-            let req = request(&cfg, &o)?;
-            let (current, created) = job::submit_for(&cfg, &req, true, provider(&o)?)?;
+            let (req, current, created) = submit_one(&cfg, &o, true)?;
             if o.has("quiet") {
                 println!("{} {}", req.key, current["status"].as_str().unwrap_or(""));
             } else {
@@ -1294,7 +1598,7 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
             println!("{USAGE}");
             Ok(COMMAND_FAILED)
         }
-        Some(Command::Release | Command::Flow | Command::Status) => {
+        Some(Command::Release | Command::Flow | Command::Status | Command::Accept) => {
             unreachable!("handled before job parsing")
         }
     }
