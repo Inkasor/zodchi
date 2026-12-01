@@ -16,7 +16,8 @@ fn git_command() -> Command {
     let command = {
         use std::os::windows::process::CommandExt;
         let mut command = command;
-        if std::env::var_os("ZODCHI_GIT_CONSOLE").as_deref() != Some(std::ffi::OsStr::new("window")) {
+        if std::env::var_os("ZODCHI_GIT_CONSOLE").as_deref() != Some(std::ffi::OsStr::new("window"))
+        {
             // Avoid a console host per Git start; Git starts its own children detached too.
             command.creation_flags(0x0000_0008);
         }
