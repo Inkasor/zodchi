@@ -65,6 +65,18 @@ pub fn flow_review_ledger_deferred(
             result["openFindings"] == json!([]),
         )?;
         w.assertion(
+            "the approved result names the deferred finding and its follow-up".into(),
+            result["deferredFindings"] == json!([{
+                "id": "F2", "severity": "important", "firstRound": 2,
+                "finding": "F2 important src/other.mjs:1: no comment says what clamp keeps"
+            }])
+                && result["next"].as_str().is_some_and(|next| {
+                    next.contains("not fixed")
+                        && next.contains("new package")
+                        && next.contains("owner's acceptance")
+                }),
+        )?;
+        w.assertion(
             "the deferred finding remains visible in the ledger".into(),
             f2.and_then(|entry| entry["history"].as_array())
                 .is_some_and(|history| {
@@ -77,6 +89,16 @@ pub fn flow_review_ledger_deferred(
         w.assertion(
             "status exposes the retained finding".into(),
             status.is_some_and(|value| value.to_string().contains(r#""F2""#)),
+        )?;
+        let (code, short, _) = w.command_with_env(
+            exe,
+            &["flow".into(), "status".into(), run, "--short".into()],
+            &f.repo,
+            &[("ZODCHI_AGENT", "0")],
+        )?;
+        w.assertion(
+            "short status reports the number of deferred findings".into(),
+            code == 0 && short.contains("approved · 1 deferred"),
         )
     })
 }

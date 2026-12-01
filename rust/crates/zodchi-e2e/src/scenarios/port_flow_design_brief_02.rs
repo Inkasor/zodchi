@@ -272,8 +272,8 @@ pub fn flow_design_brief_decision(
             .collect::<Vec<_>>();
         equal(w, "decisions retain placeholders for fully screened fields without the withheld text",
             json!(screened), json!([
-                ["Who should review the draft?", ["A maintainer", "[removed by screening: private-word]"], null, null],
-                ["[removed by screening: private-word]", ["The scope", "The checks"], null, null],
+                ["Who should review the draft?", ["A maintainer"], true, 1],
+                ["Question 4 withheld by screening.", ["The scope", "The checks"], true, 0],
             ]))?;
         check(
             w,
