@@ -458,17 +458,15 @@ impl CheckSlot {
                 recover.push((files, previous));
             }
         }
-        // Recover under all applicable locks. A prior engine may have mirrored one child to several receipts.
-        let mut settled_children = Vec::new();
+        // Inspect every descendant before settling any process, including the outer child.
+        let mut descendants = Vec::new();
         for (_, previous) in &recover {
-            let child = &previous["child"];
-            if !child.is_null() && !settled_children.contains(child) {
-                settle_process(child, child["step"].as_str().unwrap_or(step))?;
-                settled_children.push(child.clone());
-            }
+            collect_descendant_dirs(previous, &mut descendants)?;
         }
-        for (files, previous) in recover {
-            reclaim_descendant_dir(&previous)?;
+        reclaim_descendant_dirs(&recover, descendants, step, |child, step| {
+            settle_process(child, step).map(|_| ())
+        })?;
+        for (files, _) in recover {
             slot.publish_acquired(files)?;
         }
         // A previous holder can finish before its receipt is observed.
@@ -679,7 +677,11 @@ impl CheckSlot {
 }
 
 // Every generation is a sibling under the original holder's check root.
-fn reclaim_descendant_dir(owner: &Value) -> Result<()> {
+// Keep the locks and receipts until all reachable chains have been inspected.
+fn collect_descendant_dirs(
+    owner: &Value,
+    held: &mut Vec<(PathBuf, Option<File>, Option<Value>)>,
+) -> Result<()> {
     if owner["descendantSlot"].is_null() {
         return Ok(());
     }
@@ -696,8 +698,8 @@ fn reclaim_descendant_dir(owner: &Value) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let mut previous = owner.clone();
-    let mut held: Vec<(PathBuf, Option<File>)> = Vec::new();
-    loop {
+    // A corrupt chain must not keep recovery walking indefinitely.
+    for _ in 0..256 {
         let name = previous["descendantSlot"].as_str().unwrap_or("");
         let valid = name.strip_prefix(".nested-slot-").is_some_and(|nonce| {
             nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -706,7 +708,7 @@ fn reclaim_descendant_dir(owner: &Value) -> Result<()> {
             break;
         }
         let path = root.join(name);
-        if held.iter().any(|(visited, _)| *visited == path) {
+        if held.iter().any(|(visited, _, _)| *visited == path) {
             break;
         }
         match fs::symlink_metadata(&path) {
@@ -741,7 +743,6 @@ fn reclaim_descendant_dir(owner: &Value) -> Result<()> {
             Ok(meta) if ordinary_file(&meta) => read_slot_receipt(&receipt_path),
             _ => SlotReceipt::Damaged,
         };
-        held.push((path, lock));
         match receipt {
             SlotReceipt::Owner(next) => {
                 let child = &next["child"];
@@ -752,18 +753,45 @@ fn reclaim_descendant_dir(owner: &Value) -> Result<()> {
                         .is_none()
                         || child["start"].as_str().is_none_or(str::is_empty))
                 {
+                    held.push((path, lock, None));
                     break;
                 }
-                if !child.is_null() {
-                    settle_process(child, child["step"].as_str().unwrap_or("?"))?;
-                }
+                let child = (!child.is_null()).then(|| child.clone());
+                held.push((path, lock, child));
                 previous = next;
             }
-            SlotReceipt::Missing | SlotReceipt::Damaged => break,
+            SlotReceipt::Missing | SlotReceipt::Damaged => {
+                held.push((path, lock, None));
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reclaim_descendant_dirs(
+    recover: &[(SlotFiles, Value)],
+    mut held: Vec<(PathBuf, Option<File>, Option<Value>)>,
+    step: &str,
+    mut settle: impl FnMut(&Value, &str) -> Result<()>,
+) -> Result<()> {
+    // Settle every child before releasing any descendant lock or removing a directory.
+    // A prior engine may have mirrored one child to several outer receipts.
+    let mut settled_children = Vec::new();
+    for (_, previous) in recover {
+        let child = &previous["child"];
+        if !child.is_null() && !settled_children.contains(child) {
+            settle(child, child["step"].as_str().unwrap_or(step))?;
+            settled_children.push(child.clone());
+        }
+    }
+    for (_, _, child) in &held {
+        if let Some(child) = child {
+            settle(child, child["step"].as_str().unwrap_or("?"))?;
         }
     }
     // Windows cannot remove an open lock file. Keep all ancestor locks until their descendants are gone.
-    while let Some((path, lock)) = held.pop() {
+    while let Some((path, lock, _)) = held.pop() {
         drop(lock);
         clear_export(&path)?;
     }
@@ -2976,6 +3004,113 @@ mod tests {
     }
 
     #[test]
+    fn recovery_settles_outer_child_before_unlocking_or_removing_descendants() {
+        struct ChildGuard {
+            stop: std::sync::mpsc::Sender<()>,
+            waiter: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.stop.send(());
+                if let Some(waiter) = self.waiter.take() {
+                    let _ = waiter.join();
+                }
+            }
+        }
+
+        let fixture = Fixture::new();
+        let (first_dir, second_dir) = abandoned_two_generations(&fixture);
+        let ready_path = fixture.0.join("outer-child-ready");
+        let mut command = command_without_window(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "checks::tests::descendant_recovery_command"])
+            .env("ZODCHI_TEST_DESCENDANT_READY", &ready_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        let (stop, stopping) = std::sync::mpsc::channel();
+        let (finished, exit) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let _ = finished.send(true);
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = finished.send(false);
+                    break;
+                }
+            }
+            if stopping.recv_timeout(Duration::from_millis(25)).is_ok() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = finished.send(false);
+                break;
+            }
+        });
+        let guard = ChildGuard {
+            stop,
+            waiter: Some(waiter),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_path.exists() && Instant::now() < deadline {
+            pause(25);
+        }
+        let ready = ready_path.exists();
+        let start = ready.then(|| process_start(pid)).flatten();
+        let mut observed = Vec::new();
+        let recovery = start.as_ref().map(|start| -> Result<()> {
+            let files = open_slot_in(&fixture.0.join("locks"))?;
+            files
+                .lock
+                .try_lock()
+                .map_err(|error| GatewayError(format!("{error:?}")))?;
+            let mut previous = read_stored(&files.receipt)
+                .ok_or_else(|| GatewayError("missing outer receipt".into()))?;
+            previous["child"] = json!({ "pid": pid, "start": start, "step": "verify" });
+            write_json_atomic(&files.receipt, &previous)?;
+            let recover = vec![(files, previous)];
+            let mut held = Vec::new();
+            collect_descendant_dirs(&recover[0].1, &mut held)?;
+            reclaim_descendant_dirs(&recover, held, "verify", |child, step| {
+                let paths = [&first_dir, &second_dir];
+                let directories_exist = paths.iter().all(|path| path.is_dir());
+                let locks_held = paths.iter().all(|path| {
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(path.join("check-slot.lock"))
+                        .ok()
+                        .is_some_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)))
+                });
+                observed.push((directories_exist, locks_held));
+                settle_process(child, step).map(|_| ())
+            })
+        });
+        let settled = exit.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+        drop(guard);
+        pause(100);
+        let removed = !first_dir.exists() && !second_dir.exists();
+
+        assert!(ready, "the outer command did not start");
+        assert!(start.is_some(), "the outer command could not be identified");
+        assert!(recovery.is_some_and(|result| result.is_ok()), "recovery failed");
+        assert!(settled, "the outer command was not settled by recovery");
+        assert_eq!(observed, vec![(true, true)]);
+        assert!(removed, "a descendant directory remained or was recreated");
+    }
+
+    #[test]
     fn recovery_preserves_both_generations_when_the_deeper_slot_is_busy() {
         let fixture = Fixture::new();
         let (first_dir, second_dir) = abandoned_two_generations(&fixture);
@@ -2992,6 +3127,135 @@ mod tests {
         assert!(second_dir.join("check-slot.json").is_file());
         assert!(fixture.0.join("locks/check-slot.json").is_file());
         drop(busy);
+        let slot = fixture.acquire(&mut next, "verify");
+        drop(slot);
+        assert!(!first_dir.exists());
+        assert!(!second_dir.exists());
+    }
+
+    #[test]
+    fn busy_deeper_slot_preserves_live_ancestor_child_and_receipts() {
+        struct ChildGuard {
+            stop: std::sync::mpsc::Sender<()>,
+            waiter: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.stop.send(());
+                if let Some(waiter) = self.waiter.take() {
+                    let _ = waiter.join();
+                }
+            }
+        }
+
+        let fixture = Fixture::new();
+        let (first_dir, second_dir) = abandoned_two_generations(&fixture);
+        let busy = open_slot_in(&second_dir).unwrap();
+        busy.lock.try_lock().unwrap();
+        let ready_path = fixture.0.join("busy-child-ready");
+        let mut command = command_without_window(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "checks::tests::descendant_recovery_command"])
+            .env("ZODCHI_TEST_DESCENDANT_READY", &ready_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        let (stop, stopping) = std::sync::mpsc::channel();
+        let (finished, exit) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let _ = finished.send(true);
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = finished.send(false);
+                    break;
+                }
+            }
+            if stopping.recv_timeout(Duration::from_millis(25)).is_ok() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = finished.send(false);
+                break;
+            }
+        });
+        let guard = ChildGuard {
+            stop,
+            waiter: Some(waiter),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_path.exists() && Instant::now() < deadline {
+            pause(25);
+        }
+        let ready = ready_path.exists();
+        let start = ready.then(|| process_start(pid)).flatten();
+        let outer_receipt = fixture.0.join("locks/check-slot.json");
+        let first_receipt = first_dir.join("check-slot.json");
+        let second_receipt = second_dir.join("check-slot.json");
+        let mut next = fixture.journal("next");
+        let observed = start.as_ref().map(|start| {
+            for receipt in [&outer_receipt, &first_receipt] {
+                let mut previous = read_stored(receipt).unwrap();
+                previous["child"] = json!({ "pid": pid, "start": start, "step": "verify" });
+                write_json_atomic(receipt, &previous).unwrap();
+            }
+            let before: Vec<_> = [&outer_receipt, &first_receipt, &second_receipt]
+                .iter()
+                .map(|path| fs::read(path).unwrap())
+                .collect();
+            let files = open_slot_in(&fixture.0.join("locks")).unwrap();
+            let error = CheckSlot::acquire_open(&fixture.0, &mut next, "verify", 1, vec![files])
+                .err()
+                .map(|error| error.to_string());
+            let after: Vec<_> = [&outer_receipt, &first_receipt, &second_receipt]
+                .iter()
+                .map(|path| fs::read(path).ok())
+                .collect();
+            (
+                before,
+                after,
+                error,
+                first_dir.is_dir(),
+                second_dir.is_dir(),
+            )
+        });
+        let still_running = matches!(
+            exit.recv_timeout(Duration::from_millis(300)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(guard);
+        drop(busy);
+
+        assert!(ready, "the nested command did not start");
+        assert!(start.is_some(), "the nested command could not be identified");
+        assert!(still_running, "recovery ended the nested command");
+        let (before, after, error, first_exists, second_exists) = observed.unwrap();
+        assert!(error.is_some_and(|error| error.contains("still in use")));
+        assert_eq!(after, before.into_iter().map(Some).collect::<Vec<_>>());
+        assert!(first_exists && second_exists);
+    }
+
+    #[test]
+    fn recovery_stops_at_a_descendant_cycle() {
+        let fixture = Fixture::new();
+        let (first_dir, second_dir) = abandoned_two_generations(&fixture);
+        let receipt = second_dir.join("check-slot.json");
+        let mut previous = read_stored(&receipt).unwrap();
+        previous["descendantSlot"] = json!(first_dir.file_name().unwrap().to_str().unwrap());
+        write_json_atomic(&receipt, &previous).unwrap();
+
+        let mut next = fixture.journal("next");
         let slot = fixture.acquire(&mut next, "verify");
         drop(slot);
         assert!(!first_dir.exists());
