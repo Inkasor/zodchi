@@ -60,15 +60,24 @@ pub(super) fn usable_slug(slug: &str) -> bool {
 pub(super) fn workspace_slot_dirs(
     home: &Path,
     dirs: &[PathBuf],
-    nested: bool,
+    workspace: CheckWorkspace<'_>,
 ) -> Result<Vec<PathBuf>> {
     let mut selected = dirs.to_vec();
-    // Every outer numbered holder publishes its lane under the home, including
-    // Shared holders on higher numbers that still use the legacy workspace.
-    if !nested {
+    if matches!(workspace, CheckWorkspace::PerSlot(_)) {
         selected.push(std::path::absolute(home)?.join("locks"));
     }
     canonical_slot_dirs(&selected)
+}
+
+pub(super) fn candidate_slot_dirs<'a>(
+    dirs: &'a [PathBuf],
+    legacy_dir: Option<&'a Path>,
+    number: usize,
+) -> impl Iterator<Item = &'a Path> + 'a {
+    dirs.iter().map(PathBuf::as_path).chain(
+        legacy_dir
+            .filter(move |legacy| number == 1 && !dirs.iter().any(|dir| dir.as_path() == *legacy)),
+    )
 }
 
 impl CheckSlot {
@@ -106,7 +115,7 @@ impl CheckSlot {
 pub(super) fn scan_other_slots(
     dirs: &[PathBuf],
     home: &Path,
-    nested: bool,
+    legacy_dir: Option<&Path>,
     number: usize,
     workspace: CheckWorkspace<'_>,
     step: &str,
@@ -120,7 +129,7 @@ pub(super) fn scan_other_slots(
         let mut busy = false;
         let mut blocker = None;
         let mut recover_needed = false;
-        for dir in dirs {
+        for dir in candidate_slot_dirs(dirs, legacy_dir, other) {
             let Some(files) = existing_slot_in(dir, other)? else {
                 continue;
             };
@@ -142,11 +151,7 @@ pub(super) fn scan_other_slots(
                             if is_current_holder(&owner)
                                 && !workspace.conflicts(&owner, number, other) => {}
                         SlotReceipt::Owner(mut owner) if is_current_holder(&owner) => {
-                            if other == 1
-                                && !nested
-                                && *dir == fs::canonicalize(home.join("locks"))?
-                                && owner["home"].is_null()
-                            {
+                            if other == 1 && Some(dir) == legacy_dir && owner["home"].is_null() {
                                 owner["home"] = json!(home.display().to_string());
                             }
                             blocker = Some(owner);

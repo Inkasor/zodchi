@@ -1,4 +1,6 @@
-use super::slot_workspaces::{scan_other_slots, usable_slug, workspace_slot_dirs};
+use super::slot_workspaces::{
+    candidate_slot_dirs, scan_other_slots, usable_slug, workspace_slot_dirs,
+};
 use super::*;
 
 impl Drop for CheckSlot {
@@ -415,7 +417,7 @@ impl CheckSlot {
         }
         let repo = workspace.repo();
         if count > 1 && repo.is_some() {
-            let dirs = workspace_slot_dirs(home, slot_dirs, nested)?;
+            let dirs = workspace_slot_dirs(home, slot_dirs, workspace)?;
             return Self::acquire_numbered(
                 home, journal, step, attempt, &dirs, nested, count, workspace,
             );
@@ -439,6 +441,12 @@ impl CheckSlot {
         workspace: CheckWorkspace<'_>,
     ) -> Result<Self> {
         let home = std::path::absolute(home)?;
+        let legacy_dirs = if nested {
+            Vec::new()
+        } else {
+            canonical_slot_dirs(&[home.join("locks")])?
+        };
+        let legacy_dir = legacy_dirs.first().map(PathBuf::as_path);
         let pid = std::process::id();
         let owner = json!({ "runId": journal.dir.file_name().and_then(|n| n.to_str()),
             "home": home.display().to_string(), "repoSlug": workspace.repo(), "step": step,
@@ -477,7 +485,7 @@ impl CheckSlot {
                 for number in 1..=count {
                     let mut candidate = Vec::new();
                     let mut complete = true;
-                    for dir in dirs {
+                    for dir in candidate_slot_dirs(dirs, legacy_dir, number) {
                         let files = open_numbered_slot(dir, number)?;
                         match files.lock.try_lock() {
                             Ok(()) => candidate.push(files),
@@ -486,8 +494,7 @@ impl CheckSlot {
                                     read_slot_receipt(&files.receipt)
                                 {
                                     if number == 1
-                                        && !nested
-                                        && *dir == fs::canonicalize(home.join("locks"))?
+                                        && Some(dir) == legacy_dir
                                         && owner["home"].is_null()
                                     {
                                         owner["home"] = json!(home.display().to_string());
@@ -505,10 +512,11 @@ impl CheckSlot {
                             Err(TryLockError::Error(error)) => return Err(error.into()),
                         }
                     }
-                    if !complete {
+                    if !complete || candidate.is_empty() {
                         continue;
                     }
-                    let conflict = scan_other_slots(dirs, &home, nested, number, workspace, step)?;
+                    let conflict =
+                        scan_other_slots(dirs, &home, legacy_dir, number, workspace, step)?;
                     if let Some(holder) = conflict {
                         if holder.is_some() {
                             observed = holder;
@@ -600,7 +608,6 @@ impl CheckSlot {
             .iter()
             .filter_map(|files| files.receipt.parent().map(Path::to_path_buf))
             .collect();
-        let scan_dirs = workspace_slot_dirs(&home, &dirs, nested)?;
         let mut first = Some(opened);
         let mut contended = false;
         let mut waiting = false;
@@ -701,7 +708,7 @@ impl CheckSlot {
             }
             let mut gates = Vec::new();
             let mut gate_busy = false;
-            for dir in &scan_dirs {
+            for dir in &dirs {
                 let lock = match OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -722,9 +729,9 @@ impl CheckSlot {
             }
             let conflict = if !gate_busy && !gates.is_empty() {
                 scan_other_slots(
-                    &scan_dirs,
+                    &dirs,
                     &home,
-                    nested,
+                    None,
                     1,
                     CheckWorkspace::Shared(slot.owner["repoSlug"].as_str()),
                     step,
