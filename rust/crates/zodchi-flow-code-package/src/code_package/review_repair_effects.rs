@@ -365,7 +365,13 @@ fn validate_proposal(
         writes.push(identity);
         match (&facts[&write.path], &write.before) {
             (PathFact::Absent, None) => (),
-            (PathFact::Regular { blob, is_text: true }, Some(before)) if blob == before => (),
+            (
+                PathFact::Regular {
+                    blob,
+                    is_text: true,
+                },
+                Some(before),
+            ) if blob == before => (),
             _ => return fail("repair preimage differs from tree"),
         }
     }
@@ -489,13 +495,13 @@ fn check_boundary(git: &Git, input: &RrInput<'_>, plan: &patch::Plan) -> Result<
             .transpose()?;
         let pinned = match entry {
             None => None,
-            Some((mode, kind, id))
-                if kind == "blob" && (mode == "100644" || mode == "100755") =>
-            {
+            Some((mode, kind, id)) if kind == "blob" && (mode == "100644" || mode == "100755") => {
                 #[cfg(unix)]
-                if live.as_ref().and_then(|(_, bits)| *bits).is_some_and(|bits| {
-                    (bits & 0o100 != 0) != (mode == "100755")
-                }) {
+                if live
+                    .as_ref()
+                    .and_then(|(_, bits)| *bits)
+                    .is_some_and(|bits| (bits & 0o100 != 0) != (mode == "100755"))
+                {
                     return fail("executable mode changed");
                 }
                 Some(id)
@@ -504,10 +510,13 @@ fn check_boundary(git: &Git, input: &RrInput<'_>, plan: &patch::Plan) -> Result<
         };
         #[cfg(unix)]
         if plan.writes.contains_key(path)
-            && live.as_ref().and_then(|(_, bits)| *bits).is_some_and(|bits| {
-                (bits & 0o100 != 0) != plan.exec.contains(path)
-                    || (plan.before.get(path) == Some(&None) && bits & 0o111 != 0)
-            })
+            && live
+                .as_ref()
+                .and_then(|(_, bits)| *bits)
+                .is_some_and(|bits| {
+                    (bits & 0o100 != 0) != plan.exec.contains(path)
+                        || (plan.before.get(path) == Some(&None) && bits & 0o111 != 0)
+                })
         {
             return fail("repair executable mode changed");
         }
@@ -547,7 +556,11 @@ fn replace_files(git: &Git, plan: &patch::Plan) -> Result<()> {
         let mut created = None;
         for index in 0..1000 {
             let tmp = parent.join(format!(".zodchi-rr-{}-{index}.tmp", std::process::id()));
-            match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
                 Ok(file) => {
                     created = Some((tmp, file));
                     break;
@@ -685,9 +698,11 @@ pub(super) fn rr_apply_effect(
                 }
                 let entry = tree_entry(git, input.tree, &write.path)?
                     .ok_or_else(|| GatewayError("missing tree entry".into()))?;
-                if plan.modes.get(&write.path).is_some_and(|bits| {
-                    (bits & 0o100 != 0) != (entry.0 == "100755")
-                }) {
+                if plan
+                    .modes
+                    .get(&write.path)
+                    .is_some_and(|bits| (bits & 0o100 != 0) != (entry.0 == "100755"))
+                {
                     return fail("saved mode differs from tree");
                 }
                 if entry.0 == "100755" {
@@ -808,7 +823,9 @@ impl RrApplyLog for RunLog<'_> {
                 return fail("repair artifact metadata differs");
             }
             let mut data = event["rrData"].clone();
-            if !data.as_object().is_some_and(|object| object.contains_key("plan"))
+            if !data
+                .as_object()
+                .is_some_and(|object| object.contains_key("plan"))
                 || !data["plan"].is_null()
             {
                 return fail("missing repair binding");
@@ -901,21 +918,6 @@ fn source_matches(event: &Value, n: u32, step: &str, seq: u64, digest: &str) -> 
         && event["result"]["planDigest"] == digest
 }
 
-#[cfg(test)]
-mod source_tests {
-    use super::*;
-
-    #[test]
-    fn source_must_belong_to_the_requested_round() {
-        let event = json!({
-            "kind": "done", "step": "decision", "seq": 17, "round": 2,
-            "result": { "planDigest": "same-plan" }
-        });
-        assert!(source_matches(&event, 2, "decision", 17, "same-plan"));
-        assert!(!source_matches(&event, 3, "decision", 17, "same-plan"));
-    }
-}
-
 impl Run {
     pub(super) fn rr_apply(
         &mut self,
@@ -926,9 +928,10 @@ impl Run {
         let step = rr_apply_step(n);
         self.step = step.clone();
         let digest = rr_plan_digest(plan);
-        let source_valid = self.journal.events().iter().any(|event| {
-            source_matches(event, n, input.source_step, input.source_seq, &digest)
-        });
+        let source_valid =
+            self.journal.events().iter().any(|event| {
+                source_matches(event, n, input.source_step, input.source_seq, &digest)
+            });
         let has_done = self
             .journal
             .events()
@@ -990,5 +993,20 @@ impl Run {
         self.replay_apply(&step, &receipt)?;
         self.set_changed();
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn source_must_belong_to_the_requested_round() {
+        let event = json!({
+            "kind": "done", "step": "decision", "seq": 17, "round": 2,
+            "result": { "planDigest": "same-plan" }
+        });
+        assert!(source_matches(&event, 2, "decision", 17, "same-plan"));
+        assert!(!source_matches(&event, 3, "decision", 17, "same-plan"));
     }
 }
