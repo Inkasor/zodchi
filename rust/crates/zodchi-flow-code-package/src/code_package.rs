@@ -12,6 +12,13 @@ mod launch;
 mod owner_io;
 mod preview;
 mod privacy;
+#[allow(
+    dead_code,
+    reason = "reviewer repairs have no production caller until the opt-in round is wired"
+)]
+mod review_repair_effects;
+#[cfg(test)]
+mod review_repair_effects_tests;
 #[cfg(test)]
 mod review_repair_plan_tests;
 #[cfg(test)]
