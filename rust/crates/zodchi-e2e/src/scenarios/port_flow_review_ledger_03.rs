@@ -216,7 +216,7 @@ pub fn flow_review_ledger_writer_question_receipt(
                 let command = format!("zodchi flow reply {run} --file <answer.txt>");
                 w.assertion(
                     "writer questions accept free text".into(),
-                    status["answerForm"]["kind"] == "free-text"
+                    status["answerForm"]["kind"] == "text"
                         && status["answerForm"]["command"].as_str() == Some(command.as_str()),
                 )?;
 

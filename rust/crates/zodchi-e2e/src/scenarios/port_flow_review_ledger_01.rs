@@ -177,7 +177,8 @@ pub fn flow_review_ledger_continue_accepted_gap(
         let (_, status) = f.status(w, exe, &run, &[])?;
         let status = status.unwrap_or(Value::Null);
         let form = &status["answerForm"];
-        let template = "g4-1: accept\n<one or more lines of explanation>";
+        let gap_example = "g4-1: accept\n<one or more lines of explanation>";
+        let template = format!("For every gap, write <gap id>: <option>, followed by optional explanation lines. Options: accept, attach context or verification, review again.\n{gap_example}\nAnswer file: at most 8000 Unicode characters and 32768 bytes, including whitespace and line endings.");
         let reply_command = format!("zodchi flow reply {run} --file <answer.txt>");
         let resume_command = format!("zodchi flow code-package --resume {run} --detach");
         w.assertion(
@@ -190,7 +191,13 @@ pub fn flow_review_ledger_continue_accepted_gap(
         )?;
         w.assertion(
             "status shows the answer template for the open gap".into(),
-            form["template"] == template,
+            form["template"] == template
+                && form["kind"] == "review-gaps"
+                && form["gapIds"] == json!(["g4-1"])
+                && form["maxChars"] == 8000
+                && form["maxBytes"] == 32768
+                && form["flags"] == json!(["--allow-files <file.json> (optional scope approval)"])
+                && form["closeCommand"] == json!(["zodchi", "flow", "close", run, "--reason", "<text>"]),
         )?;
 
         let short_args = [
@@ -212,7 +219,7 @@ pub fn flow_review_ledger_continue_accepted_gap(
             code == 0
                 && short.starts_with(&format!("clamp  {run}  code-package  waiting"))
                 && status["question"].as_str().is_some_and(|question| unindented.contains(question))
-                && unindented.contains(template)
+                && unindented.contains(&template)
                 && short.contains(&reply_command)
                 && short.contains(&resume_command),
         )?;
@@ -259,7 +266,7 @@ pub fn flow_review_ledger_continue_accepted_gap(
         )?;
         w.assertion(
             "the error identifies the wrong line and shows the template".into(),
-            stderr.contains("Line 1") && stderr.contains(template),
+            stderr.contains("Line 1") && stderr.contains(gap_example),
         )?;
         w.assertion(
             "the error lists the open gap and its options".into(),

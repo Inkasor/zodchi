@@ -1332,9 +1332,34 @@ fn continuation(w: &mut World, exe: &Path, observations: &mut Observations) -> i
     let ephemeral = checkpoint(w, observations, "codexThreadModes", json!(ephemeral));
     equal(
         w,
-        "each writer and review turn starts an ephemeral Codex thread",
+        "writer continuations resume the kept thread and review starts an ephemeral thread",
         ephemeral,
-        json!(vec![json!([true, null]); 5]),
+        json!([
+            [false, null],
+            [null, "thread-1"],
+            [null, "thread-1"],
+            [null, "thread-1"],
+            [true, null]
+        ]),
+    )?;
+    let events = FlowWorld::journal(&journal.join("events.jsonl"))?;
+    let intents = events
+        .iter()
+        .filter(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+        .collect::<Vec<_>>();
+    let receipts = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn receipt")
+        .collect::<Vec<_>>();
+    check(
+        w,
+        "each writer turn has its own matching receipt across the cut",
+        intents.len() == 4
+            && receipts.len() == 4
+            && intents.iter().zip(&receipts).all(|(intent, receipt)| {
+                intent["key"].is_string() && intent["key"] == receipt["jobKey"]
+            })
+            && intents.windows(2).all(|pair| pair[0]["key"] != pair[1]["key"]),
     )?;
     check(
         w,
@@ -1581,6 +1606,17 @@ fn writer_progress(w: &mut World, exe: &Path, observations: &mut Observations) -
         inspected.value["question"].clone(),
         stopped.value["question"].clone(),
     )?;
+    check(
+        w,
+        "the no-progress stop exposes its reason and answer form",
+        inspected.value["reason"] == "writer no progress"
+            && inspected.value["answerForm"]["kind"] == "choices"
+            && inspected.value["answerForm"]["options"] == json!(["continue", "rerun"])
+            && inspected.value["answerForm"]["closeCommand"]
+                == json!(["zodchi", "flow", "close", id, "--reason", "<text>"])
+            && inspected.value["answerForm"]["command"]
+                == format!("zodchi flow reply {id} --file <answer.txt>"),
+    )?;
     equal(
         w,
         "flow status shows the credit report while awaiting an owner reply",
@@ -1642,9 +1678,33 @@ fn writer_progress(w: &mut World, exe: &Path, observations: &mut Observations) -
         count == 0,
     )?;
 
-    f.answer("write continue 6", &report("done", json!({(MATH):FIXED})))?;
+    let mut question = report("question", json!({}));
+    question["questions"] = json!([{
+        "id":"limits", "text":"Which limits should the replacement use?", "options":[]
+    }]);
+    f.answer("write continue 6", &question)?;
     approve(&f)?;
-    let completed = progress_reply(w, &f, exe, &id, &input, "rerun")?;
+    let waiting = progress_reply(w, &f, exe, &id, &input, "rerun")?;
+    check(
+        w,
+        "the replacement writer's continuation question waits for the owner",
+        waiting.code == 2
+            && waiting.value["status"] == "waiting"
+            && waiting.value["stoppedAt"] == "write"
+            && waiting.value["question"] == "Which limits should the replacement use?",
+    )?;
+    let question_status = flow_status(w, &f, exe, &id)?;
+    check(
+        w,
+        "the continuation question offers the owner's text answer form",
+        question_status.code == 0
+            && question_status.value["question"] == waiting.value["question"]
+            && question_status.value["answerForm"]["kind"] == "text"
+            && question_status.value["answerForm"]["command"]
+                == format!("zodchi flow reply {id} --file <answer.txt>"),
+    )?;
+    f.answer("write continue 6", &report("done", json!({(MATH):FIXED})))?;
+    let completed = progress_reply(w, &f, exe, &id, &input, "Use the limits from the brief.")?;
     let count = checkpoint(
         w,
         observations,
@@ -1668,7 +1728,23 @@ fn writer_progress(w: &mut World, exe: &Path, observations: &mut Observations) -
         w,
         "the rerun uses a different role-table writer and keeps the reviewer independent",
         models,
-        json!(["fake-writer", "second-writer"]),
+        json!(["fake-writer", "second-writer", "second-writer"]),
+    )?;
+    let question_turns = turns(&f)?;
+    let replacement_turns = question_turns
+        .iter()
+        .filter(|turn| turn["step"] == "write continue 6")
+        .collect::<Vec<_>>();
+    check(
+        w,
+        "the answer resumes the replacement writer's conversation once",
+        replacement_turns.len() == 3
+            && replacement_turns[1]["resumed"].is_string()
+            && replacement_turns[1]["resumed"] == replacement_turns[2]["resumed"]
+            && prompt(replacement_turns[2])?
+                .matches("Use the limits from the brief.")
+                .count()
+                == 1,
     )?;
     let run = read_json(&journal.join("run.json"))?;
     let prior = checkpoint(w, observations, "priorWriters", run["priorWriters"].clone());
