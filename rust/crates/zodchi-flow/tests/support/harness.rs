@@ -78,6 +78,10 @@ fn command(repo: &Path, program: &Path) -> Command {
             command.env(key, value);
         }
     }
+    // Measuring only: the engine appends its Git starts to this file when the caller asks for a trace.
+    if let Some(value) = env::var_os("ZODCHI_GIT_TRACE") {
+        command.env("ZODCHI_GIT_TRACE", value);
+    }
     for key in [
         "HOME",
         "USERPROFILE",
