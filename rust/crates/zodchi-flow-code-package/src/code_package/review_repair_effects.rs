@@ -30,7 +30,7 @@ pub(super) trait RrApplyLog {
     fn save_done(&mut self, done: Value) -> Result<()>;
 }
 
-fn full_id(git: &Git, id: &str, kind: &str) -> Result<()> {
+pub(super) fn full_id(git: &Git, id: &str, kind: &str) -> Result<()> {
     if !matches!(id.len(), 40 | 64)
         || !id
             .bytes()
@@ -48,7 +48,11 @@ fn full_id(git: &Git, id: &str, kind: &str) -> Result<()> {
 }
 
 // List each tree without a pathspec, then compare names literally.
-fn tree_entry(git: &Git, tree: &str, path: &str) -> Result<Option<(String, String, String)>> {
+pub(super) fn tree_entry(
+    git: &Git,
+    tree: &str,
+    path: &str,
+) -> Result<Option<(String, String, String)>> {
     let mut current = tree.to_string();
     let parts: Vec<_> = path.split('/').collect();
     for (index, component) in parts.iter().enumerate() {
