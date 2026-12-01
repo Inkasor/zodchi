@@ -419,7 +419,7 @@ pub(super) fn resume(
     let run_checks = |journal: &mut Journal| {
         checks::preflight()?;
         checks::preflight_tools(&project.tools)?;
-        let mut slot = CheckSlot::acquire(home, journal, STEP, attempt)?;
+        let mut slot = CheckSlot::acquire_for(home, journal, STEP, attempt, &paths)?;
         checks::reap_unended(journal)?;
         let logs = journal.file(&format!("logs/release-{attempt}"));
         let batch = CheckBatch {

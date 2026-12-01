@@ -624,7 +624,7 @@ fn run_checks(
 ) -> Result<CheckOutcome> {
     checks::preflight()?;
     checks::preflight_tools(&plan.project.tools)?;
-    let mut slot = CheckSlot::acquire(home, journal, STEP, attempt)?;
+    let mut slot = CheckSlot::acquire_for(home, journal, STEP, attempt, paths)?;
     checks::reap_unended(journal)?;
     let logs = journal.file(&format!("logs/verify-{attempt}"));
     let batch = CheckBatch {

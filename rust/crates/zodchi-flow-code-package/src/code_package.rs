@@ -4712,7 +4712,13 @@ impl Run {
         let git = Git::new(workspace);
         let baseline = self.infra(step, git.rev("HEAD"))?;
         let attempt = self.attempt(step);
-        let slot = checks::CheckSlot::acquire(&self.cfg.home, &mut self.journal, step, attempt);
+        let slot = checks::CheckSlot::acquire_for(
+            &self.cfg.home,
+            &mut self.journal,
+            step,
+            attempt,
+            &self.check_paths,
+        );
         let mut slot = self.infra(step, slot)?;
         self.reap_checks(step)?;
         let env_cache = self
@@ -6543,7 +6549,13 @@ impl Run {
             return Ok(result);
         }
         let attempt = self.attempt(step);
-        let slot = checks::CheckSlot::acquire(&self.cfg.home, &mut self.journal, step, attempt);
+        let slot = checks::CheckSlot::acquire_for(
+            &self.cfg.home,
+            &mut self.journal,
+            step,
+            attempt,
+            &self.check_paths,
+        );
         let mut slot = self.infra(step, slot)?;
         self.reap_checks(step)?;
         let prior_runs = self

@@ -518,7 +518,7 @@ fn verify_candidate(
     let verify = args::commands(plan.get("verify"), "verify").map_err(GatewayError)?;
     let project = ProjectSettings::from_json(plan)?;
     let paths = checks::ProjectPaths::new(&cfg.home, &git)?;
-    let mut slot = checks::CheckSlot::acquire(&cfg.home, journal, step, attempt)?;
+    let mut slot = checks::CheckSlot::acquire_for(&cfg.home, journal, step, attempt, &paths)?;
     checks::reap_unended(journal)?;
     let logs = journal.file(&format!("logs/verify-{attempt}"));
     let batch = checks::CheckBatch {

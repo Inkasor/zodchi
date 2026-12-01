@@ -216,7 +216,7 @@ impl TreeChecks<'_> {
         tree: &str,
         attempt: u32,
     ) -> Result<CheckOutcome> {
-        let mut slot = CheckSlot::acquire(home, journal, step, attempt)?;
+        let mut slot = CheckSlot::acquire_for(home, journal, step, attempt, self.paths)?;
         checks::reap_unended(journal)?;
         let logs = journal.file(&format!("logs/{step}"));
         let batch = CheckBatch {

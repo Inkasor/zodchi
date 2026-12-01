@@ -572,3 +572,68 @@ fn a_slot_one_only_run_settles_its_repositorys_orphan_in_slot_two() {
     assert_eq!(fixture.receipt(1)["runId"], "next");
     assert!(!fixture.slot_path(2, "json").exists());
 }
+
+fn start_with_workspace(
+    fixture: &Arc<Fixture>,
+    id: &str,
+    repo: &str,
+    workspace: Option<String>,
+) -> Pending {
+    let path = fixture.root.join("repos").join(repo);
+    fs::create_dir_all(&path).unwrap();
+    let mut journal =
+        Journal::create(&fixture.home, id, &json!({ "repo": path.to_str().unwrap() })).unwrap();
+    let (observer, _) = Journal::open(&fixture.home, id).unwrap();
+    let (send, recv) = mpsc::channel();
+    let fixture = Arc::clone(fixture);
+    thread::spawn(move || {
+        let result = CheckSlot::acquire_in_for(
+            &fixture.home,
+            &mut journal,
+            STEP,
+            1,
+            &fixture.dirs,
+            false,
+            Some(OsStr::new("2")),
+            workspace.as_deref(),
+        );
+        let _ = send.send(result.map(|slot| (slot, journal)));
+    });
+    Pending { observer, recv }
+}
+
+#[test]
+fn workspace_identity_controls_repository_exclusion() {
+    let fixture = Fixture::new();
+    let (probe, _) = fixture.start("probe", Some("beta"), Some("2")).acquired(1);
+    let beta = fixture.receipt(1)["repoSlug"].as_str().unwrap().to_owned();
+    drop(probe);
+    let (holder, _) =
+        start_with_workspace(&fixture, "holder-workspace", "alpha", Some(beta.clone())).acquired(1);
+    assert_eq!(fixture.receipt(1)["repoSlug"], beta);
+    let waiter = fixture.start("beta-waiter", Some("beta"), Some("2"));
+    assert_eq!(waiter.waiting()["holder"], "holder-workspace");
+    let (other, _) = fixture
+        .start("alpha-other", Some("alpha"), Some("2"))
+        .acquired(2);
+    drop(holder);
+    let (_next, _) = waiter.acquired(1);
+    drop(other);
+}
+
+#[test]
+fn explicit_unknown_workspace_is_a_wildcard_like_an_unknown_run() {
+    let fixture = Fixture::new();
+    let (holder, _) =
+        start_with_workspace(&fixture, "unknown-workspace", "alpha", None).acquired(1);
+    assert!(fixture.receipt(1)["repoSlug"].is_null());
+    let waiter = fixture.start("known-waiter", Some("beta"), Some("2"));
+    assert_eq!(waiter.waiting()["holder"], "unknown-workspace");
+    drop(holder);
+    let (known, _) = waiter.acquired(1);
+    let legacy_unknown = fixture.start("unknown-run", None, Some("2"));
+    assert_eq!(legacy_unknown.waiting()["holder"], "known-waiter");
+    drop(known);
+    let (_unknown, _) = legacy_unknown.acquired(1);
+    assert!(fixture.receipt(1)["repoSlug"].is_null());
+}

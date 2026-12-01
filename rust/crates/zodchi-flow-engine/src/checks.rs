@@ -605,10 +605,39 @@ pub struct CheckSlot {
     owner: Value,
     damaged_receipt: bool,
     descendant_dir: Option<PathBuf>,
+    wildcard_slot_one: bool,
 }
 
 impl CheckSlot {
     pub fn acquire(home: &Path, journal: &mut Journal, step: &str, attempt: u32) -> Result<Self> {
+        let repo = journal
+            .read_value("run.json")
+            .and_then(|run| repo_slug(run["repo"].as_str()?).ok());
+        Self::acquire_selected(home, journal, step, attempt, repo.as_deref())
+    }
+
+    pub fn acquire_for(
+        home: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        paths: &ProjectPaths,
+    ) -> Result<Self> {
+        let repo = paths
+            .parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("repository slug");
+        Self::acquire_selected(home, journal, step, attempt, Some(repo))
+    }
+
+    fn acquire_selected(
+        home: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        repo: Option<&str>,
+    ) -> Result<Self> {
         let setting = std::env::var_os("ZODCHI_CHECK_SLOTS");
         slot_count(setting.as_deref())?;
         let nested = std::env::var_os(NESTED_CHECK_SLOT).as_deref()
@@ -620,7 +649,7 @@ impl CheckSlot {
             .filter_map(|f| f.receipt.parent().map(Path::to_path_buf))
             .collect();
         drop(opened);
-        Self::acquire_in(
+        Self::acquire_in_for(
             home,
             journal,
             step,
@@ -628,6 +657,7 @@ impl CheckSlot {
             &dirs,
             nested,
             setting.as_deref(),
+            repo,
         )
     }
 
@@ -641,11 +671,29 @@ impl CheckSlot {
         nested: bool,
         setting: Option<&std::ffi::OsStr>,
     ) -> Result<Self> {
-        let count = slot_count(setting)?;
-        let dirs = canonical_slot_dirs(slot_dirs)?;
         let repo = journal
             .read_value("run.json")
             .and_then(|run| repo_slug(run["repo"].as_str()?).ok());
+        Self::acquire_in_for(
+            home, journal, step, attempt, slot_dirs, nested, setting, repo.as_deref(),
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_in_for(
+        home: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        slot_dirs: &[PathBuf],
+        nested: bool,
+        setting: Option<&std::ffi::OsStr>,
+        repo_slug: Option<&str>,
+    ) -> Result<Self> {
+        let count = slot_count(setting)?;
+        let dirs = canonical_slot_dirs(slot_dirs)?;
+        let repo = repo_slug.map(str::to_owned);
         if count > 1 && repo.is_some() {
             return Self::acquire_numbered(
                 home, journal, step, attempt, &dirs, nested, count, repo,
@@ -655,7 +703,9 @@ impl CheckSlot {
             .iter()
             .map(|dir| open_slot_in(dir))
             .collect::<io::Result<Vec<_>>>()?;
-        Self::acquire_open_mode(home, journal, step, attempt, opened, nested)
+        Self::acquire_open_mode(
+            home, journal, step, attempt, opened, nested, repo.as_deref(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -762,6 +812,7 @@ impl CheckSlot {
                         owner,
                         damaged_receipt: false,
                         descendant_dir: None,
+                        wildcard_slot_one: false,
                     };
                     let mut recover = Vec::new();
                     for files in candidate {
@@ -813,7 +864,10 @@ impl CheckSlot {
         attempt: u32,
         opened: Vec<SlotFiles>,
     ) -> Result<Self> {
-        Self::acquire_open_mode(home, journal, step, attempt, opened, false)
+        let repo = journal
+            .read_value("run.json")
+            .and_then(|run| repo_slug(run["repo"].as_str()?).ok());
+        Self::acquire_open_mode(home, journal, step, attempt, opened, false, repo.as_deref())
     }
 
     fn acquire_open_mode(
@@ -823,6 +877,7 @@ impl CheckSlot {
         attempt: u32,
         opened: Vec<SlotFiles>,
         nested: bool,
+        repo: Option<&str>,
     ) -> Result<Self> {
         let home = std::path::absolute(home)?;
         let dirs: Vec<PathBuf> = opened
@@ -887,9 +942,6 @@ impl CheckSlot {
                 }
             };
             let pid = std::process::id();
-            let repo = journal
-                .read_value("run.json")
-                .and_then(|run| repo_slug(run["repo"].as_str()?).ok());
             let owner = json!({ "runId": journal.dir.file_name().and_then(|n| n.to_str()),
             "home": home.display().to_string(), "repoSlug": repo, "step": step,
             "pid": pid, "start": process_start(pid), "child": null });
@@ -898,6 +950,7 @@ impl CheckSlot {
                 owner,
                 damaged_receipt,
                 descendant_dir: None,
+                wildcard_slot_one: repo.is_none(),
             };
             let mut recover = Vec::new();
             // The home-local lock comes last. Name this run while it waits, keeping any unsettled child recoverable.
@@ -1011,10 +1064,10 @@ impl CheckSlot {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("repository slug");
-        if self.owner["repoSlug"]
-            .as_str()
-            .is_some_and(|known| known != repo)
-        {
+        if match self.owner["repoSlug"].as_str() {
+            Some(known) => known != repo,
+            None => !self.wildcard_slot_one,
+        } {
             return fail("The check workspace does not match the admitted repository.");
         }
         Ok(())
@@ -3428,6 +3481,7 @@ mod tests {
             1,
             vec![files],
             true,
+            None,
         )
         .unwrap();
         let second_dir = middle.descendant_dir(&root).unwrap().to_path_buf();
