@@ -67,7 +67,7 @@ pub fn branch_privacy(
         .filter_map(|row| row["path"].as_str())
         .map(|path| format!(":(exclude,literal){path}"))
         .collect();
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", base, head, "--"];
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", base, head, "--"];
     args.extend(excluded.iter().map(String::as_str));
     let diff = git.run_env(&args, &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?;
     args.splice(1..1, ["--raw", "-z"]);
@@ -81,7 +81,7 @@ pub fn branch_privacy(
             && matches!(header.next(), Some("000000" | "100644" | "100755"));
         files.push(File { path, regular });
     }
-    let added = added_candidate_lines(&diff, &files)
+    let added = added_candidate_lines(&diff, &files, &raw)
         .ok_or_else(|| GatewayError("Cannot align review diff for privacy screening.".into()))?;
     let (screened, omissions) = screen_with_locations(&diff, &files, scrubber, places);
     let mut lines: Vec<String> = screened.split('\n').map(String::from).collect();
@@ -148,47 +148,191 @@ fn hunk_line((base, candidate): &mut (usize, usize), line: &str) -> Option<FileL
     }
 }
 
-/// Candidate coordinates of added lines in an aligned, no-renames Git diff.
-/// Unparseable or unaligned metadata must not grant eligibility.
+// Git quotes each path separately, using octal escapes for non-ASCII bytes when
+// core.quotePath is enabled. Accept either setting without guessing the config.
+fn patch_path(prefix: &str, path: &str, quote_non_ascii: bool) -> String {
+    let bytes = format!("{prefix}{path}").into_bytes();
+    let quoted = bytes.iter().any(|&b| b < 32 || b == 127 || b == b'"' || b == b'\\' || (quote_non_ascii && b >= 128));
+    if !quoted { return String::from_utf8(bytes).unwrap(); }
+    let mut result = vec![b'"'];
+    for b in bytes {
+        match b {
+            b'"' => result.extend_from_slice(b"\\\""),
+            b'\\' => result.extend_from_slice(b"\\\\"),
+            7 => result.extend_from_slice(b"\\a"),
+            8 => result.extend_from_slice(b"\\b"),
+            b'\t' => result.extend_from_slice(b"\\t"),
+            b'\n' => result.extend_from_slice(b"\\n"),
+            11 => result.extend_from_slice(b"\\v"),
+            12 => result.extend_from_slice(b"\\f"),
+            b'\r' => result.extend_from_slice(b"\\r"),
+            0..=31 | 127 => result.extend_from_slice(format!("\\{b:03o}").as_bytes()),
+            128..=255 if quote_non_ascii => result.extend_from_slice(format!("\\{b:03o}").as_bytes()),
+            _ => result.push(b),
+        }
+    }
+    result.push(b'"');
+    String::from_utf8(result).unwrap()
+}
+
+fn section_path(header: &str, old: &str, new: &str) -> bool {
+    [true, false].into_iter().any(|quote| {
+        header == format!("diff --git {} {}", patch_path("a/", old, quote), patch_path("b/", new, quote))
+    })
+}
+
+fn regular_mode(mode: &str) -> bool { matches!(mode, "100644" | "100755") }
+
+struct RawChange<'a> {
+    old_mode: &'a str, new_mode: &'a str, old_id: &'a str, new_id: &'a str,
+    status: char, old: &'a str, new: &'a str,
+}
+
+fn raw_changes(raw: &str) -> Option<Vec<RawChange<'_>>> {
+    if !raw.is_empty() && !raw.ends_with('\0') { return None; }
+    let mut fields = raw.split_terminator('\0');
+    let mut changes = Vec::new();
+    while let Some(header) = fields.next() {
+        let parts: Vec<_> = header.split_ascii_whitespace().collect();
+        let [old_mode, new_mode, old_id, new_id, status] = parts.as_slice() else { return None };
+        let (new_mode, old_id, new_id, status) = (*new_mode, *old_id, *new_id, *status);
+        let old_mode = old_mode.strip_prefix(':')?;
+        let valid_mode = |mode: &str| matches!(mode, "000000" | "100644" | "100755" | "120000" | "160000");
+        let valid_id = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_mode(old_mode) || !valid_mode(new_mode) || !valid_id(old_id) || !valid_id(new_id) { return None; }
+        let kind = status.chars().next()?;
+        if !matches!(kind, 'A' | 'D' | 'M' | 'T' | 'R' | 'C')
+            || (matches!(kind, 'R' | 'C') && (status.len() == 1 || !status[1..].bytes().all(|b| b.is_ascii_digit())))
+            || (!matches!(kind, 'R' | 'C') && status.len() != 1) { return None; }
+        let old_zero = old_id.bytes().all(|b| b == b'0');
+        let new_zero = new_id.bytes().all(|b| b == b'0');
+        if (old_mode == "000000") != old_zero || (new_mode == "000000") != new_zero { return None; }
+        let same_type = old_mode.get(..2) == new_mode.get(..2);
+        if !match kind {
+            'A' => old_zero && !new_zero,
+            'D' => !old_zero && new_zero,
+            'T' => !old_zero && !new_zero && !same_type,
+            _ => !old_zero && !new_zero && same_type,
+        } { return None; }
+        let old = fields.next()?;
+        let new = if matches!(kind, 'R' | 'C') { fields.next()? } else { old };
+        if old.is_empty() || new.is_empty() { return None; }
+        changes.push(RawChange { old_mode, new_mode, old_id, new_id, status: kind, old, new });
+    }
+    Some(changes)
+}
+
+fn matching_id(patch: &str, raw: &str) -> bool {
+    !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_hexdigit())
+        && (raw.starts_with(patch) || patch.starts_with(raw))
+}
+
+fn marker_path(value: &str, prefix: &str, path: &str) -> bool {
+    [true, false].into_iter().any(|quote| {
+        let expected = patch_path(prefix, path, quote);
+        value == expected || value.strip_suffix('\t') == Some(expected.as_str())
+    })
+}
+
+fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mode: &str, old_id: &str, new_id: &str, kind: char) -> bool {
+    if !lines.first().is_some_and(|line| section_path(line, old, new)) { return false; }
+    let mut index = false;
+    let mut old_header = false;
+    let mut new_header = false;
+    let mut from = false;
+    let mut to = false;
+    let mut old_marker = false;
+    let mut new_marker = false;
+    for line in &lines[1..] {
+        if line.starts_with("@@ ") {
+            if !old_marker || !new_marker || hunk_start(line).is_none() { return false; }
+            break;
+        }
+        if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") { break; }
+        if let Some(mode) = line.strip_prefix("deleted file mode ").or_else(|| line.strip_prefix("old mode ")) {
+            if old_header || mode != old_mode { return false; }
+            old_header = true;
+        } else if let Some(mode) = line.strip_prefix("new file mode ").or_else(|| line.strip_prefix("new mode ")) {
+            if new_header || mode != new_mode { return false; }
+            new_header = true;
+        } else if let Some(value) = line.strip_prefix("index ") {
+            let mut fields = value.split_ascii_whitespace();
+            let Some((before, after)) = fields.next().and_then(|ids| ids.split_once("..")) else { return false };
+            if index || !matching_id(before, old_id) || !matching_id(after, new_id) { return false; }
+            if let Some(mode) = fields.next() {
+                if mode != old_mode || mode != new_mode || fields.next().is_some() { return false; }
+            }
+            index = true;
+        } else if let Some(path) = if kind == 'R' { line.strip_prefix("rename from ") } else if kind == 'C' { line.strip_prefix("copy from ") } else { None } {
+            if from || !marker_path(path, "", old) { return false; }
+            from = true;
+        } else if let Some(path) = if kind == 'R' { line.strip_prefix("rename to ") } else if kind == 'C' { line.strip_prefix("copy to ") } else { None } {
+            if to || !marker_path(path, "", new) { return false; }
+            to = true;
+        } else if line.starts_with("rename ") || line.starts_with("copy ") {
+            return false;
+        } else if let Some(path) = line.strip_prefix("--- ") {
+            if old_marker || (if old_mode == "000000" { path != "/dev/null" } else { !marker_path(path, "a/", old) }) { return false; }
+            old_marker = true;
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            if new_marker || (if new_mode == "000000" { path != "/dev/null" } else { !marker_path(path, "b/", new) }) { return false; }
+            new_marker = true;
+        }
+    }
+    let headers = match kind {
+        'A' => new_header && !old_header,
+        'D' => old_header && !new_header,
+        'R' | 'C' => from && to && (old_mode == new_mode || (old_header && new_header)),
+        _ => if old_mode == new_mode { !old_header && !new_header } else { old_header && new_header },
+    };
+    headers && old_marker == new_marker && (index || old_id == new_id)
+}
+
+/// Candidate coordinates of added regular-text lines in a Git diff whose raw
+/// records agree with every patch section. A type change has two sections.
 pub fn added_candidate_lines<'a>(
     diff: &str,
     files: &[File<'a>],
+    raw: &str,
 ) -> Option<HashSet<(&'a str, usize)>> {
-    if diff
-        .lines()
-        .filter(|line| line.starts_with("diff --git "))
-        .count()
-        != files.len()
-    {
-        return None;
-    }
-    let mut entries = files.iter();
-    let mut file = None;
-    let mut position = None;
-    let mut added = HashSet::new();
+    let changes = raw_changes(raw)?;
+    if changes.len() != files.len() { return None; }
+    let mut sections: Vec<Vec<&str>> = Vec::new();
     for line in diff.lines() {
-        if line.starts_with("diff --git ") {
-            file = Some(entries.next()?);
-            position = None;
-            continue;
-        }
-        if line.starts_with("@@ ") {
-            position = Some(hunk_start(line)?);
-            continue;
-        }
-        if let Some(position) = position.as_mut() {
-            let location = hunk_line(position, line);
-            if line.starts_with('+') {
-                let entry = file?;
-                let Some(FileLine::Candidate(number)) = location else {
-                    return None;
-                };
-                if entry.regular {
-                    added.insert((entry.path, number));
+        if line.starts_with("diff --git ") { sections.push(Vec::new()); }
+        sections.last_mut()?.push(line);
+    }
+    let mut sections = sections.iter();
+    let mut added = HashSet::new();
+    for (change, file) in changes.iter().zip(files) {
+        if file.path != change.new || (file.regular && (!regular_mode(change.old_mode) && change.old_mode != "000000" || !regular_mode(change.new_mode) && change.new_mode != "000000" || matches!(change.status, 'R' | 'C'))) { return None; }
+        let zero = "0000000";
+        let section = if change.status == 'T' {
+            let deleted = sections.next()?;
+            if !section_matches(deleted, change.old, change.old, change.old_mode, "000000", change.old_id, zero, 'D') { return None; }
+            let added_section = sections.next()?;
+            if !section_matches(added_section, change.new, change.new, "000000", change.new_mode, zero, change.new_id, 'A') { return None; }
+            added_section
+        } else {
+            let section = sections.next()?;
+            if !section_matches(section, change.old, change.new, change.old_mode, change.new_mode, change.old_id, change.new_id, change.status) { return None; }
+            section
+        };
+        let eligible = (file.regular || (change.status == 'T' && regular_mode(change.new_mode)))
+            && !section.iter().any(|line| line.starts_with("Binary files ") || line.starts_with("GIT binary patch") || line.contains('\0'));
+        let mut position = None;
+        for line in section.iter().skip(1) {
+            if line.starts_with("@@ ") { position = Some(hunk_start(line)?); continue; }
+            if let Some(position) = position.as_mut() {
+                let location = hunk_line(position, line);
+                if line.starts_with('+') && eligible {
+                    let Some(FileLine::Candidate(number)) = location else { return None };
+                    added.insert((file.path, number));
                 }
             }
         }
     }
+    if sections.next().is_some() { return None; }
     Some(added)
 }
 
@@ -240,12 +384,32 @@ pub fn screen_with_locations<'a>(
     scrubber: &Scrubber,
     places: &[(String, &str)],
 ) -> (String, Vec<Omission<'a>>) {
-    let aligned = diff
-        .lines()
-        .filter(|line| line.starts_with("diff --git "))
-        .count()
-        == files.len();
-    let mut next = files.iter();
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") { sections.push(Vec::new()); }
+        if let Some(section) = sections.last_mut() { section.push(line); }
+    }
+    let mut mapping = Vec::new();
+    if sections.len() == files.len() {
+        mapping.extend(0..files.len());
+    } else {
+        let mut section = 0;
+        for (index, entry) in files.iter().enumerate() {
+            let Some(first) = sections.get(section) else { break };
+            let split = sections.get(section + 1).is_some_and(|second|
+                section_path(first[0], entry.path, entry.path)
+                && section_path(second[0], entry.path, entry.path)
+                && first.iter().any(|line| line.starts_with("deleted file mode "))
+                && second.iter().any(|line| line.starts_with("new file mode ")));
+            mapping.push(index);
+            section += 1;
+            if split { mapping.push(index); section += 1; }
+        }
+        if mapping.len() != sections.len() || mapping.last().copied() != files.len().checked_sub(1) {
+            mapping.clear();
+        }
+    }
+    let mut next = mapping.into_iter();
     let mut file = None;
     let mut position = None;
     let mut key_or_shape = key_or_credential_shape();
@@ -253,7 +417,7 @@ pub fn screen_with_locations<'a>(
     let mut screened = Vec::new();
     for (index, line) in diff.lines().enumerate() {
         if line.starts_with("diff --git ") {
-            file = if aligned { next.next() } else { None };
+            file = next.next().and_then(|index| files.get(index));
             position = None;
         } else if line.starts_with("@@ ") {
             position = hunk_start(line);
@@ -474,25 +638,216 @@ fn source_line(code: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io::Write, path::PathBuf, process::{Command, Stdio}};
+
+    struct Repo { root: PathBuf }
+
+    impl Repo {
+        fn new() -> Self {
+            let root = checks::temp_dir("test", "review-alignment").unwrap();
+            fs::create_dir_all(&root).unwrap();
+            let repo = Self { root };
+            repo.git(&["init", "-q"]);
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo
+        }
+
+        fn command(&self) -> Command {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(&self.root)
+                .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", self.root.join("no-config"))
+                .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_COMMITTER_NAME", "Fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@localhost").env("GIT_COMMITTER_EMAIL", "fixture@localhost")
+                .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE");
+            cmd
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = self.command().args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        fn entry(&self, path: &str, mode: &str, bytes: &[u8]) {
+            let mut child = self.command().args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let id = String::from_utf8(output.stdout).unwrap();
+            self.git(&["update-index", "--add", "--cacheinfo", mode, id.trim(), path]);
+        }
+
+        fn commit(&self, parent: Option<&str>) -> String {
+            let tree = self.git(&["write-tree"]);
+            let tree = tree.trim();
+            let commit = if let Some(parent) = parent {
+                self.git(&["commit-tree", tree, "-p", parent, "-m", "candidate"])
+            } else {
+                self.git(&["commit-tree", tree, "-m", "base"])
+            };
+            commit.trim().to_owned()
+        }
+
+        fn diff(&self, base: &str, head: &str, renames: bool) -> (String, String) {
+            let option = if renames { "-M" } else { "--no-renames" };
+            let diff = self.git(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", option, base, head, "--"]);
+            let raw = self.git(&["diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", option, base, head, "--"]);
+            (diff, raw)
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) { checks::remove(&self.root); }
+    }
+
+    fn aligned(diff: &str, raw: &str) -> Option<HashSet<(String, usize)>> {
+        let changes = raw_changes(raw)?;
+        let files: Vec<_> = changes.iter().map(|change| File {
+            path: change.new,
+            regular: !matches!(change.status, 'R' | 'C')
+                && (regular_mode(change.old_mode) || change.old_mode == "000000")
+                && (regular_mode(change.new_mode) || change.new_mode == "000000"),
+        }).collect();
+        Some(added_candidate_lines(diff, &files, raw)?.into_iter().map(|(path, line)| (path.to_owned(), line)).collect())
+    }
 
     #[test]
     fn added_coordinates_exclude_base_and_context_lines() {
-        let diff = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1,2 +1,3 @@\n unchanged\n-old\n+new\n+another\n";
+        let diff = "diff --git a/file.txt b/file.txt\nindex 1111111..2222222 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1,2 +1,3 @@\n unchanged\n-old\n+new\n+another\n";
+        let raw = ":100644 100644 1111111 2222222 M\0file.txt\0";
         let files = [File {
             path: "file.txt",
             regular: true,
         }];
-        let added = added_candidate_lines(diff, &files).unwrap();
+        let added = added_candidate_lines(diff, &files, raw).unwrap();
         assert_eq!(added, HashSet::from([("file.txt", 2), ("file.txt", 3)]));
-        assert!(added_candidate_lines(diff, &[]).is_none());
-        assert!(added_candidate_lines("diff --git a/a b/a\n@@ malformed\n", &files).is_none());
+        assert!(added_candidate_lines(diff, &[], raw).is_none());
+        assert!(added_candidate_lines(&diff.replace("@@ -1,2 +1,3 @@", "@@ malformed"), &files, raw).is_none());
         let non_regular = [File {
             path: "file.txt",
             regular: false,
         }];
-        assert!(added_candidate_lines(diff, &non_regular)
+        assert!(added_candidate_lines(diff, &non_regular, raw)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn git_type_changes_and_other_patch_forms_align() {
+        for (before_mode, before, after_mode, after, eligible) in [
+            ("120000", &b"old-target"[..], "100644", &b"regular line\n"[..], true),
+            ("100644", &b"regular line\n"[..], "120000", &b"new-target"[..], false),
+            ("120000", &b"old-target"[..], "100644", &b"binary\0data"[..], false),
+        ] {
+            let repo = Repo::new();
+            repo.entry("entry.txt", before_mode, before);
+            let base = repo.commit(None);
+            repo.entry("entry.txt", after_mode, after);
+            let head = repo.commit(Some(&base));
+            let (diff, raw) = repo.diff(&base, &head, false);
+            assert!(raw.contains(" T\0"), "{raw:?}");
+            let added = aligned(&diff, &raw).expect("type-change sections align");
+            assert_eq!(added.contains(&("entry.txt".to_owned(), 1)), eligible, "{diff}");
+            assert_eq!(added.len(), usize::from(eligible));
+            assert!(aligned(&diff.replace("diff --git a/entry.txt", "diff --git a/other.txt"), &raw).is_none());
+        }
+
+        let repo = Repo::new();
+        repo.entry("old.txt", "100644", b"one\ntwo\nthree\nfour\n");
+        repo.entry("mode.txt", "100644", b"same\n");
+        repo.entry("deleted.txt", "100644", b"gone\n");
+        let base = repo.commit(None);
+        repo.git(&["update-index", "--force-remove", "old.txt", "deleted.txt"]);
+        repo.entry("renamed.txt", "100644", b"one\ntwo\nthree\nchanged\n");
+        repo.entry("mode.txt", "100755", b"same\n");
+        repo.entry("binary.bin", "100644", b"binary\0data");
+        repo.entry("empty.txt", "100644", b"");
+        let head = repo.commit(Some(&base));
+        let (diff, raw) = repo.diff(&base, &head, true);
+        assert!(raw.contains(" R"), "rename must be detected: {raw:?}");
+        assert!(aligned(&diff, &raw).expect("other Git patch forms align").is_empty());
+        assert!(aligned(&diff, "").is_none());
+        assert!(aligned(&diff.replace("100755", "100644"), &raw).is_none());
+    }
+
+    #[test]
+    fn copy_with_content_change_aligns() {
+        let repo = Repo::new();
+        repo.entry("source.txt", "100644", b"one\ntwo\nthree\nfour\n");
+        let base = repo.commit(None);
+        repo.entry("copy.txt", "100644", b"one\ntwo\nthree\nchanged\n");
+        let head = repo.commit(Some(&base));
+        let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-C", "--find-copies-harder", &base, &head, "--"];
+        let diff = repo.git(&args);
+        let raw = repo.git(&["diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "-C", "--find-copies-harder", &base, &head, "--"]);
+        assert!(raw.contains(" C"), "copy must be detected: {raw:?}");
+        assert!(aligned(&diff, &raw).unwrap().is_empty());
+    }
+
+    #[test]
+    fn submodules_are_ineligible_and_quoted_paths_align() {
+        let repo = Repo::new();
+        repo.entry("café file.txt", "100644", b"before\n");
+        let base = repo.commit(None);
+        repo.entry("café file.txt", "100644", b"after\n");
+        repo.git(&["update-index", "--add", "--cacheinfo", "160000", &base, "module"]);
+        let head = repo.commit(Some(&base));
+        for quote in ["true", "false"] {
+            repo.git(&["config", "core.quotePath", quote]);
+            let (diff, raw) = repo.diff(&base, &head, false);
+            let added = aligned(&diff, &raw).unwrap();
+            assert_eq!(added, HashSet::from([("café file.txt".to_owned(), 1)]));
+            assert!(aligned(&diff.replace("+++ b/module", "+++ b/other"), &raw).is_none());
+        }
+    }
+
+    #[test]
+    fn split_sections_keep_locations_for_the_candidate_file() {
+        let repo = Repo::new();
+        repo.entry("entry.txt", "120000", b"target");
+        repo.entry("later.txt", "100644", b"before\n");
+        let base = repo.commit(None);
+        let word = ["hushed", "asteroid"].join("-");
+        repo.entry("entry.txt", "100644", format!("{word}\n").as_bytes());
+        repo.entry("later.txt", "100644", format!("{word}\n").as_bytes());
+        let head = repo.commit(Some(&base));
+        let (diff, raw) = repo.diff(&base, &head, false);
+        let changes = raw_changes(&raw).unwrap();
+        let files: Vec<_> = changes.iter().map(|change| File {
+            path: change.new,
+            regular: regular_mode(change.old_mode) && regular_mode(change.new_mode),
+        }).collect();
+        let added = added_candidate_lines(&diff, &files, &raw).unwrap();
+        let scrubber = Scrubber::with_private_words(&word);
+        let (_, omissions) = screen_with_locations(&diff, &files, &scrubber, &[]);
+        for path in ["entry.txt", "later.txt"] {
+            assert!(added.contains(&(path, 1)));
+            assert!(omissions.iter().any(|omission| omission.file == Some(path)
+                && matches!(omission.file_line, Some(FileLine::Candidate(1)))));
+        }
+    }
+
+    #[test]
+    fn explicit_diff_prefixes_override_repository_configuration() {
+        let repo = Repo::new();
+        repo.entry("entry.txt", "120000", b"target");
+        repo.entry("later.txt", "100644", b"before\n");
+        let base = repo.commit(None);
+        repo.entry("entry.txt", "100644", b"regular line\n");
+        repo.entry("later.txt", "100644", b"after\n");
+        let head = repo.commit(Some(&base));
+        for no_prefix in [true, false] {
+            repo.git(&["config", "diff.noprefix", if no_prefix { "true" } else { "false" }]);
+            if !no_prefix {
+                repo.git(&["config", "diff.srcPrefix", "before/"]);
+                repo.git(&["config", "diff.dstPrefix", "after/"]);
+            }
+            let diff = repo.git(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", &base, &head, "--"]);
+            let raw = repo.git(&["diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", &base, &head, "--"]);
+            assert_eq!(aligned(&diff, &raw).unwrap(), HashSet::from([("entry.txt".to_owned(), 1), ("later.txt".to_owned(), 1)]));
+            assert!(aligned(&diff.replace("+++ b/later.txt", "+++ b/extra/later.txt"), &raw).is_none());
+        }
     }
 
     #[test]

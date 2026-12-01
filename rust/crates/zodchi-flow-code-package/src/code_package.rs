@@ -7013,6 +7013,8 @@ impl Run {
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--no-renames",
             &self.seed,
             candidate,
@@ -7033,7 +7035,7 @@ impl Run {
             Some(review_source::File { path, regular })
         })
         .collect();
-        let added = review_source::added_candidate_lines(&diff, &files).ok_or_else(|| {
+        let added = review_source::added_candidate_lines(&diff, &files, &raw).ok_or_else(|| {
             GatewayError("The candidate diff cannot be aligned for privacy screening.".into())
         })?;
         Ok(added
@@ -7053,6 +7055,8 @@ impl Run {
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--no-renames",
             &self.base,
             candidate,

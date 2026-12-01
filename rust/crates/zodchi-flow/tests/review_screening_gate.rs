@@ -120,6 +120,7 @@ impl Drop for Fixture {
 #[test]
 fn branch_privacy_answers_are_bound_replayed_and_never_journal_line_text() {
     let fixture = Fixture::new();
+    fixture.git(&["config", "diff.noprefix", "true"]);
     let first_run = fixture.start();
     let offered = fixture.offered(&first_run);
     assert_eq!(offered.len(), 2);
@@ -194,6 +195,8 @@ fn batched_allowance_is_rechecked_before_review() {
 #[test]
 fn base_lines_remain_screened_and_do_not_require_a_choice() {
     let mut fixture = Fixture::new();
+    fixture.git(&["config", "diff.srcPrefix", "before/"]);
+    fixture.git(&["config", "diff.dstPrefix", "after/"]);
     fixture.base = fixture.git(&["rev-parse", "HEAD"]).trim().to_string();
     fs::write(fixture.repo.join("source.txt"), format!("base\n{FIRST}\n{SECOND}\nordinary addition\n")).unwrap();
     fixture.git(&["add", "."]);
@@ -206,6 +209,30 @@ fn base_lines_remain_screened_and_do_not_require_a_choice() {
     assert!(!fixture.events(id).iter().any(|event| event["step"] == "review privacy"));
     let turns = fs::read_to_string(fixture.root.join("codex/fake-turns.jsonl")).unwrap();
     assert!(!turns.contains(FIRST) && !turns.contains(SECOND));
+}
+
+#[test]
+fn branch_review_reaches_review_after_link_becomes_file() {
+    let mut fixture = Fixture::new();
+    fixture.git(&["config", "diff.noprefix", "true"]);
+    fs::write(fixture.repo.join("blob-input"), "link destination").unwrap();
+    let link = fixture.git(&["hash-object", "-w", "blob-input"]);
+    fs::remove_file(fixture.repo.join("blob-input")).unwrap();
+    fixture.git(&["update-index", "--add", "--cacheinfo", "120000", link.trim(), "converted.txt"]);
+    fixture.git(&["commit", "-qm", "link base"]);
+    fixture.base = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fs::write(fixture.repo.join("converted.txt"), "ordinary candidate line\n").unwrap();
+    let file = fixture.git(&["hash-object", "-w", "converted.txt"]);
+    fixture.git(&["update-index", "--cacheinfo", "100644", file.trim(), "converted.txt"]);
+    fixture.git(&["commit", "-qm", "regular candidate"]);
+    fixture.write("codex/fake-flow/review.json", &json!({"verdict": "approved", "summary": "Reviewed.", "findings": [], "notVerified": []}).to_string());
+    let args = fixture.write("type-args.json", &json!({"repo": fixture.repo, "base": fixture.base,
+        "label": "type-change", "author": ["codex/fake-writer"]}).to_string());
+    let result = fixture.flow(&["branch-review", "--args", args.to_str().unwrap()], true);
+    assert_eq!(result["approved"], true);
+    let id = result["runId"].as_str().unwrap();
+    assert!(!fixture.events(id).iter().any(|event| event["step"] == "review privacy"));
+    assert!(fs::read_to_string(fixture.root.join("codex/fake-turns.jsonl")).unwrap().contains("ordinary candidate line"));
 }
 
 #[test]

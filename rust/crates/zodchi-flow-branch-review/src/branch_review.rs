@@ -28,7 +28,7 @@ use zodchi_flow_engine::{
 pub const NAME: &str = "branch-review";
 const VERSION: &str = "2";
 const VERSION_ONE_DIGEST: &str = "637c33df2680a4cc321421dd523d45430dc8a5a01246ee25fea9451553f395a1";
-const DIFF_ARGS: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+const DIFF_ARGS: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
 const VERIFY_STEP: &str = "verify";
 const PRIVACY_STEP: &str = "review privacy";
 const MAX_ROUNDS: u64 = 3;
@@ -923,7 +923,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
     let (screened, omissions) =
         review_source::screen(&diff, &diff_files(&paths), &scrubber, &places);
     let diff_entries = diff_files(&paths);
-    let added = review_source::added_candidate_lines(&diff, &diff_entries)
+    let added = review_source::added_candidate_lines(&diff, &diff_entries, &paths)
         .ok_or_else(|| GatewayError("Cannot align review diff for privacy screening.".into()))?;
     let (_, locations) = review_source::screen_with_locations(&diff, &diff_entries, &scrubber, &places);
     let privacy_gate = locations.iter().any(|location| match (location.file, location.file_line) {
