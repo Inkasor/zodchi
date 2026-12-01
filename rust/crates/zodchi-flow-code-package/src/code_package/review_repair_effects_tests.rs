@@ -272,6 +272,42 @@ fn cut_after_write_recovers_the_receipt_without_replacing_postimages() {
 }
 
 #[test]
+fn a_live_alias_outside_the_claim_spellings_stops_postimage_recovery() {
+    let mut f = Fixture::new();
+    f.claimed.insert("docs/b.txt".into(), false);
+    let plan = f.plan();
+    let mut log = Script {
+        cut_before_done: true,
+        ..Script::default()
+    };
+
+    assert_eq!(f.apply(&plan, &mut log).unwrap_err().0, "cut before done");
+    let directory = f.root.join("Docs");
+    fs::create_dir(&directory).unwrap();
+    let owner = directory.join("b.txt");
+    fs::write(&owner, b"owner file\n").unwrap();
+    log.cut_before_done = false;
+
+    match fs::symlink_metadata(f.root.join("docs")) {
+        Ok(_) => {
+            let err = f.apply(&plan, &mut log).unwrap_err();
+            assert_eq!(err.0, "aliased worktree spelling");
+            assert!(log.done.is_none());
+            assert_eq!((log.intents_written, log.receipts_written), (1, 0));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            f.apply(&plan, &mut log).unwrap();
+            assert_eq!((log.intents_written, log.receipts_written), (1, 1));
+        }
+        Err(err) => panic!("cannot inspect the alternate directory spelling: {err}"),
+    }
+
+    assert_eq!(fs::read(f.root.join("code.txt")).unwrap(), b"repaired\n");
+    assert_eq!(fs::read(f.root.join("new.txt")).unwrap(), b"new\n");
+    assert_eq!(fs::read(owner).unwrap(), b"owner file\n");
+}
+
+#[test]
 fn mixed_postimage_and_preimage_stop_without_finishing_the_patch() {
     let f = Fixture::new();
     let plan = f.plan();

@@ -314,6 +314,86 @@ fn exact_claims_and_the_repositorys_case_rule() {
 }
 
 #[test]
+fn directory_case_collision_counts_a_protected_unwritten_claim() {
+    use Decision::WriterFallback;
+    use FallbackReason::ClaimCaseCollision;
+
+    let mut case = Case::new();
+    case.patch.changes.clear();
+    case.mappings.clear();
+    case.add_create("Docs/a.txt");
+    case.claimed.insert("docs/b.txt".into(), true);
+    case.facts.insert("docs/b.txt".into(), PathFact::Absent);
+
+    for repo_norm in ["/repo", concat!("C:", "/Repo")] {
+        let mut input = case.input();
+        input.repo_norm = repo_norm;
+        assert_eq!(decide(input), WriterFallback(ClaimCaseCollision));
+    }
+}
+
+#[test]
+fn nested_directory_case_collision_refuses_both_creates() {
+    let mut case = Case::new();
+    case.add_create("scratch/Docs/a.txt");
+    case.add_create("scratch/docs/b.txt");
+    let mut input = case.input();
+    input.repo_norm = "/repo";
+
+    assert_eq!(
+        decide(input),
+        Decision::WriterFallback(FallbackReason::ClaimCaseCollision)
+    );
+}
+
+#[test]
+fn an_unwritten_file_and_directory_can_have_colliding_spellings() {
+    let mut case = Case::new();
+    case.claimed.insert("guide/Élan".into(), false);
+    case.claimed.insert("guide/élan/b.txt".into(), false);
+    let mut input = case.input();
+    input.repo_norm = "/repo";
+
+    assert_eq!(
+        decide(input),
+        Decision::WriterFallback(FallbackReason::ClaimCaseCollision)
+    );
+}
+
+#[test]
+fn whole_path_case_collision_is_fallback_unless_claim_identity_already_blocks() {
+    let mut case = Case::new();
+    case.claimed.insert("readme.txt".into(), false);
+    case.claimed.insert("README.txt".into(), false);
+    let mut input = case.input();
+    input.repo_norm = "/repo";
+
+    assert_eq!(
+        decide(input),
+        Decision::WriterFallback(FallbackReason::ClaimCaseCollision)
+    );
+    assert_eq!(
+        case.decision(),
+        Decision::Block(BlockReason::AmbiguousClaims)
+    );
+}
+
+#[test]
+fn case_collision_is_scoped_to_full_prefixes_without_unicode_normalization() {
+    let mut case = Case::new();
+    for path in [
+        "one/Docs/a.txt",
+        "one/Docs/b.txt",
+        "two/docs/a.txt",
+        "three/Élan/a.txt",
+        "three/e\u{301}lan/b.txt",
+    ] {
+        case.add_create(path);
+    }
+    assert!(matches!(case.decision(), Decision::Admit(_)));
+}
+
+#[test]
 fn path_refusal_precedence_and_alias_siblings() {
     use Decision::WriterFallback;
     use FallbackReason::{
@@ -359,6 +439,7 @@ fn recovery_beats_writer_fallback_even_for_a_later_edit() {
     case.facts.remove(NEW);
     case.facts
         .insert("scratch/Other.rs".into(), PathFact::Uncertain);
+    case.claimed.insert("SCRATCH/Untouched.rs".into(), false);
     case.claimed.insert("src/mixed.rs".into(), false);
     assert_eq!(case.decision(), Block(AmbiguousClaims));
 
