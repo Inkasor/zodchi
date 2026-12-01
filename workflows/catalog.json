@@ -144,6 +144,7 @@
         "setup": "Command(s), default project setup or none in agent mode. Prepare each fresh writer workspace.",
         "browser": "Agent-only object, optional. Absolute executable and optional uppercase variable (default ZODCHI_ACCEPTANCE_CHROMIUM).",
         "reviewContext": "Path or array, default empty. Relative paths to regular committed UTF-8 source read for review.",
+        "reviewRepair": "Boolean, default false. Reserved for reviewer repairs; true is refused in this build.",
         "protect": "Path or array, default empty. Add repository files or directories to the protected checks.",
         "allowCheckChanges": "Path, array or object keys, default empty. Exact protected paths approved for changes.",
         "allowInputLines": "String array, default empty. Owner-cleared path:line entries for eligible withheld text at the base.",
