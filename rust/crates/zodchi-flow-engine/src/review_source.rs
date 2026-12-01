@@ -10,6 +10,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     path::Path,
 };
 use zodchi_core::util::{fail, sha256_hex, GatewayError, Result};
@@ -123,6 +124,41 @@ pub struct Omission<'a> {
     pub file_line: Option<FileLine>,
 }
 
+pub const DIFF_ARGS: &[&str] = &[
+    "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short",
+    "--src-prefix=a/", "--dst-prefix=b/",
+];
+
+pub struct ReviewNumstat<'a> {
+    rows: String,
+    git: &'a Git,
+    base: &'a str,
+    head: &'a str,
+}
+
+fn read_numstat(git: &Git, args: &[&str], env: &[(&str, OsString)]) -> Option<String> {
+    let output = git.output(args, env, None).ok()?;
+    if !output.status.success() { return None; }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// All three views must describe the same diff queue, including path restrictions.
+pub fn read_review_diff<'a>(
+    git: &'a Git, base: &'a str, head: &'a str, options: &[&str],
+    paths: &[String], env: &[(&str, OsString)], alignment_error: &str,
+) -> Result<(String, String, ReviewNumstat<'a>)> {
+    let mut args = DIFF_ARGS.to_vec();
+    args.extend_from_slice(options);
+    args.extend([base, head, "--"]);
+    args.extend(paths.iter().map(String::as_str));
+    let patch = git.run_env(&args, env, None)?;
+    args.splice(1..1, ["--raw", "-z", "--no-abbrev"]);
+    let raw = git.run_env(&args, env, None)?;
+    args[1] = "--numstat";
+    let rows = read_numstat(git, &args, env).ok_or_else(|| GatewayError(alignment_error.into()))?;
+    Ok((patch, raw, ReviewNumstat { rows, git, base, head }))
+}
+
 /// Recompute the branch-review screening from pinned commits. The returned receipts
 /// contain no line text; their digests bind the exact blob bytes to this run and head.
 pub fn branch_privacy(
@@ -143,11 +179,8 @@ pub fn branch_privacy(
         .filter_map(|row| row["path"].as_str())
         .map(|path| format!(":(exclude,literal){path}"))
         .collect();
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", base, head, "--"];
-    args.extend(excluded.iter().map(String::as_str));
-    let diff = git.run_env(&args, &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?;
-    args.splice(1..1, ["--raw", "-z"]);
-    let raw = git.run_env(&args, &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?;
+    let (diff, raw, stats) = read_review_diff(git, base, head, &["--no-renames"], &excluded,
+        &[("GIT_LITERAL_PATHSPECS", "0".into())], "Cannot align review diff for privacy screening.")?;
     let mut fields = raw.split_terminator('\0');
     let mut files = Vec::new();
     while let Some(header) = fields.next() {
@@ -157,7 +190,7 @@ pub fn branch_privacy(
             && matches!(header.next(), Some("000000" | "100644" | "100755"));
         files.push(File { path, regular });
     }
-    let added = added_candidate_lines(&diff, &files, &raw)
+    let added = added_candidate_lines(&diff, &files, &raw, &stats)
         .ok_or_else(|| GatewayError("Cannot align review diff for privacy screening.".into()))?;
     let (screened, omissions) = screen_with_locations(&diff, &files, scrubber, places);
     let mut lines: Vec<String> = screened.split('\n').map(String::from).collect();
@@ -322,18 +355,49 @@ fn empty_blob(id: &str) -> bool {
     id.len() >= 7 && EMPTY.iter().any(|empty| empty.starts_with(id))
 }
 
-fn text_hunks(lines: &[&str]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stat { Text(usize, usize), Binary }
+
+// With -z a rename or copy has an empty path field followed by two NUL-terminated names.
+fn next_stat<'a>(fields: &mut impl Iterator<Item = &'a str>, old: &str, new: &str, paired: bool) -> Option<Stat> {
+    let mut row = fields.next()?.splitn(3, '\t');
+    let (added, deleted, path) = (row.next()?, row.next()?, row.next()?);
+    if paired {
+        if !path.is_empty() || fields.next()? != old || fields.next()? != new { return None; }
+    } else if path != new { return None; }
+    if (added, deleted) == ("-", "-") { return Some(Stat::Binary); }
+    let count = |value: &str| {
+        if !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        value.parse::<usize>().ok()
+    };
+    Some(Stat::Text(count(added)?, count(deleted)?))
+}
+
+impl ReviewNumstat<'_> {
+    fn for_path(&self, base: &str, head: &str, path: &str) -> Option<Stat> {
+        let mut args = DIFF_ARGS.to_vec();
+        args.extend(["--numstat", "-z", "--no-renames", base, head, "--", path]);
+        let row = read_numstat(self.git, &args, &[])?;
+        let mut fields = row.strip_suffix('\0')?.split('\0');
+        let stat = next_stat(&mut fields, path, path, false)?;
+        fields.next().is_none().then_some(stat)
+    }
+}
+
+fn text_hunks(lines: &[&str], expected: Stat) -> bool {
     let mut remaining: Option<(usize, usize)> = None;
     let mut marker_sides = None;
     let (mut old_ended, mut new_ended) = (false, false);
-    let mut changed = false;
+    let (mut added, mut deleted) = (0, 0);
+    let mut changed_in_hunk = false;
     for line in lines {
         if line.starts_with("@@ ") {
-            if remaining.is_some_and(|counts| counts != (0, 0)) { return false; }
+            if remaining.is_some_and(|counts| counts != (0, 0) || !changed_in_hunk) { return false; }
             let Some(((_, old_count), (_, new_count))) = hunk_ranges(line) else { return false };
             if old_count == 0 && new_count == 0 { return false; }
             remaining = Some((old_count, new_count));
             marker_sides = None;
+            changed_in_hunk = false;
         } else if *line == "\\ No newline at end of file" {
             let Some((old, new)) = marker_sides.take() else { return false };
             old_ended |= old;
@@ -347,17 +411,40 @@ fn text_hunks(lines: &[&str]) -> bool {
                 _ => return false,
             };
             if (old_used != 0 && old_ended) || (new_used != 0 && new_ended) { return false; }
-            changed |= old_used != new_used;
+            if old_used != new_used {
+                added += new_used;
+                deleted += old_used;
+                changed_in_hunk = true;
+            }
             let (Some(next_old), Some(next_new)) = (old.checked_sub(old_used), new.checked_sub(new_used)) else { return false };
             *old = next_old;
             *new = next_new;
             marker_sides = Some((old_used != 0, new_used != 0));
         }
     }
-    remaining == Some((0, 0)) && changed
+    remaining == Some((0, 0)) && changed_in_hunk && expected == Stat::Text(added, deleted)
 }
 
-fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mode: &str, old_id: &str, new_id: &str, kind: char) -> bool {
+fn binary_blocks(git: &Git, section: &[&str], payload: &[&str]) -> bool {
+    // Screening can forward these lines to a reviewer, though none are owner-eligible.
+    // Git emits a forward and reverse block. Its read-only apply parser decodes each
+    // base85/zlib stream and checks its expanded size against the literal/delta header.
+    let mut lines = payload.iter().copied();
+    for _ in 0..2 {
+        let Some(header) = lines.next() else { return false };
+        let Some(size) = header.strip_prefix("literal ").or_else(|| header.strip_prefix("delta ")) else { return false };
+        if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) { return false; }
+        if !lines.next().is_some_and(|line| !line.is_empty()) { return false; }
+        if !lines.any(|line| line.is_empty()) { return false; }
+    }
+    if lines.next().is_some() { return false; }
+    let patch = format!("{}\n", section.join("\n"));
+    git.run_env(&["apply", "--numstat", "-z", "-"], &[], Some(patch.as_bytes()))
+        .is_ok_and(|row| row.starts_with("-\t-\t"))
+}
+
+fn section_matches(lines: &[&str], change: &RawChange<'_>, expected: Stat, git: &Git) -> bool {
+    let RawChange { old, new, old_mode, new_mode, old_id, new_id, status: kind } = *change;
     if !lines.first().is_some_and(|line| section_path(line, old, new)) { return false; }
     let mut index = false;
     let mut old_header = false;
@@ -369,7 +456,7 @@ fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mod
     let mut content = false;
     for (offset, line) in lines[1..].iter().enumerate() {
         if line.starts_with("@@ ") {
-            if !old_marker || !new_marker || !text_hunks(&lines[offset + 1..]) { return false; }
+            if !old_marker || !new_marker || !text_hunks(&lines[offset + 1..], expected) { return false; }
             content = true;
             break;
         }
@@ -379,13 +466,12 @@ fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mod
                 let after = if new_mode == "000000" { "/dev/null".to_owned() } else { patch_path("b/", new, quote) };
                 *line == format!("Binary files {before} and {after} differ")
             });
-            if !valid || offset + 2 != lines.len() { return false; }
+            if expected != Stat::Binary || old_marker || new_marker || !valid || offset + 2 != lines.len() { return false; }
             content = true;
             break;
         }
         if *line == "GIT binary patch" {
-            let payload = &lines[offset + 2..];
-            if payload.len() < 2 || !["literal ", "delta "].iter().any(|prefix| payload[0].strip_prefix(*prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))) || payload[1].is_empty() { return false; }
+            if expected != Stat::Binary || old_marker || new_marker || !binary_blocks(git, lines, &lines[offset + 2..]) { return false; }
             content = true;
             break;
         }
@@ -429,15 +515,16 @@ fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mod
     };
     let empty_change = (kind == 'A' && empty_blob(new_id)) || (kind == 'D' && empty_blob(old_id));
     headers && old_marker == new_marker && (index || old_id == new_id || empty_change)
-        && (content || old_id == new_id || empty_change)
+        && (content || ((old_id == new_id || empty_change) && matches!(expected, Stat::Text(0, 0) | Stat::Binary)))
 }
 
-/// Candidate coordinates of added regular-text lines in a Git diff whose raw
-/// records agree with every patch section. A type change has two sections.
+/// Candidate coordinates of added regular-text lines after raw metadata and
+/// independent numstat counts have been matched to every patch section.
 pub fn added_candidate_lines<'a>(
     diff: &str,
     files: &[File<'a>],
     raw: &str,
+    stats: &ReviewNumstat<'_>,
 ) -> Option<HashSet<(&'a str, usize)>> {
     let changes = raw_changes(raw)?;
     if changes.len() != files.len() { return None; }
@@ -448,18 +535,40 @@ pub fn added_candidate_lines<'a>(
     }
     let mut sections = sections.iter();
     let mut added = HashSet::new();
+    if !stats.rows.is_empty() && !stats.rows.ends_with('\0') { return None; }
+    let mut rows = stats.rows.split_terminator('\0');
+    let mut empty_tree = None;
     for (change, file) in changes.iter().zip(files) {
+        let stat = next_stat(&mut rows, change.old, change.new, matches!(change.status, 'R' | 'C'))?;
         if file.path != change.new || (file.regular && (!regular_mode(change.old_mode) && change.old_mode != "000000" || !regular_mode(change.new_mode) && change.new_mode != "000000" || matches!(change.status, 'R' | 'C'))) { return None; }
-        let zero = "0000000";
         let section = if change.status == 'T' {
+            // The paired numstat discounts common lines, while the patch prints
+            // the entire deletion and addition. Count each half against the empty tree.
+            if empty_tree.is_none() {
+                empty_tree = Some(stats.git.run_env(&["hash-object", "-t", "tree", "--stdin"], &[], Some(b"")).ok()?);
+            }
+            let empty = empty_tree.as_deref()?.trim();
+            let before = stats.for_path(stats.base, empty, change.old)?;
+            let after = stats.for_path(empty, stats.head, change.new)?;
+            let paired = match (before, after) {
+                (Stat::Binary, _) | (_, Stat::Binary) => Stat::Binary,
+                (Stat::Text(0, 0), Stat::Text(added, 0)) => Stat::Text(added, 0),
+                (Stat::Text(0, deleted), Stat::Text(0, 0)) => Stat::Text(0, deleted),
+                // The half counts alone cannot determine how many lines were common.
+                (Stat::Text(0, _), Stat::Text(_, 0)) => stats.for_path(stats.base, stats.head, change.new)?,
+                _ => return None,
+            };
+            if stat != paired { return None; }
             let deleted = sections.next()?;
-            if !section_matches(deleted, change.old, change.old, change.old_mode, "000000", change.old_id, zero, 'D') { return None; }
+            let deletion = RawChange { new_mode: "000000", new_id: "0000000", status: 'D', ..*change };
+            if !section_matches(deleted, &deletion, before, stats.git) { return None; }
             let added_section = sections.next()?;
-            if !section_matches(added_section, change.new, change.new, "000000", change.new_mode, zero, change.new_id, 'A') { return None; }
+            let addition = RawChange { old_mode: "000000", old_id: "0000000", status: 'A', ..*change };
+            if !section_matches(added_section, &addition, after, stats.git) { return None; }
             added_section
         } else {
             let section = sections.next()?;
-            if !section_matches(section, change.old, change.new, change.old_mode, change.new_mode, change.old_id, change.new_id, change.status) { return None; }
+            if !section_matches(section, change, stat, stats.git) { return None; }
             section
         };
         let eligible = (file.regular || (change.status == 'T' && regular_mode(change.new_mode)))
@@ -476,7 +585,7 @@ pub fn added_candidate_lines<'a>(
             }
         }
     }
-    if sections.next().is_some() { return None; }
+    if sections.next().is_some() || rows.next().is_some() { return None; }
     Some(added)
 }
 
@@ -784,13 +893,13 @@ mod tests {
     use super::*;
     use std::{fs, io::Write, path::PathBuf, process::{Command, Stdio}};
 
-    struct Repo { root: PathBuf }
+    struct Repo { root: PathBuf, git: Git }
 
     impl Repo {
         fn new() -> Self {
             let root = checks::temp_dir("test", "review-alignment").unwrap();
             fs::create_dir_all(&root).unwrap();
-            let repo = Self { root };
+            let repo = Self { git: Git::new(&root), root };
             repo.git(&["init", "-q"]);
             repo.git(&["config", "core.autocrlf", "false"]);
             repo
@@ -833,11 +942,10 @@ mod tests {
             commit.trim().to_owned()
         }
 
-        fn diff(&self, base: &str, head: &str, renames: bool) -> (String, String) {
-            let option = if renames { "-M" } else { "--no-renames" };
-            let diff = self.git(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", option, base, head, "--"]);
-            let raw = self.git(&["diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", option, base, head, "--"]);
-            (diff, raw)
+        fn diff<'a>(&'a self, base: &'a str, head: &'a str, options: &[&str]) -> (String, String, ReviewNumstat<'a>) {
+            let env = [("GIT_CONFIG_NOSYSTEM", "1".into()),
+                ("GIT_CONFIG_GLOBAL", self.root.join("no-config").into_os_string())];
+            read_review_diff(&self.git, base, head, options, &[], &env, "cannot read fixture numstat").unwrap()
         }
     }
 
@@ -845,7 +953,7 @@ mod tests {
         fn drop(&mut self) { checks::remove(&self.root); }
     }
 
-    fn aligned(diff: &str, raw: &str) -> Option<HashSet<(String, usize)>> {
+    fn aligned(diff: &str, raw: &str, stats: &ReviewNumstat<'_>) -> Option<HashSet<(String, usize)>> {
         let changes = raw_changes(raw)?;
         let files: Vec<_> = changes.iter().map(|change| File {
             path: change.new,
@@ -853,7 +961,7 @@ mod tests {
                 && (regular_mode(change.old_mode) || change.old_mode == "000000")
                 && (regular_mode(change.new_mode) || change.new_mode == "000000"),
         }).collect();
-        Some(added_candidate_lines(diff, &files, raw)?.into_iter().map(|(path, line)| (path.to_owned(), line)).collect())
+        Some(added_candidate_lines(diff, &files, raw, stats)?.into_iter().map(|(path, line)| (path.to_owned(), line)).collect())
     }
 
     #[test]
@@ -864,15 +972,17 @@ mod tests {
             path: "file.txt",
             regular: true,
         }];
-        let added = added_candidate_lines(diff, &files, raw).unwrap();
+        let git = Git::new(Path::new("."));
+        let stats = ReviewNumstat { rows: "2\t1\tfile.txt\0".into(), git: &git, base: "", head: "" };
+        let added = added_candidate_lines(diff, &files, raw, &stats).unwrap();
         assert_eq!(added, HashSet::from([("file.txt", 2), ("file.txt", 3)]));
-        assert!(added_candidate_lines(diff, &[], raw).is_none());
-        assert!(added_candidate_lines(&diff.replace("@@ -1,2 +1,3 @@", "@@ malformed"), &files, raw).is_none());
+        assert!(added_candidate_lines(diff, &[], raw, &stats).is_none());
+        assert!(added_candidate_lines(&diff.replace("@@ -1,2 +1,3 @@", "@@ malformed"), &files, raw, &stats).is_none());
         let non_regular = [File {
             path: "file.txt",
             regular: false,
         }];
-        assert!(added_candidate_lines(diff, &non_regular, raw)
+        assert!(added_candidate_lines(diff, &non_regular, raw, &stats)
             .unwrap()
             .is_empty());
     }
@@ -884,17 +994,17 @@ mod tests {
         let base = repo.commit(None);
         repo.entry("entry.txt", "100644", b"one\nchanged\nthree\nlast");
         let head = repo.commit(Some(&base));
-        let (diff, raw) = repo.diff(&base, &head, false);
-        assert!(aligned(&diff, &raw).is_some(), "{diff}");
+        let (diff, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
+        assert!(aligned(&diff, &raw, &stats).is_some(), "{diff}");
         let header_only = diff.split("--- ").next().unwrap();
-        assert!(aligned(header_only, &raw).is_none());
-        assert!(aligned(&diff.replace("+changed\n", ""), &raw).is_none());
-        assert!(aligned(&diff.replace("+changed\n", "+changed\n+extra\n"), &raw).is_none());
-        assert!(aligned(&diff.replace("@@ -1,3 +1,4 @@", "@@ -1,3,2 +1,4 @@"), &raw).is_none());
-        assert!(aligned(&format!("{header_only}--- a/entry.txt\n+++ b/entry.txt\n@@ -0,0 +0,0 @@\n"), &raw).is_none());
-        assert!(aligned(&format!("{header_only}--- a/entry.txt\n+++ b/entry.txt\n@@ -1 +1 @@\n one\n"), &raw).is_none());
-        assert!(aligned(&diff.replace("+changed\n", "+changed\n\\ No newline at end of file\n"), &raw).is_none());
-        assert!(aligned(&diff.replace("\\ No newline at end of file\n", "\\ No newline at end of file\n\\ No newline at end of file\n"), &raw).is_none());
+        assert!(aligned(header_only, &raw, &stats).is_none());
+        assert!(aligned(&diff.replace("+changed\n", ""), &raw, &stats).is_none());
+        assert!(aligned(&diff.replace("+changed\n", "+changed\n+extra\n"), &raw, &stats).is_none());
+        assert!(aligned(&diff.replace("@@ -1,3 +1,4 @@", "@@ -1,3,2 +1,4 @@"), &raw, &stats).is_none());
+        assert!(aligned(&format!("{header_only}--- a/entry.txt\n+++ b/entry.txt\n@@ -0,0 +0,0 @@\n"), &raw, &stats).is_none());
+        assert!(aligned(&format!("{header_only}--- a/entry.txt\n+++ b/entry.txt\n@@ -1 +1 @@\n one\n"), &raw, &stats).is_none());
+        assert!(aligned(&diff.replace("+changed\n", "+changed\n\\ No newline at end of file\n"), &raw, &stats).is_none());
+        assert!(aligned(&diff.replace("\\ No newline at end of file\n", "\\ No newline at end of file\n\\ No newline at end of file\n"), &raw, &stats).is_none());
     }
 
     #[test]
@@ -909,12 +1019,81 @@ mod tests {
         let after = before.replace("line 1\n", "first change\n").replace("line 28\n", "second change\n");
         repo.entry("entry.txt", "100644", after.as_bytes());
         let head = repo.commit(Some(&base));
-        let (diff, raw) = repo.diff(&base, &head, false);
+        let (diff, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
         assert_eq!(diff.matches("@@ -").count(), 2, "{diff}");
-        let added = aligned(&diff, &raw).expect("empty files and both hunks align");
+        let added = aligned(&diff, &raw, &stats).expect("empty files and both hunks align");
         assert_eq!(added, HashSet::from([("entry.txt".to_owned(), 2), ("entry.txt".to_owned(), 29)]));
-        assert!(aligned(&diff.replace("+second change\n", ""), &raw).is_none());
-        assert!(aligned(&diff.replace("+first change\n", "+first change\n+extra\n"), &raw).is_none());
+        let second = diff.rfind("\n@@ -").unwrap() + 1;
+        assert!(aligned(&diff[..second], &raw, &stats).is_none());
+        assert!(aligned(&format!("{diff}@@ -30,0 +31 @@\n+extra\n"), &raw, &stats).is_none());
+        assert!(aligned(&diff.replace("+second change\n", ""), &raw, &stats).is_none());
+        assert!(aligned(&diff.replace("+first change\n", "+first change\n+extra\n"), &raw, &stats).is_none());
+    }
+
+    #[test]
+    fn moving_a_complete_hunk_preserves_totals_but_fails_per_file_counts() {
+        let repo = Repo::new();
+        let before = (0..30).map(|n| format!("line {n}\n")).collect::<String>();
+        repo.entry("first.txt", "100644", before.as_bytes());
+        repo.entry("later.txt", "100644", before.as_bytes());
+        let base = repo.commit(None);
+        let after = before.replace("line 1\n", "first change\n").replace("line 28\n", "last change\n");
+        repo.entry("first.txt", "100644", after.as_bytes());
+        repo.entry("later.txt", "100644", before.replace("line 1\n", "another change\n").as_bytes());
+        let head = repo.commit(Some(&base));
+        let (diff, raw, mut stats) = repo.diff(&base, &head, &["--no-renames"]);
+        let (first, later) = diff.split_at(diff.find("diff --git a/later.txt").unwrap());
+        let (retained, moved) = first.split_at(first.rfind("\n@@ -").unwrap() + 1);
+        assert!(aligned(&diff, &raw, &stats).is_some());
+        assert!(aligned(&format!("{retained}{later}{moved}"), &raw, &stats).is_none());
+
+        let rows = stats.rows.clone();
+        let first_row = rows.split_inclusive('\0').next().unwrap().to_owned();
+        for invalid in [String::new(), first_row, rows.trim_end_matches('\0').to_owned(),
+            rows.replace("first.txt", "other.txt"), rows.replace("1\t1\t", "-\t1\t"),
+            rows.replace("2\t2\t", "1\t1\t"), rows.repeat(2)] {
+            stats.rows = invalid;
+            assert!(aligned(&diff, &raw, &stats).is_none());
+        }
+    }
+
+    #[test]
+    fn binary_blocks_must_expand_to_their_declared_sizes() {
+        let repo = Repo::new();
+        repo.entry("data.bin", "100644", b"old\0bytes");
+        let base = repo.commit(None);
+        let bytes: Vec<_> = (0..=255).collect();
+        repo.entry("data.bin", "100644", &bytes);
+        let head = repo.commit(Some(&base));
+        let (summary, raw, mut stats) = repo.diff(&base, &head, &["--no-renames"]);
+        let patch = repo.git(&["diff", "--binary", "--no-renames", &base, &head, "--"]);
+        assert!(aligned(&summary, &raw, &stats).unwrap().is_empty());
+        assert!(aligned(&patch, &raw, &stats).unwrap().is_empty());
+        let (first, reverse) = patch.split_once("\n\n").unwrap();
+        assert!(first.contains("literal 256\n"));
+        let (truncated, _) = first.rsplit_once('\n').unwrap();
+        assert!(aligned(&format!("{truncated}\n\n{reverse}"), &raw, &stats).is_none());
+        assert!(aligned(&format!("{first}\n\n"), &raw, &stats).is_none());
+        assert!(aligned(&patch.replace("literal 256", "literal 255"), &raw, &stats).is_none());
+        stats.rows = "1\t1\tdata.bin\0".into();
+        assert!(aligned(&summary, &raw, &stats).is_none());
+        assert!(aligned(&patch, &raw, &stats).is_none());
+    }
+
+    #[test]
+    fn binary_delta_size_is_the_expanded_delta_program_length() {
+        let repo = Repo::new();
+        let mut bytes: Vec<u8> = (0..4096_u32).flat_map(u32::to_le_bytes).collect();
+        repo.entry("data.bin", "100644", &bytes);
+        let base = repo.commit(None);
+        bytes[2048] ^= 1;
+        repo.entry("data.bin", "100644", &bytes);
+        let head = repo.commit(Some(&base));
+        let (_, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
+        let patch = repo.git(&["diff", "--binary", "--no-renames", &base, &head, "--"]);
+        let delta = patch.lines().find(|line| line.starts_with("delta ")).unwrap();
+        assert!(aligned(&patch, &raw, &stats).unwrap().is_empty());
+        assert!(aligned(&patch.replacen(delta, "delta 1", 1), &raw, &stats).is_none());
     }
 
     #[test]
@@ -926,10 +1105,10 @@ mod tests {
         let changed = ["// ", "token", " reference"].concat();
         repo.entry("entry.txt", "100644", format!("first\n\n{changed}\n").as_bytes());
         let head = repo.commit(Some(&base));
-        let (diff, raw) = repo.diff(&base, &head, false);
+        let (diff, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
         assert!(diff.contains(" first\n\n-old\n"), "{diff:?}");
-        assert_eq!(aligned(&diff, &raw).unwrap(), HashSet::from([("entry.txt".to_owned(), 3)]));
-        assert!(aligned(&diff.replace(" first\n\n-old", " first\n-old"), &raw).is_none());
+        assert_eq!(aligned(&diff, &raw, &stats).unwrap(), HashSet::from([("entry.txt".to_owned(), 3)]));
+        assert!(aligned(&diff.replace(" first\n\n-old", " first\n-old"), &raw, &stats).is_none());
         let files = [File { path: "entry.txt", regular: true }];
         let (_, omissions) = screen_with_locations(&diff, &files, &Scrubber::with_private_words(""), &[]);
         assert!(omissions.iter().any(|omission| matches!(omission.file_line, Some(FileLine::Candidate(3)))));
@@ -942,10 +1121,10 @@ mod tests {
         let base = repo.commit(None);
         repo.entry("entry.txt", "100644", b"after");
         let head = repo.commit(Some(&base));
-        let (diff, raw) = repo.diff(&base, &head, false);
+        let (diff, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
         assert_eq!(diff.matches("\\ No newline at end of file").count(), 2);
-        assert_eq!(aligned(&diff, &raw).unwrap(), HashSet::from([("entry.txt".to_owned(), 1)]));
-        assert!(aligned(&diff.replace("+after\n", "+after\n+extra\n"), &raw).is_none());
+        assert_eq!(aligned(&diff, &raw, &stats).unwrap(), HashSet::from([("entry.txt".to_owned(), 1)]));
+        assert!(aligned(&diff.replace("+after\n", "+after\n+extra\n"), &raw, &stats).is_none());
     }
 
     #[test]
@@ -1005,6 +1184,7 @@ mod tests {
     fn git_type_changes_and_other_patch_forms_align() {
         for (before_mode, before, after_mode, after, eligible) in [
             ("120000", &b"old-target"[..], "100644", &b"regular line\n"[..], true),
+            ("120000", &b"same"[..], "100644", &b"same"[..], true),
             ("100644", &b"regular line\n"[..], "120000", &b"new-target"[..], false),
             ("120000", &b"old-target"[..], "100644", &b"binary\0data"[..], false),
         ] {
@@ -1013,30 +1193,48 @@ mod tests {
             let base = repo.commit(None);
             repo.entry("entry.txt", after_mode, after);
             let head = repo.commit(Some(&base));
-            let (diff, raw) = repo.diff(&base, &head, false);
+            let (diff, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
             assert!(raw.contains(" T\0"), "{raw:?}");
-            let added = aligned(&diff, &raw).expect("type-change sections align");
+            let added = aligned(&diff, &raw, &stats).expect("type-change sections align");
             assert_eq!(added.contains(&("entry.txt".to_owned(), 1)), eligible, "{diff}");
             assert_eq!(added.len(), usize::from(eligible));
-            assert!(aligned(&diff.replace("diff --git a/entry.txt", "diff --git a/other.txt"), &raw).is_none());
+            assert!(aligned(&diff.replace("diff --git a/entry.txt", "diff --git a/other.txt"), &raw, &stats).is_none());
         }
 
         let repo = Repo::new();
         repo.entry("old.txt", "100644", b"one\ntwo\nthree\nfour\n");
         repo.entry("mode.txt", "100644", b"same\n");
+        repo.entry("mode.bin", "100644", b"same\0bytes");
         repo.entry("deleted.txt", "100644", b"gone\n");
         let base = repo.commit(None);
         repo.git(&["update-index", "--force-remove", "old.txt", "deleted.txt"]);
         repo.entry("renamed.txt", "100644", b"one\ntwo\nthree\nchanged\n");
         repo.entry("mode.txt", "100755", b"same\n");
+        repo.entry("mode.bin", "100755", b"same\0bytes");
         repo.entry("binary.bin", "100644", b"binary\0data");
         repo.entry("empty.txt", "100644", b"");
         let head = repo.commit(Some(&base));
-        let (diff, raw) = repo.diff(&base, &head, true);
+        let (diff, raw, stats) = repo.diff(&base, &head, &["-M"]);
         assert!(raw.contains(" R"), "rename must be detected: {raw:?}");
-        assert!(aligned(&diff, &raw).expect("other Git patch forms align").is_empty());
-        assert!(aligned(&diff, "").is_none());
-        assert!(aligned(&diff.replace("100755", "100644"), &raw).is_none());
+        assert!(aligned(&diff, &raw, &stats).expect("other Git patch forms align").is_empty());
+        assert!(aligned(&diff, "", &stats).is_none());
+        assert!(aligned(&diff.replace("100755", "100644"), &raw, &stats).is_none());
+    }
+
+    #[test]
+    fn type_change_with_common_lines_checks_both_full_sections() {
+        let repo = Repo::new();
+        repo.entry("entry.txt", "120000", b"common\nold\n");
+        let base = repo.commit(None);
+        repo.entry("entry.txt", "100644", b"common\nnew\n");
+        let head = repo.commit(Some(&base));
+        let (diff, raw, mut stats) = repo.diff(&base, &head, &["--no-renames"]);
+        assert_eq!(stats.rows, "1\t1\tentry.txt\0");
+        assert_eq!(aligned(&diff, &raw, &stats).unwrap().len(), 2);
+        let shortened = diff.replace("-common\n", "").replace("@@ -1,2 +0,0 @@", "@@ -1 +0,0 @@");
+        assert!(aligned(&shortened, &raw, &stats).is_none());
+        stats.rows = "2\t2\tentry.txt\0".into();
+        assert!(aligned(&diff, &raw, &stats).is_none());
     }
 
     #[test]
@@ -1046,11 +1244,9 @@ mod tests {
         let base = repo.commit(None);
         repo.entry("copy.txt", "100644", b"one\ntwo\nthree\nchanged\n");
         let head = repo.commit(Some(&base));
-        let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-C", "--find-copies-harder", &base, &head, "--"];
-        let diff = repo.git(&args);
-        let raw = repo.git(&["diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "-C", "--find-copies-harder", &base, &head, "--"]);
+        let (diff, raw, stats) = repo.diff(&base, &head, &["-C", "--find-copies-harder"]);
         assert!(raw.contains(" C"), "copy must be detected: {raw:?}");
-        assert!(aligned(&diff, &raw).unwrap().is_empty());
+        assert!(aligned(&diff, &raw, &stats).unwrap().is_empty());
     }
 
     #[test]
@@ -1063,11 +1259,16 @@ mod tests {
         let head = repo.commit(Some(&base));
         for quote in ["true", "false"] {
             repo.git(&["config", "core.quotePath", quote]);
-            let (diff, raw) = repo.diff(&base, &head, false);
-            let added = aligned(&diff, &raw).unwrap();
+            let (_, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
+            // The production Git wrapper pins core.quotePath. Exercise both Git spellings here.
+            let diff = repo.git(&["diff", "--no-renames", &base, &head, "--"]);
+            let added = aligned(&diff, &raw, &stats).unwrap();
             assert_eq!(added, HashSet::from([("café file.txt".to_owned(), 1)]));
-            assert!(aligned(&diff.replace("+++ b/module", "+++ b/other"), &raw).is_none());
+            assert!(aligned(&diff.replace("+++ b/module", "+++ b/other"), &raw, &stats).is_none());
         }
+        repo.git(&["config", "diff.submodule", "log"]);
+        let (diff, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
+        assert!(aligned(&diff, &raw, &stats).is_some());
     }
 
     #[test]
@@ -1080,13 +1281,13 @@ mod tests {
         repo.entry("entry.txt", "100644", format!("{word}\n").as_bytes());
         repo.entry("later.txt", "100644", format!("{word}\n").as_bytes());
         let head = repo.commit(Some(&base));
-        let (diff, raw) = repo.diff(&base, &head, false);
+        let (diff, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
         let changes = raw_changes(&raw).unwrap();
         let files: Vec<_> = changes.iter().map(|change| File {
             path: change.new,
             regular: regular_mode(change.old_mode) && regular_mode(change.new_mode),
         }).collect();
-        let added = added_candidate_lines(&diff, &files, &raw).unwrap();
+        let added = added_candidate_lines(&diff, &files, &raw, &stats).unwrap();
         let scrubber = Scrubber::with_private_words(&word);
         let (_, omissions) = screen_with_locations(&diff, &files, &scrubber, &[]);
         for path in ["entry.txt", "later.txt"] {
@@ -1111,10 +1312,9 @@ mod tests {
                 repo.git(&["config", "diff.srcPrefix", "before/"]);
                 repo.git(&["config", "diff.dstPrefix", "after/"]);
             }
-            let diff = repo.git(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", &base, &head, "--"]);
-            let raw = repo.git(&["diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", &base, &head, "--"]);
-            assert_eq!(aligned(&diff, &raw).unwrap(), HashSet::from([("entry.txt".to_owned(), 1), ("later.txt".to_owned(), 1)]));
-            assert!(aligned(&diff.replace("+++ b/later.txt", "+++ b/extra/later.txt"), &raw).is_none());
+            let (diff, raw, stats) = repo.diff(&base, &head, &["--no-renames"]);
+            assert_eq!(aligned(&diff, &raw, &stats).unwrap(), HashSet::from([("entry.txt".to_owned(), 1), ("later.txt".to_owned(), 1)]));
+            assert!(aligned(&diff.replace("+++ b/later.txt", "+++ b/extra/later.txt"), &raw, &stats).is_none());
         }
     }
 

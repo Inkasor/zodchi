@@ -20,7 +20,7 @@ use zodchi_flow_engine::{
     journal::{self, Journal},
     models::{self, Pick},
     package_source::Source,
-    patch, review_contract, review_source,
+    patch, review_contract, review_source::{self, DIFF_ARGS},
     verify::{self, ProjectSettings},
     Exit,
 };
@@ -28,7 +28,6 @@ use zodchi_flow_engine::{
 pub const NAME: &str = "branch-review";
 const VERSION: &str = "2";
 const VERSION_ONE_DIGEST: &str = "637c33df2680a4cc321421dd523d45430dc8a5a01246ee25fea9451553f395a1";
-const DIFF_ARGS: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
 const VERIFY_STEP: &str = "verify";
 const PRIVACY_STEP: &str = "review privacy";
 const MAX_ROUNDS: u64 = 3;
@@ -214,31 +213,6 @@ fn text_list(value: &Value, name: &str) -> Result<Vec<String>> {
             })
         })
         .collect()
-}
-
-fn review_diff(
-    git: &Git,
-    base: &str,
-    head: &str,
-    excluded: &[String],
-    raw: bool,
-) -> Result<String> {
-    let mut args = DIFF_ARGS.to_vec();
-    args.push("--no-renames");
-    if raw {
-        args.extend(["--raw", "-z"]);
-    }
-    if excluded.is_empty() {
-        args.extend([base, head, "--"]);
-        return git.run(&args);
-    }
-    let pathspecs: Vec<_> = excluded
-        .iter()
-        .map(|path| format!(":(exclude,literal){path}"))
-        .collect();
-    args.extend([base, head, "--"]);
-    args.extend(pathspecs.iter().map(String::as_str));
-    git.run_env(&args, &[("GIT_LITERAL_PATHSPECS", "0".into())], None)
 }
 
 fn diff_files(raw: &str) -> Vec<review_source::File<'_>> {
@@ -878,8 +852,11 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
             "after": blob_receipt(&git, &head, file)?,
         }));
     }
-    let diff = review_diff(&git, &base, &head, &excluded, false)?;
-    let paths = review_diff(&git, &base, &head, &excluded, true)?;
+    let pathspecs = excluded.iter().map(|path| format!(":(exclude,literal){path}")).collect::<Vec<_>>();
+    let (diff, paths, stats) = review_source::read_review_diff(
+        &git, &base, &head, &["--no-renames"], &pathspecs, &[("GIT_LITERAL_PATHSPECS", "0".into())],
+        "Cannot align review diff for privacy screening.",
+    )?;
     let places = [
         (repo.to_string_lossy().into_owned(), "<repo>"),
         (cfg.home.to_string_lossy().into_owned(), "<zodchi-home>"),
@@ -894,7 +871,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
     let (screened, omissions) =
         review_source::screen(&diff, &diff_files(&paths), &scrubber, &places);
     let diff_entries = diff_files(&paths);
-    let added = review_source::added_candidate_lines(&diff, &diff_entries, &paths)
+    let added = review_source::added_candidate_lines(&diff, &diff_entries, &paths, &stats)
         .ok_or_else(|| GatewayError("Cannot align review diff for privacy screening.".into()))?;
     let (_, locations) = review_source::screen_with_locations(&diff, &diff_entries, &scrubber, &places);
     let privacy_gate = locations.iter().any(|location| match (location.file, location.file_line) {

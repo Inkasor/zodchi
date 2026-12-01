@@ -7117,24 +7117,10 @@ impl Run {
     }
 
     fn candidate_added_lines(&self, candidate: &str) -> Result<HashSet<(String, usize)>> {
-        let mut args = vec![
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-renames",
-            &self.seed,
-            candidate,
-            "--",
-        ];
-        args.extend(self.claimed.iter().map(String::as_str));
-        let diff = self.git.run(&args)?;
-        // Do not add --unified here: it implies --patch, including when --raw
-        // is also present, so the NUL-delimited records would contain patch text.
-        args.splice(1..1, ["--raw", "-z"]);
-        let raw = self.git.run(&args)?;
+        let alignment_error = "The candidate diff cannot be aligned for privacy screening.";
+        let (diff, raw, stats) = review_source::read_review_diff(
+            &self.git, &self.seed, candidate, &["--no-renames"], &self.claimed, &[], alignment_error,
+        )?;
         let mut fields = raw.split_terminator('\0');
         let files: Vec<_> = std::iter::from_fn(|| {
             let mut header = fields.next()?.split_ascii_whitespace();
@@ -7144,9 +7130,8 @@ impl Run {
             Some(review_source::File { path, regular })
         })
         .collect();
-        let added = review_source::added_candidate_lines(&diff, &files, &raw).ok_or_else(|| {
-            GatewayError("The candidate diff cannot be aligned for privacy screening.".into())
-        })?;
+        let added = review_source::added_candidate_lines(&diff, &files, &raw, &stats)
+            .ok_or_else(|| GatewayError(alignment_error.into()))?;
         Ok(added
             .into_iter()
             .map(|(file, line)| (file.to_string(), line))
@@ -7159,18 +7144,8 @@ impl Run {
         scrubber: &Scrubber,
         places: &[(String, &str)],
     ) -> Result<(String, Attachments, Vec<String>, Vec<Value>)> {
-        let mut args = vec![
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-renames",
-            &self.base,
-            candidate,
-            "--",
-        ];
+        let mut args = review_source::DIFF_ARGS.to_vec();
+        args.extend(["--no-renames", &self.base, candidate, "--"]);
         args.extend(self.claimed.iter().map(String::as_str));
         let diff = self.git.run(&args)?;
         args.splice(1..1, ["--raw", "-z"]);

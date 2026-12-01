@@ -212,6 +212,36 @@ fn base_lines_remain_screened_and_do_not_require_a_choice() {
 }
 
 #[test]
+fn branch_review_sends_both_hunks_and_a_renamed_file_to_the_reviewer() {
+    let fixture = Fixture::new();
+    let before = (0..30).map(|n| format!("review line {n}\n")).collect::<String>();
+    fs::write(fixture.repo.join("changes.txt"), &before).unwrap();
+    fs::write(fixture.repo.join("original.txt"), "moved file\n").unwrap();
+    fixture.git(&["add", "."]);
+    fixture.git(&["commit", "-qm", "multi-hunk base"]);
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    let after = before.replace("review line 1\n", "first reviewed change\n")
+        .replace("review line 28\n", "last reviewed change\n");
+    fs::write(fixture.repo.join("changes.txt"), after).unwrap();
+    fixture.git(&["mv", "original.txt", "renamed.txt"]);
+    fixture.git(&["add", "."]);
+    fixture.git(&["commit", "-qm", "edit two distant lines and rename"]);
+    let patch = fixture.git(&["diff", base.trim(), "HEAD", "--", "changes.txt"]);
+    assert_eq!(patch.lines().filter(|line| line.starts_with("@@ ")).count(), 2);
+    fixture.write("codex/fake-flow/review.json", &json!({
+        "verdict": "approved", "summary": "Reviewed.", "findings": [], "notVerified": []
+    }).to_string());
+    let args = fixture.write("multi-args.json", &json!({"repo": fixture.repo, "base": base.trim(),
+        "label": "multi-hunk rename", "author": ["codex/fake-writer"]}).to_string());
+    let result = fixture.flow(&["branch-review", "--args", args.to_str().unwrap()], true);
+    assert_eq!(result["approved"], true);
+    let turns = fs::read_to_string(fixture.root.join("codex/fake-turns.jsonl")).unwrap();
+    for expected in ["+first reviewed change", "+last reviewed change", "a/original.txt", "b/renamed.txt"] {
+        assert!(turns.contains(expected), "review material should contain {expected}");
+    }
+}
+
+#[test]
 fn branch_review_reaches_review_after_link_becomes_file() {
     let mut fixture = Fixture::new();
     fixture.git(&["config", "diff.noprefix", "true"]);
