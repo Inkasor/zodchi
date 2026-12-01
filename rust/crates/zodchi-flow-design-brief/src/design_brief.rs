@@ -435,20 +435,29 @@ fn choose_screened_task(
     };
     let needs_original = screening["wordApprovalSha256"].is_string();
     let can_allow = needs_original || screening["withWords"].is_object();
+    let (options, _) = task_screening_options(material, can_allow);
+    if !options.contains(&CONTINUE_SCREENED)
+        && !options.contains(&ALLOW_TASK_WORDS)
+        && owner_reply(journal, TASK_SCREENING_STEP).is_none()
+    {
+        if let Some(problem) = material["taskProblem"].as_str() {
+            return refuse(journal, result.clone(), problem).map(Some);
+        }
+    }
     let wait = |journal: &mut Journal, approved: bool| {
         let locations: Vec<_> = locations.iter().filter_map(Value::as_str).collect();
         let mut question = format!(
             "Screening withheld the task lines listed below.\n- {}\nHow should the brief proceed?",
             locations.join("\n- ")
         );
-        let mut options = vec![CONTINUE_SCREENED, REPHRASE_TASK];
-        if can_allow {
-            options.push(ALLOW_TASK_WORDS);
+        let (options, size_note) = task_screening_options(material, can_allow);
+        question.push_str(&size_note);
+        if options.contains(&ALLOW_TASK_WORDS) {
             question
                 .push_str(" The word exception restores only lines withheld for private words.");
         }
         let mut result = result.clone();
-        if needs_original {
+        if needs_original && options.contains(&ALLOW_TASK_WORDS) {
             let next = "To restore the approved lines, resume in the foreground with --args and the original input documents.";
             question.push(' ');
             question.push_str(next);
@@ -485,6 +494,51 @@ fn choose_screened_task(
         return refuse(journal, result.clone(), problem).map(Some);
     }
     Ok(None)
+}
+
+fn task_screening_options(material: &Value, can_allow: bool) -> (Vec<&'static str>, String) {
+    let screening = &material["taskScreening"];
+    let screened_too_large = material["taskProblem"]
+        .as_str()
+        .is_some_and(|problem| problem.starts_with("The goal and screened context need "));
+    let restored_too_large = screening["restoredTooLarge"] == true
+        || screening["withWords"]["taskProblem"]
+            .as_str()
+            .is_some_and(|problem| problem.starts_with("The goal and screened context need "));
+    let mut options = Vec::new();
+    let mut note = String::new();
+    if screened_too_large {
+        if let Some(bytes) = screening["screenedBytes"].as_u64().or_else(|| {
+            material["context"]
+                .as_str()
+                .map(|context| context.len() as u64)
+        }) {
+            note.push_str(&format!(
+                " {CONTINUE_SCREENED} is unavailable: {bytes} UTF-8 bytes exceed the limit of {}.",
+                zodchi_core::job::LIMIT_PROMPT / 2
+            ));
+        } else {
+            // An incomplete older record cannot identify the size in its question.
+            options.push(CONTINUE_SCREENED);
+        }
+    } else {
+        options.push(CONTINUE_SCREENED);
+    }
+    options.push(REPHRASE_TASK);
+    if can_allow {
+        if restored_too_large {
+            if let Some(bytes) = screening["restoredBytes"].as_u64().or_else(|| {
+                screening["withWords"]["context"]
+                    .as_str()
+                    .map(|context| context.len() as u64)
+            }) {
+                note.push_str(&format!(" {ALLOW_TASK_WORDS} is unavailable: {bytes} UTF-8 bytes exceed the limit of {}.", zodchi_core::job::LIMIT_PROMPT / 2));
+            }
+        } else {
+            options.push(ALLOW_TASK_WORDS);
+        }
+    }
+    (options, note)
 }
 
 fn approved_task_words(
@@ -874,9 +928,7 @@ fn next_step<'a>(
 fn decision_screening(step: &str, draft: &Value) -> Option<String> {
     let mut fields: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for entry in draft["rejectedLines"].as_array().into_iter().flatten() {
-        if let (Some(field), Some(reason)) =
-            (entry["field"].as_str(), entry["reason"].as_str())
-        {
+        if let (Some(field), Some(reason)) = (entry["field"].as_str(), entry["reason"].as_str()) {
             if field.starts_with("ownerDecisions[") {
                 fields.entry(field).or_default().insert(reason);
             }
@@ -905,10 +957,12 @@ fn review_screening(steps: &Map<String, Value>) -> Option<String> {
         .filter(|(step, _)| matches!(step.as_str(), "review" | "review fix" | "review fix 2"))
     {
         for entry in review["rejectedLines"].as_array().into_iter().flatten() {
-            if let (Some(field), Some(reason)) =
-                (entry["field"].as_str(), entry["reason"].as_str())
+            if let (Some(field), Some(reason)) = (entry["field"].as_str(), entry["reason"].as_str())
             {
-                fields.entry((step.as_str(), field)).or_default().insert(reason);
+                fields
+                    .entry((step.as_str(), field))
+                    .or_default()
+                    .insert(reason);
             }
         }
     }
@@ -955,6 +1009,79 @@ mod tests {
     }
 
     #[test]
+    fn task_question_only_offers_the_size_variant_that_fits() {
+        let limit = zodchi_core::job::LIMIT_PROMPT / 2;
+        for restored_fits in [true, false] {
+            let home = std::env::temp_dir().join(format!(
+                "zodchi-task-choice-{}-{}-{}",
+                std::process::id(),
+                restored_fits,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut journal = Journal::create(&home, "choice", &json!({})).unwrap();
+            let mut material = json!({
+                "taskScreening": {
+                    "locations": ["goal:2 (private-word)"],
+                    "screenedBytes": if restored_fits { limit + 1 } else { limit },
+                    "restoredBytes": if restored_fits { limit } else { limit + 1 },
+                    "restoredTooLarge": !restored_fits,
+                    "wordApprovalSha256": sha256_hex("fixture"),
+                    "withWords": { "context": "restored" },
+                },
+                "context": "screened",
+            });
+            if restored_fits {
+                material["taskProblem"] =
+                    json!("The goal and screened context need too many bytes.");
+            }
+            let waiting = choose_screened_task(&mut journal, &mut material, &json!({}), None)
+                .unwrap()
+                .unwrap();
+            let decision = &waiting.result["ownerDecisions"][0];
+            let options = decision["options"].as_array().unwrap();
+            let (available, unavailable) = if restored_fits {
+                (ALLOW_TASK_WORDS, CONTINUE_SCREENED)
+            } else {
+                (CONTINUE_SCREENED, ALLOW_TASK_WORDS)
+            };
+            assert!(options.contains(&json!(available)));
+            assert!(!options.contains(&json!(unavailable)));
+            assert!(options.contains(&json!(REPHRASE_TASK)));
+            assert_eq!(decision["default"], REPHRASE_TASK);
+            let question = decision["question"].as_str().unwrap();
+            assert!(question.contains(unavailable));
+            assert!(question.contains(&(limit + 1).to_string()));
+            assert_eq!(
+                question.contains("The word exception restores"),
+                restored_fits
+            );
+            assert_eq!(
+                question.contains("resume in the foreground"),
+                restored_fits
+            );
+            journal.append(json!({ "kind": "rerun", "step": TASK_SCREENING_STEP, "ownerAnswer": available })).unwrap();
+            assert!(
+                choose_screened_task(&mut journal, &mut material, &json!({}), None)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(material["taskProblem"].is_null());
+            assert_eq!(journal.file("task-screening.json").exists(), restored_fits);
+            if restored_fits {
+                assert_eq!(
+                    journal.read_value("task-screening.json"),
+                    Some(json!({ "allowPrivateWords": null }))
+                );
+            }
+            drop(journal);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
     fn draft_screening_distinguishes_withheld_and_partial_fields() {
         let scrubber = test_scrubber();
         let supplied = BTreeSet::new();
@@ -981,7 +1108,10 @@ mod tests {
         });
         screen_draft(&mut draft, &mut screening).unwrap();
         let decisions = draft["ownerDecisions"].as_array().unwrap();
-        assert_eq!(decisions[0]["question"], "Question 1 withheld by screening.");
+        assert_eq!(
+            decisions[0]["question"],
+            "Question 1 withheld by screening."
+        );
         assert_eq!(decisions[0]["screened"], true);
         assert_eq!(decisions[0]["default"], Value::Null);
         assert_eq!(decisions[1]["options"], json!(["One"]));
@@ -1030,7 +1160,13 @@ mod tests {
         let mut facts = json!({"facts": [{"claim": "A fact."}], "unknowns": [hidden, "Open."]});
         screen_unknowns(&mut facts, &mut screening).unwrap();
         assert_eq!(facts["withheldUnknowns"], 1);
-        assert_eq!(facts["unknowns"], json!(["Open.", "Some unresolved points were withheld by screening."]));
+        assert_eq!(
+            facts["unknowns"],
+            json!([
+                "Open.",
+                "Some unresolved points were withheld by screening."
+            ])
+        );
     }
 
     #[test]
@@ -1562,10 +1698,11 @@ fn screen_draft(
     let outcome = screen_field(&mut answer["markdown"], "markdown", screening);
     if outcome != FieldScreening::Unchanged {
         let visible = answer["markdown"].as_str().expect("normalized Markdown");
-        if outcome == FieldScreening::Withheld || !visible
-            .lines()
-            .map(str::trim)
-            .any(|line| !line.is_empty() && !REQUIRED_HEADINGS.contains(&line))
+        if outcome == FieldScreening::Withheld
+            || !visible
+                .lines()
+                .map(str::trim)
+                .any(|line| !line.is_empty() && !REQUIRED_HEADINGS.contains(&line))
         {
             return Err(screening_error(screening, &[]));
         }
@@ -1659,7 +1796,8 @@ fn screen_review(
                 value,
                 &format!("findings[{}].{field}", index + 1),
                 screening,
-            ) != FieldScreening::Unchanged && was_blocking
+            ) != FieldScreening::Unchanged
+                && was_blocking
             {
                 // Screening finding text must never turn a blocking review into approval.
                 *value = json!("important");
@@ -1894,7 +2032,8 @@ fn validate_plan(
                 &mut item["question"],
                 &format!("{field}.question"),
                 screening,
-            ) == FieldScreening::Withheld {
+            ) == FieldScreening::Withheld
+            {
                 item["question"] = Value::Null;
             }
         }

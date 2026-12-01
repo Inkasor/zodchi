@@ -121,26 +121,51 @@ pub fn capture(raw: &Value, cfg: &Config) -> Result<(Value, bool)> {
         }
         sources.push(json!({ "id": id, "root": root, "head": head }));
     }
-    let mut material = json!({
+    let material = json!({
         "inventory": inventory, "sources": sources, "public": public,
         "allowPrivateWords": allowed, "oversized": oversized,
     });
+    let captured = capture_task(raw, cfg, &material, &scrubber)?;
+    finish_capture(material, captured)
+}
+
+fn finish_capture(mut material: Value, captured: CapturedTask) -> Result<(Value, bool)> {
     let CapturedTask {
         screened,
         locations,
         word_exception,
         rewrote_paths,
-    } = capture_task(raw, cfg, &material, &scrubber)?;
-    if locations.is_empty() {
+    } = captured;
+    let screened_size = task_context_size(&screened);
+    let restored_size = word_exception.as_ref().map(|snapshot| {
+        snapshot["withWords"]["context"]
+            .as_str()
+            .expect("task context")
+            .len()
+    });
+    if locations.is_empty()
+        || (screened_size > LIMIT_PROMPT / 2
+            && screened
+                .get("taskProblem")
+                .and_then(Value::as_str)
+                .is_some_and(|problem| problem.starts_with("The goal and screened context need "))
+            && restored_size.is_none_or(|size| size > LIMIT_PROMPT / 2))
+    {
         if let Some(problem) = screened.get("taskProblem").and_then(Value::as_str) {
             return fail(problem);
         }
     } else {
         material["taskScreening"] = json!({ "locations": locations });
+        material["taskScreening"]["screenedBytes"] = json!(screened_size);
         if let Some(approved) = word_exception {
             // Bind a future approval to this snapshot without storing its words or lines.
             material["taskScreening"]["wordApprovalSha256"] =
                 json!(sha256_hex(approved.to_string()));
+            material["taskScreening"]["restoredBytes"] = json!(restored_size);
+            material["taskScreening"]["restoredTooLarge"] = json!(approved["withWords"]
+                ["taskProblem"]
+                .as_str()
+                .is_some_and(|problem| problem.starts_with("The goal and screened context need ")));
         }
     }
     material
@@ -150,11 +175,22 @@ pub fn capture(raw: &Value, cfg: &Config) -> Result<(Value, bool)> {
     Ok((material, rewrote_paths))
 }
 
+fn task_context_size(material: &Map<String, Value>) -> usize {
+    material["context"].as_str().expect("task context").len()
+}
+
 struct CapturedTask {
     screened: Map<String, Value>,
     locations: Vec<String>,
     word_exception: Option<Value>,
     rewrote_paths: bool,
+}
+
+struct TaskDocument {
+    alias: String,
+    label: String,
+    extract: bool,
+    text: TaskText,
 }
 
 pub(crate) fn task_word_exception(
@@ -177,6 +213,17 @@ fn capture_task(
     let public = material["public"] == true;
     let places = places(cfg, sources);
     let screen = |text: &str| clean(scrubber, text, &places, public);
+    // Document labels must not reveal words even when the task permits an exception.
+    let label_scrubber = input_common::Scrubber::new(cfg)?;
+    let screen_label = |name: &str| {
+        let label = clean(&label_scrubber, name, &places, public);
+        let screened = label_scrubber
+            .design_lines(&label)
+            .map(|(line, reason)| reason.map_or(line, |reason| reason.marker()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        screened
+    };
     let mut task = TaskScreening::new(scrubber, &places, public);
     let goal = raw["goal"]
         .as_str()
@@ -197,7 +244,7 @@ fn capture_task(
                     return fail("A design input document must be a regular text file.");
                 }
                 let mut text = String::new();
-                fs::File::open(file)?
+                fs::File::open(&file)?
                     .take((MAX_SOURCE + 1) as u64)
                     .read_to_string(&mut text)?;
                 if text.len() > MAX_SOURCE || text.contains('\0') {
@@ -207,7 +254,17 @@ fn capture_task(
                 }
                 let alias = format!("{key}-{}.md", index + 1);
                 let text = task.screen(&alias, &text);
-                documents.push((alias, key == "context", text));
+                let name = file
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                let label = screen_label(name);
+                documents.push(TaskDocument {
+                    alias,
+                    label,
+                    extract: key == "context",
+                    text,
+                });
             }
         }
     }
@@ -220,7 +277,12 @@ fn capture_task(
                 .any(|file| file.as_str() == Some(name.as_str()))
             {
                 if let SourceText::Screened(text) = read_source(sources, &name, &screen)? {
-                    documents.push((name, false, TaskText::same(text)));
+                    documents.push(TaskDocument {
+                        label: screen_label(&name),
+                        alias: name,
+                        extract: false,
+                        text: TaskText::same(text),
+                    });
                 }
             }
         }
@@ -405,22 +467,27 @@ impl<'a> TaskScreening<'a> {
 
 fn task_material(
     goal: &TaskText,
-    documents: &[(String, bool, TaskText)],
+    documents: &[TaskDocument],
     questions: &[(TaskText, Vec<String>)],
     allow: bool,
 ) -> Result<Map<String, Value>> {
     let documents_for = |include_extracts| {
         documents
             .iter()
-            .filter(|(_, extract, _)| include_extracts || !*extract)
-            .map(|(name, _, text)| (name.clone(), text.select(allow).as_bytes().to_vec()))
+            .filter(|document| include_extracts || !document.extract)
+            .map(|document| {
+                (
+                    document.alias.clone(),
+                    document.text.select(allow).as_bytes().to_vec(),
+                )
+            })
             .collect::<Vec<_>>()
     };
     let context = compose_prompt(goal.select(allow), &documents_for(true))?;
     let extracts: BTreeMap<_, _> = documents
         .iter()
-        .filter(|(_, extract, _)| *extract)
-        .map(|(name, _, text)| (name, text.select(allow)))
+        .filter(|document| document.extract)
+        .map(|document| (&document.alias, document.text.select(allow)))
         .collect();
     let research_context = if extracts.is_empty() {
         None
@@ -447,10 +514,31 @@ fn task_material(
     if !goal.usable(allow) {
         material.insert("taskProblem".into(), json!("No goal remains after screening. Start a new design-brief run with a rephrased goal."));
     } else if context.len() > max_context {
-        material.insert("taskProblem".into(), json!(format!(
-            "The goal and screened context need {} UTF-8 bytes (limit {max_context}). Shorten the goal or the input documents.",
-            context.len()
-        )));
+        let goal_bytes = goal.select(allow).trim_end().len();
+        let mut parts: Vec<_> = documents
+            .iter()
+            .map(|document| (document, document.text.select(allow).trim_end().len()))
+            .collect();
+        parts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.alias.cmp(&b.0.alias)));
+        // compose_prompt includes trimmed text verbatim, plus attachment tags and newlines.
+        let framing = context
+            .len()
+            .checked_sub(goal_bytes + parts.iter().map(|(_, bytes)| bytes).sum::<usize>())
+            .ok_or_else(|| GatewayError("Cannot account for the composed context size.".into()))?;
+        let mut problem = format!(
+            "The goal and screened context need {} UTF-8 bytes (limit {max_context}). Shorten the goal or the input documents.\nGoal: {goal_bytes} bytes",
+            context.len(),
+        );
+        for (document, bytes) in parts {
+            problem.push_str(&format!(
+                "\nDocument {}: {bytes} bytes",
+                json!(document.label)
+            ));
+        }
+        problem.push_str(&format!(
+            "\nAttachment tags and separating newlines: {framing} bytes"
+        ));
+        material.insert("taskProblem".into(), json!(problem));
     }
     Ok(material)
 }
@@ -844,6 +932,161 @@ mod tests {
     }
 
     #[test]
+    fn oversized_screened_task_is_refused_before_a_choice_and_breakdown_adds_up() {
+        let scrubber = test_scrubber();
+        let mut screening = TaskScreening::new(&scrubber, &[], false);
+        let hidden = ["api", "_key", " = ", "\"fixture", "-value\""].concat();
+        let goal = screening.screen("goal", &format!("Build a brief.\n{hidden}"));
+        assert!(!screening.locations.is_empty());
+        let large = format!("{}  \n", "a".repeat(LIMIT_PROMPT / 2));
+        let small = "\u{e9} and notes \n";
+        let documents = vec![
+            TaskDocument {
+                alias: "context-1.md".into(),
+                label: "small.txt".into(),
+                extract: true,
+                text: TaskText::same(small.into()),
+            },
+            TaskDocument {
+                alias: "template-1.md".into(),
+                label: "large.txt".into(),
+                extract: false,
+                text: TaskText::same(large),
+            },
+        ];
+        let screened = task_material(&goal, &documents, &[], false).unwrap();
+        let total = task_context_size(&screened);
+        let error = finish_capture(
+            json!({}),
+            CapturedTask {
+                screened,
+                locations: screening.locations,
+                word_exception: None,
+                rewrote_paths: false,
+            },
+        )
+        .unwrap_err()
+        .0;
+        assert!(!error.contains(&hidden));
+        assert!(error.contains(&format!(
+            "need {total} UTF-8 bytes (limit {})",
+            LIMIT_PROMPT / 2
+        )));
+        let lines: Vec<_> = error.lines().collect();
+        assert!(lines[2].contains("large.txt"));
+        assert!(lines[3].contains("small.txt"));
+        let sum: usize = lines[1..]
+            .iter()
+            .map(|line| {
+                line.rsplit_once(": ")
+                    .unwrap()
+                    .1
+                    .strip_suffix(" bytes")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(sum, total);
+        assert!(lines.last().unwrap().contains("Attachment tags and separating newlines"));
+    }
+
+    #[test]
+    fn capture_preserves_a_fitting_word_variant_and_only_records_size_facts() {
+        let limit = LIMIT_PROMPT / 2;
+        for restored_fits in [true, false] {
+            let filler = "x".repeat(limit - 10);
+            let longer = format!("{filler}\n{}", "y".repeat(40));
+            let shorter = format!("{filler}\nshort");
+            let goal = TaskText {
+                screened: if restored_fits {
+                    longer.clone()
+                } else {
+                    shorter.clone()
+                },
+                with_words: Some(if restored_fits { shorter } else { longer }),
+                affected: true,
+            };
+            let screened = task_material(&goal, &[], &[], false).unwrap();
+            let restored = task_material(&goal, &[], &[], true).unwrap();
+            let mut snapshot = json!({ "withWords": restored });
+            let field = ["allow", "Private", "Words"].concat();
+            snapshot[field] = json!([["fix", "ture"].concat()]);
+            let (material, _) = finish_capture(
+                json!({}),
+                CapturedTask {
+                    screened,
+                    locations: vec!["goal:2 (private-word)".into()],
+                    word_exception: Some(snapshot.clone()),
+                    rewrote_paths: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                material["taskScreening"]["restoredTooLarge"],
+                !restored_fits
+            );
+            assert_eq!(
+                material["taskScreening"]["wordApprovalSha256"],
+                sha256_hex(snapshot.to_string())
+            );
+            assert!(material["taskScreening"].get("withWords").is_none());
+            assert!(material["taskScreening"].get("words").is_none());
+            assert_eq!(material["taskProblem"].is_string(), restored_fits);
+        }
+    }
+
+    #[test]
+    fn capture_refuses_when_both_word_variants_are_too_large() {
+        let filler = "x".repeat(LIMIT_PROMPT / 2);
+        let goal = TaskText {
+            screened: format!("{filler}\nscreened"),
+            with_words: Some(format!("{filler}\nrestored")),
+            affected: true,
+        };
+        let screened = task_material(&goal, &[], &[], false).unwrap();
+        let restored = task_material(&goal, &[], &[], true).unwrap();
+        let expected = screened["taskProblem"].as_str().unwrap().to_owned();
+        let error = finish_capture(
+            json!({}),
+            CapturedTask {
+                screened,
+                locations: vec!["goal:2 (private-word)".into()],
+                word_exception: Some(json!({ "withWords": restored })),
+                rewrote_paths: false,
+            },
+        )
+        .unwrap_err()
+        .0;
+        assert_eq!(error, expected);
+    }
+
+    #[test]
+    fn no_goal_after_screening_still_waits_for_the_owner() {
+        let goal = TaskText {
+            screened: "[private line removed]".into(),
+            with_words: None,
+            affected: true,
+        };
+        let screened = task_material(&goal, &[], &[], false).unwrap();
+        let (material, _) = finish_capture(
+            json!({}),
+            CapturedTask {
+                screened,
+                locations: vec!["goal:1 (private-word)".into()],
+                word_exception: None,
+                rewrote_paths: false,
+            },
+        )
+        .unwrap();
+        assert!(material["taskScreening"]["locations"].is_array());
+        assert!(material["taskProblem"]
+            .as_str()
+            .unwrap()
+            .starts_with("No goal remains"));
+    }
+
+    #[test]
     fn marker_words_alone_remain_in_task_and_answer() {
         let scrubber = test_scrubber();
         let supplied = BTreeSet::new();
@@ -891,11 +1134,7 @@ mod tests {
             supplied: &supplied,
             rejected: Vec::new(),
         };
-        let assignment = concat!(
-            "api_key",
-            " = ",
-            "\"fixture-value\""
-        );
+        let assignment = concat!("api_key", " = ", "\"fixture-value\"");
         let url = concat!(
             "https://",
             "fixture-user:fixture-pass@",
@@ -948,11 +1187,7 @@ mod tests {
             supplied: &supplied,
             rejected: Vec::new(),
         };
-        let comparison = concat!(
-            "if token",
-            " == ",
-            "\"fixture-value\""
-        );
+        let comparison = concat!("if token", " == ", "\"fixture-value\"");
         let shape = format!("{}{}", "sk-", "a".repeat(24));
         for line in [comparison, shape.as_str()] {
             assert!(task.screen("context", line).affected);
