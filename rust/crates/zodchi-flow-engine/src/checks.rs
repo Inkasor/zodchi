@@ -678,39 +678,96 @@ impl CheckSlot {
     }
 }
 
-// A receipt names only a direct child of its recorded home's check root, never an arbitrary path.
+// Every generation is a sibling under the original holder's check root.
 fn reclaim_descendant_dir(owner: &Value) -> Result<()> {
     if owner["descendantSlot"].is_null() {
         return Ok(());
     }
-    let name = owner["descendantSlot"].as_str().unwrap_or("");
-    let valid = name.strip_prefix(".nested-slot-").is_some_and(|nonce| {
-        nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
-    });
-    let home = owner["home"]
+    let Some(home) = owner["home"]
         .as_str()
         .map(Path::new)
-        .filter(|path| path.is_absolute());
-    if !valid || home.is_none() {
-        return fail("Invalid descendant check slot in the previous holder's receipt.");
-    }
-    let path = home.expect("validated home").join(CHECKS_DIR).join(name);
-    let lock_path = path.join("check-slot.lock");
-    match OpenOptions::new().read(true).write(true).open(lock_path) {
-        Ok(lock) => match lock.try_lock() {
-            Ok(()) => drop(lock),
-            Err(TryLockError::WouldBlock) => {
-                return fail(format!(
-                    "The descendant check slot is still in use: {}",
-                    path.display()
-                ));
-            }
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        },
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        .filter(|path| path.is_absolute())
+    else {
+        return Ok(());
+    };
+    let root = match fs::canonicalize(home.join(CHECKS_DIR)) {
+        Ok(root) => root,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
+    };
+    let mut previous = owner.clone();
+    let mut held: Vec<(PathBuf, Option<File>)> = Vec::new();
+    loop {
+        let name = previous["descendantSlot"].as_str().unwrap_or("");
+        let valid = name.strip_prefix(".nested-slot-").is_some_and(|nonce| {
+            nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if !valid || previous["home"].as_str().map(Path::new) != Some(home) {
+            break;
+        }
+        let path = root.join(name);
+        if held.iter().any(|(visited, _)| *visited == path) {
+            break;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if ordinary_directory(&meta) => {}
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
+        let lock_path = path.join("check-slot.lock");
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) if ordinary_file(&meta) => {}
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let lock = match OpenOptions::new().read(true).write(true).open(lock_path) {
+            Ok(lock) => match lock.try_lock() {
+                Ok(()) => Some(lock),
+                Err(TryLockError::WouldBlock) => {
+                    return fail(format!(
+                        "The descendant check slot is still in use: {}",
+                        path.display()
+                    ));
+                }
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let receipt_path = path.join("check-slot.json");
+        let receipt = match fs::symlink_metadata(&receipt_path) {
+            Ok(meta) if ordinary_file(&meta) => read_slot_receipt(&receipt_path),
+            _ => SlotReceipt::Damaged,
+        };
+        held.push((path, lock));
+        match receipt {
+            SlotReceipt::Owner(next) => {
+                let child = &next["child"];
+                if !child.is_null()
+                    && (child["pid"]
+                        .as_u64()
+                        .filter(|pid| *pid > 0 && *pid <= u32::MAX as u64)
+                        .is_none()
+                        || child["start"].as_str().is_none_or(str::is_empty))
+                {
+                    break;
+                }
+                if !child.is_null() {
+                    settle_process(child, child["step"].as_str().unwrap_or("?"))?;
+                }
+                previous = next;
+            }
+            SlotReceipt::Missing | SlotReceipt::Damaged => break,
+        }
     }
-    clear_export(&path)
+    // Windows cannot remove an open lock file. Keep all ancestor locks until their descendants are gone.
+    while let Some((path, lock)) = held.pop() {
+        drop(lock);
+        clear_export(&path)?;
+    }
+    Ok(())
 }
 
 fn record_slot_wait(
@@ -1108,6 +1165,17 @@ fn ordinary_directory(meta: &Metadata) -> bool {
         } // Reparse point.
     }
     meta.is_dir()
+}
+
+fn ordinary_file(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    meta.is_file()
 }
 
 /// An existing directory path, or a vacant path with ordinary directory ancestors.
@@ -2756,6 +2824,222 @@ mod tests {
 
         let _slot = fixture.acquire(&mut next, "verify");
         assert!(!dir.exists());
+    }
+
+    // Model two holders lost after publishing their descendants, without leaving a process running.
+    fn abandoned_two_generations(fixture: &Fixture) -> (PathBuf, PathBuf) {
+        let root = fixture.0.join(CHECKS_DIR);
+        let mut first = fixture.journal("first");
+        let mut outer = fixture.acquire(&mut first, "verify");
+        let first_dir = outer.descendant_dir(&root).unwrap().to_path_buf();
+
+        let mut middle_journal = fixture.journal("middle");
+        let files = open_slot_in(&first_dir).unwrap();
+        let mut middle = CheckSlot::acquire_open_mode(
+            &fixture.0,
+            &mut middle_journal,
+            "verify",
+            1,
+            vec![files],
+            true,
+        )
+        .unwrap();
+        let second_dir = middle.descendant_dir(&root).unwrap().to_path_buf();
+        let leaf = open_slot_in(&second_dir).unwrap();
+        write_json_atomic(
+            &leaf.receipt,
+            &json!({ "runId": "leaf", "home": fixture.0, "child": null }),
+        )
+        .unwrap();
+        drop(leaf);
+
+        let middle_owner = middle.owner.clone();
+        middle.descendant_dir = None;
+        drop(middle);
+        write_json_atomic(&first_dir.join("check-slot.json"), &middle_owner).unwrap();
+
+        let outer_owner = outer.owner.clone();
+        outer.descendant_dir = None;
+        drop(outer);
+        write_json_atomic(&fixture.0.join("locks/check-slot.json"), &outer_owner).unwrap();
+        (first_dir, second_dir)
+    }
+
+    #[test]
+    fn recovery_reclaims_all_abandoned_descendant_generations() {
+        let fixture = Fixture::new();
+        let (first_dir, second_dir) = abandoned_two_generations(&fixture);
+        let mut next = fixture.journal("next");
+        let slot = fixture.acquire(&mut next, "verify");
+        drop(slot);
+
+        assert!(!first_dir.exists());
+        assert!(!second_dir.exists());
+        assert!(!fixture.0.join("locks/check-slot.json").exists());
+    }
+
+    #[test]
+    fn descendant_recovery_command() {
+        let Some(ready) = std::env::var_os("ZODCHI_TEST_DESCENDANT_READY") else {
+            return;
+        };
+        fs::write(ready, "ready").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn recovery_settles_the_nested_receipts_command() {
+        struct ChildGuard {
+            stop: std::sync::mpsc::Sender<()>,
+            waiter: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.stop.send(());
+                if let Some(waiter) = self.waiter.take() {
+                    let _ = waiter.join();
+                }
+            }
+        }
+
+        let fixture = Fixture::new();
+        let (first_dir, second_dir) = abandoned_two_generations(&fixture);
+        let ready_path = fixture.0.join("child-ready");
+        let mut command = command_without_window(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "checks::tests::descendant_recovery_command"])
+            .env("ZODCHI_TEST_DESCENDANT_READY", &ready_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        let (stop, stopping) = std::sync::mpsc::channel();
+        let (finished, exit) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let _ = finished.send(true);
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = finished.send(false);
+                    break;
+                }
+            }
+            if stopping.recv_timeout(Duration::from_millis(25)).is_ok() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = finished.send(false);
+                break;
+            }
+        });
+        let guard = ChildGuard {
+            stop,
+            waiter: Some(waiter),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_path.exists() && Instant::now() < deadline {
+            pause(25);
+        }
+        let ready = ready_path.exists();
+        let start = ready.then(|| process_start(pid)).flatten();
+        let mut next = fixture.journal("next");
+        let recovery = start.as_ref().map(|start| {
+            let receipt = first_dir.join("check-slot.json");
+            let mut previous = read_stored(&receipt).unwrap();
+            previous["child"] = json!({ "pid": pid, "start": start, "step": "verify" });
+            write_json_atomic(&receipt, &previous).unwrap();
+            let files = open_slot_in(&fixture.0.join("locks")).unwrap();
+            CheckSlot::acquire_open(&fixture.0, &mut next, "verify", 1, vec![files])
+        });
+        let settled = exit.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+        drop(guard);
+        let slot = recovery.and_then(|result| result.ok());
+        let recovered = slot.is_some();
+        drop(slot);
+
+        assert!(ready, "the nested command did not start");
+        assert!(start.is_some(), "the nested command could not be identified");
+        assert!(settled, "the nested command was not settled by recovery");
+        assert!(recovered, "recovery did not acquire the outer slot");
+        assert!(!first_dir.exists());
+        assert!(!second_dir.exists());
+    }
+
+    #[test]
+    fn recovery_preserves_both_generations_when_the_deeper_slot_is_busy() {
+        let fixture = Fixture::new();
+        let (first_dir, second_dir) = abandoned_two_generations(&fixture);
+        let busy = open_slot_in(&second_dir).unwrap();
+        busy.lock.try_lock().unwrap();
+        let mut next = fixture.journal("next");
+        let files = open_slot_in(&fixture.0.join("locks")).unwrap();
+        let error = CheckSlot::acquire_open(&fixture.0, &mut next, "verify", 1, vec![files])
+            .err()
+            .unwrap();
+
+        assert!(error.0.contains("still in use"), "{error}");
+        assert!(first_dir.join("check-slot.json").is_file());
+        assert!(second_dir.join("check-slot.json").is_file());
+        assert!(fixture.0.join("locks/check-slot.json").is_file());
+        drop(busy);
+        let slot = fixture.acquire(&mut next, "verify");
+        drop(slot);
+        assert!(!first_dir.exists());
+        assert!(!second_dir.exists());
+    }
+
+    #[test]
+    fn recovery_skips_invalid_missing_and_damaged_descendant_references() {
+        for case in [
+            "outside",
+            "missing",
+            "invalid",
+            "damaged",
+            "damaged-child",
+        ] {
+            let fixture = Fixture::new();
+            let (first_dir, second_dir) = abandoned_two_generations(&fixture);
+            let outside_home = fixture.0.join("outside");
+            let name = format!(".nested-slot-{:032x}", 19);
+            let outside = outside_home.join(CHECKS_DIR).join(&name);
+            fs::create_dir_all(&outside).unwrap();
+            let marker = outside.join("marker");
+            fs::write(&marker, "keep").unwrap();
+            let receipt = first_dir.join("check-slot.json");
+            if case == "damaged" {
+                fs::write(&receipt, b"{").unwrap();
+            } else {
+                let mut previous = read_stored(&receipt).unwrap();
+                match case {
+                    "outside" => {
+                        previous["home"] = json!(outside_home);
+                        previous["descendantSlot"] = json!(name);
+                    }
+                    "missing" => previous["descendantSlot"] = json!(name),
+                    "invalid" => previous["descendantSlot"] = json!("../outside"),
+                    "damaged-child" => previous["child"] = json!({}),
+                    _ => unreachable!(),
+                }
+                write_json_atomic(&receipt, &previous).unwrap();
+            }
+            let mut next = fixture.journal("next");
+            let slot = fixture.acquire(&mut next, "verify");
+            drop(slot);
+            assert!(!first_dir.exists(), "{case}");
+            assert!(second_dir.is_dir(), "{case}");
+            assert!(marker.is_file(), "{case}");
+            assert!(!fixture.0.join("locks/check-slot.json").exists(), "{case}");
+        }
     }
 
     // This is also invoked in a separate test process so its environment can be set without racing other tests.
