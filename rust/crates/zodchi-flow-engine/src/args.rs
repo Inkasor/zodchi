@@ -212,7 +212,7 @@ pub fn parse(a: &Value) -> Result<Args, String> {
         }
     }
     match o.get("reviewRepair") {
-        None | Some(Value::Bool(false)) => {}
+        None | Some(Value::Null | Value::Bool(false)) => {}
         Some(Value::Bool(true)) => {
             return Err(
                 "args.reviewRepair is not available in this build; omit it or set it to false"

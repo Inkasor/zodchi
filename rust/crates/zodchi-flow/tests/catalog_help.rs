@@ -217,15 +217,7 @@ fn code_package_help_matches_validator() {
         zodchi_flow_code_package::dry_run(&json!({ (field): null }), unexpected_gate).unwrap()
     };
     for field in documented {
-        // The reviewer-repair switch is the one field for which null is not an
-        // omission: it must be true or false, so that a broken template cannot
-        // silently choose a mode.
-        let expected = if field == "reviewRepair" {
-            "args.reviewRepair is true or false"
-        } else {
-            "code-package needs args.label"
-        };
-        assert_refusal(probe(field), expected, field);
+        assert_refusal(probe(field), "code-package needs args.label", field);
     }
     assert_refusal(
         probe("unknownHelpProbe"),

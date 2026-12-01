@@ -52,9 +52,20 @@ fn opt_in_is_recognized_but_refused_before_launch() {
     );
 }
 
+// Null is "not given", as for every other optional argument: the option stays off and the
+// parser goes on to the next refusal (here the missing brief), without a model turn.
 #[test]
-fn null_is_not_an_off_switch() {
-    assert_parser_refusal(Value::Null, "args.reviewRepair is true or false");
+fn null_is_treated_as_not_given() {
+    let f = scenario();
+    let mut raw = args(&f, Value::Null);
+    raw["brief"] = json!(f.root().join("missing-brief.md"));
+    let out = f.start("code-package", raw).expect_code(2).json();
+    let refused = out["refused"].as_str().unwrap_or_default();
+    assert!(
+        !refused.is_empty() && !refused.contains("reviewRepair"),
+        "{out}"
+    );
+    assert!(!f.root().join("codex/fake-turns.jsonl").exists());
 }
 
 #[test]
