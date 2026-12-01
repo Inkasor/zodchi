@@ -250,14 +250,22 @@ mod suspect_tests {
             decided: Arc::new(AtomicBool::new(false)) };
         state.save(json!({ "tokens": { "inputTokens": 17, "outputTokens": 4 } })).unwrap();
         state.save_turn(json!({ "turnId": "turn", "endReason": "unknown", "compactions": 2,
-            "toolRouterFailures": 3, "timeLimitWarning": true })).unwrap();
+            "toolRouterFailures": 3, "timeLimitWarning": true, "requestCount": 1,
+            "inputUnits": 17, "cachedInputUnits": 8, "outputUnits": 4, "reasoningUnits": null,
+            "usageSource": "thread/tokenUsage/updated", "unitKind": "tokens" })).unwrap();
         let mut current = state.get();
+        let gaps = current["receiptEvidenceGaps"].as_array().unwrap();
+        for field in ["requestCount", "inputUnits", "cachedInputUnits", "outputUnits", "usageSource", "unitKind"] {
+            assert!(!gaps.contains(&json!(field)));
+        }
+        assert!(gaps.contains(&json!("reasoningUnits")));
         current["turns"] = json!(mark_timed_out_turns(&current["turns"]));
         let result = finish(&dir, &current, "timeout", &json!({ "error": "cut off" })).unwrap();
         assert_eq!(result["tokens"]["inputTokens"], 17);
         assert_eq!(result["turns"][0]["compactions"], 2);
         assert_eq!(result["turns"][0]["toolRouterFailures"], 3);
         assert_eq!(result["turns"][0]["timeLimitWarning"], true);
+        assert_eq!(result["turns"][0]["cachedInputUnits"], 8);
         assert_eq!(result["turns"][0]["endReason"], "timed_out");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1341,8 +1349,7 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             .and_then(Value::as_f64)
             .unwrap_or(30.0)
             * 60_000.0;
-        // `receiptEvidenceGaps` names unavailable turn-scoped sources. The token notification's
-        // thread total and last request are not a verified total for the current turn.
+        // `receiptEvidenceGaps` names receipt fields that have not been observed.
         let mut job = json!({
             "key": req.key, "role": role["name"], "kind": kind, "mode": mode, "model": role["model"], "effort": role["effort"],
             "status": "queued", "requestSha256": request_sha, "timeoutMs": crate::role::js_number(timeout_ms),
@@ -1353,7 +1360,7 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             "credits": { "allowed": req.credits, "limitUsedUp": null, "balanceBefore": null, "balanceAfter": null }, "paid": req.paid,
             "keepThread": keep, "threadId": null, "resumedFrom": resumed.get("key").cloned().unwrap_or(Value::Null), "servers": null, "acceptedAt": null, "turns": [], "compactionRecovery": null,
             "executionSettings": { "role": role, "credits": req.credits, "paid": req.paid, "keepThread": keep },
-            "receiptEvidenceGaps": ["model", "actualEffort", "elapsedMs", "requestCount", "inputUnits", "outputUnits", "reasoningUnits", "compactions", "toolRouterFailures"],
+            "receiptEvidenceGaps": ["model", "actualEffort", "elapsedMs", "requestCount", "inputUnits", "cachedInputUnits", "outputUnits", "reasoningUnits", "usageSource", "unitKind", "compactions", "toolRouterFailures"],
             "createdAt": iso(), "startedAt": null, "turnRequestedAt": null, "turnStartedAt": null, "finishedAt": null,
         });
         if req.key.starts_with("flow-") {
@@ -1815,8 +1822,11 @@ impl JobState {
             "elapsedMs",
             "requestCount",
             "inputUnits",
+            "cachedInputUnits",
             "outputUnits",
             "reasoningUnits",
+            "usageSource",
+            "unitKind",
             "compactions",
             "toolRouterFailures",
         ]

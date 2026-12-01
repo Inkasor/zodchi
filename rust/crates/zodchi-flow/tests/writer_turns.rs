@@ -829,6 +829,17 @@ fn suspect_receipt_and_warning_are_visible_without_retry() {
     result["result"]["text"] = json!("What task should I do?");
     result["suspectReason"] = json!({"rule":"fixture", "commandCount":20});
     result["compactionRecovery"] = json!("compaction_signal_undeclared");
+    // The fake provider has no usage notification; supply an observed gateway receipt
+    // at the recovery boundary to check journal and result propagation.
+    let turn = &mut result["turns"][0];
+    turn["requestCount"] = json!(3);
+    turn["inputUnits"] = json!(30);
+    turn["cachedInputUnits"] = json!(9);
+    turn["outputUnits"] = json!(12);
+    turn["reasoningUnits"] = json!(3);
+    turn["usageSource"] = json!("thread/tokenUsage/updated");
+    turn["unitKind"] = json!("tokens");
+    let expected_turn = turn.clone();
     fs::write(&job, result.to_string()).unwrap();
     let stopped = f.flow(&["code-package", "--resume", &id], 2, None);
     assert!(stopped["infra"]
@@ -836,6 +847,10 @@ fn suspect_receipt_and_warning_are_visible_without_retry() {
         .unwrap()
         .contains("What task should I do?"));
     assert_eq!(stopped["writerTurns"].as_array().unwrap().len(), 1);
+    let events = f.events(&id);
+    let receipt = events.iter().find(|event| event["kind"] == "writer turn receipt").unwrap();
+    assert_eq!(receipt["turn"], expected_turn);
+    assert_eq!(stopped["writerTurns"][0]["turn"], expected_turn);
     assert_eq!(
         stopped["writerTurnWarnings"][0]["compactionRecovery"],
         "compaction_signal_undeclared"
