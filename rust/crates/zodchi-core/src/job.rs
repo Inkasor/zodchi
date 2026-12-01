@@ -87,7 +87,10 @@ mod suspect_tests {
             keep_thread: None,
             fingerprint: None,
         };
-        assert_eq!(submit_for(&cfg, &req, false, "claude").unwrap_err().0, "Claude effort is low, medium, high, xhigh or max.");
+        assert_eq!(
+            submit_for(&cfg, &req, false, "claude").unwrap_err().0,
+            "Claude effort is low, medium, high, xhigh or max."
+        );
     }
     #[test]
     fn continuation_copies_the_original_recovery_input_across_jobs() {

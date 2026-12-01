@@ -443,8 +443,13 @@ fn round_limit_options(expert_used: bool, isolated: bool) -> Vec<&'static str> {
 
 #[derive(Debug, PartialEq)]
 pub enum ReviewAction<'a> {
-    Wait { expert_used: bool },
-    Expert { role: &'static str, answer: &'a Value },
+    Wait {
+        expert_used: bool,
+    },
+    Expert {
+        role: &'static str,
+        answer: &'a Value,
+    },
     Accept,
     Approve,
     Stop(&'static str),
@@ -477,7 +482,10 @@ pub fn review_round_action<'a>(
                 && event["round"] == round
         }) {
             Some(answer) if answer["ownerAnswer"] == "accept" => ReviewAction::Accept,
-            Some(answer) => ReviewAction::Expert { role: EXPERT_ROLE, answer },
+            Some(answer) => ReviewAction::Expert {
+                role: EXPERT_ROLE,
+                answer,
+            },
             None => ReviewAction::Wait { expert_used },
         }
     } else {

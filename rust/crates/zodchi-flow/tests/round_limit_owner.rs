@@ -134,8 +134,8 @@ fn expert_round_is_journaled_and_approves_once() {
     // The budget of Git process starts for this whole scenario. Lower it with every reduction; never raise it.
     let starts = f.git_starts();
     assert!(
-        starts <= 270,
-        "the engine started Git {starts} times; the budget is 270"
+        starts <= 266,
+        "the engine started Git {starts} times; the budget is 266"
     );
 }
 
@@ -150,14 +150,21 @@ fn round_limit_reply_contract() {
         let run = json!({"inputs":{"args":{"isolated":isolated}}});
         let waiting = json!({"reason":"review round limit", "expertUsed":used});
         let form = choice_form("run", &run, &waiting).unwrap();
-        let names: Vec<_> = form.choices.iter().map(|choice| choice.name.as_str()).collect();
+        let names: Vec<_> = form
+            .choices
+            .iter()
+            .map(|choice| choice.name.as_str())
+            .collect();
         assert_eq!(names, offered);
         for word in offered {
             let parsed = form.parse(word.as_bytes(), 1024, 1024).unwrap();
             assert_eq!(parsed.choice, word);
         }
         for word in refused {
-            assert!(form.parse(word.as_bytes(), 1024, 1024).is_err(), "{used}/{isolated}/{word}");
+            assert!(
+                form.parse(word.as_bytes(), 1024, 1024).is_err(),
+                "{used}/{isolated}/{word}"
+            );
         }
     }
 }
@@ -169,33 +176,156 @@ fn review_round_contract() {
         "ownerAnswer":"expert", "expertModel":{"model":"chosen-expert"}});
     let accept = json!({"kind":"rerun", "answerType":"review round limit", "round":2, "ownerAnswer":"accept"});
     let after_expert = json!({"kind":"rerun", "answerType":"review round limit", "round":3, "ownerAnswer":"accept"});
-    let unrelated = json!({"kind":"rerun", "answerType":"review gaps", "round":2, "ownerAnswer":"accept"});
+    let unrelated =
+        json!({"kind":"rerun", "answerType":"review gaps", "round":2, "ownerAnswer":"accept"});
     let changes = "changes_requested";
     let first_wait = Wait { expert_used: false };
     let cases = [
-        ("before limit", 1, changes, changes, vec![], changes, CloseFindings),
-        ("ordinary approval", 2, "approved", "approved", vec![], "approved", Approve),
-        ("ordinary deferred", 2, changes, "approved", vec![], "approved", Approve),
-        ("ordinary blocked", 2, "blocked", "blocked", vec![], "blocked", Stop("review verdict blocked")),
-        ("no findings named", 2, changes, "blocked", vec![], "blocked", Stop("review verdict changes_requested without findings")),
-        ("at limit", 2, changes, changes, vec![unrelated], changes, first_wait),
-        ("isolated accept", 2, changes, changes, vec![accept], changes, Accept),
-        ("expert receipt", 2, changes, changes, vec![expert.clone()], changes, Expert { role: "hardWriter", answer: &expert }),
-        ("expert approved", 3, "approved", "approved", vec![expert.clone()], "approved", Approve),
-        ("failed expert", 3, changes, changes, vec![expert.clone()], changes, Wait { expert_used: true }),
-        ("expert deferred", 3, changes, "approved", vec![], changes, Wait { expert_used: true }),
-        ("blocked with finding", 3, "blocked", "blocked", vec![], "blocked", Wait { expert_used: true }),
-        ("expert gap waived", 3, "blocked", "approved", vec![], "blocked", Wait { expert_used: true }),
-        ("accept after expert", 3, changes, changes, vec![expert.clone(), after_expert], changes, Accept),
+        (
+            "before limit",
+            1,
+            changes,
+            changes,
+            vec![],
+            changes,
+            CloseFindings,
+        ),
+        (
+            "ordinary approval",
+            2,
+            "approved",
+            "approved",
+            vec![],
+            "approved",
+            Approve,
+        ),
+        (
+            "ordinary deferred",
+            2,
+            changes,
+            "approved",
+            vec![],
+            "approved",
+            Approve,
+        ),
+        (
+            "ordinary blocked",
+            2,
+            "blocked",
+            "blocked",
+            vec![],
+            "blocked",
+            Stop("review verdict blocked"),
+        ),
+        (
+            "no findings named",
+            2,
+            changes,
+            "blocked",
+            vec![],
+            "blocked",
+            Stop("review verdict changes_requested without findings"),
+        ),
+        (
+            "at limit",
+            2,
+            changes,
+            changes,
+            vec![unrelated],
+            changes,
+            first_wait,
+        ),
+        (
+            "isolated accept",
+            2,
+            changes,
+            changes,
+            vec![accept],
+            changes,
+            Accept,
+        ),
+        (
+            "expert receipt",
+            2,
+            changes,
+            changes,
+            vec![expert.clone()],
+            changes,
+            Expert {
+                role: "hardWriter",
+                answer: &expert,
+            },
+        ),
+        (
+            "expert approved",
+            3,
+            "approved",
+            "approved",
+            vec![expert.clone()],
+            "approved",
+            Approve,
+        ),
+        (
+            "failed expert",
+            3,
+            changes,
+            changes,
+            vec![expert.clone()],
+            changes,
+            Wait { expert_used: true },
+        ),
+        (
+            "expert deferred",
+            3,
+            changes,
+            "approved",
+            vec![],
+            changes,
+            Wait { expert_used: true },
+        ),
+        (
+            "blocked with finding",
+            3,
+            "blocked",
+            "blocked",
+            vec![],
+            "blocked",
+            Wait { expert_used: true },
+        ),
+        (
+            "expert gap waived",
+            3,
+            "blocked",
+            "approved",
+            vec![],
+            "blocked",
+            Wait { expert_used: true },
+        ),
+        (
+            "accept after expert",
+            3,
+            changes,
+            changes,
+            vec![expert.clone(), after_expert],
+            changes,
+            Accept,
+        ),
     ];
     for (name, round, raw, assessed, events, verdict, action) in cases {
-        assert_eq!(review_round_action(round, 2, raw, assessed, &events), (verdict, action), "{name}");
+        assert_eq!(
+            review_round_action(round, 2, raw, assessed, &events),
+            (verdict, action),
+            "{name}"
+        );
     }
 }
 
 fn blocked_review(f: &Scenario, round: u32, findings: Value) {
-    f.answer(&format!("review {round}"), json!({"verdict":"blocked", "summary":"Cannot judge the boundary",
-        "findings":findings, "notVerified":["Missing boundary evidence"], "gaps":[]}));
+    f.answer(
+        &format!("review {round}"),
+        json!({"verdict":"blocked", "summary":"Cannot judge the boundary",
+        "findings":findings, "notVerified":["Missing boundary evidence"], "gaps":[]}),
+    );
 }
 
 fn check_blocked_wait(f: &Scenario, id: &str, waiting: &Value, options: Value) {
@@ -205,7 +335,13 @@ fn check_blocked_wait(f: &Scenario, id: &str, waiting: &Value, options: Value) {
     assert_eq!(status["reason"], "review round limit");
     assert_eq!(status["answerForm"]["options"], options);
     let question = status["question"].as_str().unwrap();
-    for text in ["expert round was used", "blocked", "Cannot judge the boundary", "Missing boundary evidence", "close"] {
+    for text in [
+        "expert round was used",
+        "blocked",
+        "Cannot judge the boundary",
+        "Missing boundary evidence",
+        "close",
+    ] {
         assert!(question.contains(text), "{question}");
     }
     let turns = f.turns();
@@ -214,7 +350,10 @@ fn check_blocked_wait(f: &Scenario, id: &str, waiting: &Value, options: Value) {
     let before = f.events(id);
     let refused = f.reply(id, "expert").expect_code(1);
     let diagnostic = format!("{}{}", refused.stdout, refused.stderr);
-    assert!(diagnostic.contains("Reply needs a valid answer."), "{diagnostic}");
+    assert!(
+        diagnostic.contains("Reply needs a valid answer."),
+        "{diagnostic}"
+    );
     assert_eq!(f.events(id), before);
 }
 
@@ -246,7 +385,9 @@ fn wave_expert_patch(reviewer_approves: bool) {
     } else {
         blocked_review(&f, 2, json!([]));
     }
-    f.reply(id, "expert\ndirection: Check the boundary.").expect_code(0).json();
+    f.reply(id, "expert\ndirection: Check the boundary.")
+        .expect_code(0)
+        .json();
     let (result, turns) = if reviewer_approves {
         let result = f.resume(id).expect_code(0).json();
         assert_eq!(result["rounds"][1]["review"]["verdict"], "approved");
@@ -268,7 +409,12 @@ fn wave_expert_patch(reviewer_approves: bool) {
     };
     assert_eq!(result["approved"], true);
     assert_eq!(result["expertRound"]["model"]["model"], "fake-expert");
-    let prompt = turns.iter().find(|turn| turn["step"] == "expert round").unwrap()["prompt"].as_str().unwrap();
+    let prompt = turns
+        .iter()
+        .find(|turn| turn["step"] == "expert round")
+        .unwrap()["prompt"]
+        .as_str()
+        .unwrap();
     for text in ["F1", "history", "Check the boundary.", "change.diff"] {
         assert!(prompt.contains(text), "{prompt}");
     }
@@ -288,7 +434,10 @@ fn ordinary_reviews_and_direct_package_refusals() {
         let f = scenario();
         f.writer("write", "first\n");
         blocked_review(&f, 1, findings.clone());
-        let blocked = f.start("code-package", agent_args(&f, false, false)).expect_code(2).json();
+        let blocked = f
+            .start("code-package", agent_args(&f, false, false))
+            .expect_code(2)
+            .json();
         assert_eq!(blocked["stoppedAt"], "review verdict blocked");
         assert_ne!(blocked["status"], "waiting");
     }
@@ -315,11 +464,23 @@ fn ordinary_reviews_and_direct_package_refusals() {
         command.extend(extra);
         let refused = f.invoke(&command).expect_code(2).json();
         assert_eq!(refused["mode"], "agent");
-        assert!(refused["refused"].as_str().unwrap().contains("Cannot read the brief"));
+        assert!(refused["refused"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot read the brief"));
     }
     args["mode"] = json!("unknown");
     fs::write(&file, args.to_string()).unwrap();
-    let refused = f.invoke(&["flow", "code-package", "--args", file.to_str().unwrap(), "--dry-run"]).expect_code(2).json();
+    let refused = f
+        .invoke(&[
+            "flow",
+            "code-package",
+            "--args",
+            file.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .expect_code(2)
+        .json();
     assert!(refused.get("mode").is_none());
     assert!(refused["refused"].as_str().unwrap().contains("args.mode"));
 
@@ -334,7 +495,13 @@ fn ordinary_reviews_and_direct_package_refusals() {
     let waiting = f.resume(id).expect_code(2).json();
     let turns = f.turns();
     check_blocked_wait(&f, id, &waiting, json!([]));
-    let closed = f.invoke(&["flow", "close", id, "--reason", "Owner stopped"]).expect_code(0).json();
-    assert_eq!(closed["stoppedAt"], "stop rule: 1 review rounds without approval");
+    let closed = f
+        .invoke(&["flow", "close", id, "--reason", "Owner stopped"])
+        .expect_code(0)
+        .json();
+    assert_eq!(
+        closed["stoppedAt"],
+        "stop rule: 1 review rounds without approval"
+    );
     assert_eq!(f.turns(), turns);
 }

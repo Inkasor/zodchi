@@ -2867,7 +2867,7 @@ impl Git {
             || config.string("extensions.objectFormat").is_some()
             || !config
                 .string("core.repositoryFormatVersion")
-                .is_some_and(|version| version.to_string() == "0")
+                .is_some_and(|version| version == "0")
         {
             return Err("not a conventional SHA-1 repository format".into());
         }

@@ -868,12 +868,28 @@ mod none_effort_tests {
 
     #[test]
     fn role_accepts_none_effort() {
-        let root = std::env::temp_dir().join(format!("role-none-{}-{}", std::process::id(), rand::random::<u64>()));
+        let root = std::env::temp_dir().join(format!(
+            "role-none-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         fs::create_dir_all(&root).unwrap();
         let role = json!({ "mode": "expert", "kind": "text", "model": "model", "effort": "none" });
         fs::write(root.join("expert.json"), role.to_string()).unwrap();
-        let cfg = Config { root: None, jobs_dir: None, home: root.clone(), roles_dir: root.clone(), codex_bin: root.join("unused"), accounts: vec![], max_parallel_jobs: 1, standalone: true };
-        assert_eq!(load_role(&cfg, "expert", &Overrides::default()).unwrap()["effort"], "none");
+        let cfg = Config {
+            root: None,
+            jobs_dir: None,
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        assert_eq!(
+            load_role(&cfg, "expert", &Overrides::default()).unwrap()["effort"],
+            "none"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
