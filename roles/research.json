@@ -3,7 +3,7 @@
   "mode": "work",
   "model": "gpt-6-luna",
   "effort": "max",
-  "timeoutMin": 30,
+  "timeoutMin": 60,
   "sandbox": "read-only",
   "mcpServers": [],
   "config": {

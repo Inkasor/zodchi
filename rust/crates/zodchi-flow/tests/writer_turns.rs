@@ -276,7 +276,7 @@ fn writer_continuations_share_thread_and_replay_receipts() {
     }
     let reviewer = events
         .iter()
-        .find(|event| event["kind"] == "intent" && event["step"] == "review 1")
+        .find(|event| event["kind"] == "intent" && event["step"] == "review 1" && event["effect"] == "gateway job")
         .unwrap();
     let request: Value = serde_json::from_slice(
         &fs::read(

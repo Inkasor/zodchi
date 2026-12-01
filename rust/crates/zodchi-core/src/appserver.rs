@@ -758,6 +758,12 @@ fn steer_params(thread_id: &str, turn_id: &str, input: &[Value]) -> Value {
     json!({ "threadId": thread_id, "expectedTurnId": turn_id, "input": input })
 }
 
+const TIME_WARNING: &str = "The time is nearly over. Give the answer now in the requested form from what is already known, listing open points where the form has a place for them.";
+
+fn warning_after(timeout: Duration) -> Duration {
+    timeout.saturating_sub(Duration::from_secs(180).max(timeout / 10))
+}
+
 impl CompactionRecovery {
     fn new(signal_declared: bool, steer_declared: bool) -> Self {
         Self {
@@ -853,6 +859,7 @@ mod thread_identity_tests {
             note = value.map(str::to_owned);
             Ok(())
         };
+        let mut on_tokens = |_: &Value| Ok(());
         let output = server
             .run_turn(
                 "task",
@@ -871,6 +878,7 @@ mod thread_identity_tests {
                     on_turn_start: &mut on_start,
                     on_turn_receipt: &mut on_receipt,
                     on_compaction_recovery: &mut on_recovery,
+                    on_tokens: &mut on_tokens,
                 },
             )
             .unwrap();
@@ -1114,6 +1122,7 @@ mod thread_identity_tests {
                 note = value.map(str::to_owned);
                 Ok(())
             };
+            let mut on_tokens = |_: &Value| Ok(());
             let original_input = original.map(|text| turn_input(text, &[]));
             let result = server.run_turn(
                 if original.is_some() { "short continuation" } else { "task and attachment" },
@@ -1132,6 +1141,7 @@ mod thread_identity_tests {
                     on_turn_start: &mut on_start,
                     on_turn_receipt: &mut on_receipt,
                     on_compaction_recovery: &mut on_recovery,
+                    on_tokens: &mut on_tokens,
                 },
             );
             let succeeded = match result {
@@ -1173,6 +1183,85 @@ mod thread_identity_tests {
         assert!(ok);
         assert_eq!(receipts.last().unwrap()["compactions"], 0);
     }
+
+    #[test]
+    fn warning_and_timeout_preserve_observations() {
+        assert_eq!(warning_after(Duration::from_secs(1800)), Duration::from_secs(1620));
+        assert_eq!(warning_after(Duration::from_secs(3600)), Duration::from_secs(3240));
+        for (steering, fail_warning) in [(true, false), (false, false), (true, true)] {
+            let root = std::env::temp_dir().join(format!("warning-turn-{}-{}", std::process::id(), rand::random::<u64>()));
+            fs::create_dir_all(&root).unwrap();
+            assert!(Command::new("git").args(["init", "-q"]).arg(&root).status().unwrap().success());
+            let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+            *server.capabilities.lock().unwrap() = ProtocolCapabilities { compaction: true, steer: steering };
+            let shared = Arc::clone(&server.shared);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&calls);
+            *server.fake_send.lock().unwrap() = Some(Box::new(move |method, params| match method {
+                "config/read" => Ok(json!({ "config": {} })),
+                "thread/resume" => Ok(json!({ "thread": { "id": "thread" } })),
+                "mcpServerStatus/list" => Ok(json!({ "data": [], "nextCursor": null })),
+                "turn/start" => {
+                    for item in [json!({ "type": "contextCompaction", "id": "compact" }),
+                                 json!({ "type": "mcpToolCall", "id": "failure", "status": "failed" }),
+                                 json!({ "type": "mcpToolCall", "id": "failure", "status": "failed" })] {
+                        shared.dispatch(json!({ "method": "item/completed", "params": { "threadId": "thread", "turnId": "turn", "item": item } }));
+                    }
+                    shared.dispatch(json!({ "method": "thread/tokenUsage/updated", "params": {
+                        "threadId": "thread", "turnId": "turn", "tokenUsage": { "total": { "inputTokens": 17, "outputTokens": 4 } }
+                    }}));
+                    Ok(json!({ "turn": { "id": "turn" } }))
+                }
+                "turn/steer" => {
+                    let is_warning = params["input"][0]["text"] == TIME_WARNING;
+                    recorded.lock().unwrap().push(params);
+                    if fail_warning && is_warning {
+                        shared.dispatch(json!({ "method": "item/completed", "params": { "threadId": "thread", "turnId": "turn",
+                            "item": { "type": "agentMessage", "text": "Finished in time." } } }));
+                        shared.dispatch(json!({ "method": "turn/completed", "params": { "threadId": "thread",
+                            "turn": { "id": "turn", "status": "completed" } } }));
+                        Err(TurnFailed::new("failed", "already complete"))
+                    } else { Ok(json!({ "turnId": "turn" })) }
+                }
+                "turn/interrupt" => Ok(json!({})),
+                _ => panic!("unexpected fake request {method}"),
+            }));
+            let mut receipts = Vec::new();
+            let mut usage = Value::Null;
+            let mut on_thread = |_: &str, _: &Value| {};
+            let mut on_request = || Ok(());
+            let mut on_start = || {};
+            let mut on_receipt = |value: &Value| { receipts.push(value.clone()); Ok(()) };
+            let mut on_recovery = |_: Option<&str>| Ok(());
+            let mut on_tokens = |value: &Value| { usage = value.clone(); Ok(()) };
+            let result = server.run_turn("task", &json!({ "mode": "work" }), "model", "medium", &root, &[],
+                None, Some("thread"), true, Duration::from_millis(120), TurnHooks {
+                    on_thread: &mut on_thread, on_turn_request: &mut on_request, on_turn_start: &mut on_start,
+                    on_turn_receipt: &mut on_receipt, on_compaction_recovery: &mut on_recovery, on_tokens: &mut on_tokens,
+                });
+            if fail_warning {
+                assert_eq!(result.ok().unwrap().text, "Finished in time.");
+            } else {
+                assert_eq!(result.err().unwrap().code, "timeout");
+            }
+            assert_eq!(usage["inputTokens"], 17);
+            let receipt = receipts.last().unwrap();
+            assert_eq!(receipt["compactions"], 1);
+            assert_eq!(receipt["toolRouterFailures"], 1);
+            assert_eq!(receipt["endReason"], if fail_warning { "completed" } else { "timed_out" });
+            let calls = calls.lock().unwrap();
+            if steering {
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0]["input"][0]["text"], "task");
+                assert_eq!(calls[1]["input"][0]["text"], TIME_WARNING);
+                assert_eq!(receipt["timeLimitWarning"], if fail_warning { json!("failed") } else { json!(true) });
+            } else {
+                assert!(calls.is_empty());
+                assert!(receipt["timeLimitWarning"].is_null());
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 }
 
 /// Callbacks of a turn: before the request for the turn (an error stops it), once it is accepted, once the thread is open.
@@ -1183,6 +1272,7 @@ pub struct TurnHooks<'a> {
     /// Persist the receipt as soon as a turn is accepted and again when it ends.
     pub on_turn_receipt: &'a mut dyn FnMut(&Value) -> TurnResult<()>,
     pub on_compaction_recovery: &'a mut dyn FnMut(Option<&str>) -> TurnResult<()>,
+    pub on_tokens: &'a mut dyn FnMut(&Value) -> TurnResult<()>,
 }
 
 /// One AppServer is one Codex process. It is started once and is not started again after it exited or was stopped.
@@ -1787,11 +1877,24 @@ impl AppServer {
                 "endReason": "unknown", "providerEndReason": null, "usageSource": null, "unitKind": null }),
             );
             (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
-            let deadline = Instant::now() + timeout;
+            let turn_start = Instant::now();
+            let deadline = turn_start + timeout;
+            let warning_at = turn_start + warning_after(timeout);
+            let mut warning_sent = false;
+            let mut failed_tools = HashSet::new();
+            let send_steer = |input: &[Value]| -> TurnResult<()> {
+                let response = self.send("turn/steer", steer_params(&thread_id, &turn_id, input),
+                    deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(60)))?;
+                if response["turnId"].as_str() != Some(turn_id.as_str()) {
+                    return Err(TurnFailed::new("failed", "turn/steer returned a different or missing turnId"));
+                }
+                Ok(())
+            };
             let (mut items, mut error, mut turn, mut tokens, mut gone) =
                 (Vec::new(), Value::Null, Value::Null, Value::Null, false);
             loop {
-                let left = deadline.saturating_duration_since(Instant::now());
+                let next = if work && capabilities.steer && !warning_sent { deadline.min(warning_at) } else { deadline };
+                let left = next.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(left) {
                     Ok(message) => {
                         let params = message.get("params").cloned().unwrap_or(json!({}));
@@ -1813,23 +1916,15 @@ impl AppServer {
                                 (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
                             }
                             "item/completed" => {
-                                let observed = recovery.observe(&message, &turn_id, || {
-                                    let response = self.send(
-                                        "turn/steer",
-                                        steer_params(&thread_id, &turn_id, restatement),
-                                        deadline
-                                            .saturating_duration_since(Instant::now())
-                                            .min(Duration::from_secs(60)),
-                                    )?;
-                                    if response["turnId"].as_str() != Some(turn_id.as_str()) {
-                                        return Err(TurnFailed::new(
-                                            "failed",
-                                            "turn/steer returned a different or missing turnId",
-                                        ));
-                                    }
-                                    Ok(())
-                                });
+                                let observed = recovery.observe(&message, &turn_id, || send_steer(restatement));
                                 receipt.as_mut().unwrap()["compactions"] = json!(recovery.count);
+                                let item = &params["item"];
+                                if belongs_to_turn(&message, &turn_id) && item["type"] == "mcpToolCall" && item["status"] == "failed" {
+                                    if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) {
+                                        failed_tools.insert(id.to_string());
+                                        receipt.as_mut().unwrap()["toolRouterFailures"] = json!(failed_tools.len());
+                                    }
+                                }
                                 (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
                                 observed?;
                                 items.push(params.get("item").cloned().unwrap_or(json!({})))
@@ -1839,7 +1934,8 @@ impl AppServer {
                                     .get("tokenUsage")
                                     .and_then(|t| t.get("total"))
                                     .cloned()
-                                    .unwrap_or(Value::Null)
+                                    .unwrap_or(Value::Null);
+                                if !tokens.is_null() { (hooks.on_tokens)(&tokens)?; }
                             }
                             "error" => {
                                 if classify_error(&params["error"]) == SAFETY_BLOCKED {
@@ -1861,6 +1957,12 @@ impl AppServer {
                             }
                             _ => {}
                         }
+                    }
+                    Err(RecvTimeoutError::Timeout) if work && capabilities.steer && !warning_sent && Instant::now() < deadline => {
+                        warning_sent = true;
+                        let warning = send_steer(&[json!({ "type": "text", "text": TIME_WARNING })]);
+                        receipt.as_mut().unwrap()["timeLimitWarning"] = if warning.is_ok() { json!(true) } else { json!("failed") };
+                        (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
                     }
                     Err(_) => {
                         let _ = self.send(

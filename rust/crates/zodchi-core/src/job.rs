@@ -242,6 +242,26 @@ mod suspect_tests {
     }
 
     #[test]
+    fn timeout_final_record_keeps_observed_usage_and_turn_receipt() {
+        let dir = std::env::temp_dir().join(format!("gateway-timeout-record-{}-{}", std::process::id(), rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = JobState { dir: dir.clone(), current: Arc::new(Mutex::new(json!({ "status": "running", "turns": [] }))),
+            decided: Arc::new(AtomicBool::new(false)) };
+        state.save(json!({ "tokens": { "inputTokens": 17, "outputTokens": 4 } })).unwrap();
+        state.save_turn(json!({ "turnId": "turn", "endReason": "unknown", "compactions": 2,
+            "toolRouterFailures": 3, "timeLimitWarning": true })).unwrap();
+        let mut current = state.get();
+        current["turns"] = json!(mark_timed_out_turns(&current["turns"]));
+        let result = finish(&dir, &current, "timeout", &json!({ "error": "cut off" })).unwrap();
+        assert_eq!(result["tokens"]["inputTokens"], 17);
+        assert_eq!(result["turns"][0]["compactions"], 2);
+        assert_eq!(result["turns"][0]["toolRouterFailures"], 3);
+        assert_eq!(result["turns"][0]["timeLimitWarning"], true);
+        assert_eq!(result["turns"][0]["endReason"], "timed_out");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn acceptance_is_durable_idempotent_and_requires_a_terminal_job() {
         let root = std::env::temp_dir().join(format!(
             "gateway-accept-{}-{}",
@@ -367,18 +387,35 @@ mod suspect_tests {
         )
         .is_err());
         invalid["account"] = json!("account-1");
-        invalid["status"] = json!("failed");
+        invalid["status"] = json!("timeout");
         fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
-        assert!(submit(
-            &cfg,
-            &request("failed-predecessor", Some("previous"), None),
-            false
-        )
-        .is_err());
+        let (continued, _) = submit(&cfg, &request("timed-out", Some("previous"), None), false).unwrap();
+        assert_eq!(continued["resumedFrom"], "previous");
+        let resumed = read_stored(&jobs.join("timed-out/request.json")).unwrap();
+        assert_eq!(resumed["resume"]["account"], "account-1");
+        invalid["account"] = Value::Null;
+        fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
+        assert!(submit(&cfg, &request("timeout-no-account", Some("previous"), None), false).is_err());
+        invalid["account"] = json!("account-1");
+        for status in ["failed", "cancelled"] {
+            invalid["status"] = json!(status);
+            fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
+            let error = submit(&cfg, &request(status, Some("previous"), None), false).unwrap_err();
+            assert!(error.0.contains(status), "{}", error.0);
+        }
         let (ephemeral, _) = submit(&cfg, &request("ephemeral", None, Some(false)), false).unwrap();
         assert_eq!(ephemeral["keepThread"], false);
         assert!(submit(&cfg, &request("bad", Some("previous"), Some(false)), false).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn work_prompt_uses_the_effective_limit_for_new_and_resumed_calls() {
+        assert_eq!(work_prompt("task\n", true, 3_600_000),
+            "task\n\nThis call is cut off without an answer after 60 minutes.");
+        assert_eq!(work_prompt("follow-up", true, 1_500_000),
+            "follow-up\n\nThis call is cut off without an answer after 25 minutes.");
+        assert_eq!(work_prompt("expert task", false, 3_600_000), "expert task");
     }
 }
 
@@ -400,6 +437,15 @@ pub fn compose_prompt(prompt: &str, attachments: &[(String, Vec<u8>)]) -> Result
         ));
     }
     Ok(parts.join("\n\n") + "\n")
+}
+
+fn work_prompt(prompt: &str, work: bool, timeout_ms: u64) -> String {
+    if work {
+        format!("{}\n\nThis call is cut off without an answer after {} minutes.",
+            prompt.trim_end(), timeout_ms as f64 / 60_000.0)
+    } else {
+        prompt.to_string()
+    }
 }
 
 pub fn job_dir(cfg: &Config, key: &str) -> Result<PathBuf> {
@@ -1106,14 +1152,14 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             if earlier.get("mode").and_then(Value::as_str) != Some("work") || thread.is_none() {
                 return fail(format!("Job {resume} has no Codex thread to continue."));
             }
-            if !is_terminal(status_of(&earlier)) {
+            if !is_terminal(status_of(&earlier)) && status_of(&earlier) != "cancelled" {
                 return fail(format!(
                     "Job {resume} is still {}; wait for it before continuing its thread.",
                     status_of(&earlier)
                 ));
             }
-            if !matches!(status_of(&earlier), "succeeded" | "suspect") {
-                return fail(format!("Job {resume} did not complete successfully or with a suspect answer; its thread is not eligible for continuation."));
+            if !matches!(status_of(&earlier), "succeeded" | "suspect" | "timeout") {
+                return fail(format!("Job {resume} ended with status {}; its thread is not eligible for continuation.", status_of(&earlier)));
             }
             if earlier
                 .get("account")
@@ -1809,12 +1855,14 @@ fn perform(cfg: &Config, dir: &Path, beat: &dyn Fn()) -> Result<Option<Value>> {
     let Some(current) = claim(cfg, dir, &current, 2000, beat)? else {
         return Ok(read_job(dir));
     };
-    let request: Value = serde_json::from_str(&fs::read_to_string(dir.join("request.json"))?)
+    let mut request: Value = serde_json::from_str(&fs::read_to_string(dir.join("request.json"))?)
         .map_err(|e| GatewayError(e.to_string()))?;
     let timeout_ms = current
         .get("timeoutMs")
         .and_then(Value::as_f64)
         .unwrap_or(1_800_000.0) as u64;
+    let prompt = work_prompt(request["prompt"].as_str().unwrap_or(""), request["role"]["mode"] == "work", timeout_ms);
+    request["prompt"] = json!(prompt);
     let state = JobState {
         dir: dir.to_path_buf(),
         current: Arc::new(Mutex::new(current)),
@@ -2178,6 +2226,10 @@ impl Call {
                     .save(json!({ "compactionRecovery": note }))
                     .map_err(|e| TurnFailed::new("failed", e.0))
             };
+        let state_tokens = self.state.clone();
+        let mut on_tokens = |tokens: &Value| -> std::result::Result<(), TurnFailed> {
+            state_tokens.save(json!({ "tokens": tokens })).map_err(|e| TurnFailed::new("failed", e.0))
+        };
         let result = server
             .run_turn(
                 self.request["prompt"].as_str().unwrap_or(""),
@@ -2196,6 +2248,7 @@ impl Call {
                     on_turn_start: &mut on_turn_start,
                     on_turn_receipt: &mut on_turn_receipt,
                     on_compaction_recovery: &mut on_compaction_recovery,
+                    on_tokens: &mut on_tokens,
                 },
             )
             .map_err(|mut error| {
