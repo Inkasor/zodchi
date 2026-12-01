@@ -226,18 +226,26 @@ fn branch_review_sends_both_hunks_and_a_renamed_file_to_the_reviewer() {
     fixture.git(&["mv", "original.txt", "renamed.txt"]);
     fixture.git(&["add", "."]);
     fixture.git(&["commit", "-qm", "edit two distant lines and rename"]);
-    let patch = fixture.git(&["diff", base.trim(), "HEAD", "--", "changes.txt"]);
-    assert_eq!(patch.lines().filter(|line| line.starts_with("@@ ")).count(), 2);
+    let changes = fixture.git(&["diff", base.trim(), "HEAD", "--", "changes.txt"]);
+    assert_eq!(changes.lines().filter(|line| line.starts_with("@@ ")).count(), 2);
+    let expected_diff = fixture.git(&[
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short",
+        "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", base.trim(), "HEAD", "--",
+    ]);
     fixture.write("codex/fake-flow/review.json", &json!({
         "verdict": "approved", "summary": "Reviewed.", "findings": [], "notVerified": []
     }).to_string());
     let args = fixture.write("multi-args.json", &json!({"repo": fixture.repo, "base": base.trim(),
-        "label": "multi-hunk rename", "author": ["codex/fake-writer"]}).to_string());
+        "label": "multi-hunk-rename", "author": ["codex/fake-writer"]}).to_string());
     let result = fixture.flow(&["branch-review", "--args", args.to_str().unwrap()], true);
     assert_eq!(result["approved"], true);
     let turns = fs::read_to_string(fixture.root.join("codex/fake-turns.jsonl")).unwrap();
-    for expected in ["+first reviewed change", "+last reviewed change", "a/original.txt", "b/renamed.txt"] {
-        assert!(turns.contains(expected), "review material should contain {expected}");
+    let review = turns.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|turn| turn["step"] == "review").unwrap();
+    let prompt = review["prompt"].as_str().unwrap();
+    assert!(prompt.contains(expected_diff.trim_end()), "the reviewer must receive the complete diff");
+    for expected in ["+first reviewed change", "+last reviewed change", "a/original.txt", "b/renamed.txt", "-moved file", "+moved file"] {
+        assert!(prompt.contains(expected), "review material should contain {expected}");
     }
 }
 

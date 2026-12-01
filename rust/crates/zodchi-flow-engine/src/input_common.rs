@@ -602,13 +602,13 @@ impl Scrubber {
             );
             let colon = format!(r"(?i){colon_prefix}\s*{value}");
             let shapes = [
-                // A prefix must begin at a word boundary, including in Unicode prose.
-                r"(?:^|[^\p{L}\p{N}])(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}",
-                r"(?:^|[^\p{L}\p{N}])gh[pousr]_[A-Za-z0-9]{20,}",
-                concat!(r"(?:^|[^\p{L}\p{N}])github", r"_pat_[A-Za-z0-9_]{20,}"),
-                r"(?:^|[^\p{L}\p{N}])xox[abpr]-[A-Za-z0-9-]{10,}",
-                concat!(r"(?:^|[^\p{L}\p{N}])AK", r"IA[0-9A-Z]{16}(?:$|[^A-Za-z0-9])"),
-                concat!(r"(?:^|[^\p{L}\p{N}])ey", r"J[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+                // ASCII credentials can be adjacent to non-ASCII prose or Markdown emphasis.
+                r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}",
+                r"(?:^|[^A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}",
+                concat!(r"(?:^|[^A-Za-z0-9])github", r"_pat_[A-Za-z0-9_]{20,}"),
+                r"(?:^|[^A-Za-z0-9])xox[abpr]-[A-Za-z0-9-]{10,}",
+                concat!(r"(?:^|[^A-Za-z0-9])AK", r"IA[0-9A-Z]{16}(?:$|[^A-Za-z0-9])"),
+                concat!(r"(?:^|[^A-Za-z0-9])ey", r"J[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
             ];
             let patterns = [
                 equals.as_str(),
@@ -1405,6 +1405,28 @@ mod tests {
         }
         let short = format!("{}{}", ["s", "k-"].concat(), "a".repeat(8));
         assert!(scrubber.input_line_match(&short).is_none());
+    }
+
+    #[test]
+    fn shaped_values_after_non_ascii_letters_and_digits_are_screened() {
+        let scrubber = super::Scrubber { words: vec![] };
+        let cases = [
+            (["s", "k-"].concat(), "a".repeat(20)),
+            (["gh", "o_"].concat(), "a".repeat(20)),
+            (["github", "_pat_"].concat(), "a".repeat(20)),
+            (["xox", "b-"].concat(), "a".repeat(10)),
+            (["AK", "IA"].concat(), "1".repeat(16)),
+            (["ey", "J"].concat(), "abc.def.ghi".into()),
+        ];
+        for (prefix, tail) in cases {
+            let value = format!("{prefix}{tail}");
+            for preceding in ['я', '٣'] {
+                let line = format!("{preceding}{value}");
+                assert!(super::Scrubber::credential_shape(&line));
+                assert!(scrubber.input_line_match(&line).is_some());
+                assert!(scrubber.answer_is_private(&line));
+            }
+        }
     }
 
     #[test]
