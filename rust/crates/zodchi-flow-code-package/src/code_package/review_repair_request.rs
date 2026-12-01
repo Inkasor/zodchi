@@ -1,5 +1,8 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
+#[path = "review_repair_prepare.rs"]
+pub(crate) mod review_repair_prepare;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
