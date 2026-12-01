@@ -3,16 +3,18 @@
 mod land;
 mod recovery;
 mod runner;
+mod withdraw;
 #[cfg(test)]
 mod withdraw_tests;
 pub(crate) use land::land;
 pub(crate) use recovery::resolve_head;
 pub(crate) use runner::{drain, PRIVATE_PREFIX};
+pub(crate) use withdraw::withdraw;
 
 use crate::candidate::{approved_candidate, latest};
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
 };
 use zodchi_core::util::{fail, read_stored, sha256_hex, write_json_atomic, GatewayError, Result};
@@ -196,6 +198,28 @@ impl<'a> Queue<'a> {
                 fail("This branch has no queue to recover.")
             }
             Err(error) => Err(error.into()),
+        }
+    }
+
+    fn try_lock_existing(&self) -> Result<LockedQueue<'_, 'a>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.dir.join("lock"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return fail("This branch has no queue to recover.");
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(LockedQueue {
+                queue: self,
+                _lock: file,
+            }),
+            Err(TryLockError::WouldBlock) => fail("The branch integration queue is busy."),
+            Err(TryLockError::Error(error)) => Err(error.into()),
         }
     }
 

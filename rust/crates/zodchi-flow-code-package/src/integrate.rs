@@ -33,6 +33,11 @@ pub(crate) enum Request<'a> {
     Drain {
         target: &'a str,
     },
+    Withdraw {
+        id: &'a str,
+        target: &'a str,
+        reason: &'a str,
+    },
     ResolveHead {
         id: &'a str,
         target: &'a str,
@@ -88,6 +93,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Request<'_>> {
                 Ok(Request::ResolveHead { id, target, replacement: None, reason })
             }
             _ => fail("Expected integrate --skip <run-id> --onto refs/heads/<branch> --reason <text>."),
+        },
+        Some("--withdraw") => return match args {
+            [_, id, onto, target, flag, reason]
+                if onto == "--onto" && flag == "--reason" && is_run_id(id) && !target.is_empty() =>
+            {
+                Ok(Request::Withdraw { id, target, reason })
+            }
+            _ => fail("Expected integrate --withdraw <run-id> --onto refs/heads/<branch> --reason <text>."),
         },
         Some("--replace") => return match args {
             [_, id, with, replacement, onto, target, flag, reason]
@@ -274,6 +287,7 @@ pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 /// `integrate --enqueue <run-id> --onto refs/heads/<branch>` records an approval.
 /// `integrate --queue-status refs/heads/<branch>` lists queued approvals in order.
 /// `integrate --drain refs/heads/<branch>` checks the next queued approval.
+/// `integrate --withdraw <run-id> --onto refs/heads/<branch> --reason <text>` removes an admission.
 pub fn integrate(args: &[String]) -> Result<zodchi_flow_engine::boundary::Exit> {
     let is_status = args
         .first()
@@ -379,6 +393,9 @@ pub(crate) fn integrate_request(git: &Git, home: &Path, request: Request<'_>) ->
         }
         Request::QueueStatus { target } => return branch_integration::status(git, home, target),
         Request::Drain { target } => return branch_integration::drain(git, home, target),
+        Request::Withdraw { id, target, reason } => {
+            return branch_integration::withdraw(git, home, target, id, reason);
+        }
         Request::ResolveHead {
             id,
             target,
