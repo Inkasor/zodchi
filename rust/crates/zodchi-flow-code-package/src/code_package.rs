@@ -46,6 +46,11 @@ mod review_repair_request_tests;
 mod review_repair_review_prepare_tests;
 #[cfg(test)]
 mod review_repair_role_tests;
+#[allow(
+    dead_code,
+    reason = "reviewer repairs have no production caller until the opt-in round is wired"
+)]
+mod review_repair_writer;
 mod review_request;
 mod review_rounds;
 mod run_loop;
