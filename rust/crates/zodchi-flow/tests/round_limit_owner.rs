@@ -15,7 +15,10 @@ fn seed(repo: &Path) {
 }
 
 fn scenario() -> Scenario {
-    Scenario::copy_from(Template::prepared("round-limit-owner", seed), "Fix the named file.\n")
+    Scenario::copy_from(
+        Template::prepared("round-limit-owner", seed),
+        "Fix the named file.\n",
+    )
 }
 
 fn start(f: &Scenario, isolated: bool, approved: bool, wave: bool) -> Value {
@@ -27,7 +30,9 @@ fn start(f: &Scenario, isolated: bool, approved: bool, wave: bool) -> Value {
             "reviewer":{"candidates":[model("fake-reviewer")]}}});
     f.writer("write", "first\n");
     f.review(1, approved);
-    f.start("code-package", args).expect_code(if approved { 0 } else { 2 }).json()
+    f.start("code-package", args)
+        .expect_code(if approved { 0 } else { 2 })
+        .json()
 }
 
 #[test]
@@ -50,13 +55,18 @@ fn expert_round_is_journaled_and_approves_once() {
         form.contains("model: <provider model effort>")
             && form.contains("direction: <one sentence>")
     );
-    let handoff = f.invoke(&["flow", "status", id, "--handoff", "--text"]).expect_code(0).stdout;
+    let handoff = f
+        .invoke(&["flow", "status", id, "--handoff", "--text"])
+        .expect_code(0)
+        .stdout;
     assert!(
         handoff.contains("model: <provider model effort>")
             && handoff.contains("direction: <one sentence>")
     );
     let before = f.events(id);
-    let refused = f.reply(id, "expert\nmodel: codex fake-reviewer medium").expect_code(1);
+    let refused = f
+        .reply(id, "expert\nmodel: codex fake-reviewer medium")
+        .expect_code(1);
     let error = format!("{}{}", refused.stdout, refused.stderr);
     assert!(
         error.contains("same model as the reviewer")
@@ -68,7 +78,9 @@ fn expert_round_is_journaled_and_approves_once() {
     f.reply(
         id,
         "expert\nmodel: codex chosen-expert high\ndirection: Check the boundary.",
-    ).expect_code(0).json();
+    )
+    .expect_code(0)
+    .json();
     f.resume_with_cut(id, "submit expert round").expect_code(75);
     let result = f.resume(id).expect_code(0).json();
     assert_eq!(result["approved"], true);
@@ -131,7 +143,9 @@ fn expert_mode_uses_the_expert_model_for_its_patch_step() {
     assert_eq!(waiting["stoppedAt"], "review round limit");
     f.patch("expert round", "first\n", "fixed\n");
     f.review(2, true);
-    f.reply(id, "expert\ndirection: Check the boundary.").expect_code(0).json();
+    f.reply(id, "expert\ndirection: Check the boundary.")
+        .expect_code(0)
+        .json();
     let result = f.resume(id).expect_code(0).json();
     assert_eq!(result["approved"], true);
     assert_eq!(result["expertRound"]["model"]["model"], "fake-expert");
@@ -217,7 +231,10 @@ fn blocked_expert_review_returns_to_owner_with_verification_details() {
         assert_eq!(f.turns(), turns);
         f.reply(id, "expert").expect_code(1);
         if with_finding {
-            let closed = f.invoke(&["flow", "close", id, "--reason", "Owner stopped"]).expect_code(0).json();
+            let closed = f
+                .invoke(&["flow", "close", id, "--reason", "Owner stopped"])
+                .expect_code(0)
+                .json();
             assert_eq!(
                 closed["stoppedAt"],
                 "stop rule: 1 review rounds without approval"
@@ -266,7 +283,16 @@ fn refused_preview_reports_only_a_parsed_mode() {
     }
     args["mode"] = json!("unknown");
     fs::write(&file, args.to_string()).unwrap();
-    let refused = f.invoke(&["flow", "code-package", "--args", file.to_str().unwrap(), "--dry-run"]).expect_code(2).json();
+    let refused = f
+        .invoke(&[
+            "flow",
+            "code-package",
+            "--args",
+            file.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .expect_code(2)
+        .json();
     assert!(refused.get("mode").is_none());
     assert!(refused["refused"].as_str().unwrap().contains("args.mode"));
 }
@@ -289,7 +315,10 @@ fn acceptance_is_isolated_and_ordinary_approval_is_unchanged() {
     let waiting = start(&direct, false, false, false);
     let id = waiting["runId"].as_str().unwrap();
     direct.reply(id, "accept").expect_code(1);
-    let closed = direct.invoke(&["flow", "close", id, "--reason", "Owner stopped"]).expect_code(0).json();
+    let closed = direct
+        .invoke(&["flow", "close", id, "--reason", "Owner stopped"])
+        .expect_code(0)
+        .json();
     assert_eq!(
         closed["stoppedAt"],
         "stop rule: 1 review rounds without approval"

@@ -28,7 +28,10 @@ fn checkout() -> &'static Path {
 
 fn private_root(tag: &str) -> PathBuf {
     let temp = env::temp_dir().canonicalize().unwrap();
-    assert!(!temp.starts_with(checkout().canonicalize().unwrap()), "test temp directory is inside the checkout");
+    assert!(
+        !temp.starts_with(checkout().canonicalize().unwrap()),
+        "test temp directory is inside the checkout"
+    );
     let root = env::temp_dir().join(format!("zodchi-{tag}-{}", new_run_id()));
     fs::create_dir(&root).unwrap();
     for dir in ["home", "zodchi", "slot", "codex/fake-flow", "tmp"] {
@@ -46,7 +49,11 @@ fn copy_tree(source: &Path, destination: &Path) {
         if kind.is_dir() {
             copy_tree(&entry.path(), &target);
         } else {
-            assert!(kind.is_file(), "not a regular file: {}", entry.path().display());
+            assert!(
+                kind.is_file(),
+                "not a regular file: {}",
+                entry.path().display()
+            );
             fs::copy(entry.path(), target).unwrap();
         }
     }
@@ -57,15 +64,27 @@ fn command(repo: &Path, program: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(repo).env_clear();
     // Keep executable discovery and the platform shell, not the caller's accounts or configuration.
-    for key in ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+    ] {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);
         }
     }
-    for key in zodchi_flow::environment_keys() {
-        command.env_remove(key);
-    }
-    for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"] {
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+    ] {
         command.env(key, root.join("home"));
     }
     for key in ["TMPDIR", "TEMP", "TMP"] {
@@ -87,7 +106,11 @@ fn command(repo: &Path, program: &Path) -> Command {
 
 pub(super) fn git(repo: &Path, args: &[&str]) -> String {
     let output = command(repo, Path::new("git")).args(args).output().unwrap();
-    Out::from(output).expect_code(0).stdout.trim_end().to_owned()
+    Out::from(output)
+        .expect_code(0)
+        .stdout
+        .trim_end()
+        .to_owned()
 }
 
 pub(super) struct Template {
@@ -116,7 +139,11 @@ pub(super) struct Scenario {
 impl Scenario {
     pub(super) fn copy_from(template: &Template, brief: &str) -> Self {
         let root = private_root("scenario");
-        let scenario = Self { repo: root.join("repo"), brief: root.join("brief.md"), root };
+        let scenario = Self {
+            repo: root.join("repo"),
+            brief: root.join("brief.md"),
+            root,
+        };
         copy_tree(&template.repo, scenario.repo());
         copy_tree(&checkout().join("roles"), &scenario.root.join("roles"));
         fs::write(scenario.root.join("codex/fake-auth.json"), "{}").unwrap();
@@ -142,12 +169,19 @@ impl Scenario {
 
     pub(super) fn answer(&self, step: &str, response: Value) {
         let filename = format!("{}.json", step.replace(' ', "-"));
-        fs::write(self.root.join("codex/fake-flow").join(filename), response.to_string()).unwrap();
+        fs::write(
+            self.root.join("codex/fake-flow").join(filename),
+            response.to_string(),
+        )
+        .unwrap();
     }
 
     pub(super) fn writer(&self, step: &str, text: &str) {
-        self.answer(step, json!({"status":"done", "flowWrites":{"code.txt":text}, "summary":"Edited",
-            "criteria":[], "questions":[], "changedFiles":[], "checks":[]}));
+        self.answer(
+            step,
+            json!({"status":"done", "flowWrites":{"code.txt":text}, "summary":"Edited",
+            "criteria":[], "questions":[], "changedFiles":[], "checks":[]}),
+        );
     }
 
     pub(super) fn patch(&self, step: &str, before: &str, after: &str) {
@@ -156,9 +190,17 @@ impl Scenario {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn().unwrap();
-        child.stdin.take().unwrap().write_all(before.as_bytes()).unwrap();
-        let blob = Out::from(child.wait_with_output().unwrap()).expect_code(0).stdout;
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(before.as_bytes())
+            .unwrap();
+        let blob = Out::from(child.wait_with_output().unwrap())
+            .expect_code(0)
+            .stdout;
         self.answer(step, json!({"status":"done", "summary":"Edited", "unverified":[], "questions":[],
             "changes":[{"op":"modify", "path":"code.txt", "from":null, "baseBlob":blob.trim(), "content":after, "edits":null}]}));
     }
@@ -167,11 +209,19 @@ impl Scenario {
         let (verdict, findings) = if approved {
             ("approved", vec![])
         } else {
-            ("changes_requested", vec![json!({"id":"F1", "severity":"important", "location":"code.txt:1",
-                "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null})])
+            (
+                "changes_requested",
+                vec![
+                    json!({"id":"F1", "severity":"important", "location":"code.txt:1",
+                "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null}),
+                ],
+            )
         };
-        self.answer(&format!("review {round}"), json!({"verdict":verdict, "summary":"Reviewed",
-            "findings":findings, "notVerified":[], "gaps":[]}));
+        self.answer(
+            &format!("review {round}"),
+            json!({"verdict":verdict, "summary":"Reviewed",
+            "findings":findings, "notVerified":[], "gaps":[]}),
+        );
     }
 
     fn cli(&self) -> Command {
@@ -202,8 +252,12 @@ impl Scenario {
     }
 
     pub(super) fn resume_with_cut(&self, id: &str, point: &str) -> Out {
-        self.cli().args(["flow", "code-package", "--resume", id])
-            .env("ZODCHI_FLOW_CUT", point).output().unwrap().into()
+        self.cli()
+            .args(["flow", "code-package", "--resume", id])
+            .env("ZODCHI_FLOW_CUT", point)
+            .output()
+            .unwrap()
+            .into()
     }
 
     pub(super) fn status(&self, id: &str) -> Out {
@@ -220,7 +274,11 @@ impl Scenario {
 }
 
 fn rows(path: &Path) -> Vec<Value> {
-    fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 impl Drop for Scenario {
@@ -254,11 +312,20 @@ impl From<Output> for Out {
 
 impl Out {
     pub(super) fn expect_code(self, expected: i32) -> Self {
-        assert_eq!(self.code, expected, "stdout: {}\nstderr: {}", self.stdout, self.stderr);
+        assert_eq!(
+            self.code, expected,
+            "stdout: {}\nstderr: {}",
+            self.stdout, self.stderr
+        );
         self
     }
 
     pub(super) fn json(&self) -> Value {
-        serde_json::from_str(&self.stdout).unwrap_or_else(|error| panic!("invalid JSON: {error}\nstdout: {}\nstderr: {}", self.stdout, self.stderr))
+        serde_json::from_str(&self.stdout).unwrap_or_else(|error| {
+            panic!(
+                "invalid JSON: {error}\nstdout: {}\nstderr: {}",
+                self.stdout, self.stderr
+            )
+        })
     }
 }
