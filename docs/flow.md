@@ -618,7 +618,9 @@ step and the gateway lookup diagnostic, then use `zodchi flow code-package --res
 if you choose a new attempt. A finished run resumed returns its result and runs nothing. `--args` with
 `--resume` must be the args the run started with.
 
-For a gateway work job with a retained thread, `zodchi run --resume <prior-key> --key <new-key> --prompt <file>`
+Gateway work jobs are ephemeral by default; use `--keep-thread` on the first job to retain its conversation. A kept
+conversation is hidden in Codex between turns. Flow writer conversations are deleted when their step ends and at the
+latest when the run ends. For a gateway work job with a retained thread, `zodchi run --resume <prior-key> --key <new-key> --prompt <file>`
 re-asks on that thread under a new job key. This is a new model submission and can spend again; it is distinct from
 resuming a Flow run. To explicitly accept a terminal gateway job after inspection, use `zodchi accept <key>`.
 Acceptance does not call a model or change the job's status.

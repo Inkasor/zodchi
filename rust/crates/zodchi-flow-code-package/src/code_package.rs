@@ -1282,6 +1282,7 @@ fn finish_result(journal: &mut Journal, args: &Args, id: &str, mut result: Value
     if !finished {
         journal.append(json!({ "kind": "finished", "verdict": result["verdict"], "stoppedAt": result["stoppedAt"] }))?;
     }
+    gateway::finish_writer_threads(journal);
     Ok(exit_of(result))
 }
 
@@ -5173,6 +5174,9 @@ impl Run {
                 Some((step, round)),
             );
             self.infra(&turn, accepted)?;
+            if done {
+                gateway::delete_writer_threads(&mut self.journal, Some((step, round)));
+            }
             return Ok(Patch {
                 status: if done { "done" } else { "blocked" }.into(),
                 summary,

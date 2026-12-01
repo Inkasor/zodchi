@@ -182,7 +182,8 @@ mod suspect_tests {
 
     #[test]
     fn work_retention_honors_explicit_caller_and_role_settings() {
-        assert!(retain_work_thread(true, false, None, &json!({})));
+        assert!(!retain_work_thread(true, false, None, &json!({})));
+        assert!(retain_work_thread(true, false, None, &json!({ "keepThread": true })));
         assert!(!retain_work_thread(true, false, Some(false), &json!({})));
         assert!(!retain_work_thread(
             true,
@@ -403,8 +404,15 @@ mod suspect_tests {
             let error = submit(&cfg, &request(status, Some("previous"), None), false).unwrap_err();
             assert!(error.0.contains(status), "{}", error.0);
         }
-        let (ephemeral, _) = submit(&cfg, &request("ephemeral", None, Some(false)), false).unwrap();
+        let (ephemeral, _) = submit(&cfg, &request("ephemeral", None, None), false).unwrap();
         assert_eq!(ephemeral["keepThread"], false);
+        let mut finished_ephemeral = ephemeral.clone();
+        finished_ephemeral["status"] = json!("succeeded");
+        fs::write(jobs.join("ephemeral/final.json"), pretty(&finished_ephemeral)).unwrap();
+        let refusal = submit(&cfg, &request("resume-ephemeral", Some("ephemeral"), None), false).unwrap_err();
+        assert!(refusal.0.contains("Start the first job with --keep-thread to continue it later."));
+        let (kept, _) = submit(&cfg, &request("kept", None, Some(true)), false).unwrap();
+        assert_eq!(kept["keepThread"], true);
         assert!(submit(&cfg, &request("bad", Some("previous"), Some(false)), false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
@@ -482,7 +490,39 @@ pub fn read_job(dir: &Path) -> Option<Value> {
     job["acceptedAt"] = read_stored(&dir.join("accepted.json"))
         .and_then(|record| record.get("acceptedAt").cloned())
         .unwrap_or(Value::Null);
+    if let Some(outcome) = read_stored(&dir.join("thread-deletion.json")) {
+        if outcome["threadId"] == job["threadId"] && job["threadId"].is_string() {
+            job["threadDeleted"] = outcome["threadDeleted"].clone();
+            job["threadDeleteReason"] = outcome["threadDeleteReason"].clone();
+        }
+    }
     Some(job)
+}
+
+/// Attach the housekeeping outcome without changing the terminal result or acceptance.
+pub fn record_thread_deletion(dir: &Path, thread_id: &str, deleted: bool, reason: &str) -> Result<()> {
+    let found = read_job(dir).ok_or_else(|| GatewayError("The writer job is unavailable.".into()))?;
+    if found["threadId"].as_str() != Some(thread_id) || found["keepThread"] != true {
+        return fail("The writer job does not own this retained thread.");
+    }
+    let outcome = json!({
+        "threadId": thread_id, "threadDeleted": deleted,
+        "threadDeleteReason": if deleted { Value::Null } else { json!(reason) }
+    });
+    write_json_atomic(&dir.join("thread-deletion.json"), &outcome)?;
+    // These are best-effort mirrors. The sidecar is authoritative if a worker is
+    // concurrently finishing or a job has already been reclaimed.
+    for name in ["final.json", "job.json"] {
+        let path = dir.join(name);
+        if let Some(mut stored) = read_stored(&path) {
+            if stored["threadId"].as_str() == Some(thread_id) && stored["keepThread"] == true {
+                stored["threadDeleted"] = outcome["threadDeleted"].clone();
+                stored["threadDeleteReason"] = outcome["threadDeleteReason"].clone();
+                let _ = write_json_atomic(&path, &stored);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_job(dir: &Path, job: &Value) -> Result<Value> {
@@ -1011,7 +1051,7 @@ fn retain_work_thread(work: bool, resume: bool, caller: Option<bool>, role: &Val
         || caller.unwrap_or_else(|| {
             role.get("keepThread")
                 .and_then(Value::as_bool)
-                .unwrap_or(true)
+                .unwrap_or(false)
         }))
 }
 
@@ -1143,7 +1183,7 @@ pub fn submit_for(
                 && earlier.get("keepThread") == Some(&json!(false))
             {
                 return fail(format!("Job {resume} was ephemeral: Codex kept no thread of it, so there is nothing to continue; nothing was spent. \
-Submit the earlier request again under a new key with --keep-thread, or make a new call under a new key and attach the previous answer."));
+Submit the earlier request again under a new key with --keep-thread, or make a new call under a new key and attach the previous answer. Start the first job with --keep-thread to continue it later."));
             }
             let thread = earlier
                 .get("threadId")
@@ -1995,6 +2035,15 @@ impl Call {
         Ok(server)
     }
 
+    fn account_home(&self, account: &Account) -> PathBuf {
+        if account.codex_home.is_absolute() {
+            account.codex_home.clone()
+        } else {
+            let cwd = if self.work_mode() { self.cfg.root.as_ref().unwrap() } else { &self.dir };
+            cwd.join(&account.codex_home)
+        }
+    }
+
     fn started(&self, server: &AppServer) -> std::result::Result<(), TurnFailed> {
         let state = self.state.clone();
         let state2 = self.state.clone();
@@ -2085,7 +2134,7 @@ impl Call {
                 .unwrap_or(Value::Null);
             match allowed {
                 Some(true) => {
-                    let _ = self.state.save(json!({ "account": account.name, "accountsSkipped": skipped,
+                    let _ = self.state.save(json!({ "account": account.name, "threadCodexHome": self.account_home(account), "accountsSkipped": skipped,
                         "credits": merge(&self.state.get()["credits"], &json!({ "limitUsedUp": false, "balanceBefore": wallet.get("balance").cloned().unwrap_or(Value::Null) })) }));
                     return Ok((server, wallet));
                 }
@@ -2120,7 +2169,7 @@ impl Call {
                     .ok()
                     .and_then(|l| l.get("rateLimits").and_then(|r| r.get("credits")).cloned())
                     .unwrap_or(Value::Null);
-                let _ = self.state.save(json!({ "account": account.name,
+                let _ = self.state.save(json!({ "account": account.name, "threadCodexHome": self.account_home(&account),
                     "credits": merge(&self.state.get()["credits"], &json!({ "limitUsedUp": true, "balanceBefore": wallet.get("balance").cloned().unwrap_or(Value::Null) })) }));
                 return Ok((server, wallet));
             }
@@ -2199,6 +2248,8 @@ impl Call {
             if keep_thread {
                 fields["threadArchived"] = json!(false);
                 fields["threadArchiveReason"] = json!("Turn did not end on a live connection.");
+                fields["threadDeleted"] = json!(false);
+                fields["threadDeleteReason"] = json!("Conversation is still retained.");
             }
             let _ = state.save(fields);
         };

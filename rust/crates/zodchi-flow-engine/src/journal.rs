@@ -104,12 +104,38 @@ pub fn last_state_event(events: &[Value]) -> Option<&Value> {
                 | "cleanup"
                 | "cancel requested"
                 | "remarks attached"
+                | "writer thread"
+                | "writer thread deletion"
                 | crate::writer_guard::DENIAL,
             ) => false,
             Some("scope allowed") => event["awaitingReply"] != true,
             Some("finished") => event["verdict"] != "closed",
             _ => true,
         })
+}
+
+#[cfg(test)]
+mod thread_state_tests {
+    use super::*;
+
+    #[test]
+    fn thread_records_do_not_change_waiting_finished_or_closed_state() {
+        for (state, finished, expected) in [
+            (json!({"kind": "waiting", "step": "write"}), false, "waiting"),
+            (json!({"kind": "finished", "verdict": "approved"}), true, "finished"),
+            (json!({"kind": "closed", "step": "write"}), true, "closed"),
+        ] {
+            let mut events = vec![state.clone()];
+            if expected == "closed" {
+                events.push(json!({"kind": "finished", "verdict": "closed"}));
+            }
+            events.push(json!({"kind": "writer thread"}));
+            events.push(json!({"kind": "writer thread deletion", "deleted": false}));
+            let last = last_state_event(&events).unwrap();
+            assert_eq!(last, &state);
+            assert_eq!(status_outcome(last, finished, false, false), expected);
+        }
+    }
 }
 
 pub fn scope_approvals(events: &[Value]) -> impl Iterator<Item = &Value> {

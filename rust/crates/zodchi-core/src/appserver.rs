@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -137,6 +137,157 @@ impl TurnFailed {
 }
 
 pub type TurnResult<T> = std::result::Result<T, TurnFailed>;
+
+/// Delete a retained thread using a fresh process. The deadline includes process startup,
+/// initialization, writes and the reply; cleanup of a stuck process happens in the background.
+pub fn delete_thread(codex_bin: &Path, codex_home: &Path, thread_id: &str) -> TurnResult<()> {
+    delete_thread_with_timeout(codex_bin, codex_home, thread_id, Duration::from_secs(20))
+}
+
+fn delete_thread_with_timeout(codex_bin: &Path, codex_home: &Path, thread_id: &str, timeout: Duration) -> TurnResult<()> {
+    let bin = codex_bin.to_path_buf();
+    let home = codex_home.to_path_buf();
+    let id = thread_id.to_owned();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let child = Arc::new(Mutex::new(None::<Child>));
+    let (tx, rx) = channel();
+    let worker_child = Arc::clone(&child);
+    let worker_cancelled = Arc::clone(&cancelled);
+    thread::spawn(move || {
+        let result = (|| -> TurnResult<()> {
+            let mut command = launcher(&bin);
+            command.arg("app-server").current_dir(&home).env_clear().envs(environment(&home));
+            for setting in COMMON_CONFIG {
+                command.arg("-c").arg(setting);
+            }
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            no_window(&mut command);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            let mut process = command.spawn().map_err(|e| TurnFailed::new("failed", format!("Cannot start Codex: {e}")))?;
+            let mut stdin = process.stdin.take().expect("piped stdin");
+            let stdout = process.stdout.take().expect("piped stdout");
+            {
+                let mut slot = worker_child.lock().unwrap();
+                *slot = Some(process);
+                if worker_cancelled.load(Ordering::SeqCst) {
+                    return Err(TurnFailed::new("timeout", "Thread deletion timed out."));
+                }
+            }
+            let mut reader = BufReader::new(stdout);
+            let mut call = |number: u64, method: &str, params: Value| -> TurnResult<Value> {
+                if number == 2 {
+                    writeln!(stdin, "{}", json!({"method": "initialized", "params": {}}))
+                        .and_then(|_| stdin.flush())
+                        .map_err(|e| TurnFailed::new("failed", format!("Cannot initialize Codex: {e}")))?;
+                }
+                writeln!(stdin, "{}", json!({"id": number, "method": method, "params": params}))
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| TurnFailed::new("failed", format!("Cannot write {method}: {e}")))?;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).map_err(|e| TurnFailed::new("failed", format!("Cannot read {method}: {e}")))? == 0 {
+                        return Err(TurnFailed::new("failed", "Codex exited during thread deletion."));
+                    }
+                    let Ok(reply) = serde_json::from_str::<Value>(&line) else { continue };
+                    if reply["id"] != number { continue; }
+                    if let Some(error) = reply.get("error") {
+                        let mut failed = TurnFailed::new("failed", format!("{method}: {}", error["message"].as_str().unwrap_or("error")));
+                        failed.rpc = Some(error.clone());
+                        return Err(failed);
+                    }
+                    return Ok(reply["result"].clone());
+                }
+            };
+            call(1, "initialize", json!({"clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION}}))?;
+            request_thread_deletion(&id, &mut |method, params| call(2, method, params))
+        })();
+        let _ = tx.send(result);
+        stop_delete_process(&worker_child);
+    });
+    wait_for_deletion(rx, timeout, cancelled, child)
+}
+
+fn wait_for_deletion(rx: Receiver<TurnResult<()>>, timeout: Duration,
+    cancelled: Arc<AtomicBool>, child: Arc<Mutex<Option<Child>>>) -> TurnResult<()> {
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => {
+            cancelled.store(true, Ordering::SeqCst);
+            thread::spawn(move || stop_delete_process(&child));
+            Err(TurnFailed::new("timeout", "Thread deletion timed out."))
+        }
+    }
+}
+
+fn stop_delete_process(slot: &Mutex<Option<Child>>) {
+    if let Some(mut child) = slot.lock().unwrap().take() {
+        kill_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn delete_reply(result: TurnResult<Value>, thread_id: &str) -> TurnResult<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if error.rpc.as_ref().is_some_and(|rpc| {
+            rpc["code"] == -32600 && rpc["message"].as_str()
+                == Some(format!("no rollout found for thread id {thread_id}").as_str())
+        }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn request_thread_deletion(thread_id: &str, call: &mut impl FnMut(&str, Value) -> TurnResult<Value>) -> TurnResult<()> {
+    delete_reply(call("thread/delete", json!({"threadId": thread_id})), thread_id)
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+
+    #[test]
+    fn delete_sends_the_thread_and_accepts_a_missing_rollout() {
+        let mut calls = Vec::new();
+        let result = request_thread_deletion("fixture-thread", &mut |method, params| {
+            calls.push((method.to_owned(), params));
+            Ok(json!({}))
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, vec![("thread/delete".to_string(), json!({"threadId": "fixture-thread"}))]);
+        let mut missing = TurnFailed::new("failed", "missing");
+        missing.rpc = Some(json!({"code": -32600, "message": "no rollout found for thread id fixture-thread"}));
+        assert!(delete_reply(Err(missing.clone()), "fixture-thread").is_ok());
+        assert!(delete_reply(Err(missing), "another-thread").is_err());
+    }
+
+    #[test]
+    fn deletion_preserves_failures_timeouts_and_unsupported_methods() {
+        for (code, rpc) in [("failed", None), ("timeout", None), ("failed", Some(json!({"code": -32601, "message": "unknown method"})))] {
+            let mut failure = TurnFailed::new(code, "deletion did not complete");
+            failure.rpc = rpc;
+            let error = request_thread_deletion("fixture-thread", &mut |_, _| Err(failure.clone())).unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.rpc, failure.rpc);
+        }
+    }
+
+    #[test]
+    fn deletion_deadline_does_not_wait_for_a_stuck_connection() {
+        let (_sender, receiver) = channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let child = Arc::new(Mutex::new(None));
+        let start = Instant::now();
+        let error = wait_for_deletion(receiver, Duration::from_millis(10), Arc::clone(&cancelled), child).unwrap_err();
+        assert_eq!(error.code, "timeout");
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
 
 pub fn classify_error(error: &Value) -> &'static str {
     // Use the explicit provider error, never the content of a prompt, tool result or assistant answer.
@@ -2558,11 +2709,14 @@ mod archive_tests {
         let shared = Arc::clone(&server.shared);
         let status = status.to_string();
         let mut archived = initially_archived;
-        *server.fake_send.lock().unwrap() = Some(Box::new(move |method, _| {
+        *server.fake_send.lock().unwrap() = Some(Box::new(move |method, params| {
             observed.lock().unwrap().push(method.to_string());
             match method {
                 "config/read" => Ok(json!({"config": {}})),
-                "thread/start" => Ok(json!({"thread": {"id": "thread"}})),
+                "thread/start" => {
+                    assert_eq!(params["ephemeral"], !keep);
+                    Ok(json!({"thread": {"id": "thread"}}))
+                }
                 "thread/unarchive" => { archived = false; Ok(json!({"thread": {"id": "thread"}})) }
                 "thread/resume" if archived => Err(rpc_error(-32600, "session thread is archived. Run the unarchive command first.")),
                 "thread/resume" => Ok(json!({"thread": {"id": "thread"}})),

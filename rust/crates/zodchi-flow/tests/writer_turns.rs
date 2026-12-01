@@ -3,8 +3,9 @@
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 use zodchi_flow_engine::checks;
 
@@ -136,6 +137,11 @@ impl Fixture {
             .collect()
     }
 
+    fn deletions(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.join("codex/fake-thread-deletions.jsonl"))
+            .unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
     fn start_waiting(&self) -> String {
         let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
         let args = json!({"label":"writer-turns", "repo":self.repo, "brief":self.root.join("brief.md"),
@@ -178,6 +184,7 @@ impl Drop for Fixture {
 fn writer_continuation_unarchives_and_archives_the_same_thread() {
     let f = Fixture::new();
     let id = f.start_waiting();
+    assert!(f.deletions().is_empty());
     f.answer("write continue 1", "done", "finished\n");
     approve_review(&f, 1);
     f.grant(&id);
@@ -190,6 +197,93 @@ fn writer_continuation_unarchives_and_archives_the_same_thread() {
     ]).expect("writer thread lifecycle");
     let writer = &rows[position..position + 4];
     assert!(writer.iter().all(|row| row["threadId"] == writer[0]["threadId"]));
+    let deletions = f.deletions();
+    assert_eq!(deletions.len(), 1);
+    assert_eq!(deletions[0]["threadId"], writer[0]["threadId"]);
+    let events = f.events(&id);
+    let deleted = events.iter().find(|event| event["kind"] == "writer thread deletion").unwrap();
+    assert_eq!(deleted["deleted"], true);
+    let answer = events.iter().find(|event| event["kind"] == "done" && event["step"] == "write continue 1").unwrap();
+    assert!(deleted["seq"].as_u64() > answer["seq"].as_u64());
+}
+
+#[test]
+fn closing_a_waiting_run_deletes_its_retained_thread() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    assert!(f.deletions().is_empty());
+    f.flow(&["close", &id, "--reason", "Finished with this task"], 0, None);
+    assert_eq!(f.deletions().len(), 1);
+    let events = f.events(&id);
+    assert!(events.iter().any(|event| event["kind"] == "writer thread deletion" && event["deleted"] == true));
+    let status = f.flow(&["status", &id], 0, None);
+    assert_eq!(status["status"], "closed");
+    let bins = fixture_binaries::binaries();
+    let mut process = f.command(&bins.flow_codex).arg("app-server")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = process.stdin.take().unwrap();
+    writeln!(input, "{}", json!({"id": 1, "method": "thread/resume", "params": {"threadId": "thread-1"}})).unwrap();
+    input.flush().unwrap();
+    let mut output = BufReader::new(process.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["error"]["code"], -32600);
+    drop(input);
+    assert!(process.wait().unwrap().success());
+    assert!(zodchi_core::appserver::delete_thread(&bins.flow_codex, &f.root.join("codex"), "thread-1").is_ok());
+}
+
+#[test]
+fn failed_deletion_is_recorded_without_changing_the_result() {
+    for (marker, code) in [("fake-thread-delete-error", "-32603"), ("fake-thread-delete-unknown", "-32601")] {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    fs::write(f.root.join("codex").join(marker), "on").unwrap();
+    f.answer("write continue 1", "done", "finished\n");
+    approve_review(&f, 1);
+    f.grant(&id);
+    f.flow(&["code-package", "--resume", &id], 75, Some("submit review 1"));
+    let events = f.events(&id);
+    let writer = events.iter().find(|event| event["kind"] == "writer thread").unwrap();
+    let job = zodchi_core::job::read_job(Path::new(writer["jobDir"].as_str().unwrap())).unwrap();
+    assert_eq!(job["threadDeleted"], false);
+    assert!(job["threadDeleteReason"].as_str().unwrap().contains(code));
+    let result = f.flow(&["code-package", "--resume", &id], 0, None);
+    assert_eq!(result["verdict"], "approved");
+    let events = f.events(&id);
+    let failed = events.iter().find(|event| event["kind"] == "writer thread deletion" && event["deleted"] == false).unwrap();
+    assert!(failed["reason"].as_str().unwrap().contains(code));
+    }
+}
+
+#[test]
+fn finishing_a_run_cleans_all_remaining_writer_threads() {
+    let f = Fixture::new();
+    fs::write(f.root.join("codex/fake-unique-threads"), "on").unwrap();
+    let id = f.start_waiting();
+    fs::write(f.root.join("codex/fake-thread-delete-error"), "on").unwrap();
+    f.answer("write continue 1", "done", "first edit\n");
+    f.answer("close 1", "more", "second edit\n");
+    fs::write(f.root.join("codex/fake-flow/review-1.json"), json!({
+        "verdict":"changes_requested", "summary":"Fix the file", "notVerified":[], "gaps":[],
+        "findings":[{"id":"F1", "severity":"important", "location":"code.txt:1", "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null}]
+    }).to_string()).unwrap();
+    f.grant(&id);
+    let waiting = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert_eq!(waiting["status"], "waiting");
+    assert_eq!(f.deletions().len(), 1);
+    fs::remove_file(f.root.join("codex/fake-thread-delete-error")).unwrap();
+    f.answer("close 1 continue 1", "done", "finished\n");
+    approve_review(&f, 2);
+    f.grant(&id);
+    let result = f.flow(&["code-package", "--resume", &id], 0, None);
+    assert_eq!(result["verdict"], "approved");
+    let events = f.events(&id);
+    let successful: Vec<_> = events.iter().filter(|event| event["kind"] == "writer thread deletion" && event["deleted"] == true).collect();
+    assert_eq!(successful.len(), 2);
+    assert_ne!(successful[0]["threadId"], successful[1]["threadId"]);
+    assert_eq!(f.deletions().len(), 3);
 }
 
 #[test]
@@ -207,6 +301,9 @@ fn accepted_job_reclamation_and_unconfirmed_missing_job_are_distinct() {
         let cfg = zodchi_core::config::Config::new(Some(&f.workspace(&id))).unwrap();
         let dir = zodchi_core::job::job_dir(&cfg, &key).unwrap();
         assert!(dir.join("accepted.json").exists());
+        let job = zodchi_core::job::read_job(&dir).unwrap();
+        assert_eq!(job["threadDeleted"], true);
+        assert!(job["threadDeleteReason"].is_null());
         let receipt = f.root.join("zodchi/flows").join(&id).join(format!("writer-acceptance-{key}.json"));
         let receipt_bytes = fs::read(&receipt).unwrap();
         fs::remove_dir_all(&dir).unwrap();
@@ -824,6 +921,7 @@ fn continuation_questions_keep_edits_and_deliver_the_answer_once() {
         f.grant(&id);
         let waiting = f.flow(&["code-package", "--resume", &id], 2, None);
         assert!(waiting.to_string().contains("Which choice?"));
+        assert!(f.deletions().is_empty());
         assert_eq!(fs::read_to_string(f.workspace(&id).join("code.txt")).unwrap(), "question edit\n");
         assert!(f.events(&id).iter().any(|event| event["kind"] == "writer progress"
             && event["step"] == "write continue 1" && event["readySnapshot"].is_object()));
@@ -836,6 +934,7 @@ fn continuation_questions_keep_edits_and_deliver_the_answer_once() {
         assert_eq!(writers.len(), 3);
         assert_eq!(writers[1]["resumed"], writers[2]["resumed"]);
         assert!(writers[2]["resumed"].is_string());
+        assert_eq!(f.deletions().len(), 1);
         assert!(writers[2]["prompt"].as_str().unwrap().contains("Use the blue choice."));
         assert_eq!(writers.iter().filter(|turn| turn["prompt"].as_str().unwrap_or("").contains("Use the blue choice.")).count(), 1);
         assert_eq!(writers[2]["prompt"].as_str().unwrap().matches("Use the blue choice.").count(), 1);

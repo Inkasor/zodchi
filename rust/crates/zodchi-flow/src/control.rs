@@ -1773,6 +1773,7 @@ fn finish_shutdown(
     journal.write_value("result.json", &result)?;
     journal
         .append(json!({ "kind": "finished", "step": result["stoppedAt"], "verdict": "closed" }))?;
+    zodchi_flow_engine::gateway::finish_writer_threads(journal);
     Ok(result)
 }
 
