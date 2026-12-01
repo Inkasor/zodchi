@@ -10,6 +10,21 @@ use std::sync::{Mutex, OnceLock};
 use zodchi_core::process::command_without_window;
 use zodchi_core::util::{fail, GatewayError, Result};
 
+fn git_command() -> Command {
+    let command = command_without_window("git");
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = command;
+        if std::env::var_os("ZODCHI_GIT_CONSOLE").as_deref() != Some(std::ffi::OsStr::new("window")) {
+            // Avoid a console host per Git start; Git starts its own children detached too.
+            command.creation_flags(0x0000_0008);
+        }
+        command
+    };
+    command
+}
+
 /// With `ZODCHI_GIT_TRACE=<file>`, every git start of the engine appends one JSON line: the zodchi process (pid and
 /// its first arguments), the git arguments, the time it took and the engine source line that asked. For measuring
 /// only; nothing reads the file.
@@ -1287,7 +1302,7 @@ mod reader_tests {
 
     /// `cat-file --batch-command` exists since Git 2.36; older git keeps the one-shot calls, so these tests skip.
     fn batch_command_supported() -> bool {
-        let supported = Command::new("git")
+        let supported = git_command()
             .args(["cat-file", "--batch-command"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2126,7 +2141,7 @@ impl Git {
     }
 
     fn command(&self, env: &[(&str, OsString)]) -> Command {
-        let mut c = command_without_window("git");
+        let mut c = git_command();
         c.arg("-C")
             .arg(&self.root)
             .args(["-c", "core.quotepath=false"]);
