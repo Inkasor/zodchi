@@ -31,7 +31,7 @@ pub fn flow_isolated_stops(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
             "failed checks never publish the candidate".into(),
             code == 2 && after_failure == before,
         )?;
-        assert_limit(w, &f, exe, &failed, "check fix limit", "fix <1..5>")?;
+        assert_limit(w, &f, exe, &failed, "check fix limit", "fix <1..3>")?;
         close_package(w, &f, exe, &failed)?;
 
         f.answer(
@@ -347,7 +347,7 @@ fn assert_limit(
             && (if reason == "check fix limit" {
                 result["stoppedAt"] == "check fix limit at checks 1"
                     && question.contains("fix 1")
-                    && question.contains("fix 5")
+                    && question.contains("fix 3")
             } else {
                 result["stoppedAt"] == "review round limit"
                     && question.contains("After 1 review rounds")

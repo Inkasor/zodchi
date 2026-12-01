@@ -45,6 +45,7 @@ const AGENT_RULES: &str = include_str!("../flows/code-package/v1/agent-rules.md"
 const CHECK_RULES: &str = include_str!("../flows/code-package/v1/check-rules.md");
 const WRITE: &str = include_str!("../flows/code-package/v1/write.md");
 const FIX: &str = include_str!("../flows/code-package/v1/fix.md");
+const EXPERT_FIX: &str = include_str!("../flows/code-package/v1/expert-fix.md");
 const PRIVACY_REVISION: &str = "Step: {{step}} (code-package v1, run {{run}})\n\n{{failures}}\n\nFiles you may change, with blob IDs. The attachments contain placeholders for withheld lines. Use full replacement content for any file containing placeholders; preserve each unselected placeholder exactly once.\n{{files}}\n\n{{rules}}";
 const CLOSE: &str = include_str!("../flows/code-package/v1/close.md");
 const REVIEW: &str = include_str!("../flows/code-package/v1/review.md");
@@ -233,8 +234,33 @@ pub fn credits(
     }
     if result["status"] == "waiting" {
         if let Some(waiting) = journal::last_state_event(events) {
-            let id = result["runId"].as_str().expect("status has a run ID");
-            if let Some(form) = answer_form(id, run, waiting, max_chars, max_bytes) {
+            let id = result["runId"].as_str().expect("status has a run ID").to_owned();
+            if waiting["reason"] == CHECK_FIX_LIMIT && waiting["fixesGranted"].is_null() {
+                let wait_index = events.iter().position(|event| std::ptr::eq(event, waiting)).unwrap_or(events.len());
+                if let Some(done) = events[..wait_index].iter().rev().find(|event| event["kind"] == "done"
+                    && event["step"] == waiting["step"] && waiting["attempt"].as_u64().is_none_or(|attempt| event["attempt"].as_u64().unwrap_or(1) == attempt)) {
+                    let evidence = done["result"]["evidence"].as_array().cloned().unwrap_or_default();
+                    let failures: Vec<_> = evidence.iter().enumerate().filter(|(_, e)| e["exitCode"] != 0)
+                        .map(|(i, e)| format!("{} exit {}", checks::name(&evidence, i), if e["exitCode"].is_null() { "none".into() } else { e["exitCode"].to_string() })).collect();
+                    let used = waiting["fixesUsed"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32;
+                    let instruction = match check_fix_decision(used, used, 0, false, waiting["expertUsed"] == true, None).0 {
+                        CheckFixAction::WaitForFix { max: 1 } => "Reply fix 1 for an additional fix, optionally followed by direction: <one sentence>, or close the run.".to_string(),
+                        CheckFixAction::WaitForFix { max } => format!("Reply fix 1 to fix {max} for additional fixes, optionally followed by direction: <one sentence>, or close the run."),
+                        CheckFixAction::WaitForExpert => {
+                            let proposal = Config::new(run["repo"].as_str().map(Path::new)).map_err(|error| error.0)
+                                .and_then(|config| expert_pick(&config, run, None));
+                            let note = match proposal {
+                                Ok(pick) => format!("Proposed expert: hardWriter {} {} {}.", pick.provider, pick.model, pick.effort),
+                                Err(why) => format!("No proposed hardWriter model is available: {why}. Specify model in the answer."),
+                            };
+                            format!("{note} Reply expert for one expert fix, optionally followed by model: <provider model effort> and direction: <one sentence>, or close the run.")
+                        },
+                        _ => "The expert fix also failed. Close or redefine the package.".to_string(),
+                    };
+                    result["question"] = json!(format!("Checks are still failing after {used} {}: {}. {instruction}", if used == 1 { "fix" } else { "fixes" }, failures.join("; ")));
+                }
+            }
+            if let Some(form) = answer_form(&id, run, waiting, max_chars, max_bytes) {
                 result["answerForm"] = form;
             }
         }
@@ -429,6 +455,71 @@ const REVIEW_GAPS: &str = "review gaps";
 const NOT_CONVERGING: &str = "not-converging";
 const REVIEW_ROUND_LIMIT: &str = "review round limit";
 const EXPERT_ROLE: &str = "hardWriter";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckFixAction {
+    RunWriter,
+    Stop,
+    WaitForFix { max: u32 },
+    WaitForExpert,
+    WaitForClose,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckFixReply {
+    Grant { turns: u32, direction: Option<String> },
+    Expert { model: Option<String>, direction: Option<String> },
+}
+
+fn check_fix_choices(action: CheckFixAction) -> Vec<Choice> {
+    let (name, argument) = match action {
+        CheckFixAction::WaitForFix { max } => ("fix", Some((1, max))),
+        CheckFixAction::WaitForExpert => ("expert", None),
+        _ => return vec![],
+    };
+    let field = |name: &str, description: &str| Field {
+        name: name.into(), description: description.into(), kind: FieldType::Text,
+        required: false, repeated: false,
+    };
+    let mut fields = Vec::new();
+    if name == "expert" {
+        fields.push(field("model", "provider model effort"));
+    }
+    fields.push(field("direction", "one sentence"));
+    vec![Choice { name: name.into(), description: format!("Choose {name}"), argument, fields }]
+}
+
+pub fn check_fix_decision(
+    used: u32, configured: u32, granted: u32, wave: bool, expert_used: bool,
+    reply: Option<&str>,
+) -> (CheckFixAction, Option<std::result::Result<CheckFixReply, String>>) {
+    use CheckFixAction::*;
+    let action = if !expert_used && used < 3.min(configured.saturating_add(granted)) {
+        RunWriter
+    } else if wave { Stop } else if expert_used { WaitForClose }
+    else if used < 3 { WaitForFix { max: 3 - used } } else { WaitForExpert };
+    let parsed = reply.map(|raw| {
+        match action {
+            Stop => return Err("Wave packages stop without an owner fix question.".into()),
+            RunWriter => return Err("The writer still has authorized fixes.".into()),
+            WaitForClose => return Err("The expert fix was used; close or redefine the package.".into()),
+            WaitForFix { .. } if raw.split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("expert")) => return Err("The expert fix is available only after three writer fixes have failed.".into()),
+            WaitForExpert if raw.split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("fix")) => return Err("The three writer fixes for this check episode have been used.".into()),
+            _ => {}
+        }
+        let form = AnswerForm { choices: check_fix_choices(action), command: vec![], flags: vec![], close_command: None };
+        let text = if raw.trim().eq_ignore_ascii_case("expert") { raw.trim() } else { raw };
+        let answer = form.parse(text.as_bytes(), usize::MAX, usize::MAX).map_err(|e| match action {
+            WaitForFix { max } => format!("Use fix <1..{max}>: {}", e.0),
+            _ => format!("Use expert: {}", e.0),
+        })?;
+        let get = |name: &str| answer.fields.get(name).and_then(|v| v.first()).and_then(Value::as_str).map(str::to_owned);
+        Ok(if answer.choice == "fix" {
+            CheckFixReply::Grant { turns: answer.argument.expect("fix argument"), direction: get("direction") }
+        } else { CheckFixReply::Expert { model: get("model"), direction: get("direction") } })
+    });
+    (action, parsed)
+}
 
 fn round_limit_options(expert_used: bool, isolated: bool) -> Vec<&'static str> {
     let mut options = Vec::new();
@@ -648,7 +739,26 @@ fn resume_command(id: &str) -> String {
     format!("zodchi flow {WORKFLOW} --resume {id} --detach")
 }
 
+fn check_fix_snapshot(run: &Value, waiting: &Value, reply: Option<&str>) -> (CheckFixAction, Option<std::result::Result<CheckFixReply, String>>) {
+    let used = waiting["fixesUsed"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32;
+    let args = args::parse(&run["inputs"]["args"]).ok();
+    let configured = args.as_ref().map_or(used, |args| args.fixes);
+    let granted = waiting["fixesGranted"].as_u64().map(|v| v.min(u64::from(u32::MAX)) as u32)
+        .unwrap_or_else(|| used.saturating_sub(configured));
+    let wave = args.as_ref().is_some_and(|args| args.wave);
+    check_fix_decision(used, configured, granted, wave, waiting["expertUsed"] == true, reply)
+}
+
 pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+    if waiting["reason"] == CHECK_FIX_LIMIT {
+        let action = check_fix_snapshot(run, waiting, None).0;
+        return Some(AnswerForm {
+            choices: check_fix_choices(action),
+            command: vec!["zodchi".into(), "flow".into(), "reply".into(), id.into(), "--file".into(), "<answer.txt>".into()],
+            flags: vec![],
+            close_command: Some(vec!["zodchi".into(), "flow".into(), "close".into(), id.into(), "--reason".into(), "<text>".into()]),
+        });
+    }
     if waiting["reason"] == PRIVACY_GATE {
         return Some(AnswerForm {
             choices: ["allow", "revise"]
@@ -696,14 +806,12 @@ pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm>
     }
     let options: Vec<&str> = if waiting["reason"] == WRITER_LIMIT {
         vec!["continue"]
-    } else if waiting["reason"] == CHECK_FIX_LIMIT {
-        vec!["fix"]
     } else {
         word_reply_options(run, waiting)?
     };
     let direction = matches!(
         waiting["reason"].as_str(),
-        Some(WRITER_LIMIT | WRITER_NO_PROGRESS | CHECK_FIX_LIMIT)
+        Some(WRITER_LIMIT | WRITER_NO_PROGRESS)
     );
     Some(AnswerForm {
         choices: options
@@ -713,8 +821,6 @@ pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm>
                 description: format!("Choose {name}"),
                 argument: if waiting["reason"] == WRITER_LIMIT {
                     Some((1, 32))
-                } else if waiting["reason"] == CHECK_FIX_LIMIT {
-                    Some((1, 5))
                 } else {
                     None
                 },
@@ -817,6 +923,13 @@ fn answer_form(
             .collect();
         let mut rendered = form.render(max_chars, max_bytes);
         rendered["options"] = json!(options);
+        if waiting["reason"] == CHECK_FIX_LIMIT && waiting["expertUsed"] == true {
+            rendered["template"] = json!("The expert fix also failed. Close or redefine the package.");
+            if let Some(object) = rendered.as_object_mut() {
+                object.remove("command");
+                object.remove("commandArgs");
+            }
+        }
         return Some(rendered);
     }
     if waiting["reason"] == "budget" {
@@ -1054,6 +1167,11 @@ pub fn handle_reply(
         result.result["answeredQuestions"] = json!([1]);
         return Ok(result);
     }
+    if wait.is_some_and(|event| event["reason"] == CHECK_FIX_LIMIT && event["expertUsed"] == true)
+        && reply.file.is_none()
+    {
+        return fail("Reply needs an answer. The expert fix was used; close or redefine the package.");
+    }
     let scope = reply
         .allow_files
         .map(|scope| -> Result<_> {
@@ -1106,6 +1224,48 @@ pub fn handle_reply(
             code: 0,
         });
     }
+    if let Some(waiting) = wait.filter(|event| event["reason"] == CHECK_FIX_LIMIT) {
+        if reply.answered.is_some() || reply.no_new_decisions {
+            return fail("Reply needs a check-fix answer.");
+        }
+        let raw = (input.read_input)(file, false)?;
+        if raw.len() > input.max_bytes || raw.chars().count() > input.max_chars || raw.contains('\0') {
+            return fail("Reply needs an answer within the input limits and without NUL.");
+        }
+        let parsed = check_fix_snapshot(run, waiting, Some(&raw))
+            .1.expect("supplied reply").map_err(|why| GatewayError(format!("Reply needs {why}")))?;
+        let mut event = json!({ "step": waiting["step"], "round": waiting["round"],
+            "privacyCycle": waiting["privacyCycle"], "fixesUsed": waiting["fixesUsed"], "questionSeq": waiting["seq"] });
+        let (direction, field) = match parsed {
+            CheckFixReply::Grant { turns, direction } => {
+                event["kind"] = json!("writer grant");
+                event["grantType"] = json!("check fixes");
+                event["ownerAnswer"] = json!("fix");
+                event["turns"] = json!(turns);
+                (direction, "fixDirection")
+            }
+            CheckFixReply::Expert { model, direction } => {
+                let pick = if model.is_none() && waiting["expertModel"].is_object() {
+                    Ok(Pick::from_json(&waiting["expertModel"]))
+                } else { expert_pick(config, run, model.as_deref()) }
+                    .map_err(|why| GatewayError(format!("Reply needs an available expert model: {why}")))?;
+                event["kind"] = json!("rerun");
+                event["answerType"] = json!(CHECK_FIX_LIMIT);
+                event["ownerAnswer"] = json!("expert");
+                event["expertModel"] = pick.to_json();
+                (direction, "expertDirection")
+            }
+        };
+        if let Some(direction) = direction {
+            let scrubber = Scrubber::new(config)?;
+            event[field] = json!(scrubber.text(&direction, &(input.private_places)(config, run)));
+        }
+        journal.load()?;
+        let approval = approval(journal);
+        let mut exit = (input.record_answer)(journal, id, event, approval)?;
+        exit.result["answeredQuestions"] = json!([1]);
+        return Ok(exit);
+    }
     if let Some(waiting) = wait.filter(|waiting| choice_form(id, run, waiting).is_some()) {
         if reply.answered.is_some() || reply.no_new_decisions {
             return fail("--answered and --no-new-decisions apply only to design-brief.");
@@ -1130,7 +1290,7 @@ pub fn handle_reply(
                 input.max_bytes,
             )
             .map_err(|error| {
-                if waiting["reason"] == CHECK_FIX_LIMIT || waiting["reason"] == REVIEW_ROUND_LIMIT {
+                if waiting["reason"] == REVIEW_ROUND_LIMIT {
                     let rendered = form.render(input.max_chars, input.max_bytes);
                     GatewayError(format!(
                         "Reply needs a valid answer. {}\n\n{}",
@@ -1141,7 +1301,7 @@ pub fn handle_reply(
                     GatewayError(format!("Reply needs a valid answer. {}", error.0))
                 }
             })?;
-        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT || waiting["reason"] == CHECK_FIX_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
+        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
         if waiting["reason"] == REVIEW_ROUND_LIMIT {
             event["answerType"] = json!(REVIEW_ROUND_LIMIT);
             event["round"] = waiting["round"].clone();
@@ -1167,12 +1327,6 @@ pub fn handle_reply(
                 event["expertModel"] = pick.to_json();
             }
         }
-        if waiting["reason"] == CHECK_FIX_LIMIT {
-            event["grantType"] = json!("check fixes");
-            event["round"] = waiting["round"].clone();
-            event["fixesUsed"] = waiting["fixesUsed"].clone();
-            event["privacyCycle"] = waiting["privacyCycle"].clone();
-        }
         if let Some(direction) = parsed
             .fields
             .get("direction")
@@ -1180,9 +1334,7 @@ pub fn handle_reply(
             .and_then(Value::as_str)
         {
             let scrubber = Scrubber::new(config)?;
-            let field = if waiting["reason"] == CHECK_FIX_LIMIT {
-                "fixDirection"
-            } else if waiting["reason"] == REVIEW_ROUND_LIMIT {
+            let field = if waiting["reason"] == REVIEW_ROUND_LIMIT {
                 "expertDirection"
             } else {
                 "writerDirection"
@@ -2777,6 +2929,9 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                     .unwrap_or("none: the run did not stop at a step")
             )));
         }
+        if journal.events().iter().any(|event| event["kind"] == "intent" && event["step"] == step && event["expertAnswerSeq"].is_number()) {
+            return Err(GatewayError(format!("An expert request already exists for {step}; resume without --rerun to reconcile it.")));
+        }
         journal.append(json!({ "kind": "rerun", "step": step }))?;
     }
     let repo = PathBuf::from(&args.repo);
@@ -3094,6 +3249,10 @@ impl Run {
     }
 
     fn body(&mut self) -> Step<()> {
+        if self.args.fixes > 3 && !self.journal.events().iter().any(|event| event["kind"] == "check fix limit clamped") {
+            let recorded = self.journal.append(json!({ "kind": "check fix limit clamped", "configuredFixes": self.args.fixes, "effectiveFixes": 3 }));
+            self.infra("check fix limit", recorded)?;
+        }
         let write = WRITE.to_string();
         let patch = self.writer_turn("write", 0, &write, vec![], vec![], None)?;
         self.out.insert("write".into(), json!({
@@ -3868,7 +4027,9 @@ impl Run {
     // --------------------------------------------------------------------------------------------- journal helpers
 
     fn attempt(&self, step: &str) -> u32 {
-        self.journal.attempt(step)
+        let answers = self.journal.events().iter().filter(|event| event["kind"] == "rerun"
+            && event["answerType"] == CHECK_FIX_LIMIT && event["step"] == step).count() as u32;
+        self.journal.attempt(step).saturating_sub(answers)
     }
 
     fn done(&self, step: &str) -> Option<Value> {
@@ -4201,8 +4362,22 @@ impl Run {
         round: u32,
         template: &str,
         vars: Vec<(&str, String)>,
+        extra: Vec<(String, Vec<u8>)>,
+        failed_tree: Option<&str>,
+    ) -> Step<Patch> {
+        self.writer_turn_inner(step, round, template, vars, extra, failed_tree, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn writer_turn_inner(
+        &mut self,
+        step: &str,
+        round: u32,
+        template: &str,
+        vars: Vec<(&str, String)>,
         mut extra: Vec<(String, Vec<u8>)>,
         failed_tree: Option<&str>,
+        expert: Option<&Value>,
     ) -> Step<Patch> {
         self.step = step.to_string();
         if matches!(step, "write" | "expert round") && self.history.is_object() {
@@ -4211,7 +4386,7 @@ impl Run {
                 self.history.to_string().into_bytes(),
             ));
         }
-        if self.args.agent && !step.starts_with("privacy revise ") {
+        if self.args.agent && expert.is_none() && !step.starts_with("privacy revise ") {
             return self.agent_turn(step, round, vars, extra);
         }
         // A recorded answer or request is replayed or polled before anything is read from the live work tree.
@@ -4230,13 +4405,17 @@ impl Run {
                 if !omissions.is_empty() {
                     return Ok(ScreenedPrompt::Withheld(omissions));
                 }
+                let mut check_text = check_rules(&self.args, &self.verify_plan);
+                if expert.is_some() {
+                    check_text = check_text.replace("the brief may say what they are; the engine does not pass their command lines", "screened command descriptions may appear in the failure history");
+                }
                 let text = expert_preamble(
                     template,
                     step,
                     &self.id,
                     files,
                     &expert_rules(&self.args),
-                    &check_rules(&self.args, &self.verify_plan),
+                    &check_text,
                     vars,
                 );
                 let brief = input_attachment(&self.brief, &places);
@@ -4263,7 +4442,12 @@ impl Run {
             }
         };
         let writer = self.writer.clone();
-        let data = self.ask(
+        let data = if let Some(answer) = expert {
+            let pick = Pick::from_json(&answer["expertModel"]);
+            let seq = answer["seq"].as_u64().unwrap_or(0);
+            let result = self.call_check_expert(step, round, &pick, prompt, seq, |v| patch::parse(v).map(|_| ()));
+            self.call_result(step, round, result)?
+        } else { self.ask(
             step,
             round,
             WRITER_GATEWAY_ROLE,
@@ -4272,7 +4456,7 @@ impl Run {
             prompt,
             None,
             |v| patch::parse(v).map(|_| ()),
-        )?;
+        )? };
         let p = patch::parse(&data).expect("validated");
         if p.status == "done" && !p.changes.is_empty() {
             let mut paths = Vec::new();
@@ -5641,6 +5825,42 @@ impl Run {
 
     // --------------------------------------------------------------------------------------------- checks
 
+    fn check_fix_history(&self, history: &[(Option<String>, Value)], direction: Option<&str>) -> Result<String> {
+        let scrubber = Scrubber::new(&self.cfg)?;
+        let logs = self.journal.file("logs");
+        let count: usize = history.iter().map(|(_, result)| result["evidence"].as_array().map_or(0, Vec::len)).sum();
+        let budget = (24 * 1024 / count.max(1)).min(4096);
+        let mut lines = Vec::new();
+        for (step, result) in history {
+            let mut places = self.private_places();
+            if let Some(checkout) = result["checkout"].as_str() {
+                places.push((checkout.to_string(), "<candidate>"));
+            }
+            if let Some(step) = step {
+                lines.push(step.clone());
+                if let Some(summary) = self.done(step).and_then(|done| done["summary"].as_str().map(str::to_owned)) {
+                    let summary = scrubber.text(&summary, &places);
+                    lines.push(summary.lines().next().unwrap_or("").chars().take(512).collect());
+                }
+            } else {
+                lines.push("Initial failed checks:".into());
+            }
+            let evidence = result["evidence"].as_array().cloned().unwrap_or_default();
+            for (i, entry) in evidence.iter().enumerate().filter(|(_, entry)| entry["exitCode"] != 0) {
+                let command: String = scrubber.text(entry["command"].as_str().unwrap_or(""), &places).chars().take(512).collect();
+                let output = entry["log"].as_str().map(Path::new).filter(|path| path.starts_with(&logs))
+                    .map(|path| checks::review_output(path, budget, |text| scrubber.text(text, &places)))
+                    .unwrap_or_else(|| "[log unavailable]".into());
+                let exit = if entry["exitCode"].is_null() { "none".into() } else { entry["exitCode"].to_string() };
+                lines.push(format!("{} exit {exit}\nCommand: {command}\n{output}", checks::name(&evidence, i)));
+            }
+        }
+        if let Some(direction) = direction {
+            lines.push(format!("Owner direction: {}", scrubber.text(direction, &self.private_places())));
+        }
+        Ok(lines.join("\n\n"))
+    }
+
     /// The checks of round n, with the configured fixes and any additional owner grants.
     fn checked(&mut self, n: u32, privacy_cycle: u32) -> Step<Value> {
         let checks_step = if privacy_cycle == 0 {
@@ -5661,14 +5881,51 @@ impl Run {
             })
             .cloned()
             .collect();
-        let limit = grants
-            .iter()
-            .filter_map(|event| event["turns"].as_u64())
-            .fold(self.args.fixes, |total, turns| {
-                total.saturating_add(turns as u32)
+        let mut history = vec![(None, res.clone())];
+        let mut used = 0u32;
+        let mut granted = 0u32;
+        while res["ok"] != true {
+            let checkpoint = if used == 0 { checks_step.clone() } else { format!("{checks_step}.{used}") };
+            let wait = self.journal.events().iter().rev().find(|event| {
+                event["kind"] == "waiting" && event["reason"] == CHECK_FIX_LIMIT
+                    && event["step"] == checkpoint && event["round"] == n
+                    && event["privacyCycle"].as_u64().unwrap_or(0) == u64::from(privacy_cycle)
+                    && event["fixesUsed"] == used
             });
-        for f in 1..=limit {
-            if res["ok"] == json!(true) {
+            if wait.is_some_and(|event| event["fixesGranted"].is_null()) {
+                granted = granted.max(used.saturating_sub(self.args.fixes));
+            }
+            let grant = grants.iter().find(|event| {
+                event["step"] == checkpoint && event["fixesUsed"] == used
+                    && (event["questionSeq"].is_null() || wait.is_some_and(|w| event["questionSeq"] == w["seq"]))
+            });
+            if let Some(grant) = grant {
+                granted = granted.saturating_add(grant["turns"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32);
+            }
+            let f = used.saturating_add(1);
+            let check_name = format!("{checks_step}.{f}");
+            let fix_name = if privacy_cycle == 0 { format!("fix {n}.{f}") } else { format!("privacy {n}.{privacy_cycle} fix {f}") };
+            let completed = self.done(&check_name).is_some();
+            let beyond_cap = check_fix_decision(used, u32::MAX, 0, false, false, None).0 == CheckFixAction::WaitForExpert;
+            if beyond_cap && completed && self.done(&fix_name).is_none() {
+                self.keep_claim = true;
+                self.out.insert("stoppedAt".into(), json!(format!("legacy check fix recovery at {fix_name}")));
+                self.out.insert("next".into(), json!("Settle the old attempt and close or redefine the package."));
+                return Err(Halt);
+            }
+            if beyond_cap && !completed {
+                let begun = self.journal.events().iter().any(|event| {
+                    (event["step"] == fix_name || event["step"] == format!("apply {fix_name}") || event["step"] == check_name)
+                        && (event["kind"] == "intent" || event["kind"] == "done" || event["kind"] == "writer prepared" || event["kind"] == "writer turn started")
+                });
+                if begun {
+                    self.keep_claim = true;
+                    self.out.insert("stoppedAt".into(), json!(format!("legacy check fix recovery at {fix_name}")));
+                    self.out.insert("next".into(), json!("Settle the old attempt and close or redefine the package."));
+                    return Err(Halt);
+                }
+            }
+            if !completed && check_fix_decision(used, self.args.fixes, granted, self.args.wave, false, None).0 != CheckFixAction::RunWriter {
                 break;
             }
             // The writer sees each failed command by its source and number, and the end of its log without the
@@ -5703,14 +5960,8 @@ impl Run {
                     )
                 })
                 .collect();
-            let step = if privacy_cycle == 0 {
-                format!("fix {n}.{f}")
-            } else {
-                format!("privacy {n}.{privacy_cycle} fix {f}")
-            };
-            let direction = grants
-                .iter()
-                .find(|event| event["fixesUsed"].as_u64() == Some(u64::from(f - 1)))
+            let step = fix_name;
+            let direction = grant
                 .and_then(|event| event["fixDirection"].as_str())
                 .map(|text| format!("Owner direction: {text}"));
             let mut failure_text = failures.join("\n\n");
@@ -5732,6 +5983,7 @@ impl Run {
             self.apply_step(&format!("apply {step}"), n, &fix)?;
             self.set_changed();
             let next = self.run_checks(&format!("{checks_step}.{f}"), n, None)?;
+            history.push((Some(step.clone()), next.clone()));
             let failure_shape = |result: &Value| -> Vec<_> {
                 let mut places = places.clone();
                 if let Some(export) = result["checkout"].as_str() {
@@ -5765,6 +6017,36 @@ impl Run {
                 break;
             }
             res = next;
+            if res["ok"] != true { used = f; }
+        }
+        let mut expert_used = false;
+        let checkpoint = if used == 0 { checks_step.clone() } else { format!("{checks_step}.{used}") };
+        if res["ok"] != true && res["noProgress"] != true && !self.args.wave
+            && check_fix_decision(used, self.args.fixes, granted, false, false, None).0 == CheckFixAction::WaitForExpert
+        {
+            let answer = self.journal.events().iter().rev().find(|event| {
+                event["kind"] == "rerun" && event["answerType"] == CHECK_FIX_LIMIT
+                    && event["ownerAnswer"] == "expert" && event["step"] == checkpoint
+                    && event["round"] == n && event["fixesUsed"] == used
+                    && event["privacyCycle"].as_u64().unwrap_or(0) == u64::from(privacy_cycle)
+                    && self.journal.events().iter().any(|wait| wait["kind"] == "waiting" && wait["reason"] == CHECK_FIX_LIMIT
+                        && wait["step"] == checkpoint && wait["seq"] == event["questionSeq"])
+            }).cloned();
+            if let Some(answer) = answer {
+                let expert_step = if privacy_cycle == 0 { format!("expert fix {n}") } else { format!("privacy {n}.{privacy_cycle} expert fix") };
+                let recorded = self.journal.events().iter().any(|event| event["kind"] == "intent" && event["step"] == expert_step) || self.done(&expert_step).is_some();
+                let failure_text = if recorded { String::new() } else {
+                    let built = self.check_fix_history(&history, answer["expertDirection"].as_str());
+                    self.infra(&expert_step, built)?
+                };
+                let expert = self.writer_turn_inner(&expert_step, n, EXPERT_FIX, vec![("failures", failure_text)], vec![], res["tree"].as_str(), Some(&answer))?;
+                if expert.status == "done" {
+                    self.apply_step(&format!("apply {expert_step}"), n, &expert)?;
+                    self.set_changed();
+                }
+                res = self.run_checks(&format!("{checks_step}.expert"), n, None)?;
+                expert_used = true;
+            }
         }
         if res["ok"] != true && res["noProgress"] != true && !self.args.wave {
             if let (Some(project), Some(tree)) = (&self.project, res["tree"].as_str()) {
@@ -5779,7 +6061,7 @@ impl Run {
                     project,
                     &self.git,
                     &waiting_id,
-                    limit,
+                    used.saturating_add(u32::from(expert_used)),
                     &self.base,
                     tree,
                     &self.args.label,
@@ -5805,13 +6087,34 @@ impl Run {
                     )
                 })
                 .collect();
-            let step = if limit == 0 {
-                checks_step
+            let step = if expert_used {
+                format!("{checks_step}.expert")
+            } else if used == 0 {
+                checks_step.clone()
             } else {
-                format!("{checks_step}.{limit}")
+                format!("{checks_step}.{used}")
             };
-            let fix_word = if limit == 1 { "fix" } else { "fixes" };
-            let question = format!("Checks are still failing after {limit} {fix_word}: {}. Reply fix 1 to fix 5 for additional fixes, optionally followed by direction: <one sentence>, or close the run.", failures.join("; "));
+            let fix_word = if used == 1 { "fix" } else { "fixes" };
+            let action = check_fix_decision(used, self.args.fixes, granted, self.args.wave, expert_used, None).0;
+            let prior = self.journal.events().iter().rev().find(|event| event["kind"] == "waiting" && event["reason"] == CHECK_FIX_LIMIT && event["step"] == step && event["fixesGranted"] == granted).cloned();
+            let (model, model_note) = if action == CheckFixAction::WaitForExpert {
+                if let Some(waiting) = &prior {
+                    (waiting["expertModel"].clone(), waiting["modelNote"].as_str().unwrap_or("").to_string())
+                } else {
+                    let run = self.journal.read_value("run.json").unwrap_or(Value::Null);
+                    match expert_pick(&self.cfg, &run, None) {
+                        Ok(pick) => (pick.to_json(), format!("Proposed expert: hardWriter {} {} {}.", pick.provider, pick.model, pick.effort)),
+                        Err(why) => (Value::Null, format!("No proposed hardWriter model is available: {why}. Specify model in the answer.")),
+                    }
+                }
+            } else { (Value::Null, String::new()) };
+            let instruction = match action {
+                CheckFixAction::WaitForFix { max: 1 } => "Reply fix 1 for an additional fix, optionally followed by direction: <one sentence>, or close the run.".to_string(),
+                CheckFixAction::WaitForFix { max } => format!("Reply fix 1 to fix {max} for additional fixes, optionally followed by direction: <one sentence>, or close the run."),
+                CheckFixAction::WaitForExpert => format!("{model_note} Reply expert for one expert fix, optionally followed by model: <provider model effort> and direction: <one sentence>, or close the run."),
+                _ => "The expert fix also failed. Close or redefine the package.".to_string(),
+            };
+            let question = format!("Checks are still failing after {used} {fix_word}: {}. {instruction}", failures.join("; "));
             self.out.insert("status".into(), json!("waiting"));
             self.out.insert(
                 "stoppedAt".into(),
@@ -5822,9 +6125,10 @@ impl Run {
             if !self.journal.last_event().is_some_and(|event| {
                 event["kind"] == "waiting"
                     && event["reason"] == CHECK_FIX_LIMIT
-                    && event["step"] == step
+                    && event["step"] == step && event["fixesGranted"] == granted && event["expertUsed"] == expert_used
             }) {
-                let recorded = self.journal.append(json!({ "kind": "waiting", "step": step, "round": n, "reason": CHECK_FIX_LIMIT, "fixesUsed": limit, "privacyCycle": privacy_cycle, "question": question }));
+                let model_note = if action == CheckFixAction::WaitForExpert { json!(model_note) } else { Value::Null };
+                let recorded = self.journal.append(json!({ "kind": "waiting", "step": step, "round": n, "attempt": self.attempt(&step), "reason": CHECK_FIX_LIMIT, "fixesUsed": used, "fixesGranted": granted, "privacyCycle": privacy_cycle, "expertUsed": expert_used, "expertModel": model, "modelNote": model_note, "question": question }));
                 self.infra(&step, recorded)?;
             }
             return Err(Halt);
@@ -6792,6 +7096,132 @@ impl Run {
             step,
             round,
             role: REVIEWER_GATEWAY_ROLE,
+            pick,
+            schema: &schema,
+            prompt: String::new(),
+            writer_workspace: None,
+        };
+        gateway::ask_without_resubmission_normalizing(&mut self.journal, &self.cfg, call, validate)
+    }
+
+    fn call_check_expert(
+        &mut self,
+        step: &str,
+        round: u32,
+        pick: &Pick,
+        mut prompt: String,
+        reply_seq: u64,
+        validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
+    ) -> std::result::Result<Value, gateway::CallError> {
+        let attempt = self.attempt(step);
+        if self.journal.events().iter().any(|event| event["kind"] == "intent" && event["step"] == step && event["attempt"] != attempt) {
+            return Err(gateway::CallError::Stop { at: format!("unknown outcome at {step}"), reason: "An expert request already exists; reconcile its original attempt before closing or redefining the package.".into() });
+        }
+        let schema = schema(self.patch_schema);
+        let stop = |at, reason| gateway::CallError::Stop {
+            at: format!("{at} at {step}"),
+            reason,
+        };
+        let infra = |error: GatewayError| stop("infrastructure", error.0);
+        if self.done(step).is_none() && self.journal.last("safety blocked", step, attempt).is_none()
+        {
+            let intent = self.journal.last("intent", step, attempt);
+            if intent.is_none()
+                && self
+                    .args
+                    .budget()
+                    .is_some_and(|budget| budget.exhausted(&self.journal))
+            {
+                return Err(stop(
+                    "budget",
+                    "The package budget for new model calls is exhausted.".into(),
+                ));
+            }
+            let key = gateway::base_key(&self.id, step, attempt);
+            let exec = executor::for_pick(&self.cfg, pick)
+                .map_err(|reason| stop("infrastructure", reason))?;
+            let dispatch = if let Some(intent) = intent {
+                if intent["expertAnswerSeq"] != reply_seq || intent["key"] != key {
+                    return Err(stop(
+                        "unknown outcome",
+                        format!("The saved expert intent does not match answer {reply_seq}."),
+                    ));
+                }
+                // The server executor has its own account-bound recovery for an intent with a missing key.
+                // For a local executor, recover an absent key only inside the gateway's retention window
+                // and before a submission receipt. A known job is always reattached below.
+                const RECOVERY_WINDOW_MS: i128 = 6 * 86_400_000;
+                let recent = intent["at"]
+                    .as_str()
+                    .and_then(parse_iso_ms)
+                    .is_some_and(|at| now_ms() - at < RECOVERY_WINDOW_MS);
+                let submitted = self.journal.last("submitted", step, attempt).is_some();
+                if matches!(exec.name(), "local-gateway" | "claude")
+                    && intent["executor"] == exec.name()
+                    && recent
+                    && !submitted
+                    && !exec.exists(&key)
+                {
+                    let stored = intent["request"]
+                        .as_str()
+                        .and_then(|file| self.journal.read_value(file))
+                        .filter(|stored| intent["digest"] == sha256_hex(stored.to_string()))
+                        .ok_or_else(|| {
+                            stop(
+                                "unknown outcome",
+                                format!("The saved request for {key} is missing or changed."),
+                            )
+                        })?;
+                    Some(stored)
+                } else {
+                    None
+                }
+            } else {
+                self.attach_remarks(step, round, WRITER_GATEWAY_ROLE, &mut prompt)
+                    .map_err(infra)?;
+                prompt.push_str(
+                    &gateway::owner_suffix(&self.journal, &self.cfg, &self.private_places())
+                        .map_err(infra)?,
+                );
+                if prompt.len() > LIMIT_PROMPT {
+                    return Err(gateway::CallError::Context {
+                        bytes: prompt.len(),
+                    });
+                }
+                let role = exec
+                    .role(WRITER_GATEWAY_ROLE, pick, &schema)
+                    .map_err(infra)?;
+                let mut stored = json!({ "role": role, "prompt": prompt });
+                if stored["role"]["mode"] == "work" {
+                    stored["keepThread"] = json!(false);
+                }
+                gateway::allow_credits(exec.as_ref(), &self.cfg, &mut stored);
+                let file = format!("requests/{key}.json");
+                self.journal.write_value(&file, &stored).map_err(infra)?;
+                self.record_intent(step, round, "gateway job", &sha256_hex(stored.to_string()), json!({
+                    "key": key, "request": file, "role": WRITER_GATEWAY_ROLE, "model": pick.model,
+                    "effort": pick.effort, "executor": exec.name(), "expertAnswerSeq": reply_seq,
+                })).map_err(infra)?;
+                Some(stored)
+            };
+            if let Some(stored) = dispatch {
+                cut(&format!("intent {step}"));
+                eprintln!(
+                    "{}: {step} · {}/{} {} · {key}",
+                    self.id, pick.provider, pick.model, pick.effort
+                );
+                let created = exec.submit(&key, &stored).map_err(infra)?;
+                cut(&format!("submit {step}"));
+                self.journal.append(json!({
+                    "kind": "submitted", "step": step, "attempt": attempt, "key": key, "created": created,
+                })).map_err(infra)?;
+            }
+        }
+        let call = gateway::Call {
+            id: &self.id,
+            step,
+            round,
+            role: WRITER_GATEWAY_ROLE,
             pick,
             schema: &schema,
             prompt: String::new(),

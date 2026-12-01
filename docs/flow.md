@@ -209,8 +209,11 @@ limits submissions. At a no-progress stop, use `continue` to reset the counter o
 writer from the role table, with the same optional direction line. Submit either form with
 `zodchi flow reply <run-id> --file <answer.txt>` and resume the same run. Completed journaled steps are reused.
 
-At the code-package check fix limit, the answer is `fix <N>`, with N from 1 to 5, optionally followed on the next
-line by `direction: <one sentence>`. At the review round limit, `expert` requests the one additional expert round;
+At the code-package check fix limit, the writer can receive at most three fixes per check-fix episode across all replies.
+While writer fixes remain, answer `fix <N>` within the offered range, optionally followed by `direction: <one sentence>`.
+After three failed writer fixes, answer `expert` for one expert fix, optionally with `model: <provider model effort>`
+and `direction: <one sentence>`. If that fix fails, only close or redefine the package.
+At the review round limit, `expert` requests the one additional expert round;
 optional following lines are `model: <provider> <model> <effort>` and `direction: <one sentence>`. If no model is
 specified, Flow uses the proposed available hardWriter model. The expert must differ from the reviewer. An isolated
 package may instead answer `accept`; after the expert round it may accept or close, while a non-isolated package

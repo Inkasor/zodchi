@@ -1364,7 +1364,7 @@ fn child_check_failure(
             && child["status"] == "waiting"
             && child["reason"] == "check fix limit"
             && contains(&child["question"], "project.checks #1 exit 7")
-            && contains(&child["answerForm"]["template"], "fix <1..5>")
+            && contains(&child["answerForm"]["template"], "fix <1..3>")
             && contains(
                 &child["answerForm"]["template"],
                 "direction: <one sentence>",
