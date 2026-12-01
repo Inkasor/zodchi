@@ -7,6 +7,9 @@
 //      private deny-list (one per line) at $ZODCHI_DENYLIST or ~/.zodchi/private-words.txt, which never enters the repo.
 //      A private fork may list its own words in .zodchi/allowed-words.txt (docs/fork.md); the list counts only in a
 //      checkout with a remote named `upstream`, and anywhere else the file itself is a problem.
+//   7. source files stay small: a file may not pass the limit of scripts/file-size-ceilings.json, and a file already
+//      over it may not grow past its recorded size. `node scripts/check.mjs --refresh-size-ceilings` records the
+//      present sizes of the files over the limit; it lowers a recorded size and never raises one.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,7 +43,7 @@ for (const file of tracked.filter(file => /\.[cm]?js$/i.test(file))) {
   const test = relative.startsWith("scripts/e2e/") || [
     "scripts/check.mjs", "scripts/e2e.mjs", "scripts/e2e-release.mjs",
     "scripts/e2e-pair.mjs", "scripts/e2e-pair.test.mjs",
-    "scripts/ci-select.mjs", "scripts/ci-select.test.mjs",
+    "scripts/ci-select.mjs", "scripts/ci-select.test.mjs", "scripts/split-module.mjs",
   ].includes(relative);
   if (relative !== browserDriver && !test) {
     bad(file, "JavaScript is limited to tests and the Playwright adapter");
@@ -101,6 +104,26 @@ if (!fs.existsSync(flowSkill)) {
       bad(file, `refresh the distributed zodchi-flow skill with \`${refreshFlowSkills}\``);
     }
   }
+}
+
+// 7. Source files stay small. Sizes are counted with LF line ends, so a checkout's line-end setting does not matter.
+const sizeFile = path.join(ROOT, "scripts", "file-size-ceilings.json");
+const sizes = JSON.parse(fs.readFileSync(sizeFile, "utf8"));
+const sourceSize = (f) => Buffer.byteLength(fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n"));
+const sources = tracked.filter(f => /\.(rs|[cm]?js|ts|ps1|sh|py)$/i.test(f)).map(f => [path.relative(ROOT, f).replace(/\\/g, "/"), sourceSize(f)]);
+const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
+if (process.argv.length === 3 && process.argv[2] === "--refresh-size-ceilings") {
+  const ceilings = {};
+  for (const [rel, size] of sources.sort()) if (size > sizes.limit) ceilings[rel] = Math.min(size, sizes.ceilings[rel] ?? size);
+  fs.writeFileSync(sizeFile, JSON.stringify({ ...sizes, ceilings }, null, 2) + "\n");
+  console.log(`${Object.keys(ceilings).length} file(s) over ${kb(sizes.limit)} recorded`);
+  process.exit(0);
+}
+const split = "put the new code into a separate module (scripts/split-module.mjs moves existing functions)";
+for (const [rel, size] of sources) {
+  const ceiling = sizes.ceilings[rel];
+  if (ceiling === undefined && size > sizes.limit) bad(path.join(ROOT, rel), `${kb(size)}: a source file may not pass ${kb(sizes.limit)}; ${split}`);
+  if (ceiling !== undefined && size > ceiling + sizes.slack) bad(path.join(ROOT, rel), `${kb(size)}: this file is over the limit and may only shrink (recorded ${kb(ceiling)}); ${split}`);
 }
 
 // 4. publish guard
