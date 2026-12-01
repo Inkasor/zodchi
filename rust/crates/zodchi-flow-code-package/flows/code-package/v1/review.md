@@ -14,8 +14,11 @@ writer workspace. Use verification.json for the engine's verification of the rev
 {{focus}}
 If a file attachment contains withheld-line markers, treat those lines as missing evidence.
 
-Every finding has a severity: "important" (a real defect the change brings in; it blocks approval), "nit" (worth
-fixing, does not block) or "pre-existing" (it was there before the change; does not block). verdict "approved"
+Every finding has a severity, decided by the rule of your role: "important" (must be fixed in this package: it
+violates a stated requirement or breaks working behaviour, and either kind of defect counts at the project's level;
+it blocks approval), "nit" (real
+but not required of this package at this level, "Follow-up:" when it deserves its own task; does not block) or
+"pre-existing" (it was there before the change; does not block). verdict "approved"
 only when no important finding is open; "blocked" when the change cannot be judged from what the request holds.
 
 In later rounds, reuse each open finding's id and omit it only when it is closed. IDs in used-finding-ids.json
