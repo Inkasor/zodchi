@@ -86,7 +86,14 @@ pub fn flow_branch_review_fork_screening(
         f.answer("review", &FlowWorld::review("approved", vec![]))?;
         let (code, waiting) = branch_review(w, exe, &f.repo, &args)?;
         let (code, internal) = allow_review_lines(
-            w, exe, &f, code, &waiting, 3, &[other_word, marked, base_word, base_marked], 0,
+            w,
+            exe,
+            &f,
+            code,
+            &waiting,
+            3,
+            &[other_word, marked, base_word, base_marked],
+            0,
         )?;
         let screening = &internal["screening"];
         w.assertion(
@@ -113,9 +120,14 @@ pub fn flow_branch_review_fork_screening(
             }),
         );
         w.assertion(
-            "the reviewer receives explicitly allowed lines while base lines remain screened".into(),
-            path_visible && route_visible && other_word_visible && credential_visible
-                && !prompt.contains(base_word) && !prompt.contains(base_marked),
+            "the reviewer receives explicitly allowed lines while base lines remain screened"
+                .into(),
+            path_visible
+                && route_visible
+                && other_word_visible
+                && credential_visible
+                && !prompt.contains(base_word)
+                && !prompt.contains(base_marked),
         )?;
         let env_visible = prompt.contains(env_reference);
         let header_visible = prompt.contains(header_call);
@@ -205,7 +217,14 @@ pub fn flow_branch_review_fork_screening(
         f.answer("review", &blocked)?;
         let (code, waiting) = branch_review(w, exe, &f.repo, &args)?;
         let (code, public) = allow_review_lines(
-            w, exe, &f, code, &waiting, 4, &[own_word, other_word, marked, base_word, base_marked], 1,
+            w,
+            exe,
+            &f,
+            code,
+            &waiting,
+            4,
+            &[own_word, other_word, marked, base_word, base_marked],
+            1,
         )?;
         w.assertion(
             "public screening and a block without findings remain authoritative".into(),
@@ -223,11 +242,14 @@ pub fn flow_branch_review_fork_screening(
         );
         w.assertion(
             "public review omits the private path and unapproved base lines".into(),
-            !path_visible && !public_prompt.contains(base_word) && !public_prompt.contains(base_marked),
+            !path_visible
+                && !public_prompt.contains(base_word)
+                && !public_prompt.contains(base_marked),
         )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn allow_review_lines(
     w: &mut World,
     exe: &Path,
@@ -242,47 +264,100 @@ fn allow_review_lines(
     let (status_code, status) = f.status(w, exe, id, &[])?;
     let status = status.unwrap_or(Value::Null);
     let events = fs::read_to_string(w.zhome.join("flows").join(id).join("events.jsonl"))?;
-    let entries: Vec<Value> = events.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
-    let event = entries.iter().rev().find(|entry| {
-        entry["kind"] == "waiting" && entry["step"] == "review privacy"
-    }).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing review privacy question"))?;
+    let entries: Vec<Value> = events
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let event = entries
+        .iter()
+        .rev()
+        .find(|entry| entry["kind"] == "waiting" && entry["step"] == "review privacy")
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing review privacy question",
+            )
+        })?;
     let lines = array(&event["lines"], "review privacy lines")?;
     let question = status["question"].as_str().unwrap_or("");
     let complete = lines.iter().all(|line| {
         let file = line["file"].as_str().unwrap_or("");
         let digest = line["digest"].as_str().unwrap_or("");
-        !file.is_empty() && line["line"].as_u64().is_some_and(|n| n > 0)
-            && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && question.contains(&format!("{}:{} ({}) digest {}", file, line["line"], line["reason"].as_str().unwrap_or(""), digest))
+        !file.is_empty()
+            && line["line"].as_u64().is_some_and(|n| n > 0)
+            && digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && question.contains(&format!(
+                "{}:{} ({}) digest {}",
+                file,
+                line["line"],
+                line["reason"].as_str().unwrap_or(""),
+                digest
+            ))
     });
-    let reasons: Vec<_> = lines.iter().map(|line| line["reason"].as_str().unwrap_or("")).collect();
+    let reasons: Vec<_> = lines
+        .iter()
+        .map(|line| line["reason"].as_str().unwrap_or(""))
+        .collect();
     w.assertion(
         "review privacy waits with exact line receipts before another model call".into(),
-        code == 2 && waiting["status"] == "waiting" && status_code == 0
-            && status["status"] == "waiting" && status["reason"] == "review privacy choice"
-            && status["answerForm"]["template"].as_str().is_some_and(|text| {
-                text.contains("allow") && text.contains("stop") && text.contains("file:line:digest")
-            })
-            && lines.len() == count && complete
-            && reasons.iter().filter(|reason| **reason == "private-word").count() == count - 1
-            && reasons.iter().filter(|reason| **reason == "credential").count() == 1
+        code == 2
+            && waiting["status"] == "waiting"
+            && status_code == 0
+            && status["status"] == "waiting"
+            && status["reason"] == "review privacy choice"
+            && status["answerForm"]["template"]
+                .as_str()
+                .is_some_and(|text| {
+                    text.contains("allow")
+                        && text.contains("stop")
+                        && text.contains("file:line:digest")
+                })
+            && lines.len() == count
+            && complete
+            && reasons
+                .iter()
+                .filter(|reason| **reason == "private-word")
+                .count()
+                == count - 1
+            && reasons
+                .iter()
+                .filter(|reason| **reason == "credential")
+                .count()
+                == 1
             && f.steps()?.len() == prior_turns,
     )?;
     let waiting_question = waiting["question"].as_str().unwrap_or("");
     let status_text = status.to_string();
     w.assertion(
         "the question, status and journal omit withheld values".into(),
-        private_values.iter().all(|value| !waiting_question.contains(*value)
-            && !status_text.contains(*value) && !events.contains(*value)),
+        private_values.iter().all(|value| {
+            !waiting_question.contains(*value)
+                && !status_text.contains(*value)
+                && !events.contains(*value)
+        }),
     )?;
     let mut answer = String::from("allow");
     for line in lines {
-        answer.push_str(&format!("\nline: {}:{}:{}", line["file"].as_str().unwrap_or(""), line["line"], line["digest"].as_str().unwrap_or("")));
+        answer.push_str(&format!(
+            "\nline: {}:{}:{}",
+            line["file"].as_str().unwrap_or(""),
+            line["line"],
+            line["digest"].as_str().unwrap_or("")
+        ));
     }
     let reply = w.dir.join("review-privacy-answer.txt");
     fs::write(&reply, answer)?;
-    let (reply_code, recorded) = flow(w, exe, &f.repo, &["reply", id, "--file", &reply.to_string_lossy()])?;
-    w.assertion("the exact privacy receipts are accepted".into(), reply_code == 0 && recorded["status"] == "ready")?;
+    let (reply_code, recorded) = flow(
+        w,
+        exe,
+        &f.repo,
+        &["reply", id, "--file", &reply.to_string_lossy()],
+    )?;
+    w.assertion(
+        "the exact privacy receipts are accepted".into(),
+        reply_code == 0 && recorded["status"] == "ready",
+    )?;
     flow(w, exe, &f.repo, &["branch-review", "--resume", id])
 }
 

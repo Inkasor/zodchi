@@ -1058,10 +1058,7 @@ mod tests {
                 question.contains("The word exception restores"),
                 restored_fits
             );
-            assert_eq!(
-                question.contains("resume in the foreground"),
-                restored_fits
-            );
+            assert_eq!(question.contains("resume in the foreground"), restored_fits);
             journal.append(json!({ "kind": "rerun", "step": TASK_SCREENING_STEP, "ownerAnswer": available })).unwrap();
             assert!(
                 choose_screened_task(&mut journal, &mut material, &json!({}), None)

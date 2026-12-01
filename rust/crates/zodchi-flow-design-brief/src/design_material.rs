@@ -988,7 +988,10 @@ mod tests {
             })
             .sum();
         assert_eq!(sum, total);
-        assert!(lines.last().unwrap().contains("Attachment tags and separating newlines"));
+        assert!(lines
+            .last()
+            .unwrap()
+            .contains("Attachment tags and separating newlines"));
     }
 
     #[test]

@@ -290,11 +290,12 @@ pub(crate) fn record_standard_reply(
     let form = registry::for_run(run)
         .and_then(|entry| entry.answer_form)
         .and_then(|hook| hook(id, run, waiting));
-    let raw = if form.is_some() && policy.read_text.is_none() && policy.media_decision.is_none() {
-        let raw = read_input(file, false)?;
-        Some(validate_form_input(&raw, form.as_ref().unwrap())?.to_owned())
-    } else {
-        None
+    let raw = match &form {
+        Some(form) if policy.read_text.is_none() && policy.media_decision.is_none() => {
+            let raw = read_input(file, false)?;
+            Some(validate_form_input(&raw, form)?.to_owned())
+        }
+        _ => None,
     };
     let text = if let Some(read_text) = policy.read_text {
         read_text(journal, config, run, Path::new(file))?
@@ -438,7 +439,9 @@ mod tests {
             let raw = read_input_from(raw.as_bytes(), false).unwrap();
             let stored = validate_form_input(&raw, &form).unwrap();
             assert_eq!(stored, expected);
-            let parsed = form.parse(stored.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES).unwrap();
+            let parsed = form
+                .parse(stored.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES)
+                .unwrap();
             assert_eq!(parsed.choice, "revise");
             assert_eq!(parsed.fields["answer"][0], "Use ten.");
         }

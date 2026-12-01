@@ -375,7 +375,9 @@ fn blocked_expert_review_returns_to_owner_with_verification_details() {
         let id = start["runId"].as_str().unwrap();
         f.writer("expert round", "still uncertain\n");
         let findings = if with_finding {
-            vec![json!({"id":"F1", "severity":"important", "location":"code.txt:1", "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null})]
+            vec![
+                json!({"id":"F1", "severity":"important", "location":"code.txt:1", "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null}),
+            ]
         } else {
             vec![]
         };
@@ -393,7 +395,12 @@ fn blocked_expert_review_returns_to_owner_with_verification_details() {
         assert_eq!(status["reason"], "review round limit");
         assert_eq!(status["answerForm"]["options"], json!(["accept"]));
         let question = status["question"].as_str().unwrap();
-        for text in ["blocked", "Cannot judge the boundary", "Missing boundary evidence", "close"] {
+        for text in [
+            "blocked",
+            "Cannot judge the boundary",
+            "Missing boundary evidence",
+            "close",
+        ] {
             assert!(question.contains(text), "{question}");
         }
         let turns = f.turns();
@@ -402,7 +409,10 @@ fn blocked_expert_review_returns_to_owner_with_verification_details() {
         f.reply(id, "expert", 1);
         if with_finding {
             let closed = f.flow(&["close", id, "--reason", "Owner stopped"], 0);
-            assert_eq!(closed["stoppedAt"], "stop rule: 1 review rounds without approval");
+            assert_eq!(
+                closed["stoppedAt"],
+                "stop rule: 1 review rounds without approval"
+            );
         } else {
             f.reply(id, "accept", 0);
             let result = f.resume(id, 0);
@@ -442,11 +452,22 @@ fn refused_preview_reports_only_a_parsed_mode() {
         command.extend(extra);
         let refused = f.flow(&command, 2);
         assert_eq!(refused["mode"], "agent");
-        assert!(refused["refused"].as_str().unwrap().contains("Cannot read the brief"));
+        assert!(refused["refused"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot read the brief"));
     }
     args["mode"] = json!("unknown");
     fs::write(&file, args.to_string()).unwrap();
-    let refused = f.flow(&["code-package", "--args", file.to_str().unwrap(), "--dry-run"], 2);
+    let refused = f.flow(
+        &[
+            "code-package",
+            "--args",
+            file.to_str().unwrap(),
+            "--dry-run",
+        ],
+        2,
+    );
     assert!(refused.get("mode").is_none());
     assert!(refused["refused"].as_str().unwrap().contains("args.mode"));
 }

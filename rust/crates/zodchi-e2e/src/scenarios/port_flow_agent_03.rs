@@ -661,7 +661,11 @@ fn screening(
     )?;
 
     let inline_value = ["fixture-added", "9X3f7D2e"].join("-");
-    let inline_line = format!("const {} = {};", ["to", "ken"].concat(), json!(inline_value));
+    let inline_line = format!(
+        "const {} = {};",
+        ["to", "ken"].concat(),
+        json!(inline_value)
+    );
     let contents = format!("{FIXED}\n{inline_line}\n");
     f.answer("write", &report("done", json!({(MATH):contents})))?;
     approve(&f)?;
@@ -707,7 +711,9 @@ fn screening(
     let journal = Path::new(text(&withheld.value["journal"])?);
     let id = text(&withheld.value["runId"])?;
     let events = FlowWorld::journal(&journal.join("events.jsonl"))?;
-    let privacy = found(&events, |event| event["reason"] == "candidate privacy choice")?;
+    let privacy = found(&events, |event| {
+        event["reason"] == "candidate privacy choice"
+    })?;
     let line = &privacy["lines"][0];
     let digest = text(&line["digest"])?;
     let description = format!("{MATH}:3 (credential) digest {digest}");
@@ -717,12 +723,15 @@ fn screening(
         withheld.value["status"] == "waiting"
             && withheld.value["stoppedAt"] == "privacy screening at privacy 1.0"
             && privacy["candidate"] == commit
-            && privacy["lines"].as_array().is_some_and(|lines| lines.len() == 1)
-            && line["file"] == MATH && line["line"] == 3
+            && privacy["lines"]
+                .as_array()
+                .is_some_and(|lines| lines.len() == 1)
+            && line["file"] == MATH
+            && line["line"] == 3
             && !digest.is_empty()
             && ["round 1", &description]
-            .iter()
-            .all(|part| contains(&withheld.value["question"], part)),
+                .iter()
+                .all(|part| contains(&withheld.value["question"], part)),
     )?;
     let reply_command = format!("zodchi flow reply {id} --file <answer.txt>");
     check(
@@ -747,9 +756,15 @@ fn screening(
     let review_requested = journal
         .join(format!("requests/flow-{id}-review-1.json"))
         .try_exists()?;
-    let value_visible = [&withheld.stdout, &withheld.stderr, &status.stdout, &status.stderr, &events_text]
-        .iter()
-        .any(|text| text.contains(inline_value.as_str()));
+    let value_visible = [
+        &withheld.stdout,
+        &withheld.stderr,
+        &status.stdout,
+        &status.stderr,
+        &events_text,
+    ]
+    .iter()
+    .any(|text| text.contains(inline_value.as_str()));
     observe(
         w,
         observations,
@@ -763,8 +778,18 @@ fn screening(
     )?;
     let answer = w.dir.join("privacy-allow.txt");
     fs::write(&answer, format!("allow\nline: {MATH}:3:{digest}"))?;
-    let reply = call(w, exe, &["flow", "reply", id, "--file", &answer.to_string_lossy()], &f.repo, &[])?;
-    check(w, "the owner allows the exact displayed candidate line", reply.code == 0)?;
+    let reply = call(
+        w,
+        exe,
+        &["flow", "reply", id, "--file", &answer.to_string_lossy()],
+        &f.repo,
+        &[],
+    )?;
+    check(
+        w,
+        "the owner allows the exact displayed candidate line",
+        reply.code == 0,
+    )?;
     let result = resume(w, &f, exe, id)?;
     equal(
         w,
@@ -773,13 +798,18 @@ fn screening(
         json!([0, true, ["write", "review 1"]]),
     )?;
     let review = request(journal, id, "review-1")?;
-    check(w, "the reviewer sees the explicitly allowed line", prompt(&review)?.contains(&inline_line))?;
+    check(
+        w,
+        "the reviewer sees the explicitly allowed line",
+        prompt(&review)?.contains(&inline_line),
+    )?;
     let events_text = fs::read_to_string(journal.join("events.jsonl"))?;
     check(
         w,
         "the allowance keeps the value out of the result and journal",
         [&result.stdout, &result.stderr, &events_text]
-            .iter().all(|body| !body.contains(&inline_value)),
+            .iter()
+            .all(|body| !body.contains(&inline_value)),
     )
 }
 
@@ -798,7 +828,12 @@ fn privacy_revision(w: &mut World, exe: &Path, observations: &mut Observations) 
     equal(
         w,
         "the correction run waits at the privacy choice before review",
-        json!([waiting.code, waiting.value["status"], waiting.value["stoppedAt"], f.steps()?]),
+        json!([
+            waiting.code,
+            waiting.value["status"],
+            waiting.value["stoppedAt"],
+            f.steps()?
+        ]),
         json!([2, "waiting", "privacy screening at privacy 1.0", ["write"]]),
     )?;
     check(
@@ -807,18 +842,46 @@ fn privacy_revision(w: &mut World, exe: &Path, observations: &mut Observations) 
         contains(&waiting.value["question"], "src/math.mjs:3 (credential)")
             && status.value["answerForm"]["options"] == json!(["allow", "revise"])
             && contains(&status.value["answerForm"]["template"], "line: <file:line>")
-            && !journal.join(format!("requests/flow-{id}-review-1.json")).try_exists()?
-            && [&waiting.stdout, &waiting.stderr, &status.stdout, &status.stderr, &events]
-                .iter().all(|body| !body.contains(&value)),
+            && !journal
+                .join(format!("requests/flow-{id}-review-1.json"))
+                .try_exists()?
+            && [
+                &waiting.stdout,
+                &waiting.stderr,
+                &status.stdout,
+                &status.stderr,
+                &events,
+            ]
+            .iter()
+            .all(|body| !body.contains(&value)),
     )?;
     let answer = w.dir.join("privacy-revise.txt");
     fs::write(&answer, format!("revise\nline: {MATH}:3"))?;
-    let reply = call(w, exe, &["flow", "reply", id, "--file", &answer.to_string_lossy()], &f.repo, &[])?;
-    check(w, "the owner requests a correction at the displayed line", reply.code == 0)?;
+    let reply = call(
+        w,
+        exe,
+        &["flow", "reply", id, "--file", &answer.to_string_lossy()],
+        &f.repo,
+        &[],
+    )?;
+    check(
+        w,
+        "the owner requests a correction at the displayed line",
+        reply.code == 0,
+    )?;
     // Privacy revisions use the patch writer even when the package runs in agent mode.
-    answer_patch(&f, "privacy revise 1.0", vec![f.modify_from(MATH, &proposed, FIXED)?])?;
+    answer_patch(
+        &f,
+        "privacy revise 1.0",
+        vec![f.modify_from(MATH, &proposed, FIXED)?],
+    )?;
     let result = resume(w, &f, exe, id)?;
-    let steps = checkpoint(w, observations, "stepsAfterPrivacyRevision", json!(f.steps()?));
+    let steps = checkpoint(
+        w,
+        observations,
+        "stepsAfterPrivacyRevision",
+        json!(f.steps()?),
+    );
     equal(
         w,
         "the correction is checked and reaches review in the same run",
@@ -833,15 +896,24 @@ fn privacy_revision(w: &mut World, exe: &Path, observations: &mut Observations) 
     check(
         w,
         "the corrected candidate is checked before review",
-        receipts.iter().any(|event| event["kind"] == "done" && event["step"] == "privacy 1.1 checks")
+        receipts
+            .iter()
+            .any(|event| event["kind"] == "done" && event["step"] == "privacy 1.1 checks")
             && fs::read_to_string(f.repo.join(MATH))? == FIXED,
     )?;
     check(
         w,
         "the correction request identifies the line while prompts and journal hide its value",
         prompt(&revision)?.contains("src/math.mjs:3")
-            && [prompt(&revision)?, prompt(&review)?, &events, &result.stdout, &result.stderr]
-                .iter().all(|body| !body.contains(&value)),
+            && [
+                prompt(&revision)?,
+                prompt(&review)?,
+                &events,
+                &result.stdout,
+                &result.stderr,
+            ]
+            .iter()
+            .all(|body| !body.contains(&value)),
     )
 }
 
@@ -1467,7 +1539,9 @@ fn continuation(w: &mut World, exe: &Path, observations: &mut Observations) -> i
             && intents.iter().zip(&receipts).all(|(intent, receipt)| {
                 intent["key"].is_string() && intent["key"] == receipt["jobKey"]
             })
-            && intents.windows(2).all(|pair| pair[0]["key"] != pair[1]["key"]),
+            && intents
+                .windows(2)
+                .all(|pair| pair[0]["key"] != pair[1]["key"]),
     )?;
     check(
         w,

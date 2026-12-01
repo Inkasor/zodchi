@@ -424,6 +424,10 @@ fn snapshot(
     for entry in fs::read_dir(&home.markers).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
+        // Thread lifecycle state is a native fixture extension that the pinned oracle predates.
+        if name == "fake-thread-state.json" {
+            continue;
+        }
         let mut bytes = fs::read(entry.path()).unwrap();
         if matches!(name.as_str(), "fake-exited" | "fake-closing") {
             assert_eq!(

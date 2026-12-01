@@ -1253,7 +1253,14 @@ fn rejected_repair(
         code == 0 && closed.unwrap_or(Value::Null)["status"] == "closed",
     )?;
     let parent_id = field(&handoff, "runId")?;
-    let (code, handoff) = ops(w, exe, Some(&f.repo), "--resume", parent_id, &tools.overrides())?;
+    let (code, handoff) = ops(
+        w,
+        exe,
+        Some(&f.repo),
+        "--resume",
+        parent_id,
+        &tools.overrides(),
+    )?;
     w.assertion(
         "a finished non-approved review hands control to the owner with its reason".into(),
         code == 2
@@ -1358,7 +1365,10 @@ fn child_check_failure(
             && child["reason"] == "check fix limit"
             && contains(&child["question"], "project.checks #1 exit 7")
             && contains(&child["answerForm"]["template"], "fix <1..5>")
-            && contains(&child["answerForm"]["template"], "direction: <one sentence>")
+            && contains(
+                &child["answerForm"]["template"],
+                "direction: <one sentence>",
+            )
             && evidence.len() == 1
             && evidence[0]["source"] == "project.checks"
             && evidence[0]["exitCode"] == 7

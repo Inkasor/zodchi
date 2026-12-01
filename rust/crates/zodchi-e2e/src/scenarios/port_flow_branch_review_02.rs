@@ -405,12 +405,20 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
         check(
             w,
             "the source waits at the review limit with an expert answer form",
-            code == 2 && status_code == 0 && waiting["status"] == "waiting"
+            code == 2
+                && status_code == 0
+                && waiting["status"] == "waiting"
                 && waiting["stoppedAt"] == "review round limit"
                 && status["reason"] == "review round limit"
                 && contains(&status["question"], "F35")
-                && contains(&status["answerForm"]["template"], "model: <provider model effort>")
-                && contains(&status["answerForm"]["template"], "direction: <one sentence>"),
+                && contains(
+                    &status["answerForm"]["template"],
+                    "model: <provider model effort>",
+                )
+                && contains(
+                    &status["answerForm"]["template"],
+                    "direction: <one sentence>",
+                ),
         )?;
         f.answer(
             "expert round",
@@ -429,7 +437,9 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
             "expert\nmodel: codex fake-expert high\ndirection: Review the finding.",
         )?;
         let (code, answer) = flow(
-            w, exe, &f.repo,
+            w,
+            exe,
+            &f.repo,
             &["reply", &source_run, "--file", &reply.to_string_lossy()],
             &[],
         )?;
@@ -445,9 +455,12 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
         check(
             w,
             "the blocked expert review waits for the owner at the round limit",
-            code == 2 && original["verdict"] == "blocked"
-                && original["status"] == "waiting" && original["stoppedAt"] == "review round limit"
-                && status_code == 0 && status["reason"] == "review round limit"
+            code == 2
+                && original["verdict"] == "blocked"
+                && original["status"] == "waiting"
+                && original["stoppedAt"] == "review round limit"
+                && status_code == 0
+                && status["reason"] == "review round limit"
                 && contains(&status["question"], "blocked")
                 && contains(&status["question"], "expert round was used")
                 && contains(&status["question"], "F35")
@@ -461,12 +474,23 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
             json!({"brief": "screened", "files": "screened", "agentWorkspace": null}),
         )?;
         let (close_code, closed) = flow(
-            w, exe, &f.repo, &["close", &source_run, "--reason", "Owner stopped after review"], &[],
+            w,
+            exe,
+            &f.repo,
+            &[
+                "close",
+                &source_run,
+                "--reason",
+                "Owner stopped after review",
+            ],
+            &[],
         )?;
         check(
             w,
             "the owner closes the unapproved package before successor review",
-            close_code == 0 && closed["status"] == "closed" && closed["verdict"] == "closed"
+            close_code == 0
+                && closed["status"] == "closed"
+                && closed["verdict"] == "closed"
                 && closed["approved"] == false
                 && closed["stoppedAt"] == "stop rule: 1 review rounds without approval",
         )?;
@@ -490,7 +514,8 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
         let unrelated = commit(w, &f, OTHER, "follow-up")?;
 
         let corrected_tree = git_probe(w, &f, &["rev-parse", &format!("{corrected}^{{tree}}")])?;
-        let last_checked_tree = original["rounds"].as_array()
+        let last_checked_tree = original["rounds"]
+            .as_array()
             .and_then(|rounds| rounds.last())
             .and_then(|round| round["checks"]["tree"].as_str())
             .ok_or_else(|| invalid("missing last source round checked tree"))?;
@@ -499,12 +524,14 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
             w,
             "checks from a different tree are refused",
             original["rounds"].as_array().is_some_and(|rounds| {
-                rounds.len() == 2 && rounds.iter().all(|round| {
-                    round["checks"]["ok"] == true
-                        && round["checks"]["tree"].as_str().is_some_and(|tree| tree != corrected_tree)
-                })
-            })
-                && code == 2
+                rounds.len() == 2
+                    && rounds.iter().all(|round| {
+                        round["checks"]["ok"] == true
+                            && round["checks"]["tree"]
+                                .as_str()
+                                .is_some_and(|tree| tree != corrected_tree)
+                    })
+            }) && code == 2
                 && contains(&stale["refused"], "no passing checks for tree")
                 && contains(&stale["refused"], last_checked_tree)
                 && contains(&stale["refused"], &corrected_tree),

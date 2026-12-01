@@ -476,18 +476,32 @@ mod tests {
         super::super::plan::tests::set_allowance(&dir, expected.clone());
         let plan = super::super::plan::load(&path).unwrap();
         let frozen = freeze(&path, &plan).unwrap();
-        assert_eq!(restore(&frozen).unwrap().packages[0].isolated_args["allowInputLines"], expected);
+        assert_eq!(
+            restore(&frozen).unwrap().packages[0].isolated_args["allowInputLines"],
+            expected
+        );
         let fix = freeze_fix(&dir.join("args.json"), dir.to_str().unwrap(), false).unwrap();
         assert_eq!(fix["args"]["allowInputLines"], expected);
-        let amended = with_fixes(&frozen, &[json!({"kind":"wave-amend", "node":"amend-1",
-            "after":["one"], "fix":fix})]).unwrap();
-        assert_eq!(restore(&amended).unwrap().packages[1].isolated_args["allowInputLines"], expected);
+        let amended = with_fixes(
+            &frozen,
+            &[json!({"kind":"wave-amend", "node":"amend-1",
+            "after":["one"], "fix":fix})],
+        )
+        .unwrap();
+        assert_eq!(
+            restore(&amended).unwrap().packages[1].isolated_args["allowInputLines"],
+            expected
+        );
         let home = dir.join("home");
         let journal = Journal::create(&home, "wave-inputs", &json!({"workflow":"wave"})).unwrap();
         for (attempt, rework) in [(1, None), (2, Some("Please correct the failure."))] {
-            let args = launch_args(&journal, &frozen, "one", "label", "base", attempt, rework).unwrap();
+            let args =
+                launch_args(&journal, &frozen, "one", "label", "base", attempt, rework).unwrap();
             assert_eq!(args["allowInputLines"], expected);
-            let args = launch_args(&journal, &amended, "amend-1", "label", "base", attempt, rework).unwrap();
+            let args = launch_args(
+                &journal, &amended, "amend-1", "label", "base", attempt, rework,
+            )
+            .unwrap();
             assert_eq!(args["allowInputLines"], expected);
         }
         fs::remove_dir_all(dir).unwrap();

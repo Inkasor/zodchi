@@ -119,7 +119,9 @@ pub const SCREENING_MASK: &str = "[redacted]";
 fn documentation_header(line: &str) -> bool {
     static HEADER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\bauthoriz", r"ation[ \t]*:[ \t]*bear", r"er[ \t]+(?P<tail>.+)$"
+            r"(?i)\bauthoriz",
+            r"ation[ \t]*:[ \t]*bear",
+            r"er[ \t]+(?P<tail>.+)$"
         ))
         .expect("constant documentation header pattern")
     });
@@ -149,13 +151,15 @@ fn documentation_header(line: &str) -> bool {
 fn bracketed_header_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     static HEADER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\bauthoriz", r"ation[ \t]*:[ \t]*bear", r"er[ \t]+<(?P<value>[^<>\r\n]+)>"
+            r"(?i)\bauthoriz",
+            r"ation[ \t]*:[ \t]*bear",
+            r"er[ \t]+<(?P<value>[^<>\r\n]+)>"
         ))
         .expect("constant bracketed header pattern")
     });
-    HEADER.captures_iter(text).filter_map(|capture| {
-        capture.get(0).map(|header| header.range())
-    })
+    HEADER
+        .captures_iter(text)
+        .filter_map(|capture| capture.get(0).map(|header| header.range()))
 }
 
 fn in_documentation_header(text: &str, range: &Range<usize>) -> bool {
@@ -169,9 +173,9 @@ fn in_documentation_header(text: &str, range: &Range<usize>) -> bool {
     }
     let lower = line.to_ascii_lowercase();
     let name = concat!("authoriz", "ation");
-    lower.find(name).is_some_and(|at| {
-        range.start >= start + at.saturating_sub(1) && range.end > start + at
-    })
+    lower
+        .find(name)
+        .is_some_and(|at| range.start >= start + at.saturating_sub(1) && range.end > start + at)
 }
 
 fn interpolated_header_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -608,7 +612,10 @@ impl Scrubber {
                 concat!(r"(?:^|[^A-Za-z0-9])github", r"_pat_[A-Za-z0-9_]{20,}"),
                 r"(?:^|[^A-Za-z0-9])xox[abpr]-[A-Za-z0-9-]{10,}",
                 concat!(r"(?:^|[^A-Za-z0-9])AK", r"IA[0-9A-Z]{16}(?:$|[^A-Za-z0-9])"),
-                concat!(r"(?:^|[^A-Za-z0-9])ey", r"J[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+                concat!(
+                    r"(?:^|[^A-Za-z0-9])ey",
+                    r"J[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+                ),
             ];
             let patterns = [
                 equals.as_str(),
@@ -634,7 +641,8 @@ impl Scrubber {
             let input_setting = Regex::new(&format!(
                 concat!(
                     r"(?i)(?:{before_equals}(?:{operator}|=)|{colon_prefix}|",
-                    r"{start}{qualifier}?to", r#"kens["'`]?[ \t]*(?:{operator}|=|:))"#
+                    r"{start}{qualifier}?to",
+                    r#"kens["'`]?[ \t]*(?:{operator}|=|:))"#
                 ),
                 before_equals = before_equals,
                 operator = operator,
@@ -1057,11 +1065,11 @@ impl Scrubber {
                     }
                     Withholding::Value => (URL.find(line)?.range(), "credential-url", None),
                     Withholding::KeyOrShape => {
-                        let range = ranges.iter().find(|range| {
-                            range.start < start + line.len() && range.end > start
-                        })?;
-                        let mut local = range.start.saturating_sub(start)
-                            ..(range.end - start).min(line.len());
+                        let range = ranges
+                            .iter()
+                            .find(|range| range.start < start + line.len() && range.end > start)?;
+                        let mut local =
+                            range.start.saturating_sub(start)..(range.end - start).min(line.len());
                         let part = &line[local.clone()];
                         let (rule, label) = if patterns.shapes.is_match(part) {
                             if let Some(first) = part.chars().next() {
@@ -1078,18 +1086,26 @@ impl Scrubber {
                             let label = label.map(|m| m.as_str().to_owned());
                             ("credential-setting", label)
                         } else if patterns.option.is_match(part) {
-                            let label = patterns.option.captures(part)
+                            let label = patterns
+                                .option
+                                .captures(part)
                                 .and_then(|capture| capture.name("flag"));
                             if let Some(found) = label {
                                 local.start += found.start();
                             }
-                            ("credential-option", label.map(|found| found.as_str().to_owned()))
+                            (
+                                "credential-option",
+                                label.map(|found| found.as_str().to_owned()),
+                            )
                         } else if Self::authorization_value_ranges(part).next().is_some() {
                             let label = SCHEME.find(part);
                             if let Some(found) = label {
                                 local.start += found.start();
                             }
-                            ("authorization-value", label.map(|found| found.as_str().to_owned()))
+                            (
+                                "authorization-value",
+                                label.map(|found| found.as_str().to_owned()),
+                            )
                         } else {
                             ("credential-operand", None)
                         };
@@ -1137,9 +1153,10 @@ impl Scrubber {
                 let start = offset;
                 offset += original.len();
                 let withholding = withholding?;
-                if let Some(found) = input.iter().find(|item| {
-                    item.line == index + 1 && item.class == withholding.reason()
-                }) {
+                if let Some(found) = input
+                    .iter()
+                    .find(|item| item.line == index + 1 && item.class == withholding.reason())
+                {
                     return Some(found.clone());
                 }
                 let patterns = Self::secret_patterns();
@@ -1157,9 +1174,14 @@ impl Scrubber {
                 let is_option = !is_shape && patterns.option.is_match(part);
                 let label = if is_setting || is_option {
                     let found = if is_setting {
-                        LABEL.captures(part).and_then(|capture| capture.name("label"))
+                        LABEL
+                            .captures(part)
+                            .and_then(|capture| capture.name("label"))
                     } else {
-                        patterns.option.captures(part).and_then(|capture| capture.name("flag"))
+                        patterns
+                            .option
+                            .captures(part)
+                            .and_then(|capture| capture.name("flag"))
                     };
                     if let Some(found) = found {
                         range.start += found.start();
@@ -1281,7 +1303,9 @@ mod tests {
     #[test]
     fn diagnostic_labels_are_screened_without_losing_metadata() {
         let private_word = ["fixture", "hidden"].concat();
-        let scrubber = super::Scrubber { words: vec![private_word.clone()] };
+        let scrubber = super::Scrubber {
+            words: vec![private_word.clone()],
+        };
         let suffix = ["api", "_key"].concat();
         let private_label = format!("{private_word}_{suffix}");
         let clean_label = format!("public_{suffix}");
@@ -1292,7 +1316,10 @@ mod tests {
         for value in [&short_value, &long_value] {
             let line = format!("  {private_label}={value}");
             let item = scrubber.design_matches(&line).pop().unwrap();
-            assert_eq!((item.line, item.column_start, item.column_end), (1, 3, line.chars().count()));
+            assert_eq!(
+                (item.line, item.column_start, item.column_end),
+                (1, 3, line.chars().count())
+            );
             assert_eq!(item.class, ["creden", "tial"].concat());
             assert_eq!(item.rule_id, ["creden", "tial-setting"].concat());
             assert_eq!((item.label, item.mask), (None, None));
@@ -1467,8 +1494,13 @@ mod tests {
         assert_eq!(item.rule_id, ["creden", "tial-shape"].concat());
         assert!(item.label.is_none());
         let url = ["https:", "//user:sample", "@example.invalid/path"].concat();
-        assert_eq!(scrubber.input_line_match(&url).unwrap().rule_id, ["creden", "tial-url"].concat());
-        assert!(scrubber.input_line_match("https://example.invalid/path").is_none());
+        assert_eq!(
+            scrubber.input_line_match(&url).unwrap().rule_id,
+            ["creden", "tial-url"].concat()
+        );
+        assert!(scrubber
+            .input_line_match("https://example.invalid/path")
+            .is_none());
         let block = [
             "-----BEGIN ",
             "PRIVATE KEY-----\nbody\n-----END ",
@@ -1485,7 +1517,10 @@ mod tests {
         );
         let item = scrubber.input_line_match(&option).unwrap();
         assert_eq!(item.rule_id, ["creden", "tial-option"].concat());
-        assert_eq!(item.label.as_deref(), Some(format!("--{}", ["pass", "word"].concat()).as_str()));
+        assert_eq!(
+            item.label.as_deref(),
+            Some(format!("--{}", ["pass", "word"].concat()).as_str())
+        );
         assert_eq!(item.mask, Some(super::SCREENING_MASK));
         let reference = format!("client --{} $VALUE", ["pass", "word"].concat());
         assert!(scrubber.input_line_match(&reference).is_none());
@@ -1501,7 +1536,9 @@ mod tests {
         assert_eq!(item.rule_id, ["authoriz", "ation-value"].concat());
         assert_eq!(item.label.as_deref(), Some(scheme.as_str()));
         assert_eq!(item.mask, Some(super::SCREENING_MASK));
-        assert!(scrubber.input_line_match(&format!("{scheme} expiration")).is_none());
+        assert!(scrubber
+            .input_line_match(&format!("{scheme} expiration"))
+            .is_none());
         let tail = ["aB3dE5fG", "7hJ9kL2m", "N4pQ"].concat();
         let line = format!("item=fixture_{tail}");
         let item = scrubber.input_line_match(&line).unwrap();

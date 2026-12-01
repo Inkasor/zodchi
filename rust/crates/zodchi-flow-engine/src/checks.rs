@@ -336,7 +336,8 @@ pub(crate) fn with_idle_slot<T>(
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        if matches!(read_slot_receipt(&file.receipt), SlotReceipt::Owner(owner) if !owner["child"].is_null()) {
+        if matches!(read_slot_receipt(&file.receipt), SlotReceipt::Owner(owner) if !owner["child"].is_null())
+        {
             return Ok(None);
         }
     }
@@ -2718,10 +2719,14 @@ mod tests {
             ".zodchi/verify.json.env contains an invalid, reserved or duplicate name {NAME:?}."
         );
         let overrides = json!({ "env": { (NAME): "1" } });
-        let error =
-            crate::verify::prepare("HEAD", Some(&repo), &overrides, crate::verify::Selection::All)
-                .err()
-                .unwrap();
+        let error = crate::verify::prepare(
+            "HEAD",
+            Some(&repo),
+            &overrides,
+            crate::verify::Selection::All,
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.to_string(), expected);
 
         fs::write(
@@ -2732,10 +2737,14 @@ mod tests {
         git.run(&["add", "--force", "--", ".zodchi/verify.json"])
             .unwrap();
         commit();
-        let error =
-            crate::verify::prepare("HEAD", Some(&repo), &json!({}), crate::verify::Selection::All)
-                .err()
-                .unwrap();
+        let error = crate::verify::prepare(
+            "HEAD",
+            Some(&repo),
+            &json!({}),
+            crate::verify::Selection::All,
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.to_string(), expected);
     }
 
@@ -2996,7 +3005,10 @@ mod tests {
         drop(slot);
 
         assert!(ready, "the nested command did not start");
-        assert!(start.is_some(), "the nested command could not be identified");
+        assert!(
+            start.is_some(),
+            "the nested command could not be identified"
+        );
         assert!(settled, "the nested command was not settled by recovery");
         assert!(recovered, "recovery did not acquire the outer slot");
         assert!(!first_dir.exists());
@@ -3091,7 +3103,9 @@ mod tests {
                         .write(true)
                         .open(path.join("check-slot.lock"))
                         .ok()
-                        .is_some_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)))
+                        .is_some_and(|lock| {
+                            matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
+                        })
                 });
                 observed.push((directories_exist, locks_held));
                 settle_process(child, step).map(|_| ())
@@ -3104,7 +3118,10 @@ mod tests {
 
         assert!(ready, "the outer command did not start");
         assert!(start.is_some(), "the outer command could not be identified");
-        assert!(recovery.is_some_and(|result| result.is_ok()), "recovery failed");
+        assert!(
+            recovery.is_some_and(|result| result.is_ok()),
+            "recovery failed"
+        );
         assert!(settled, "the outer command was not settled by recovery");
         assert_eq!(observed, vec![(true, true)]);
         assert!(removed, "a descendant directory remained or was recreated");
@@ -3238,7 +3255,10 @@ mod tests {
         drop(busy);
 
         assert!(ready, "the nested command did not start");
-        assert!(start.is_some(), "the nested command could not be identified");
+        assert!(
+            start.is_some(),
+            "the nested command could not be identified"
+        );
         assert!(still_running, "recovery ended the nested command");
         let (before, after, error, first_exists, second_exists) = observed.unwrap();
         assert!(error.is_some_and(|error| error.contains("still in use")));
@@ -3264,13 +3284,7 @@ mod tests {
 
     #[test]
     fn recovery_skips_invalid_missing_and_damaged_descendant_references() {
-        for case in [
-            "outside",
-            "missing",
-            "invalid",
-            "damaged",
-            "damaged-child",
-        ] {
+        for case in ["outside", "missing", "invalid", "damaged", "damaged-child"] {
             let fixture = Fixture::new();
             let (first_dir, second_dir) = abandoned_two_generations(&fixture);
             let outside_home = fixture.0.join("outside");
@@ -3895,7 +3909,10 @@ mod tests {
             pause(25);
         };
         let still_locked = matches!(
-            open_slot_in(&fixture.0.join("locks")).unwrap().lock.try_lock(),
+            open_slot_in(&fixture.0.join("locks"))
+                .unwrap()
+                .lock
+                .try_lock(),
             Err(TryLockError::WouldBlock)
         );
         drop(files);

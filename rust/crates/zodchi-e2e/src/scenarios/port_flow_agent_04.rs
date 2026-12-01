@@ -88,7 +88,14 @@ pub fn flow_agent_scope(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::R
         equal(
             w,
             "the writer starts a kept thread, the owner reply resumes it, and review is ephemeral",
-            json!([turns[0]["ephemeral"], turns[0]["resumed"], continued["ephemeral"], continued["resumed"], turns[2]["ephemeral"], turns[2]["resumed"]]),
+            json!([
+                turns[0]["ephemeral"],
+                turns[0]["resumed"],
+                continued["ephemeral"],
+                continued["resumed"],
+                turns[2]["ephemeral"],
+                turns[2]["resumed"]
+            ]),
             json!([false, null, null, "thread-1", true, null]),
         )?;
         check(
@@ -155,7 +162,11 @@ pub fn flow_agent_timeout(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
             w,
             "the timed-out writer restarts a kept thread and review is ephemeral",
             json!(threads),
-            json!([["write", false, null], ["write continue 1", false, null], ["review 1", true, null]]),
+            json!([
+                ["write", false, null],
+                ["write continue 1", false, null],
+                ["review 1", true, null]
+            ]),
         )?;
         let continued = turn(&turns, 1)?;
         check(

@@ -353,7 +353,10 @@ fn finding_location(location: &str) -> Option<(&str, Option<u64>)> {
     let location = location.trim();
     let (path, line) = match location.split_once(':') {
         Some((path, suffix)) => {
-            let digits = suffix.split(|ch: char| !ch.is_ascii_digit()).next().unwrap_or("");
+            let digits = suffix
+                .split(|ch: char| !ch.is_ascii_digit())
+                .next()
+                .unwrap_or("");
             (path, digits.parse::<u64>().ok().filter(|line| *line > 0))
         }
         None => (location, None),
@@ -1696,13 +1699,16 @@ pub(crate) fn pin_input_allowances(
             for path in named_files {
                 if let Some(bytes) = git.show(base, &path)?.filter(|bytes| !bytes.contains(&0)) {
                     locations.extend(input_locations(
-                        &path, "", withheld_input_lines(scrubber, &bytes, &HashSet::new()),
+                        &path,
+                        "",
+                        withheld_input_lines(scrubber, &bytes, &HashSet::new()),
                     ));
                 }
             }
             if !locations.is_empty() {
                 errors.push(format!(
-                    "Lines the input gate would refuse now: {}.", locations.join(", ")
+                    "Lines the input gate would refuse now: {}.",
+                    locations.join(", ")
                 ));
             }
         }
@@ -2258,7 +2264,11 @@ pub(crate) fn start_run(
         Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
     };
     if !omissions.is_empty() {
-        return Ok(refused(&label, Some(args.mode()), input_refusal(&omissions)));
+        return Ok(refused(
+            &label,
+            Some(args.mode()),
+            input_refusal(&omissions),
+        ));
     }
     let (seed, history, prior_writers) = match args.source_run.as_deref() {
         Some(source_id) => {
@@ -2348,7 +2358,9 @@ pub(crate) fn start_run(
         dry_run,
     ) {
         Ok(p) => p,
-        Err(models::ResolveError::Unavailable(why)) => return Ok(refused(&label, Some(args.mode()), why)),
+        Err(models::ResolveError::Unavailable(why)) => {
+            return Ok(refused(&label, Some(args.mode()), why))
+        }
         Err(models::ResolveError::PreflightRequired(why)) => {
             return Ok(Exit {
                 code: 1,
@@ -3219,8 +3231,7 @@ impl Run {
             }
             let mut expert_answer = None;
             if n >= self.args.rounds
-                && (verdict == "changes_requested"
-                    || (n > self.args.rounds && word == "blocked"))
+                && (verdict == "changes_requested" || (n > self.args.rounds && word == "blocked"))
             {
                 let answer = self.round_limit_reply(n, &review)?;
                 if answer["ownerAnswer"] == "accept" {
@@ -3283,7 +3294,10 @@ impl Run {
                 }
                 if self.out.contains_key("deferredFindings") {
                     let follow_up = "Deferred findings were not fixed by this run; start a new package for them or obtain the owner's acceptance.";
-                    let next = self.out.get("next").and_then(Value::as_str)
+                    let next = self
+                        .out
+                        .get("next")
+                        .and_then(Value::as_str)
                         .map(|next| format!("{next} {follow_up}"))
                         .unwrap_or_else(|| follow_up.to_string());
                     self.out.insert("next".into(), json!(next));
@@ -4942,7 +4956,7 @@ impl Run {
                 Some(&root),
                 agent::validate,
             )?;
-            let mut questions: Vec<String> = data["questions"]
+            let questions: Vec<String> = data["questions"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -6744,15 +6758,26 @@ impl Run {
                 && event["candidate"] == candidate
         }) {
             for entry in event["lines"].as_array().into_iter().flatten() {
-                let file = entry["file"].as_str().ok_or_else(|| GatewayError("Invalid privacy receipt.".into()))?;
-                let number = entry["line"].as_u64().and_then(|n| usize::try_from(n).ok())
-                    .filter(|n| *n > 0).ok_or_else(|| GatewayError("Invalid privacy receipt.".into()))?;
-                let bytes = self.git.show(candidate, file)?
+                let file = entry["file"]
+                    .as_str()
+                    .ok_or_else(|| GatewayError("Invalid privacy receipt.".into()))?;
+                let number = entry["line"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| GatewayError("Invalid privacy receipt.".into()))?;
+                let bytes = self
+                    .git
+                    .show(candidate, file)?
                     .ok_or_else(|| GatewayError("The allowed candidate line is missing.".into()))?;
-                let original = bytes.split_inclusive(|byte| *byte == b'\n').nth(number - 1)
+                let original = bytes
+                    .split_inclusive(|byte| *byte == b'\n')
+                    .nth(number - 1)
                     .ok_or_else(|| GatewayError("The allowed candidate line is missing.".into()))?;
-                let content = original.strip_suffix(b"\r\n")
-                    .or_else(|| original.strip_suffix(b"\n")).unwrap_or(original);
+                let content = original
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| original.strip_suffix(b"\n"))
+                    .unwrap_or(original);
                 if entry["digest"] != privacy_line_digest(&self.id, candidate, content) {
                     return fail("The allowed candidate line does not match its privacy receipt.");
                 }
@@ -6815,7 +6840,9 @@ impl Run {
             let approved = self.allowed_review_lines(round.candidate);
             self.infra(step, approved)?
         };
-        let scrubber = if approved.is_empty() { None } else {
+        let scrubber = if approved.is_empty() {
+            None
+        } else {
             let scrubber = Scrubber::new(&self.cfg);
             Some(self.infra(step, scrubber)?)
         };
@@ -6834,8 +6861,14 @@ impl Run {
             self.infra(step, attached)?;
             let schema = package_review_schema(&reviewer);
             let call = gateway::Call {
-                id: &self.id, step, round: round.n, role: REVIEWER_GATEWAY_ROLE,
-                pick: &reviewer, schema: &schema, prompt, writer_workspace: None,
+                id: &self.id,
+                step,
+                round: round.n,
+                role: REVIEWER_GATEWAY_ROLE,
+                pick: &reviewer,
+                schema: &schema,
+                prompt,
+                writer_workspace: None,
             };
             let owner_private_places: Vec<_> = ["configuredPath", "path"]
                 .into_iter()
@@ -6843,15 +6876,28 @@ impl Run {
                 .map(|path| (path.to_string(), "<browser>"))
                 .collect();
             gateway::ask_budgeted_normalizing(
-                &mut self.journal, &self.cfg, call, self.args.budget(), None,
-                &owner_private_places, normalize,
+                &mut self.journal,
+                &self.cfg,
+                call,
+                self.args.budget(),
+                None,
+                &owner_private_places,
+                normalize,
             )
         };
         let call_result = call_result.map_err(|error| match error {
             gateway::CallError::Stop { at, reason } if scrubber.is_some() => {
                 let mut reason = json!(reason);
-                review_source::scrub_review(&mut reason, scrubber.as_ref().unwrap(), &places, &approved);
-                gateway::CallError::Stop { at, reason: reason.as_str().unwrap_or("Review failed.").to_string() }
+                review_source::scrub_review(
+                    &mut reason,
+                    scrubber.as_ref().unwrap(),
+                    &places,
+                    &approved,
+                );
+                gateway::CallError::Stop {
+                    at,
+                    reason: reason.as_str().unwrap_or("Review failed.").to_string(),
+                }
             }
             other => other,
         });
@@ -7037,6 +7083,7 @@ impl Run {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     fn review_files(
         &self,
         candidate: &str,
@@ -7119,7 +7166,13 @@ impl Run {
     fn candidate_added_lines(&self, candidate: &str) -> Result<HashSet<(String, usize)>> {
         let alignment_error = "The candidate diff cannot be aligned for privacy screening.";
         let (diff, raw, stats) = review_source::read_review_diff(
-            &self.git, &self.seed, candidate, &["--no-renames"], &self.claimed, &[], alignment_error,
+            &self.git,
+            &self.seed,
+            candidate,
+            &["--no-renames"],
+            &self.claimed,
+            &[],
+            alignment_error,
         )?;
         let mut fields = raw.split_terminator('\0');
         let files: Vec<_> = std::iter::from_fn(|| {
@@ -7608,24 +7661,54 @@ mod tests {
             assert!(!changed_line_in_diff(diff, line), "{line}");
         }
         assert_eq!(finding_location("src/a.rs:9"), Some(("src/a.rs", Some(9))));
-        assert_eq!(finding_location("src/a.rs:9:2"), Some(("src/a.rs", Some(9))));
-        assert_eq!(finding_location("src/a.rs:13-14"), Some(("src/a.rs", Some(13))));
-        assert_eq!(finding_location("src/a.rs:20,"), Some(("src/a.rs", Some(20))));
+        assert_eq!(
+            finding_location("src/a.rs:9:2"),
+            Some(("src/a.rs", Some(9)))
+        );
+        assert_eq!(
+            finding_location("src/a.rs:13-14"),
+            Some(("src/a.rs", Some(13)))
+        );
+        assert_eq!(
+            finding_location("src/a.rs:20,"),
+            Some(("src/a.rs", Some(20)))
+        );
         assert_eq!(finding_location("src/a.rs:0"), Some(("src/a.rs", None)));
-        assert_eq!(finding_location("src/a.rs:some_symbol"), Some(("src/a.rs", None)));
+        assert_eq!(
+            finding_location("src/a.rs:some_symbol"),
+            Some(("src/a.rs", None))
+        );
         assert_eq!(finding_location("src/a.rs"), Some(("src/a.rs", None)));
         assert_eq!(finding_location(""), None);
 
-        let findings: Vec<_> = ["src/a.rs:13", "src/a.rs:14", "src/a.rs:15", "src/a.rs:16", "src/a.rs", "src/b.rs", "src/a.rs:13-14", "src/a.rs:20-25", "src/a.rs:20,"]
-            .iter().enumerate().map(|(n, location)| json!({
+        let findings: Vec<_> = [
+            "src/a.rs:13",
+            "src/a.rs:14",
+            "src/a.rs:15",
+            "src/a.rs:16",
+            "src/a.rs",
+            "src/b.rs",
+            "src/a.rs:13-14",
+            "src/a.rs:20-25",
+            "src/a.rs:20,",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, location)| {
+            json!({
                 "id": format!("F{n}"), "severity": "important", "location": location,
-            })).collect();
+            })
+        })
+        .collect();
         let ledger = advance_findings_ledger(&[], 2, &findings, |location| {
             finding_location(location).is_some_and(|(path, line)| {
-                path == "src/a.rs" && line.map_or(true, |line| changed_line_in_diff(diff, line))
+                path == "src/a.rs" && line.is_none_or(|line| changed_line_in_diff(diff, line))
             })
         });
-        for (entry, deferred) in ledger.iter().zip([false, false, false, true, false, true, false, true, true]) {
+        for (entry, deferred) in ledger
+            .iter()
+            .zip([false, false, false, true, false, true, false, true, true])
+        {
             assert_eq!(entry["deferred"], deferred);
         }
         assert_eq!(super::open_important(&ledger).len(), 5);

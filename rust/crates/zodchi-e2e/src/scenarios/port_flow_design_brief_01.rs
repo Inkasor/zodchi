@@ -591,7 +591,8 @@ fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
     )?;
     f.check(
         "continuing keeps marker-only lines and withholds the mixed private-word line",
-        marker_lines.iter().all(|&line| prompt.contains(line)) && !prompt.contains(&mixed_goal_line),
+        marker_lines.iter().all(|&line| prompt.contains(line))
+            && !prompt.contains(&mixed_goal_line),
     )?;
     f.no_leak(&continued, &[&waiting, &repeated, &keep, &resumed], &hidden)?;
 

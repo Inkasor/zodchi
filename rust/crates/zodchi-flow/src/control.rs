@@ -582,7 +582,11 @@ pub(crate) fn describe_run(
                 "applicationStatus": application["status"],
             });
             if verdict == Some("approved") {
-                if let Some(count) = receipt["deferredFindings"].as_array().map(Vec::len).filter(|count| *count > 0) {
+                if let Some(count) = receipt["deferredFindings"]
+                    .as_array()
+                    .map(Vec::len)
+                    .filter(|count| *count > 0)
+                {
                     row["finish"]["deferredFindings"] = json!(count);
                 }
             }
@@ -610,7 +614,10 @@ pub(crate) fn run_line(row: &Value) -> String {
     if let Some(outcome) = row["outcome"].as_str() {
         let _ = write!(state, " · {}", single_line(outcome));
         if outcome == "approved" {
-            if let Some(count) = row["finish"]["deferredFindings"].as_u64().filter(|count| *count > 0) {
+            if let Some(count) = row["finish"]["deferredFindings"]
+                .as_u64()
+                .filter(|count| *count > 0)
+            {
                 let _ = write!(state, " · {count} deferred");
             }
         }
@@ -1012,7 +1019,11 @@ pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&V
             })
             .filter_map(|entry| {
                 let place = finding_place(&entry["finding"])?;
-                Some(if entry["deferred"] == true { format!("{place} · deferred") } else { place })
+                Some(if entry["deferred"] == true {
+                    format!("{place} · deferred")
+                } else {
+                    place
+                })
             })
             .collect()
     } else {
@@ -1114,9 +1125,12 @@ mod rendering_tests {
         add_form_limits(&mut result);
         assert_eq!(result["answerForm"]["flags"], expected);
         let mut text = String::new();
-        render_questions(&mut text, &json!({ "questions": [{
+        render_questions(
+            &mut text,
+            &json!({ "questions": [{
             "question": "What next?", "answerForm": result["answerForm"]
-        }] }));
+        }] }),
+        );
         assert!(text.contains("--answered <numbers|all>"));
         assert!(text.contains("--no-new-decisions"));
 

@@ -825,9 +825,10 @@ pub fn flow_wave_failure(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
                 w.assertion("wait returns 2 for the waiting node".into(), code == 2)?;
                 w.assertion(
                     "the round limit leaves dependents pending".into(),
-                    node_states(&waited) == json!({
-                        "math": "waiting", "dep": "pending", "leaf": "pending",
-                    }),
+                    node_states(&waited)
+                        == json!({
+                            "math": "waiting", "dep": "pending", "leaf": "pending",
+                        }),
                 )?;
                 let escalations = items(&waited["escalations"]);
                 w.assertion(
@@ -848,10 +849,12 @@ pub fn flow_wave_failure(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
                 w.assertion(
                     "the package reports the reason and expert answer form".into(),
                     status["reason"] == "review round limit"
-                        && status["answerForm"]["template"].as_str().is_some_and(|form| {
-                            form.contains("model: <provider model effort>")
-                                && form.contains("direction: <one sentence>")
-                        }),
+                        && status["answerForm"]["template"]
+                            .as_str()
+                            .is_some_and(|form| {
+                                form.contains("model: <provider model effort>")
+                                    && form.contains("direction: <one sentence>")
+                            }),
                 )?;
                 let deadline = Instant::now() + Duration::from_secs(60);
                 loop {
@@ -868,7 +871,9 @@ pub fn flow_wave_failure(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
                     thread::sleep(POLL);
                 }
                 let (code, closed) = wave.flow_command(
-                    w, exe, &["close", &package, "--reason", "Stop this attempt"],
+                    w,
+                    exe,
+                    &["close", &package, "--reason", "Stop this attempt"],
                 )?;
                 w.assertion(
                     "the owner closes the waiting package".into(),

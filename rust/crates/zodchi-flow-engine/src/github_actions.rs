@@ -143,8 +143,16 @@ pub(crate) fn normalize_run(run: &Value) -> Value {
     let mut summary = pick(
         run,
         &[
-            "id", "run_number", "run_attempt", "workflow_id", "path", "event", "head_branch",
-            "head_sha", "status", "conclusion",
+            "id",
+            "run_number",
+            "run_attempt",
+            "workflow_id",
+            "path",
+            "event",
+            "head_branch",
+            "head_sha",
+            "status",
+            "conclusion",
         ],
     );
     for field in ["repository", "head_repository"] {
@@ -168,7 +176,14 @@ pub(crate) fn normalize_job(job: &Value, repository: &str) -> Value {
     let mut summary = pick(
         job,
         &[
-            "id", "run_id", "run_attempt", "head_sha", "name", "status", "conclusion", "labels",
+            "id",
+            "run_id",
+            "run_attempt",
+            "head_sha",
+            "name",
+            "status",
+            "conclusion",
+            "labels",
         ],
     );
     summary["checkRunId"] = json!(check_run_id(job, repository));
@@ -216,12 +231,19 @@ mod tests {
             &json!({"id": 3, "run_number": 4, "run_attempt": 2}),
             latest
         ));
-        let job = normalize_job(&json!({
-            "id": 5, "check_run_url": "https://api.github.com/repos/Org/Repo/check-runs/7",
-            "steps": [{"name": "test", "number": 1, "status": "completed", "conclusion": "success", "extra": "hidden"}]
-        }), "org/repo");
+        let job = normalize_job(
+            &json!({
+                "id": 5, "check_run_url": "https://api.github.com/repos/Org/Repo/check-runs/7",
+                "steps": [{"name": "test", "number": 1, "status": "completed", "conclusion": "success", "extra": "hidden"}]
+            }),
+            "org/repo",
+        );
         assert_eq!(job["checkRunId"], 7);
         assert!(job["steps"][0].get("extra").is_none());
-        assert!(normalize_job(&json!({"check_run_url": "https://api.github.com/repos/other/repo/check-runs/7"}), "org/repo")["checkRunId"].is_null());
+        assert!(normalize_job(
+            &json!({"check_run_url": "https://api.github.com/repos/other/repo/check-runs/7"}),
+            "org/repo"
+        )["checkRunId"]
+            .is_null());
     }
 }

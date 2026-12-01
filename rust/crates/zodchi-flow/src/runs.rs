@@ -1146,8 +1146,15 @@ fn stage_batch(
         view,
     } = snapshot;
     let has_wait = records.iter().any(|event| {
-        matches!(event["kind"].as_str(), Some("provider wait entered" | "provider wait changed" | "provider wait extended" | "provider wait exited"))
-            || (event["kind"] == "stop" && event.get("providerWait").is_some())
+        matches!(
+            event["kind"].as_str(),
+            Some(
+                "provider wait entered"
+                    | "provider wait changed"
+                    | "provider wait extended"
+                    | "provider wait exited"
+            )
+        ) || (event["kind"] == "stop" && event.get("providerWait").is_some())
     });
     let mut checkpoint = has_wait.then(zodchi_flow_engine::external_wait::Checkpoint::default);
     let Some(workflow) = run["workflow"].as_str().filter(|name| !name.is_empty()) else {
@@ -1190,7 +1197,9 @@ fn stage_batch(
     };
     if position.finished {
         if let Some(checkpoint) = checkpoint.as_mut() {
-            for event in records { checkpoint.advance(event)?; }
+            for event in records {
+                checkpoint.advance(event)?;
+            }
         }
         return Ok(batch);
     }
@@ -1202,7 +1211,9 @@ fn stage_batch(
     let mut last_seq = 0_u64;
     for (index, event) in records.iter().enumerate() {
         // This is the only transition in the replay loop, before any early continue.
-        if let Some(checkpoint) = checkpoint.as_mut() { checkpoint.advance(event)?; }
+        if let Some(checkpoint) = checkpoint.as_mut() {
+            checkpoint.advance(event)?;
+        }
         // Short status can read legacy events. Stage cursors still require explicit sequences.
         let seq = event["seq"].as_u64().or_else(|| {
             (view == StageView::Snapshot && event["seq"].is_null())
@@ -1215,11 +1226,19 @@ fn stage_batch(
             ));
         };
         last_seq = seq;
-        let wait_stage = if matches!(kind, "provider wait entered" | "provider wait changed" | "provider wait exited")
-            || (kind == "stop" && event.get("providerWait").is_some()) {
-            checkpoint.as_ref().and_then(|checkpoint| checkpoint.stage())
-        } else { None };
-        let step = wait_stage.or_else(|| event["checkStep"].as_str())
+        let wait_stage = if matches!(
+            kind,
+            "provider wait entered" | "provider wait changed" | "provider wait exited"
+        ) || (kind == "stop" && event.get("providerWait").is_some())
+        {
+            checkpoint
+                .as_ref()
+                .and_then(|checkpoint| checkpoint.stage())
+        } else {
+            None
+        };
+        let step = wait_stage
+            .or_else(|| event["checkStep"].as_str())
             .or_else(|| event["step"].as_str());
         let previous = current;
         let mut stage = current;
@@ -1232,7 +1251,9 @@ fn stage_batch(
             }
             "waiting" | "stop" => {
                 stage = step
-                    .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts, wait_stage))
+                    .and_then(|step| {
+                        stage_visit(workflow, run, event, step, current, &attempts, wait_stage)
+                    })
                     .or(current);
                 if let Some((visit, before)) = stage
                     .zip(current)
@@ -1256,13 +1277,20 @@ fn stage_batch(
                 finish_stage = stage;
                 "finished"
             }
-            "provider wait entered" | "provider wait changed" | "provider wait extended" | "provider wait exited" => {
+            "provider wait entered"
+            | "provider wait changed"
+            | "provider wait extended"
+            | "provider wait exited" => {
                 let visit = if kind == "provider wait extended" {
                     current
                 } else {
-                    step.and_then(|step| stage_visit(workflow, run, event, step, current, &attempts, wait_stage))
+                    step.and_then(|step| {
+                        stage_visit(workflow, run, event, step, current, &attempts, wait_stage)
+                    })
                 };
-                let Some(mut visit) = visit else { continue; };
+                let Some(mut visit) = visit else {
+                    continue;
+                };
                 if let Some(before) = current.filter(|before| visit.same_stage(*before)) {
                     visit.since = before.since;
                 }
@@ -1292,9 +1320,9 @@ fn stage_batch(
             | "youtube session saved"
             | "youtube uploaded"
             | "youtube processing" => {
-                let Some(visit) = step
-                    .and_then(|step| stage_visit(workflow, run, event, step, current, &attempts, None))
-                else {
+                let Some(visit) = step.and_then(|step| {
+                    stage_visit(workflow, run, event, step, current, &attempts, None)
+                }) else {
                     continue;
                 };
                 let started = &mut attempts.entry(visit.step).or_default().started;
@@ -1660,34 +1688,70 @@ mod stage_wait_tests {
         for event in records.iter_mut().skip(1) {
             let fields = event["providerWait"].as_object().unwrap().clone();
             event["providerWait"] = initial.clone();
-            for (key, value) in fields { event["providerWait"][key.as_str()] = value; }
+            for (key, value) in fields {
+                event["providerWait"][key.as_str()] = value;
+            }
             if event["kind"] == "stop" {
                 event["what"] = json!("timed_out");
                 event["next"] = json!("resume");
             }
         }
         records[3]["providerWait"]["evidence"] = records[2]["providerWait"]["evidence"].clone();
-        records[3]["providerWait"]["observation"] = records[2]["providerWait"]["observation"].clone();
+        records[3]["providerWait"]["observation"] =
+            records[2]["providerWait"]["observation"].clone();
         records[1]["at"] = json!("2026-11-28T00:01:00.000Z");
         records[2]["at"] = json!("2026-11-28T00:02:00.000Z");
         records[3]["at"] = json!("2026-11-28T00:03:00.000Z");
         let batch = scan("run", &run, &records, None, START).unwrap();
-        assert_eq!(kinds(&batch), [("stage", Some("checks"), 1), ("stage", Some("checks"), 2),
-            ("stage", Some("checks"), 3), ("stopped", Some("checks"), 4)]);
-        assert_eq!(batch.events.iter().map(|event| event["seq"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
-        assert_eq!(batch.events[2]["providerWait"]["evidence"]["job"], "running");
+        assert_eq!(
+            kinds(&batch),
+            [
+                ("stage", Some("checks"), 1),
+                ("stage", Some("checks"), 2),
+                ("stage", Some("checks"), 3),
+                ("stopped", Some("checks"), 4)
+            ]
+        );
+        assert_eq!(
+            batch
+                .events
+                .iter()
+                .map(|event| event["seq"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(
+            batch.events[2]["providerWait"]["evidence"]["job"],
+            "running"
+        );
         assert_eq!(batch.events[2]["stageSince"], records[0]["at"]);
         assert_eq!(batch.events[3]["kind"], "stopped");
         assert_eq!(batch.events[3]["providerWait"]["stopReason"], "timed_out");
-        assert!(scan("run", &run, &records, None, Some(batch.position)).unwrap().events.is_empty());
-        let active = StageSnapshot { records: &records[..3], live: true, view: StageView::Snapshot, ..StageSnapshot::default() };
+        assert!(scan("run", &run, &records, None, Some(batch.position))
+            .unwrap()
+            .events
+            .is_empty());
+        let active = StageSnapshot {
+            records: &records[..3],
+            live: true,
+            view: StageView::Snapshot,
+            ..StageSnapshot::default()
+        };
         let snapshot = stage_batch("run", &run, active, None).unwrap().current;
         assert_eq!(snapshot["state"], "running");
         assert_eq!(snapshot["stageSince"], records[0]["at"]);
-        assert!(!stale(true, Some(STALE_SECONDS + 1), snapshot.get("providerWait")));
+        assert!(!stale(
+            true,
+            Some(STALE_SECONDS + 1),
+            snapshot.get("providerWait")
+        ));
         let mut forged = records.clone();
         forged[1]["providerWait"]["stage"] = json!("other");
-        assert!(scan("run", &run, &forged, None, START).err().unwrap().to_string().contains("provider wait changed"));
+        assert!(scan("run", &run, &forged, None, START)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("provider wait changed"));
         assert!(stale(true, Some(STALE_SECONDS + 1), None));
         let last = last_state_event(&records[..3]).unwrap();
         assert_eq!(status_outcome(last, false, false, false), "interrupted");
@@ -1699,7 +1763,9 @@ mod stage_wait_tests {
             let exit = completed.last_mut().unwrap();
             let fields = exit["providerWait"].as_object().unwrap().clone();
             exit["providerWait"] = initial.clone();
-            for (key, value) in fields { exit["providerWait"][key.as_str()] = value; }
+            for (key, value) in fields {
+                exit["providerWait"][key.as_str()] = value;
+            }
             exit["reason"] = json!("satisfied");
             completed.push(json!({"kind": "finished", "verdict": "approved"}));
             let mut completed = journal(completed);
@@ -1709,20 +1775,43 @@ mod stage_wait_tests {
             let result = json!({"approved": true, "verdict": "approved"});
             let early = scan("run", &run, &completed[..2], None, START).unwrap();
             let tail = scan("run", &run, &completed, Some(&result), Some(early.position)).unwrap();
-            let replay = scan("run", &run, &completed, Some(&result), Some(early.position)).unwrap();
+            let replay =
+                scan("run", &run, &completed, Some(&result), Some(early.position)).unwrap();
             assert_eq!(tail.events, replay.events);
-            assert_eq!(tail.events.iter().map(|event| event["seq"].as_u64().unwrap()).collect::<Vec<_>>(),
-                (3..=completed.len() as u64).collect::<Vec<_>>());
+            assert_eq!(
+                tail.events
+                    .iter()
+                    .map(|event| event["seq"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                (3..=completed.len() as u64).collect::<Vec<_>>()
+            );
             let exit = &tail.events[tail.events.len() - 2];
             assert_eq!(exit["kind"], "stage");
             assert_eq!(exit["providerWait"]["stopReason"], "satisfied");
             assert_eq!(exit["providerWait"]["evidence"], json!({"job": "green"}));
             assert_eq!(exit["stageSince"], completed[0]["at"]);
             assert_eq!(tail.events.last().unwrap()["kind"], "finished");
-            let snapshot = stage_batch("run", &run, StageSnapshot { records: &completed, result: Some(&result), view: StageView::Snapshot, ..StageSnapshot::default() }, None).unwrap().current;
+            let snapshot = stage_batch(
+                "run",
+                &run,
+                StageSnapshot {
+                    records: &completed,
+                    result: Some(&result),
+                    view: StageView::Snapshot,
+                    ..StageSnapshot::default()
+                },
+                None,
+            )
+            .unwrap()
+            .current;
             assert_eq!(snapshot["providerWait"]["stopReason"], "satisfied");
             assert_eq!(snapshot["providerWait"]["closed"], true);
-            assert!(scan("run", &run, &completed, Some(&result), Some(tail.position)).unwrap().events.is_empty());
+            assert!(
+                scan("run", &run, &completed, Some(&result), Some(tail.position))
+                    .unwrap()
+                    .events
+                    .is_empty()
+            );
         }
     }
 

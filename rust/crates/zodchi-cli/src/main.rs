@@ -278,7 +278,9 @@ impl Failure {
             } else if diagnostic.0.starts_with("No job ") {
                 hint = "Job keys are looked up in the repository of the current directory. Check the key or use --root <dir>.";
                 if diagnostic.0.contains(" was submitted in ")
-                    && diagnostic.0.ends_with("; run the command there or with --root <dir>.")
+                    && diagnostic
+                        .0
+                        .ends_with("; run the command there or with --root <dir>.")
                 {
                     message = &diagnostic.0;
                 }
@@ -591,9 +593,7 @@ fn gateway_help(name: &str, command: Command, args: &[String]) -> Option<String>
             }
         } else {
             let flag = arg.strip_prefix("--")?;
-            if kind.is_none() {
-                return None;
-            }
+            kind?;
             if kind == Some("boolean") || JOB_FLAGS.contains(&(flag, "boolean")) {
                 i += 1;
             } else {
@@ -619,18 +619,38 @@ mod parse_tests {
         let config = |name: &str| {
             let root = temp.path().join(name);
             std::fs::create_dir_all(&root).unwrap();
-            assert!(std::process::Command::new("git").arg("init").arg("-q").arg(&root).status().unwrap().success());
+            assert!(std::process::Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success());
             std::fs::write(root.join(".gitignore"), ".agent-tmp/\n").unwrap();
-            Config { jobs_dir: Some(root.join(".agent-tmp/gateway")), root: Some(root), home: home.clone(),
-                roles_dir: home.clone(), codex_bin: temp.path().join("unused"), accounts: vec![],
-                max_parallel_jobs: 1, standalone: false }
+            Config {
+                jobs_dir: Some(root.join(".agent-tmp/gateway")),
+                root: Some(root),
+                home: home.clone(),
+                roles_dir: home.clone(),
+                codex_bin: temp.path().join("unused"),
+                accounts: vec![],
+                max_parallel_jobs: 1,
+                standalone: false,
+            }
         };
         let first = config("first");
         let second = config("second");
-        let request = Request { key: "elsewhere".into(),
+        let request = Request {
+            key: "elsewhere".into(),
             role: json!({ "name": "expert", "mode": "expert", "kind": "text", "model": "model", "effort": "medium" }),
-            prompt: "hello".into(), images: vec![], credits: false, paid: false, resume: None,
-            keep_thread: None, fingerprint: None };
+            prompt: "hello".into(),
+            images: vec![],
+            credits: false,
+            paid: false,
+            resume: None,
+            keep_thread: None,
+            fingerprint: None,
+        };
         job::submit(&first, &request, false).unwrap();
         let failure = Failure::from(job::wait(&second, "elsewhere", Duration::ZERO).unwrap_err());
         let output = failure.agent_error();
@@ -641,7 +661,10 @@ mod parse_tests {
         assert!(message.contains("--root <dir>"));
         let missing = Failure::from(job::job(&second, "missing").unwrap_err()).agent_error();
         assert_eq!(missing["error"]["kind"], "not-found");
-        assert!(missing["error"]["hint"].as_str().unwrap().contains("repository of the current directory"));
+        assert!(missing["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("repository of the current directory"));
     }
 
     #[test]
@@ -717,16 +740,30 @@ mod parse_tests {
                 parse(Some(Command::Submit), &args).unwrap().get("prompt"),
                 Some(alias)
             );
-            let args = vec!["submit".into(), "--unknown".into(), "value".into(), alias.into()];
+            let args = vec![
+                "submit".into(),
+                "--unknown".into(),
+                "value".into(),
+                alias.into(),
+            ];
             assert!(gateway_help("submit", Command::Submit, &args[1..]).is_none());
             let failure = match main_inner(&args, false) {
                 Err(failure) => failure,
                 Ok(code) => panic!("unknown option followed by {alias} returned {code}"),
             };
             assert_ne!(failure.code, 0);
-            assert!(failure.diagnostic.unwrap().0.starts_with("Unexpected argument:"));
+            assert!(failure
+                .diagnostic
+                .unwrap()
+                .0
+                .starts_with("Unexpected argument:"));
 
-            let args = vec!["submit".into(), "--prompt".into(), "value".into(), alias.into()];
+            let args = vec![
+                "submit".into(),
+                "--prompt".into(),
+                "value".into(),
+                alias.into(),
+            ];
             assert!(gateway_help("submit", Command::Submit, &args[1..]).is_some());
             assert!(matches!(main_inner(&args, false), Ok(0)));
         }

@@ -321,8 +321,7 @@ pub fn parse(a: &Value) -> Result<Args, String> {
         .iter()
         .map(|p| rel(&repo_norm, p))
         .collect::<Result<Vec<_>, _>>()?;
-    let allow_check_changes: Vec<String> =
-        allowed_paths.iter().map(|p| p.to_lowercase()).collect();
+    let allow_check_changes: Vec<String> = allowed_paths.iter().map(|p| p.to_lowercase()).collect();
     let mut seen = HashSet::new();
     let allow_check_changes_display = allowed_paths
         .into_iter()
@@ -514,7 +513,11 @@ mod tests {
         let args = parse(&raw).unwrap();
         assert_eq!(
             args.allow_check_changes,
-            ["test/mixedcase.test.mjs", "test/mixedcase.test.mjs", "tests/other.rs"]
+            [
+                "test/mixedcase.test.mjs",
+                "test/mixedcase.test.mjs",
+                "tests/other.rs"
+            ]
         );
         assert_eq!(
             args.allow_check_changes_display,

@@ -150,12 +150,18 @@ fn start(f: &FakeRun, fixes: u32, wave: bool, budget: bool) -> Value {
         "files":["code.txt"], "mode":"agent", "isolated":true, "wave":wave,
         "fixes":fixes, "continuations":0, "checks":["node check.cjs", "node check.cjs"], "verify":[],
         "models":{"writer":{"candidates":[model("fake-writer")]}, "reviewer":{"candidates":[model("fake-reviewer")]}}});
-    if budget { args["budget"] = json!({"calls": 10}); }
+    if budget {
+        args["budget"] = json!({"calls": 10});
+    }
     let file = f.root.join("args.json");
     fs::write(&file, args.to_string()).unwrap();
     f.answer("write", "done", "red\n");
-    for n in 1..=3 { f.answer(&format!("fix 1.{n}"), "done", &format!("red {n}\n")); }
-    if budget { f.answer("fix 1.1", "done", "red\n"); }
+    for n in 1..=3 {
+        f.answer(&format!("fix 1.{n}"), "done", &format!("red {n}\n"));
+    }
+    if budget {
+        f.answer("fix 1.1", "done", "red\n");
+    }
     fs::write(f.root.join("codex/fake-flow/review-1.json"), json!({"verdict":"approved", "summary":"Approved", "findings":[], "notVerified":[], "gaps":[]}).to_string()).unwrap();
     serde_json::from_str(&f.flow(&["code-package", "--args", file.to_str().unwrap()], 2)).unwrap()
 }
@@ -165,8 +171,11 @@ fn resume(f: &FakeRun, id: &str, code: i32) -> Value {
 }
 
 fn turns(f: &FakeRun) -> Vec<Value> {
-    fs::read_to_string(f.root.join("codex/fake-turns.jsonl")).unwrap().lines()
-        .map(|line| serde_json::from_str(line).unwrap()).collect()
+    fs::read_to_string(f.root.join("codex/fake-turns.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 #[test]
@@ -178,7 +187,15 @@ fn red_checks_grants_are_replayed_once_and_ask_again() {
     let status: Value = serde_json::from_str(&f.flow(&["status", id], 0)).unwrap();
     assert_eq!(status["reason"], "check fix limit");
     let question = status["question"].as_str().unwrap();
-    for part in ["1 fix:", "checks #1 exit 1", "checks #2 exit 1", "fix 1", "fix 5"] { assert!(question.contains(part), "{question}"); }
+    for part in [
+        "1 fix:",
+        "checks #1 exit 1",
+        "checks #2 exit 1",
+        "fix 1",
+        "fix 5",
+    ] {
+        assert!(question.contains(part), "{question}");
+    }
     assert!(!question.contains("PRIVATE LOG MARKER"));
     assert!(!question.contains(&f.root.to_string_lossy().to_string()));
     let form = status["answerForm"]["template"].as_str().unwrap();
@@ -193,31 +210,64 @@ fn red_checks_grants_are_replayed_once_and_ask_again() {
     let answer = f.root.join("invalid.txt");
     fs::write(&answer, "fix 6").unwrap();
     let bins = fixture_binaries::binaries();
-    let output = f.command(&bins.cli).args(["flow", "reply", id, "--file", answer.to_str().unwrap()])
-        .env("ZODCHI_CODEX_BIN", &bins.flow_codex).output().unwrap();
-    let diagnostic = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let output = f
+        .command(&bins.cli)
+        .args(["flow", "reply", id, "--file", answer.to_str().unwrap()])
+        .env("ZODCHI_CODEX_BIN", &bins.flow_codex)
+        .output()
+        .unwrap();
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(!output.status.success() && diagnostic.contains("fix <1..5>"));
     f.reply(id, "fix 2\ndirection: Inspect the boundary.", 0);
     let ready: Value = serde_json::from_str(&f.flow(&["status", id], 0)).unwrap();
     assert_eq!(ready["status"], "ready");
-    f.flow_with_cut(&["code-package", "--resume", id], 75, Some("submit fix 1.2"));
+    f.flow_with_cut(
+        &["code-package", "--resume", id],
+        75,
+        Some("submit fix 1.2"),
+    );
     let again = resume(&f, id, 2);
     assert_eq!(again["status"], "waiting");
     assert!(again["question"].as_str().unwrap().contains("3 fixes"));
     let history = f.events(id);
-    assert_eq!(history.iter().filter(|event| event["kind"] == "writer grant" && event["grantType"] == "check fixes").count(), 1);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event["kind"] == "writer grant" && event["grantType"] == "check fixes")
+            .count(),
+        1
+    );
     let recorded = turns(&f);
-    let fix = recorded.iter().find(|turn| turn["step"] == "fix 1.2").unwrap();
+    let fix = recorded
+        .iter()
+        .find(|turn| turn["step"] == "fix 1.2")
+        .unwrap();
     let prompt = fix["prompt"].as_str().unwrap();
     assert!(prompt.contains("Inspect the boundary.") && prompt.contains("checks #1"));
     resume(&f, id, 2);
     assert_eq!(turns(&f), recorded);
-    assert_eq!(f.events(id).iter().filter(|event| event["kind"] == "writer grant" && event["grantType"] == "check fixes").count(), 1);
+    assert_eq!(
+        f.events(id)
+            .iter()
+            .filter(|event| event["kind"] == "writer grant" && event["grantType"] == "check fixes")
+            .count(),
+        1
+    );
     f.reply(id, "fix 1", 0);
     f.answer("fix 1.4", "done", "red again\n");
     let third = resume(&f, id, 2);
     assert!(third["question"].as_str().unwrap().contains("4 fixes"));
-    assert_eq!(f.events(id).iter().filter(|event| event["kind"] == "writer grant" && event["grantType"] == "check fixes").count(), 2);
+    assert_eq!(
+        f.events(id)
+            .iter()
+            .filter(|event| event["kind"] == "writer grant" && event["grantType"] == "check fixes")
+            .count(),
+        2
+    );
     let candidate = &third["candidate"];
     let reference = candidate["ref"].as_str().unwrap();
     let tree = candidate["tree"].as_str().unwrap();
@@ -225,10 +275,17 @@ fn red_checks_grants_are_replayed_once_and_ask_again() {
     let closed: Value = serde_json::from_str(&f.flow(&["status", id], 0)).unwrap();
     assert_eq!(closed["status"], "closed");
     let history = f.events(id);
-    let closed_result = &history.iter().find(|event| event["kind"] == "closed").unwrap()["result"];
+    let closed_result = &history
+        .iter()
+        .find(|event| event["kind"] == "closed")
+        .unwrap()["result"];
     assert_eq!(closed_result["candidate"]["ref"], reference);
     assert_eq!(closed_result["candidate"]["tree"], tree);
-    let output = f.command("git").args(["show", &format!("{reference}:code.txt")]).output().unwrap();
+    let output = f
+        .command("git")
+        .args(["show", &format!("{reference}:code.txt")])
+        .output()
+        .unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "red again\n");
 }
@@ -271,6 +328,9 @@ fn pinned_budget_still_stops_on_the_same_failure_and_tree() {
     let f = FakeRun::new();
     let stopped = start(&f, 3, false, true);
     assert_ne!(stopped["status"], "waiting");
-    assert!(stopped["stoppedAt"].as_str().unwrap().contains("same failure on unchanged candidate"));
+    assert!(stopped["stoppedAt"]
+        .as_str()
+        .unwrap()
+        .contains("same failure on unchanged candidate"));
     assert!(!turns(&f).iter().any(|turn| turn["step"] == "fix 1.2"));
 }

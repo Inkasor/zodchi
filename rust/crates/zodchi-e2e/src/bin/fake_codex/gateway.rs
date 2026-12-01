@@ -177,13 +177,21 @@ impl<W: Write> Gateway<W> {
         if method.and_then(Value::as_str) == Some("thread/delete") {
             self.deletion_process = true;
             let thread_id = params["threadId"].as_str().unwrap_or("");
-            self.append("fake-thread-deletions.jsonl", &format!("{}\n", json!({"method": "thread/delete", "threadId": thread_id})))?;
+            self.append(
+                "fake-thread-deletions.jsonl",
+                &format!(
+                    "{}\n",
+                    json!({"method": "thread/delete", "threadId": thread_id})
+                ),
+            )?;
             let mut state = self.thread_state()?;
             if self.file("fake-thread-delete-error").exists() {
                 return self.send(json!({"id": id, "error": {"code": -32603, "message": "fixture deletion failed"}}));
             }
             if self.file("fake-thread-delete-unknown").exists() {
-                return self.send(json!({"id": id, "error": {"code": -32601, "message": "unknown method"}}));
+                return self.send(
+                    json!({"id": id, "error": {"code": -32601, "message": "unknown method"}}),
+                );
             }
             if state[thread_id] != "live" {
                 return self.send(json!({"id": id, "error": {"code": -32600,
@@ -221,25 +229,36 @@ impl<W: Write> Gateway<W> {
             };
             return self.send(response);
         }
-        if let Some(verb @ ("thread/start" | "thread/resume" | "thread/archive" | "thread/unarchive")) = method.and_then(Value::as_str) {
+        if let Some(
+            verb @ ("thread/start" | "thread/resume" | "thread/archive" | "thread/unarchive"),
+        ) = method.and_then(Value::as_str)
+        {
             let thread_id = params["threadId"].as_str().unwrap_or("thread-1");
             let path = self.file("fake-thread-events.jsonl");
             let mut archived = false;
             match fs::read_to_string(&path) {
-                Ok(contents) => for row in contents.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
-                    if row["threadId"] == thread_id {
-                        match row["method"].as_str() {
-                            Some("thread/archive") => archived = true,
-                            Some("thread/unarchive") => archived = false,
-                            _ => {}
+                Ok(contents) => {
+                    for row in contents
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    {
+                        if row["threadId"] == thread_id {
+                            match row["method"].as_str() {
+                                Some("thread/archive") => archived = true,
+                                Some("thread/unarchive") => archived = false,
+                                _ => {}
+                            }
                         }
                     }
-                },
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
             if matches!(verb, "thread/archive" | "thread/unarchive") || path.exists() {
-                self.append("fake-thread-events.jsonl", &format!("{}\n", json!({"method": verb, "threadId": thread_id})))?;
+                self.append(
+                    "fake-thread-events.jsonl",
+                    &format!("{}\n", json!({"method": verb, "threadId": thread_id})),
+                )?;
             }
             if verb == "thread/resume" && archived {
                 return self.send(json!({"id": id, "error": {"code": -32600,
@@ -291,11 +310,16 @@ impl<W: Write> Gateway<W> {
                 json!({})
             }
             Some("config/read") => json!({"config": {}}),
-            Some("thread/start") | Some("thread/resume") if method.and_then(Value::as_str) == Some("thread/start") || params["threadId"].is_string() => {
+            Some("thread/start") | Some("thread/resume")
+                if method.and_then(Value::as_str) == Some("thread/start")
+                    || params["threadId"].is_string() =>
+            {
                 let instructions = &params["developerInstructions"];
                 self.image_thread =
                     truthy(instructions) && js_string(instructions).contains("image job");
-                if method.and_then(Value::as_str) == Some("thread/start") && params["ephemeral"] != true {
+                if method.and_then(Value::as_str) == Some("thread/start")
+                    && params["ephemeral"] != true
+                {
                     let mut state = self.thread_state()?;
                     state[params["threadId"].as_str().unwrap_or("thread-1")] = json!("live");
                     fs::write(self.file("fake-thread-state.json"), state.to_string())?;

@@ -252,8 +252,14 @@ fn ordinary_candidate_reaches_review_and_replays_without_a_privacy_receipt() {
         .unwrap();
     assert_eq!(saved["result"], writer_answer);
     assert!(saved["result"].get("writerReceipt").is_none());
-    let review = events.iter().find(|event| event["kind"] == "done" && event["step"] == "review 1").unwrap();
-    assert_eq!(review["result"].to_string().as_bytes(), review_answer.to_string().as_bytes());
+    let review = events
+        .iter()
+        .find(|event| event["kind"] == "done" && event["step"] == "review 1")
+        .unwrap();
+    assert_eq!(
+        review["result"].to_string().as_bytes(),
+        review_answer.to_string().as_bytes()
+    );
     assert_eq!(
         events
             .iter()
@@ -273,57 +279,108 @@ fn ordinary_candidate_reaches_review_and_replays_without_a_privacy_receipt() {
 #[test]
 fn allowed_review_echo_is_scrubbed_before_recording_and_replayed() {
     let f = Fixture::new();
-    let line = format!("    const {} = \"{}\";", ["to", "ken"].concat(),
-        ["fixture", "R4s5T6u7V8w9"].concat());
+    let line = format!(
+        "    const {} = \"{}\";",
+        ["to", "ken"].concat(),
+        ["fixture", "R4s5T6u7V8w9"].concat()
+    );
     let core = line.trim();
     let proposed = format!("export const value = 1;\n{line}\r\n");
-    let blob = Git::new(&f.repo).blob_of(b"export const value = 1;\n").unwrap();
+    let blob = Git::new(&f.repo)
+        .blob_of(b"export const value = 1;\n")
+        .unwrap();
     f.answer("write", patch(&blob, &proposed));
-    f.answer("review 1", json!({"verdict":"changes_requested", "summary":format!("Quoted: {line}\r"),
+    f.answer(
+        "review 1",
+        json!({"verdict":"changes_requested", "summary":format!("Quoted: {line}\r"),
         "findings":[{"id":"F1", "severity":"important", "location":"value.mjs:2",
             "problem":format!("Quoted with another indent: \t{core}\r"),
             "consequence":"Wrong result", "fix":"Correct it", "blocker":null}],
-        "notVerified":[], "gaps":[]}));
+        "notVerified":[], "gaps":[]}),
+    );
     let args = f.root.join("args.json");
-    fs::write(&args, json!({"label":"scrub-review", "repo":f.repo, "brief":f.root.join("brief.md"),
+    fs::write(
+        &args,
+        json!({"label":"scrub-review", "repo":f.repo, "brief":f.root.join("brief.md"),
         "mode":"expert", "isolated":true, "files":["value.mjs"], "rounds":1,
-        "checks":["echo fixture"], "verify":[]}).to_string()).unwrap();
+        "checks":["echo fixture"], "verify":[]})
+        .to_string(),
+    )
+    .unwrap();
     let waiting = f.flow(&["code-package", "--args", args.to_str().unwrap()], 2);
     let id = waiting["runId"].as_str().unwrap();
-    let question = f.events(id).into_iter().find(|event| event["reason"] == "candidate privacy choice").unwrap();
+    let question = f
+        .events(id)
+        .into_iter()
+        .find(|event| event["reason"] == "candidate privacy choice")
+        .unwrap();
     let digest = question["lines"][0]["digest"].as_str().unwrap();
     f.reply(id, &format!("allow\nline: value.mjs:2:{digest}"), 0);
     let first = f.flow(&["code-package", "--resume", id], 2);
     assert_eq!(first["stoppedAt"], "review round limit");
-    assert!(f.request(id, "review 1")["prompt"].as_str().unwrap().contains(core));
+    assert!(f.request(id, "review 1")["prompt"]
+        .as_str()
+        .unwrap()
+        .contains(core));
     let events = f.events(id);
-    let review = events.iter().find(|event| event["kind"] == "done" && event["step"] == "review 1").unwrap();
+    let review = events
+        .iter()
+        .find(|event| event["kind"] == "done" && event["step"] == "review 1")
+        .unwrap();
     assert_eq!(review["result"]["findings"][0]["id"], "F1");
     assert_eq!(review["result"]["findings"][0]["location"], "value.mjs:2");
-    assert!(events.iter().any(|event| event["kind"] == "findings ledger" && contains_text(event, "value.mjs:2")));
+    assert!(events
+        .iter()
+        .any(|event| event["kind"] == "findings ledger" && contains_text(event, "value.mjs:2")));
     let status = f.flow(&["status", id], 0);
     let handoff = f.flow(&["status", id, "--handoff"], 0);
     let handoff_text = f.flow_output(&["status", id, "--handoff", "--text"]);
     assert!(handoff_text.status.success());
-    assert!(!String::from_utf8(handoff_text.stdout).unwrap().contains(core));
-    let saved_review: Value = serde_json::from_slice(&fs::read(f.root.join("zodchi/flows").join(id).join("reviews/review-1.json")).unwrap()).unwrap();
+    assert!(!String::from_utf8(handoff_text.stdout)
+        .unwrap()
+        .contains(core));
+    let saved_review: Value = serde_json::from_slice(
+        &fs::read(
+            f.root
+                .join("zodchi/flows")
+                .join(id)
+                .join("reviews/review-1.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     for value in [&first, &status, &handoff, &saved_review, &json!(events)] {
         assert!(!contains_text(value, core));
     }
     let turns = fs::read(f.root.join("codex/fake-turns.jsonl")).unwrap();
     let replay = f.flow(&["code-package", "--resume", id], 2);
     assert!(!contains_text(&replay, core));
-    assert_eq!(fs::read(f.root.join("codex/fake-turns.jsonl")).unwrap(), turns);
-    assert_eq!(f.events(id).iter().filter(|event| event["kind"] == "done" && event["step"] == "review 1").count(), 1);
+    assert_eq!(
+        fs::read(f.root.join("codex/fake-turns.jsonl")).unwrap(),
+        turns
+    );
+    assert_eq!(
+        f.events(id)
+            .iter()
+            .filter(|event| event["kind"] == "done" && event["step"] == "review 1")
+            .count(),
+        1
+    );
     f.reply(id, "accept", 0);
     let result = f.flow(&["code-package", "--resume", id], 0);
     assert_eq!(result["approved"], true);
-    let saved_result: Value = serde_json::from_slice(&fs::read(f.root.join("zodchi/flows").join(id).join("result.json")).unwrap()).unwrap();
+    let saved_result: Value = serde_json::from_slice(
+        &fs::read(f.root.join("zodchi/flows").join(id).join("result.json")).unwrap(),
+    )
+    .unwrap();
     for value in [&result, &saved_result, &json!(f.events(id))] {
         assert!(!contains_text(value, core));
         assert!(contains_text(value, "value.mjs:2"));
     }
-    assert_eq!(fs::read(f.root.join("codex/fake-turns.jsonl")).unwrap(), turns);
+    assert_eq!(
+        fs::read(f.root.join("codex/fake-turns.jsonl")).unwrap(),
+        turns
+    );
 }
 
 #[test]
@@ -332,25 +389,50 @@ fn allowed_block_interior_is_scrubbed_even_when_quoted_without_its_context() {
     let opening = ["-----BEGIN ", "PRIVATE", " KEY-----"].concat();
     let interior = ["ordinary words", " inside a fixture block"].concat();
     let candidate = format!("{opening}\n    {interior}");
-    f.answer("review 1", json!({"verdict":"approved", "summary":format!("Quoted: \t{interior}\r"),
+    f.answer(
+        "review 1",
+        json!({"verdict":"approved", "summary":format!("Quoted: \t{interior}\r"),
         "findings":[{"id":"F1", "severity":"nit", "location":"value.mjs:3",
             "problem":format!("Quoted: {interior}"), "consequence":"", "fix":"", "blocker":null}],
-        "notVerified":[], "gaps":[]}));
+        "notVerified":[], "gaps":[]}),
+    );
     let (waiting, _) = start_one(&f, &candidate);
     let id = waiting["runId"].as_str().unwrap();
-    let question = f.events(id).into_iter().find(|event| event["reason"] == "candidate privacy choice").unwrap();
+    let question = f
+        .events(id)
+        .into_iter()
+        .find(|event| event["reason"] == "candidate privacy choice")
+        .unwrap();
     let lines = question["lines"].as_array().unwrap();
     assert_eq!(lines.len(), 2);
-    let decisions = lines.iter().map(|entry| format!("line: value.mjs:{}:{}",
-        entry["line"].as_u64().unwrap(), entry["digest"].as_str().unwrap())).collect::<Vec<_>>().join("\n");
+    let decisions = lines
+        .iter()
+        .map(|entry| {
+            format!(
+                "line: value.mjs:{}:{}",
+                entry["line"].as_u64().unwrap(),
+                entry["digest"].as_str().unwrap()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     f.reply(id, &format!("allow\n{decisions}"), 0);
     let result = f.flow(&["code-package", "--resume", id], 0);
     assert_eq!(result["approved"], true);
-    assert!(f.request(id, "review 1")["prompt"].as_str().unwrap().contains(&interior));
+    assert!(f.request(id, "review 1")["prompt"]
+        .as_str()
+        .unwrap()
+        .contains(&interior));
     let events = f.events(id);
-    let review = events.iter().find(|event| event["kind"] == "done" && event["step"] == "review 1").unwrap();
+    let review = events
+        .iter()
+        .find(|event| event["kind"] == "done" && event["step"] == "review 1")
+        .unwrap();
     assert_eq!(review["result"]["findings"][0]["location"], "value.mjs:3");
-    assert!(review["result"]["findings"][0]["problem"].as_str().unwrap().contains("[withheld line]"));
+    assert!(review["result"]["findings"][0]["problem"]
+        .as_str()
+        .unwrap()
+        .contains("[withheld line]"));
     assert!(!contains_text(&result, &interior));
     assert!(!contains_text(&json!(events), &interior));
 }
@@ -358,19 +440,32 @@ fn allowed_block_interior_is_scrubbed_even_when_quoted_without_its_context() {
 #[test]
 fn review_again_scrubs_before_its_gateway_result_is_recorded() {
     let f = Fixture::new();
-    let line = format!("  const {} = \"{}\";", ["to", "ken"].concat(),
-        ["fixture", "H4j5K6l7M8n9"].concat());
+    let line = format!(
+        "  const {} = \"{}\";",
+        ["to", "ken"].concat(),
+        ["fixture", "H4j5K6l7M8n9"].concat()
+    );
     let core = line.trim();
-    f.answer("review 1", json!({"verdict":"blocked", "summary":"Evidence is missing.",
+    f.answer(
+        "review 1",
+        json!({"verdict":"blocked", "summary":"Evidence is missing.",
         "findings":[], "notVerified":[],
-        "gaps":[{"what":"Missing evidence", "why":"Need context", "writerCloseable":false}]}));
-    f.answer("review 2", json!({"verdict":"approved", "summary":format!("Quoted: {line}\r"),
+        "gaps":[{"what":"Missing evidence", "why":"Need context", "writerCloseable":false}]}),
+    );
+    f.answer(
+        "review 2",
+        json!({"verdict":"approved", "summary":format!("Quoted: {line}\r"),
         "findings":[{"id":"F1", "severity":"nit", "location":"value.mjs:2",
             "problem":format!("Quoted: \t{core}\r"), "consequence":"", "fix":"", "blocker":null}],
-        "notVerified":[], "gaps":[]}));
+        "notVerified":[], "gaps":[]}),
+    );
     let (waiting, _) = start_one(&f, &line);
     let id = waiting["runId"].as_str().unwrap();
-    let question = f.events(id).into_iter().find(|event| event["reason"] == "candidate privacy choice").unwrap();
+    let question = f
+        .events(id)
+        .into_iter()
+        .find(|event| event["reason"] == "candidate privacy choice")
+        .unwrap();
     let digest = question["lines"][0]["digest"].as_str().unwrap();
     f.reply(id, &format!("allow\nline: value.mjs:2:{digest}"), 0);
     let gap_wait = f.flow(&["code-package", "--resume", id], 2);
@@ -379,9 +474,15 @@ fn review_again_scrubs_before_its_gateway_result_is_recorded() {
     let result = f.flow(&["code-package", "--resume", id], 0);
     assert_eq!(result["approved"], true);
     let events = f.events(id);
-    let review = events.iter().find(|event| event["kind"] == "done" && event["step"] == "review 2").unwrap();
+    let review = events
+        .iter()
+        .find(|event| event["kind"] == "done" && event["step"] == "review 2")
+        .unwrap();
     assert_eq!(review["result"]["findings"][0]["location"], "value.mjs:2");
-    assert!(f.request(id, "review 2")["prompt"].as_str().unwrap().contains(core));
+    assert!(f.request(id, "review 2")["prompt"]
+        .as_str()
+        .unwrap()
+        .contains(core));
     assert!(!contains_text(&result, core));
     assert!(!contains_text(&json!(events), core));
 }
@@ -391,45 +492,78 @@ fn expert_round_review_scrubs_its_allowed_candidate_line() {
     let f = Fixture::new();
     let base = "export const value = 1;\n";
     let first = "export const value = 2;\n";
-    let line = format!("  const {} = \"{}\";", ["pass", "word"].concat(),
-        ["fixture", "A8b7C6d5E4f3"].concat());
+    let line = format!(
+        "  const {} = \"{}\";",
+        ["pass", "word"].concat(),
+        ["fixture", "A8b7C6d5E4f3"].concat()
+    );
     let core = line.trim();
     let proposed = format!("export const value = 3;\n{line}\n");
     let git = Git::new(&f.repo);
-    f.answer("write", patch(&git.blob_of(base.as_bytes()).unwrap(), first));
+    f.answer(
+        "write",
+        patch(&git.blob_of(base.as_bytes()).unwrap(), first),
+    );
     f.answer("review 1", json!({"verdict":"changes_requested", "summary":"Needs a correction.",
         "findings":[{"id":"F1", "severity":"important", "location":"value.mjs:1",
             "problem":"Incorrect value", "consequence":"Wrong result", "fix":"Correct it", "blocker":null}],
         "notVerified":[], "gaps":[]}));
-    f.answer("expert round", patch(&git.blob_of(first.as_bytes()).unwrap(), &proposed));
-    f.answer("review 2", json!({"verdict":"approved", "summary":format!("Quoted: {line}"),
+    f.answer(
+        "expert round",
+        patch(&git.blob_of(first.as_bytes()).unwrap(), &proposed),
+    );
+    f.answer(
+        "review 2",
+        json!({"verdict":"approved", "summary":format!("Quoted: {line}"),
         "findings":[{"id":"F2", "severity":"nit", "location":"value.mjs:2",
             "problem":format!("Quoted: \t{core}\r"), "consequence":"", "fix":"", "blocker":null}],
-        "notVerified":[], "gaps":[]}));
+        "notVerified":[], "gaps":[]}),
+    );
     let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
     let args = f.root.join("args.json");
-    fs::write(&args, json!({"label":"expert-scrub", "repo":f.repo, "brief":f.root.join("brief.md"),
+    fs::write(
+        &args,
+        json!({"label":"expert-scrub", "repo":f.repo, "brief":f.root.join("brief.md"),
         "mode":"expert", "isolated":true, "files":["value.mjs"], "rounds":1,
         "checks":["echo fixture"], "verify":[], "models":{
             "expertWriter":{"candidates":[model("fake-writer")]},
             "hardWriter":{"candidates":[model("fake-expert")]},
-            "reviewer":{"candidates":[model("fake-reviewer")]}}}).to_string()).unwrap();
+            "reviewer":{"candidates":[model("fake-reviewer")]}}})
+        .to_string(),
+    )
+    .unwrap();
     let first_wait = f.flow(&["code-package", "--args", args.to_str().unwrap()], 2);
     assert_eq!(first_wait["stoppedAt"], "review round limit");
     let id = first_wait["runId"].as_str().unwrap();
     f.reply(id, "expert\ndirection: Check the boundary.", 0);
     let privacy_wait = f.flow(&["code-package", "--resume", id], 2);
     assert_eq!(privacy_wait["status"], "waiting");
-    let question = f.events(id).into_iter().rev().find(|event| event["reason"] == "candidate privacy choice").unwrap();
+    let question = f
+        .events(id)
+        .into_iter()
+        .rev()
+        .find(|event| event["reason"] == "candidate privacy choice")
+        .unwrap();
     let digest = question["lines"][0]["digest"].as_str().unwrap();
     f.reply(id, &format!("allow\nline: value.mjs:2:{digest}"), 0);
     let result = f.flow(&["code-package", "--resume", id], 0);
     assert_eq!(result["approved"], true);
     let events = f.events(id);
-    let review = events.iter().find(|event| event["kind"] == "done" && event["step"] == "review 2").unwrap();
+    let review = events
+        .iter()
+        .find(|event| event["kind"] == "done" && event["step"] == "review 2")
+        .unwrap();
     assert_eq!(review["result"]["findings"][0]["location"], "value.mjs:2");
-    assert!(f.request(id, "review 2")["prompt"].as_str().unwrap().contains(core));
-    for value in [&result, &json!(events), &f.flow(&["status", id], 0), &f.flow(&["status", id, "--handoff"], 0)] {
+    assert!(f.request(id, "review 2")["prompt"]
+        .as_str()
+        .unwrap()
+        .contains(core));
+    for value in [
+        &result,
+        &json!(events),
+        &f.flow(&["status", id], 0),
+        &f.flow(&["status", id, "--handoff"], 0),
+    ] {
         assert!(!contains_text(value, core));
     }
 }

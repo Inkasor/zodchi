@@ -65,57 +65,111 @@ mod suspect_tests {
 
     #[test]
     fn continuation_copies_the_original_recovery_input_across_jobs() {
-        let root = std::env::temp_dir().join(format!("recovery-input-{}-{}", std::process::id(), rand::random::<u64>()));
+        let root = std::env::temp_dir().join(format!(
+            "recovery-input-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         let jobs = root.join("jobs");
         let first = jobs.join("first");
         fs::create_dir_all(&first).unwrap();
-        let cfg = Config { root: None, jobs_dir: Some(jobs.clone()), home: root.clone(),
-            roles_dir: root.clone(), codex_bin: root.join("unused"), accounts: vec![],
-            max_parallel_jobs: 1, standalone: true };
+        let cfg = Config {
+            root: None,
+            jobs_dir: Some(jobs.clone()),
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
         let role = json!({ "name": "worker", "mode": "work", "kind": "text", "model": "model", "effort": "medium", "sandbox": "read-only" });
         let completed = json!({ "status": "succeeded", "mode": "work", "keepThread": true,
             "threadId": "thread", "account": "account", "executionSettings": { "role": role } });
         fs::write(first.join("final.json"), pretty(&completed)).unwrap();
         fs::write(first.join("request.json"), pretty(&json!({ "prompt": "original task\n<attachment>screened</attachment>", "images": [{ "index": 0, "ext": "png" }] }))).unwrap();
         fs::write(first.join("in-0.png"), b"original image").unwrap();
-        let request = |key: &str, previous: &str| Request { key: key.into(), role: role.clone(),
-            prompt: "short follow-up".into(), images: vec![], credits: false, paid: false,
-            resume: Some(previous.into()), keep_thread: None, fingerprint: None };
+        let request = |key: &str, previous: &str| Request {
+            key: key.into(),
+            role: role.clone(),
+            prompt: "short follow-up".into(),
+            images: vec![],
+            credits: false,
+            paid: false,
+            resume: Some(previous.into()),
+            keep_thread: None,
+            fingerprint: None,
+        };
         submit(&cfg, &request("second", "first"), false).unwrap();
         fs::write(jobs.join("second/final.json"), pretty(&completed)).unwrap();
         submit(&cfg, &request("third", "second"), false).unwrap();
         let recovery = read_stored(&jobs.join("third/recovery.json")).unwrap();
-        assert_eq!(recovery["prompt"], "original task\n<attachment>screened</attachment>");
-        assert_eq!(fs::read(jobs.join("third/recovery-0.png")).unwrap().as_slice(), b"original image");
-        assert_eq!(read_stored(&jobs.join("third/request.json")).unwrap()["prompt"], "short follow-up");
+        assert_eq!(
+            recovery["prompt"],
+            "original task\n<attachment>screened</attachment>"
+        );
+        assert_eq!(
+            fs::read(jobs.join("third/recovery-0.png"))
+                .unwrap()
+                .as_slice(),
+            b"original image"
+        );
+        assert_eq!(
+            read_stored(&jobs.join("third/request.json")).unwrap()["prompt"],
+            "short follow-up"
+        );
         fs::remove_file(jobs.join("second/recovery.json")).unwrap();
         submit(&cfg, &request("legacy-continuation", "second"), false).unwrap();
         let legacy = read_stored(&jobs.join("legacy-continuation/recovery.json")).unwrap();
-        assert_eq!(legacy["prompt"], "original task\n<attachment>screened</attachment>");
+        assert_eq!(
+            legacy["prompt"],
+            "original task\n<attachment>screened</attachment>"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn repository_job_index_is_local_first_and_cleans_up() {
-        let base = std::env::temp_dir().join(format!("gateway-index-{}-{}", std::process::id(), rand::random::<u64>()));
+        let base = std::env::temp_dir().join(format!(
+            "gateway-index-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         let home = base.join("home");
         let config = |name: &str| {
             let root = base.join(name);
             fs::create_dir_all(&root).unwrap();
-            assert!(command_without_window("git").arg("init").arg("-q").arg(&root).status().unwrap().success());
+            assert!(command_without_window("git")
+                .arg("init")
+                .arg("-q")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success());
             fs::write(root.join(".gitignore"), ".agent-tmp/\n").unwrap();
             Config {
-                jobs_dir: Some(root.join(".agent-tmp/gateway")), root: Some(root), home: home.clone(),
-                roles_dir: home.clone(), codex_bin: base.join("unused"), accounts: vec![],
-                max_parallel_jobs: 1, standalone: false,
+                jobs_dir: Some(root.join(".agent-tmp/gateway")),
+                root: Some(root),
+                home: home.clone(),
+                roles_dir: home.clone(),
+                codex_bin: base.join("unused"),
+                accounts: vec![],
+                max_parallel_jobs: 1,
+                standalone: false,
             }
         };
         let first = config("first");
         let second = config("second");
         let request = |key: &str| Request {
-            key: key.into(), role: json!({ "name": "expert", "mode": "expert", "kind": "text", "model": "model", "effort": "medium" }),
-            prompt: "hello".into(), images: vec![], credits: false, paid: false, resume: None,
-            keep_thread: None, fingerprint: None,
+            key: key.into(),
+            role: json!({ "name": "expert", "mode": "expert", "kind": "text", "model": "model", "effort": "medium" }),
+            prompt: "hello".into(),
+            images: vec![],
+            credits: false,
+            paid: false,
+            resume: None,
+            keep_thread: None,
+            fingerprint: None,
         };
         let (created, is_new) = submit(&first, &request("shared"), false).unwrap();
         assert!(is_new);
@@ -126,13 +180,22 @@ mod suspect_tests {
         let error = job(&second, "shared").unwrap_err().0;
         assert!(error.contains(&first.root.as_ref().unwrap().display().to_string()));
         assert!(error.contains("--root <dir>"));
-        assert!(job(&second, "missing").unwrap_err().0.starts_with("No job missing in "));
+        assert!(job(&second, "missing")
+            .unwrap_err()
+            .0
+            .starts_with("No job missing in "));
         submit(&second, &request("shared"), false).unwrap();
         for cfg in [&first, &second] {
-            assert_eq!(job(cfg, "shared").unwrap()["root"], cfg.root.as_ref().unwrap().display().to_string());
+            assert_eq!(
+                job(cfg, "shared").unwrap()["root"],
+                cfg.root.as_ref().unwrap().display().to_string()
+            );
         }
         fs::remove_dir_all(first.jobs_dir.as_ref().unwrap().join("shared")).unwrap();
-        assert!(job(&first, "shared").unwrap_err().0.contains(&second.root.as_ref().unwrap().display().to_string()));
+        assert!(job(&first, "shared")
+            .unwrap_err()
+            .0
+            .contains(&second.root.as_ref().unwrap().display().to_string()));
         assert!(!index.exists());
 
         let dir = second.jobs_dir.as_ref().unwrap().join("shared");
@@ -183,7 +246,12 @@ mod suspect_tests {
     #[test]
     fn work_retention_honors_explicit_caller_and_role_settings() {
         assert!(!retain_work_thread(true, false, None, &json!({})));
-        assert!(retain_work_thread(true, false, None, &json!({ "keepThread": true })));
+        assert!(retain_work_thread(
+            true,
+            false,
+            None,
+            &json!({ "keepThread": true })
+        ));
         assert!(!retain_work_thread(true, false, Some(false), &json!({})));
         assert!(!retain_work_thread(
             true,
@@ -244,18 +312,38 @@ mod suspect_tests {
 
     #[test]
     fn timeout_final_record_keeps_observed_usage_and_turn_receipt() {
-        let dir = std::env::temp_dir().join(format!("gateway-timeout-record-{}-{}", std::process::id(), rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!(
+            "gateway-timeout-record-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         fs::create_dir_all(&dir).unwrap();
-        let state = JobState { dir: dir.clone(), current: Arc::new(Mutex::new(json!({ "status": "running", "turns": [] }))),
-            decided: Arc::new(AtomicBool::new(false)) };
-        state.save(json!({ "tokens": { "inputTokens": 17, "outputTokens": 4 } })).unwrap();
-        state.save_turn(json!({ "turnId": "turn", "endReason": "unknown", "compactions": 2,
+        let state = JobState {
+            dir: dir.clone(),
+            current: Arc::new(Mutex::new(json!({ "status": "running", "turns": [] }))),
+            decided: Arc::new(AtomicBool::new(false)),
+        };
+        state
+            .save(json!({ "tokens": { "inputTokens": 17, "outputTokens": 4 } }))
+            .unwrap();
+        state
+            .save_turn(
+                json!({ "turnId": "turn", "endReason": "unknown", "compactions": 2,
             "toolRouterFailures": 3, "timeLimitWarning": true, "requestCount": 1,
             "inputUnits": 17, "cachedInputUnits": 8, "outputUnits": 4, "reasoningUnits": null,
-            "usageSource": "thread/tokenUsage/updated", "unitKind": "tokens" })).unwrap();
+            "usageSource": "thread/tokenUsage/updated", "unitKind": "tokens" }),
+            )
+            .unwrap();
         let mut current = state.get();
         let gaps = current["receiptEvidenceGaps"].as_array().unwrap();
-        for field in ["requestCount", "inputUnits", "cachedInputUnits", "outputUnits", "usageSource", "unitKind"] {
+        for field in [
+            "requestCount",
+            "inputUnits",
+            "cachedInputUnits",
+            "outputUnits",
+            "usageSource",
+            "unitKind",
+        ] {
             assert!(!gaps.contains(&json!(field)));
         }
         assert!(gaps.contains(&json!("reasoningUnits")));
@@ -398,13 +486,19 @@ mod suspect_tests {
         invalid["account"] = json!("account-1");
         invalid["status"] = json!("timeout");
         fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
-        let (continued, _) = submit(&cfg, &request("timed-out", Some("previous"), None), false).unwrap();
+        let (continued, _) =
+            submit(&cfg, &request("timed-out", Some("previous"), None), false).unwrap();
         assert_eq!(continued["resumedFrom"], "previous");
         let resumed = read_stored(&jobs.join("timed-out/request.json")).unwrap();
         assert_eq!(resumed["resume"]["account"], "account-1");
         invalid["account"] = Value::Null;
         fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
-        assert!(submit(&cfg, &request("timeout-no-account", Some("previous"), None), false).is_err());
+        assert!(submit(
+            &cfg,
+            &request("timeout-no-account", Some("previous"), None),
+            false
+        )
+        .is_err());
         invalid["account"] = json!("account-1");
         for status in ["failed", "cancelled"] {
             invalid["status"] = json!(status);
@@ -416,9 +510,20 @@ mod suspect_tests {
         assert_eq!(ephemeral["keepThread"], false);
         let mut finished_ephemeral = ephemeral.clone();
         finished_ephemeral["status"] = json!("succeeded");
-        fs::write(jobs.join("ephemeral/final.json"), pretty(&finished_ephemeral)).unwrap();
-        let refusal = submit(&cfg, &request("resume-ephemeral", Some("ephemeral"), None), false).unwrap_err();
-        assert!(refusal.0.contains("Start the first job with --keep-thread to continue it later."));
+        fs::write(
+            jobs.join("ephemeral/final.json"),
+            pretty(&finished_ephemeral),
+        )
+        .unwrap();
+        let refusal = submit(
+            &cfg,
+            &request("resume-ephemeral", Some("ephemeral"), None),
+            false,
+        )
+        .unwrap_err();
+        assert!(refusal
+            .0
+            .contains("Start the first job with --keep-thread to continue it later."));
         let (kept, _) = submit(&cfg, &request("kept", None, Some(true)), false).unwrap();
         assert_eq!(kept["keepThread"], true);
         assert!(submit(&cfg, &request("bad", Some("previous"), Some(false)), false).is_err());
@@ -427,10 +532,14 @@ mod suspect_tests {
 
     #[test]
     fn work_prompt_uses_the_effective_limit_for_new_and_resumed_calls() {
-        assert_eq!(work_prompt("task\n", true, 3_600_000),
-            "task\n\nThis call is cut off without an answer after 60 minutes.");
-        assert_eq!(work_prompt("follow-up", true, 1_500_000),
-            "follow-up\n\nThis call is cut off without an answer after 25 minutes.");
+        assert_eq!(
+            work_prompt("task\n", true, 3_600_000),
+            "task\n\nThis call is cut off without an answer after 60 minutes."
+        );
+        assert_eq!(
+            work_prompt("follow-up", true, 1_500_000),
+            "follow-up\n\nThis call is cut off without an answer after 25 minutes."
+        );
         assert_eq!(work_prompt("expert task", false, 3_600_000), "expert task");
     }
 }
@@ -457,8 +566,11 @@ pub fn compose_prompt(prompt: &str, attachments: &[(String, Vec<u8>)]) -> Result
 
 fn work_prompt(prompt: &str, work: bool, timeout_ms: u64) -> String {
     if work {
-        format!("{}\n\nThis call is cut off without an answer after {} minutes.",
-            prompt.trim_end(), timeout_ms as f64 / 60_000.0)
+        format!(
+            "{}\n\nThis call is cut off without an answer after {} minutes.",
+            prompt.trim_end(),
+            timeout_ms as f64 / 60_000.0
+        )
     } else {
         prompt.to_string()
     }
@@ -508,8 +620,14 @@ pub fn read_job(dir: &Path) -> Option<Value> {
 }
 
 /// Attach the housekeeping outcome without changing the terminal result or acceptance.
-pub fn record_thread_deletion(dir: &Path, thread_id: &str, deleted: bool, reason: &str) -> Result<()> {
-    let found = read_job(dir).ok_or_else(|| GatewayError("The writer job is unavailable.".into()))?;
+pub fn record_thread_deletion(
+    dir: &Path,
+    thread_id: &str,
+    deleted: bool,
+    reason: &str,
+) -> Result<()> {
+    let found =
+        read_job(dir).ok_or_else(|| GatewayError("The writer job is unavailable.".into()))?;
     if found["threadId"].as_str() != Some(thread_id) || found["keepThread"] != true {
         return fail("The writer job does not own this retained thread.");
     }
@@ -549,17 +667,32 @@ fn index_file(cfg: &Config, key: &str) -> Option<PathBuf> {
         return None;
     }
     let jobs = index_jobs_path(cfg.jobs_dir.as_ref()?).ok()?;
-    Some(cfg.home.join("job-index").join(sha256_hex(key.as_bytes())).join(format!(
-        "{}.json", sha256_hex(jobs.to_string_lossy().as_bytes())
-    )))
+    Some(
+        cfg.home
+            .join("job-index")
+            .join(sha256_hex(key.as_bytes()))
+            .join(format!(
+                "{}.json",
+                sha256_hex(jobs.to_string_lossy().as_bytes())
+            )),
+    )
 }
 
 fn index_job(cfg: &Config, key: &str, created_at: &Value) {
-    let Some(file) = index_file(cfg, key) else { return };
-    let (Some(root), Some(jobs), Some(parent)) = (&cfg.root, &cfg.jobs_dir, file.parent()) else { return };
-    let (Ok(root), Ok(jobs)) = (std::path::absolute(root), index_jobs_path(jobs)) else { return };
+    let Some(file) = index_file(cfg, key) else {
+        return;
+    };
+    let (Some(root), Some(jobs), Some(parent)) = (&cfg.root, &cfg.jobs_dir, file.parent()) else {
+        return;
+    };
+    let (Ok(root), Ok(jobs)) = (std::path::absolute(root), index_jobs_path(jobs)) else {
+        return;
+    };
     if fs::create_dir_all(parent).is_ok() {
-        let _ = write_json_atomic(&file, &json!({ "key": key, "jobsDir": jobs, "root": root, "createdAt": created_at }));
+        let _ = write_json_atomic(
+            &file,
+            &json!({ "key": key, "jobsDir": jobs, "root": root, "createdAt": created_at }),
+        );
     }
 }
 
@@ -568,14 +701,21 @@ fn other_job_root(cfg: &Config, key: &str) -> Option<PathBuf> {
         return None;
     }
     let entries = fs::read_dir(cfg.home.join("job-index").join(sha256_hex(key.as_bytes()))).ok()?;
-    let current = cfg.jobs_dir.as_ref().and_then(|dir| index_jobs_path(dir).ok());
+    let current = cfg
+        .jobs_dir
+        .as_ref()
+        .and_then(|dir| index_jobs_path(dir).ok());
     let mut found = None;
     for entry in entries.flatten() {
-        let Some(record) = read_stored(&entry.path()) else { continue };
+        let Some(record) = read_stored(&entry.path()) else {
+            continue;
+        };
         if record["key"].as_str() != Some(key) {
             continue;
         }
-        let (Some(jobs), Some(root)) = (record["jobsDir"].as_str(), record["root"].as_str()) else { continue };
+        let (Some(jobs), Some(root)) = (record["jobsDir"].as_str(), record["root"].as_str()) else {
+            continue;
+        };
         let jobs = PathBuf::from(jobs);
         if !jobs.is_absolute() || !Path::new(root).is_absolute() {
             continue;
@@ -1317,13 +1457,17 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             let mut visited = BTreeSet::new();
             let mut original = None;
             while let Some(key) = next {
-                if !visited.insert(key.clone()) { break; }
+                if !visited.insert(key.clone()) {
+                    break;
+                }
                 let previous_dir = job_dir(cfg, &key)?;
                 if let Some(saved) = read_stored(&previous_dir.join("recovery.json")) {
                     original = Some((previous_dir, saved, true));
                     break;
                 }
-                let Some(previous) = read_stored(&previous_dir.join("request.json")) else { break; };
+                let Some(previous) = read_stored(&previous_dir.join("request.json")) else {
+                    break;
+                };
                 next = previous["resume"]["key"].as_str().map(str::to_owned);
                 original = Some((previous_dir, previous, false));
             }
@@ -1336,11 +1480,17 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
                             let old_index = item["index"].as_u64().unwrap_or(index as u64);
                             let prefix = if saved { "recovery" } else { "in" };
                             let name = format!("recovery-{index}.{ext}");
-                            fs::copy(previous_dir.join(format!("{prefix}-{old_index}.{ext}")), dir.join(&name))?;
+                            fs::copy(
+                                previous_dir.join(format!("{prefix}-{old_index}.{ext}")),
+                                dir.join(&name),
+                            )?;
                             images.push(json!({ "index": index, "ext": ext }));
                         }
                     }
-                    fs::write(dir.join("recovery.json"), pretty(&json!({ "prompt": prompt, "images": images })))?;
+                    fs::write(
+                        dir.join("recovery.json"),
+                        pretty(&json!({ "prompt": prompt, "images": images })),
+                    )?;
                 }
             }
         }
@@ -1911,7 +2061,11 @@ fn perform(cfg: &Config, dir: &Path, beat: &dyn Fn()) -> Result<Option<Value>> {
         .get("timeoutMs")
         .and_then(Value::as_f64)
         .unwrap_or(1_800_000.0) as u64;
-    let prompt = work_prompt(request["prompt"].as_str().unwrap_or(""), request["role"]["mode"] == "work", timeout_ms);
+    let prompt = work_prompt(
+        request["prompt"].as_str().unwrap_or(""),
+        request["role"]["mode"] == "work",
+        timeout_ms,
+    );
     request["prompt"] = json!(prompt);
     let state = JobState {
         dir: dir.to_path_buf(),
@@ -2049,7 +2203,11 @@ impl Call {
         if account.codex_home.is_absolute() {
             account.codex_home.clone()
         } else {
-            let cwd = if self.work_mode() { self.cfg.root.as_ref().unwrap() } else { &self.dir };
+            let cwd = if self.work_mode() {
+                self.cfg.root.as_ref().unwrap()
+            } else {
+                &self.dir
+            };
             cwd.join(&account.codex_home)
         }
     }
@@ -2295,7 +2453,9 @@ impl Call {
             };
         let state_tokens = self.state.clone();
         let mut on_tokens = |tokens: &Value| -> std::result::Result<(), TurnFailed> {
-            state_tokens.save(json!({ "tokens": tokens })).map_err(|e| TurnFailed::new("failed", e.0))
+            state_tokens
+                .save(json!({ "tokens": tokens }))
+                .map_err(|e| TurnFailed::new("failed", e.0))
         };
         let result = server
             .run_turn(

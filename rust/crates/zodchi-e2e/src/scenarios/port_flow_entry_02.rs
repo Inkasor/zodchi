@@ -496,7 +496,9 @@ pub fn flow_entry_failing_verify(bin: &Path, out: &Path, scratch: Option<&Path>)
         let run_id = required_str(&res.value["runId"], "runId")?;
         let (code, status) = f.status(w, exe, run_id, &[])?;
         let status = status.unwrap_or(Value::Null);
-        let form = status["answerForm"]["template"].as_str().unwrap_or_default();
+        let form = status["answerForm"]["template"]
+            .as_str()
+            .unwrap_or_default();
         w.assertion(
             "the owner can grant fixes with optional direction or close the run".into(),
             code == 0

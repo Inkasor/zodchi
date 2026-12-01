@@ -335,9 +335,16 @@ pub fn flow_wave_skip_retry(bin: &Path, out: &Path, scratch: Option<&Path>) -> i
         let status = status.unwrap_or(Value::Null);
         wave.check(
             "the package reports the reason and expert answer form",
-            code == 0 && status["reason"] == "review round limit"
-                && contains(&status["answerForm"]["template"], "model: <provider model effort>")
-                && contains(&status["answerForm"]["template"], "direction: <one sentence>"),
+            code == 0
+                && status["reason"] == "review round limit"
+                && contains(
+                    &status["answerForm"]["template"],
+                    "model: <provider model effort>",
+                )
+                && contains(
+                    &status["answerForm"]["template"],
+                    "direction: <one sentence>",
+                ),
         )?;
         let escalated = wave
             .events(&id)?
@@ -347,8 +354,14 @@ pub fn flow_wave_skip_retry(bin: &Path, out: &Path, scratch: Option<&Path>) -> i
         wave.check("the stop is journaled", escalated)?;
 
         let (code, closed) = wave.flow.command(
-            wave.w, exe,
-            &["close".into(), package.clone(), "--reason".into(), "Stop this attempt".into()],
+            wave.w,
+            exe,
+            &[
+                "close".into(),
+                package.clone(),
+                "--reason".into(),
+                "Stop this attempt".into(),
+            ],
             &[],
         )?;
         wave.check(
@@ -359,10 +372,18 @@ pub fn flow_wave_skip_retry(bin: &Path, out: &Path, scratch: Option<&Path>) -> i
         wave.check(
             "closure fails the node and blocks its leaf",
             code == 0
-                && node_states(&failed) == json!({"math":"failed", "other":"integrated", "leaf":"blocked-by"})
+                && node_states(&failed)
+                    == json!({"math":"failed", "other":"integrated", "leaf":"blocked-by"})
                 && failed["nodes"][2]["cause"] == "math"
-                && field_rows(rows(&failed["escalations"]), &["node", "kind", "cause", "reply"])
-                    == vec![json!(["math", "failed", "package closed", owner_commands(&id)])],
+                && field_rows(
+                    rows(&failed["escalations"]),
+                    &["node", "kind", "cause", "reply"],
+                ) == vec![json!([
+                    "math",
+                    "failed",
+                    "package closed",
+                    owner_commands(&id)
+                ])],
         )?;
 
         let (code, refused) = wave.command(&["retry", &id, "other", "--reason", "not failed"])?;

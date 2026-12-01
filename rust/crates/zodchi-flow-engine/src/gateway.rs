@@ -22,17 +22,41 @@ use zodchi_core::{
 };
 
 /// Pin the identity before the private writer workspace can be reclaimed.
-fn remember_writer_thread(journal: &mut Journal, cfg: &Config, step: &str, round: u32,
-    attempt: u32, key: &str, job: &Value, dir: &Path) -> Result<()> {
-    let Some(thread_id) = job["threadId"].as_str().filter(|id| !id.is_empty()) else { return Ok(()) };
-    if job["keepThread"] != true || journal.events().iter().any(|event|
-        event["kind"] == "writer thread" && event["jobKey"] == key) {
+#[allow(clippy::too_many_arguments)]
+fn remember_writer_thread(
+    journal: &mut Journal,
+    cfg: &Config,
+    step: &str,
+    round: u32,
+    attempt: u32,
+    key: &str,
+    job: &Value,
+    dir: &Path,
+) -> Result<()> {
+    let Some(thread_id) = job["threadId"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    if job["keepThread"] != true
+        || journal
+            .events()
+            .iter()
+            .any(|event| event["kind"] == "writer thread" && event["jobKey"] == key)
+    {
         return Ok(());
     }
-    let writer_step = journal.events().iter().rev().find(|event|
-        event["kind"] == "writer turn started" && event["step"] == step
-            && event["attempt"] == attempt && event["round"] == round)
-        .and_then(|event| event["writerStep"].as_str()).unwrap_or(step).to_owned();
+    let writer_step = journal
+        .events()
+        .iter()
+        .rev()
+        .find(|event| {
+            event["kind"] == "writer turn started"
+                && event["step"] == step
+                && event["attempt"] == attempt
+                && event["round"] == round
+        })
+        .and_then(|event| event["writerStep"].as_str())
+        .unwrap_or(step)
+        .to_owned();
     journal.append(json!({
         "kind": "writer thread", "step": step, "writerStep": writer_step,
         "round": round, "attempt": attempt, "jobKey": key, "threadId": thread_id,
@@ -44,19 +68,43 @@ fn remember_writer_thread(journal: &mut Journal, cfg: &Config, step: &str, round
 /// Recover identities from interrupted jobs before their workspace is removed.
 pub fn recover_writer_threads(journal: &mut Journal, cfg: &Config) -> Result<()> {
     let events = journal.events().to_vec();
-    for intent in events.iter().filter(|event| event["kind"] == "intent" && event["role"] == agent::ROLE
-        && event["executor"] == "local-gateway") {
-        let (Some(step), Some(round), Some(attempt), Some(key)) = (intent["step"].as_str(),
+    for intent in events.iter().filter(|event| {
+        event["kind"] == "intent"
+            && event["role"] == agent::ROLE
+            && event["executor"] == "local-gateway"
+    }) {
+        let (Some(step), Some(round), Some(attempt), Some(key)) = (
+            intent["step"].as_str(),
             intent["round"].as_u64().and_then(|n| u32::try_from(n).ok()),
-            intent["attempt"].as_u64().and_then(|n| u32::try_from(n).ok()), intent["key"].as_str()) else { continue };
-        let start = events.iter().rev().find(|event| event["kind"] == "writer turn started"
-            && event["step"] == step && event["round"] == round && event["attempt"] == attempt);
-        let Some(writer_step) = start.and_then(|event| event["writerStep"].as_str()) else { continue };
-        let root = events.iter().rev().find(|event| event["kind"] == "writer prepared"
-            && event["step"] == writer_step && event["round"] == round)
+            intent["attempt"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+            intent["key"].as_str(),
+        ) else {
+            continue;
+        };
+        let start = events.iter().rev().find(|event| {
+            event["kind"] == "writer turn started"
+                && event["step"] == step
+                && event["round"] == round
+                && event["attempt"] == attempt
+        });
+        let Some(writer_step) = start.and_then(|event| event["writerStep"].as_str()) else {
+            continue;
+        };
+        let root = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event["kind"] == "writer prepared"
+                    && event["step"] == writer_step
+                    && event["round"] == round
+            })
             .and_then(|event| event["snapshot"]["workspace"].as_str());
         let Some(root) = root else { continue };
-        if !is_key(key) { continue; }
+        if !is_key(key) {
+            continue;
+        }
         let dir = Path::new(root).join(".agent-tmp/gateway").join(key);
         if let Some(job) = zodchi_core::job::read_job(&dir) {
             if job["key"] == key {
@@ -69,9 +117,11 @@ pub fn recover_writer_threads(journal: &mut Journal, cfg: &Config) -> Result<()>
 
 pub fn finish_writer_threads(journal: &mut Journal) {
     match Config::new(None) {
-        Ok(cfg) => if let Err(error) = recover_writer_threads(journal, &cfg) {
-            eprintln!("Cannot recover writer threads: {}", error.0);
-        },
+        Ok(cfg) => {
+            if let Err(error) = recover_writer_threads(journal, &cfg) {
+                eprintln!("Cannot recover writer threads: {}", error.0);
+            }
+        }
         Err(error) => eprintln!("Cannot load writer thread settings: {}", error.0),
     }
     delete_writer_threads(journal, None);
@@ -89,34 +139,64 @@ fn delete_writer_threads_with(
     mut delete: impl FnMut(&Path, &Path, &str) -> zodchi_core::appserver::TurnResult<()>,
 ) {
     let phase = if filter.is_some() { "step" } else { "finish" };
-    let threads: Vec<Value> = journal.events().iter().filter(|event| event["kind"] == "writer thread")
-        .filter(|event| filter.is_none_or(|(step, round)| event["writerStep"] == step && event["round"] == round))
-        .cloned().collect();
+    let threads: Vec<Value> = journal
+        .events()
+        .iter()
+        .filter(|event| event["kind"] == "writer thread")
+        .filter(|event| {
+            filter
+                .is_none_or(|(step, round)| event["writerStep"] == step && event["round"] == round)
+        })
+        .cloned()
+        .collect();
     let mut attempted = std::collections::HashSet::new();
     for thread in threads {
-        let Some(id) = thread["threadId"].as_str() else { continue };
-        let matching = |event: &Value| event["threadId"] == id && event["codexHome"] == thread["codexHome"]
-            && event["account"] == thread["account"];
+        let Some(id) = thread["threadId"].as_str() else {
+            continue;
+        };
+        let matching = |event: &Value| {
+            event["threadId"] == id
+                && event["codexHome"] == thread["codexHome"]
+                && event["account"] == thread["account"]
+        };
         // A newer start after a deletion can legitimately reuse a fixture's thread id.
-        if journal.events().iter().any(|event| event["kind"] == "writer thread deletion"
-            && matching(event) && (event["deleted"] == true || event["phase"] == phase)
-            && event["seq"].as_u64() > thread["seq"].as_u64()) { continue; }
-        if !attempted.insert((id.to_string(), thread["codexHome"].to_string(), thread["account"].to_string())) { continue; }
+        if journal.events().iter().any(|event| {
+            event["kind"] == "writer thread deletion"
+                && matching(event)
+                && (event["deleted"] == true || event["phase"] == phase)
+                && event["seq"].as_u64() > thread["seq"].as_u64()
+        }) {
+            continue;
+        }
+        if !attempted.insert((
+            id.to_string(),
+            thread["codexHome"].to_string(),
+            thread["account"].to_string(),
+        )) {
+            continue;
+        }
         let outcome = match (thread["codexBin"].as_str(), thread["codexHome"].as_str()) {
-            (Some(bin), Some(home)) if Path::new(home).is_absolute() =>
-                delete(Path::new(bin), Path::new(home), id)
-                    .map_err(|error| match error.rpc.as_ref().and_then(|rpc| rpc["code"].as_i64()) {
+            (Some(bin), Some(home)) if Path::new(home).is_absolute() => {
+                delete(Path::new(bin), Path::new(home), id).map_err(|error| {
+                    match error.rpc.as_ref().and_then(|rpc| rpc["code"].as_i64()) {
                         Some(code) => format!("Codex rejected thread deletion (RPC {code})."),
                         None if error.code == "timeout" => "Thread deletion timed out.".to_string(),
                         None => "Codex thread deletion failed.".to_string(),
-                    }),
+                    }
+                })
+            }
             _ => Err("The original Codex home is unavailable.".to_string()),
         };
         let deleted = outcome.is_ok();
         let reason = outcome.err().unwrap_or_default();
-        for related in journal.events().iter().filter(|event| event["kind"] == "writer thread" && matching(event)) {
+        for related in journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer thread" && matching(event))
+        {
             if let Some(dir) = related["jobDir"].as_str() {
-                let _ = zodchi_core::job::record_thread_deletion(Path::new(dir), id, deleted, &reason);
+                let _ =
+                    zodchi_core::job::record_thread_deletion(Path::new(dir), id, deleted, &reason);
             }
         }
         let event = json!({"kind": "writer thread deletion", "step": thread["step"],
@@ -125,7 +205,9 @@ fn delete_writer_threads_with(
             "account": thread["account"],
             "phase": phase,
             "reason": if deleted { Value::Null } else { json!(reason) }});
-        if let Err(error) = journal.append(event) { eprintln!("Cannot record writer thread deletion: {}", error.0); }
+        if let Err(error) = journal.append(event) {
+            eprintln!("Cannot record writer thread deletion: {}", error.0);
+        }
     }
 }
 
@@ -1097,8 +1179,12 @@ fn run_call(
             )));
         }
         if agent_writer {
-            let dir = writer_workspace.expect("agent writer workspace").join(".agent-tmp/gateway").join(&key);
-            remember_writer_thread(journal, cfg, step, round, attempt, &key, &fin, &dir).map_err(infra)?;
+            let dir = writer_workspace
+                .expect("agent writer workspace")
+                .join(".agent-tmp/gateway")
+                .join(&key);
+            remember_writer_thread(journal, cfg, step, round, attempt, &key, &fin, &dir)
+                .map_err(infra)?;
             let turns = fin["turns"]
                 .as_array()
                 .or_else(|| fin["result"]["turns"].as_array());
@@ -1292,9 +1378,13 @@ mod tests {
     #[test]
     fn journal_identities_survive_missing_workspaces_and_limit_step_deletion() {
         let root = checks::temp_dir("test", "writer-delete-journal").unwrap();
-        let mut journal = Journal::create(&root, "deletion-scope", &json!({"workflow":"fixture"})).unwrap();
-        for (step, key, thread) in [("write", "one", "thread-one"), ("write", "two", "thread-one"),
-            ("close", "three", "thread-two")] {
+        let mut journal =
+            Journal::create(&root, "deletion-scope", &json!({"workflow":"fixture"})).unwrap();
+        for (step, key, thread) in [
+            ("write", "one", "thread-one"),
+            ("write", "two", "thread-one"),
+            ("close", "three", "thread-two"),
+        ] {
             journal.append(json!({"kind":"writer thread", "step":step, "writerStep":step,
                 "attempt":1, "round":0, "jobKey":key, "threadId":thread, "account":"fixture",
                 "codexHome":root, "codexBin":root.join("unused"), "jobDir":root.join("gone").join(key)})).unwrap();
@@ -1311,26 +1401,59 @@ mod tests {
             deleted.push(id.to_string());
             Ok(())
         });
-        assert_eq!(deleted, vec!["thread-one".to_string(), "thread-two".to_string()]);
-        assert_eq!(journal.events().iter().filter(|event| event["kind"] == "writer thread deletion").count(), 2);
+        assert_eq!(
+            deleted,
+            vec!["thread-one".to_string(), "thread-two".to_string()]
+        );
+        assert_eq!(
+            journal
+                .events()
+                .iter()
+                .filter(|event| event["kind"] == "writer thread deletion")
+                .count(),
+            2
+        );
         checks::remove(&root);
     }
 
     #[test]
     fn deletion_failures_are_recorded_on_the_job_and_journal() {
         let root = checks::temp_dir("test", "writer-delete-failures").unwrap();
-        for (index, kind) in ["failed", "timeout", "unknown-method"].into_iter().enumerate() {
-            let mut journal = Journal::create(&root, &format!("deletion-{index}"), &json!({"workflow":"fixture"})).unwrap();
+        for (index, kind) in ["failed", "timeout", "unknown-method"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut journal = Journal::create(
+                &root,
+                &format!("deletion-{index}"),
+                &json!({"workflow":"fixture"}),
+            )
+            .unwrap();
             let dir = root.join(format!("job-{index}"));
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("final.json"), json!({"key":"job", "keepThread":true,
-                "threadId":"thread", "status":"succeeded"}).to_string()).unwrap();
-            journal.append(json!({"kind":"writer thread", "step":"write", "writerStep":"write",
+            std::fs::write(
+                dir.join("final.json"),
+                json!({"key":"job", "keepThread":true,
+                "threadId":"thread", "status":"succeeded"})
+                .to_string(),
+            )
+            .unwrap();
+            journal
+                .append(
+                    json!({"kind":"writer thread", "step":"write", "writerStep":"write",
                 "attempt":1, "round":0, "jobKey":"job", "threadId":"thread", "codexHome":root,
-                "codexBin":root.join("unused"), "jobDir":dir})).unwrap();
+                "codexBin":root.join("unused"), "jobDir":dir}),
+                )
+                .unwrap();
             delete_writer_threads_with(&mut journal, Some(("write", 0)), |_, _, _| {
                 let mut error = zodchi_core::appserver::TurnFailed::new(
-                    if kind == "timeout" { "timeout" } else { "failed" }, "fixture failure");
+                    if kind == "timeout" {
+                        "timeout"
+                    } else {
+                        "failed"
+                    },
+                    "fixture failure",
+                );
                 if kind == "unknown-method" {
                     error.rpc = Some(json!({"code": -32601, "message": "unknown method"}));
                 }
@@ -1341,12 +1464,18 @@ mod tests {
             assert_eq!(event["deleted"], false);
             let reason = event["reason"].as_str().unwrap();
             assert!(!reason.is_empty());
-            if kind == "unknown-method" { assert!(reason.contains("-32601")); }
-            if kind == "timeout" { assert!(reason.contains("timed out")); }
+            if kind == "unknown-method" {
+                assert!(reason.contains("-32601"));
+            }
+            if kind == "timeout" {
+                assert!(reason.contains("timed out"));
+            }
             let job = zodchi_core::job::read_job(&dir).unwrap();
             assert_eq!(job["threadDeleted"], false);
             assert_eq!(job["threadDeleteReason"], reason);
-            delete_writer_threads_with(&mut journal, Some(("write", 0)), |_, _, _| panic!("duplicate deletion"));
+            delete_writer_threads_with(&mut journal, Some(("write", 0)), |_, _, _| {
+                panic!("duplicate deletion")
+            });
         }
         checks::remove(&root);
     }

@@ -387,8 +387,8 @@ pub fn requests_dry_run(args: &[String]) -> bool {
     while let Some(arg) = options.next() {
         match arg.as_str() {
             "--dry-run" => return true,
-            "--args" | "--resume" | "--resume-approval" | "--rerun" | "--file" | "--allow-files" | "--profile"
-            | "--repo" | "--reason" | "--only" => {
+            "--args" | "--resume" | "--resume-approval" | "--rerun" | "--file"
+            | "--allow-files" | "--profile" | "--repo" | "--reason" | "--only" => {
                 options.next();
             }
             _ => {}
@@ -593,7 +593,14 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
     let given = file.map(read_args).transpose()?;
     let approval = resume_approval.map(read_args).transpose()?;
     match (resume, given) {
-        (Some(id), given) => control::resume_with_approval(name, id, given.as_ref(), approval.as_ref(), rerun, detach),
+        (Some(id), given) => control::resume_with_approval(
+            name,
+            id,
+            given.as_ref(),
+            approval.as_ref(),
+            rerun,
+            detach,
+        ),
         (None, Some(given)) => {
             if rerun.is_some() {
                 return fail("--rerun goes with --resume <run-id>");

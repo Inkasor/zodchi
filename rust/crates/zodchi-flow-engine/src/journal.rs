@@ -121,8 +121,16 @@ mod thread_state_tests {
     #[test]
     fn thread_records_do_not_change_waiting_finished_or_closed_state() {
         for (state, finished, expected) in [
-            (json!({"kind": "waiting", "step": "write"}), false, "waiting"),
-            (json!({"kind": "finished", "verdict": "approved"}), true, "finished"),
+            (
+                json!({"kind": "waiting", "step": "write"}),
+                false,
+                "waiting",
+            ),
+            (
+                json!({"kind": "finished", "verdict": "approved"}),
+                true,
+                "finished",
+            ),
             (json!({"kind": "closed", "step": "write"}), true, "closed"),
         ] {
             let mut events = vec![state.clone()];

@@ -680,15 +680,29 @@ pub fn flow_design_brief_screened_evidence(
             json!(before_quote),
         );
         let existing = run_names(&runs)?;
-        let screened = start(w, exe, &quoted_args, &[env[0], ("ZODCHI_FLOW_CUT", "submit plan")])?;
-        w.assertion("a marker-only supplied extract proceeds to planning without a screening choice".into(),
-            screened.code == 75)?;
+        let screened = start(
+            w,
+            exe,
+            &quoted_args,
+            &[env[0], ("ZODCHI_FLOW_CUT", "submit plan")],
+        )?;
+        w.assertion(
+            "a marker-only supplied extract proceeds to planning without a screening choice".into(),
+            screened.code == 75,
+        )?;
         let after = run_names(&runs)?;
-        let quoted_id = after.iter().find(|id| !existing.contains(id))
+        let quoted_id = after
+            .iter()
+            .find(|id| !existing.contains(id))
             .ok_or_else(|| io::Error::other("no quoted extract run created"))?;
         let screened_journal = runs.join(quoted_id);
-        let request = screened_journal.join("requests").join(format!("flow-{quoted_id}-plan.json"));
-        w.assertion("the plan request is saved before the interrupted run resumes".into(), request.exists())?;
+        let request = screened_journal
+            .join("requests")
+            .join(format!("flow-{quoted_id}-plan.json"));
+        w.assertion(
+            "the plan request is saved before the interrupted run resumes".into(),
+            request.exists(),
+        )?;
         let waiting_events = events_text(&screened_journal.to_string_lossy())?;
         observe(
             w,
@@ -698,7 +712,9 @@ pub fn flow_design_brief_screened_evidence(
         );
         w.assertion(
             "the interrupted run has no task-screening wait".into(),
-            !json_lines(&waiting_events)?.iter().any(|event| event["step"] == "task screening"),
+            !json_lines(&waiting_events)?
+                .iter()
+                .any(|event| event["step"] == "task screening"),
         )?;
 
         let material = read_json(&screened_journal.join("material.json"))?;
@@ -710,7 +726,8 @@ pub fn flow_design_brief_screened_evidence(
         );
         w.assertion(
             "the fresh run pins the supplied comparison without a screening decision".into(),
-            material["extracts"][EXTRACT_ALIAS] == comparison && material["taskScreening"].is_null(),
+            material["extracts"][EXTRACT_ALIAS] == comparison
+                && material["taskScreening"].is_null(),
         )?;
         let quoted = resume(w, exe, quoted_id, &env)?;
         let steps = f.steps()?;
@@ -722,7 +739,8 @@ pub fn flow_design_brief_screened_evidence(
             json!(quoted_steps),
         );
         w.assertion(
-            "two Git facts and three quotes of the supplied comparison reach draft and review".into(),
+            "two Git facts and three quotes of the supplied comparison reach draft and review"
+                .into(),
             quoted.code == 0
                 && quoted.json["facts"] == 5
                 && quoted.json["repositoryFacts"] == 2
@@ -792,7 +810,10 @@ pub fn flow_design_brief_screened_evidence(
             string(&quoted.json["review"], "summary")?.trim() == summary
                 && quoted.json["review"]["rejectedLines"]
                     == json!([{"field": "summary", "line": 2, "reason": "private-word"}])
-                && contains(&quoted.json["reviewScreening"], "1 field(s): review: summary (private-word)"),
+                && contains(
+                    &quoted.json["reviewScreening"],
+                    "1 field(s): review: summary (private-word)",
+                ),
         )?;
         let approved = fs::read_to_string(string(&quoted.json, "path")?)?;
         observe(

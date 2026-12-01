@@ -7,8 +7,8 @@ pub mod plan;
 mod run;
 pub mod state;
 pub use run::{
-    accept, amend, amend_expert, land, prepare_resume, reconcile_locked, retry, retry_final, skip, start, status, wait,
-    Hooks,
+    accept, amend, amend_expert, land, prepare_resume, reconcile_locked, retry, retry_final, skip,
+    start, status, wait, Hooks,
 };
 
 pub fn validate_wave(path: &str) -> Result<Exit> {

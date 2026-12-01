@@ -66,10 +66,11 @@ pub fn flow_review_ledger_deferred(
         )?;
         w.assertion(
             "the approved result names the deferred finding and its follow-up".into(),
-            result["deferredFindings"] == json!([{
-                "id": "F2", "severity": "important", "firstRound": 2,
-                "finding": "F2 important src/other.mjs:1: no comment says what clamp keeps"
-            }])
+            result["deferredFindings"]
+                == json!([{
+                    "id": "F2", "severity": "important", "firstRound": 2,
+                    "finding": "F2 important src/other.mjs:1: no comment says what clamp keeps"
+                }])
                 && result["next"].as_str().is_some_and(|next| {
                     next.contains("not fixed")
                         && next.contains("new package")
@@ -219,7 +220,8 @@ pub fn flow_review_ledger_continue_accepted_gap(
                 && form["maxChars"] == 8000
                 && form["maxBytes"] == 32768
                 && form["flags"] == json!(["--allow-files <file.json> (optional scope approval)"])
-                && form["closeCommand"] == json!(["zodchi", "flow", "close", run, "--reason", "<text>"]),
+                && form["closeCommand"]
+                    == json!(["zodchi", "flow", "close", run, "--reason", "<text>"]),
         )?;
 
         let short_args = [

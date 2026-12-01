@@ -126,7 +126,9 @@ pub fn flow_isolated_successor(bin: &Path, out: &Path, scratch: Option<&Path>) -
             closed["candidate"] == first["candidate"]
                 && closed["openFindings"].as_array().is_some_and(|findings| {
                     findings.iter().any(|finding| {
-                        finding.as_str().is_some_and(|text| text.contains("F17 important"))
+                        finding
+                            .as_str()
+                            .is_some_and(|text| text.contains("F17 important"))
                     })
                 }),
         )?;
@@ -332,7 +334,9 @@ fn assert_limit(
     let (code, status) = f.status(w, exe, run_id(result)?, &[])?;
     let status = status.unwrap_or(Value::Null);
     let question = status["question"].as_str().unwrap_or_default();
-    let form = status["answerForm"]["template"].as_str().unwrap_or_default();
+    let form = status["answerForm"]["template"]
+        .as_str()
+        .unwrap_or_default();
     w.assertion(
         format!("{reason} waits for an owner decision"),
         code == 0
