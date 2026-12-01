@@ -440,17 +440,35 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
         )?;
         let (code, original) = f.resume(w, exe, &source_run, &[])?;
         let original = original.unwrap_or(Value::Null);
-        equal(
+        let (status_code, status) = f.status(w, exe, &source_run, &[])?;
+        let status = status.unwrap_or(Value::Null);
+        check(
             w,
-            "the original package finished without approval",
-            json!([code, original["verdict"]]),
-            json!([2, "blocked"]),
+            "the blocked expert review waits for the owner at the round limit",
+            code == 2 && original["verdict"] == "blocked"
+                && original["status"] == "waiting" && original["stoppedAt"] == "review round limit"
+                && status_code == 0 && status["reason"] == "review round limit"
+                && contains(&status["question"], "blocked")
+                && contains(&status["question"], "expert round was used")
+                && contains(&status["question"], "F35")
+                && status["answerForm"]["options"] == json!([])
+                && status["answerForm"]["closeCommand"].is_array(),
         )?;
         equal(
             w,
             "the expert package records screening and has no agent workspace",
             original["screening"].clone(),
             json!({"brief": "screened", "files": "screened", "agentWorkspace": null}),
+        )?;
+        let (close_code, closed) = flow(
+            w, exe, &f.repo, &["close", &source_run, "--reason", "Owner stopped after review"], &[],
+        )?;
+        check(
+            w,
+            "the owner closes the unapproved package before successor review",
+            close_code == 0 && closed["status"] == "closed" && closed["verdict"] == "closed"
+                && closed["approved"] == false
+                && closed["stoppedAt"] == "stop rule: 1 review rounds without approval",
         )?;
         let args = w.dir.join("rereview.json");
         let review_only = |w: &mut World, head: &str, verification_run: Option<&str>| {
@@ -472,6 +490,10 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
         let unrelated = commit(w, &f, OTHER, "follow-up")?;
 
         let corrected_tree = git_probe(w, &f, &["rev-parse", &format!("{corrected}^{{tree}}")])?;
+        let last_checked_tree = original["rounds"].as_array()
+            .and_then(|rounds| rounds.last())
+            .and_then(|round| round["checks"]["tree"].as_str())
+            .ok_or_else(|| invalid("missing last source round checked tree"))?;
         let (code, stale) = review_only(w, &corrected, Some(&source_run))?;
         check(
             w,
@@ -484,6 +506,7 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
             })
                 && code == 2
                 && contains(&stale["refused"], "no passing checks for tree")
+                && contains(&stale["refused"], last_checked_tree)
                 && contains(&stale["refused"], &corrected_tree),
         )?;
         let (_, outside) = review_only(w, &unrelated, None)?;
