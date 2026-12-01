@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "automatic_context.rs"]
 mod automatic_context;
+#[path = "review_repair_request.rs"]
+pub(super) mod review_repair_request;
 pub(super) use automatic_context::plan_automatic_context;
 
 pub(super) fn check_package_review(review: &Value) -> std::result::Result<(), String> {

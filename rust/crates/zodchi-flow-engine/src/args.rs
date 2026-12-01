@@ -76,6 +76,7 @@ const SUPPORTED: &[&str] = &[
     "budget",
     "sourceRun",
     "reviewContext",
+    "reviewRepair",
     "browser",
     "wave",
     "kind",
@@ -209,6 +210,16 @@ pub fn parse(a: &Value) -> Result<Args, String> {
                 "args.{k} is not an option of zodchi flow code-package v1"
             ));
         }
+    }
+    match o.get("reviewRepair") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(
+                "args.reviewRepair is not available in this build; omit it or set it to false"
+                    .into(),
+            );
+        }
+        Some(_) => return Err("args.reviewRepair is true or false".into()),
     }
     let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     for k in ["label", "brief", "repo"] {
