@@ -64,6 +64,32 @@ mod suspect_tests {
     use super::*;
 
     #[test]
+    fn claude_expert_rejects_none_effort() {
+        let root = std::env::temp_dir();
+        let cfg = Config {
+            root: None,
+            jobs_dir: Some(root.join("unused-jobs")),
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let req = Request {
+            key: "example".into(),
+            role: json!({ "name": "expert", "mode": "expert", "kind": "text", "model": "model", "effort": "none" }),
+            prompt: "hello".into(),
+            images: vec![],
+            credits: false,
+            paid: false,
+            resume: None,
+            keep_thread: None,
+            fingerprint: None,
+        };
+        assert_eq!(submit_for(&cfg, &req, false, "claude").unwrap_err().0, "Claude effort is low, medium, high, xhigh or max.");
+    }
+    #[test]
     fn continuation_copies_the_original_recovery_input_across_jobs() {
         let root = std::env::temp_dir().join(format!(
             "recovery-input-{}-{}",
@@ -1256,7 +1282,7 @@ pub fn submit_for(
                 && req.resume.is_none()
                 && req.keep_thread.is_none() =>
         {
-            if role["effort"] == "ultra" {
+            if role["effort"] == "ultra" || role["effort"] == "none" {
                 return fail("Claude effort is low, medium, high, xhigh or max.");
             }
         }

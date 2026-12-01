@@ -52,7 +52,7 @@ const MCP_POLICY_TAILS: [&str; 5] = [
     "startup_timeout_sec",
 ];
 /// Every effort Codex names for some model; which of them a model lists is its own matter.
-pub const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub const EFFORTS: [&str; 7] = ["none", "low", "medium", "high", "xhigh", "max", "ultra"];
 const RUBRIC_FIELDS: [&str; 2] = ["expect", "known"];
 const CONFIDENT: f64 = 0.9;
 const SLACK: f64 = 1e-9;
@@ -860,4 +860,20 @@ pub fn roles(cfg: &Config) -> Vec<Value> {
         }
     }
     found.into_iter().map(|(_, v)| v).collect()
+}
+
+#[cfg(test)]
+mod none_effort_tests {
+    use super::*;
+
+    #[test]
+    fn role_accepts_none_effort() {
+        let root = std::env::temp_dir().join(format!("role-none-{}-{}", std::process::id(), rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        let role = json!({ "mode": "expert", "kind": "text", "model": "model", "effort": "none" });
+        fs::write(root.join("expert.json"), role.to_string()).unwrap();
+        let cfg = Config { root: None, jobs_dir: None, home: root.clone(), roles_dir: root.clone(), codex_bin: root.join("unused"), accounts: vec![], max_parallel_jobs: 1, standalone: true };
+        assert_eq!(load_role(&cfg, "expert", &Overrides::default()).unwrap()["effort"], "none");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
