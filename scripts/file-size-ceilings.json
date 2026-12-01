@@ -15,7 +15,7 @@
     "rust/crates/zodchi-flow-engine/src/checks.rs": 85502,
     "rust/crates/zodchi-flow-engine/src/cleanup.rs": 145493,
     "rust/crates/zodchi-flow-engine/src/gateway.rs": 62988,
-    "rust/crates/zodchi-flow-engine/src/git.rs": 132491,
+    "rust/crates/zodchi-flow-engine/src/git.rs": 68014,
     "rust/crates/zodchi-flow-engine/src/input_common.rs": 95961,
     "rust/crates/zodchi-flow-engine/src/review_source.rs": 71225,
     "rust/crates/zodchi-flow-incident-triage/src/incident_adapter.rs": 70164,
