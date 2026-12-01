@@ -1,0 +1,196 @@
+use super::*;
+
+pub(crate) fn launch_start(journal: &Journal, id: &str) -> Result<Exit> {
+    launch(journal, id, None)
+}
+
+/// Start a wave's reconciler as a detached worker. It is never a paid worker: packages start their own.
+pub(crate) fn launch_wave(journal: &Journal, id: &str) -> Result<Exit> {
+    boundary::launch(
+        journal,
+        id,
+        None,
+        |_| false,
+        zodchi_flow_code_package::wave::status,
+    )
+}
+
+/// Resume a wave's reconciler in the background unless it has nothing to do (finished, and its target did not
+/// move) or is still live.
+pub(crate) fn resume_wave(id: &str) -> Result<Exit> {
+    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if run["workflow"] != "wave" {
+        return fail(format!("{id} is not a wave"));
+    }
+    if !zodchi_flow_code_package::wave::prepare_resume(id)? {
+        return zodchi_flow_code_package::wave::status(id);
+    }
+    launch_wave(&journal, id)
+}
+
+/// The wave's final review: a branch-review in the reconciler's process.
+pub(super) fn wave_review(args: &Value) -> Result<Exit> {
+    zodchi_flow_branch_review::start(args, None, crate::registry::require_workflow)
+}
+
+/// The wave's package resume: detached, so the reconciler never waits for a package.
+pub(crate) fn resume_wave_package(id: &str) -> Result<Exit> {
+    resume(crate::code_package::WORKFLOW, id, None, None, true)
+}
+
+pub(super) fn wave_worker(journal: &Journal, id: &str) -> Result<Exit> {
+    let exit = zodchi_flow_code_package::wave::reconcile_locked(id, WAVE_HOOKS).unwrap_or_else(|error| Exit {
+        result: json!({ "runId": id, "status": "stopped", "stoppedAt": "worker", "infra": error.0 }), code: 2,
+    });
+    journal.write_value("worker-result.json", &exit.result)?;
+    Ok(exit)
+}
+
+pub(super) fn launch(journal: &Journal, id: &str, rerun: Option<&str>) -> Result<Exit> {
+    boundary::launch(
+        journal,
+        id,
+        rerun,
+        |run| registry::for_run(run).is_some_and(|entry| entry.allows_paid_worker),
+        status,
+    )
+}
+
+pub fn extend_budget(id: &str, options: &[String]) -> Result<Exit> {
+    let (pairs, remainder) = options.as_chunks::<2>();
+    if pairs.is_empty() || !remainder.is_empty() {
+        return fail(crate::USAGE);
+    }
+    let mut calls = None;
+    let mut minutes = None;
+    for [option, value] in pairs {
+        let destination = match option.as_str() {
+            "--add-calls" => &mut calls,
+            "--add-minutes" => &mut minutes,
+            _ => return fail(crate::USAGE),
+        };
+        let amount = value
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                GatewayError("Budget additions must be positive whole numbers.".into())
+            })?;
+        if destination.replace(amount).is_some() {
+            return fail(crate::USAGE);
+        }
+    }
+    budget::extend(id, calls, minutes, |run| {
+        registry::for_run(run).is_some_and(|entry| entry.allows_budget_extension)
+    })
+}
+
+pub(super) fn refused_rerun(
+    journal: &Journal,
+    id: &str,
+    rerun: Option<&str>,
+) -> Result<Option<Exit>> {
+    if rerun.is_none() || safety_block(&journal.snapshot()?).is_none() {
+        return Ok(None);
+    }
+    let mut exit = handoff(id)?;
+    exit.code = 2;
+    exit.result["reason"] = json!("The provider blocked this frozen request for safety. Its recorded receipts are available for inspection.");
+    Ok(Some(exit))
+}
+
+pub fn resume(
+    workflow: &str,
+    id: &str,
+    given: Option<&Value>,
+    rerun: Option<&str>,
+    detach: bool,
+) -> Result<Exit> {
+    resume_with_approval(workflow, id, given, None, rerun, detach)
+}
+
+pub fn resume_with_approval(
+    workflow: &str,
+    id: &str,
+    given: Option<&Value>,
+    approval: Option<&Value>,
+    rerun: Option<&str>,
+    detach: bool,
+) -> Result<Exit> {
+    let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if run["workflow"] != workflow {
+        return zodchi_core::util::fail(format!("Run {id} belongs to {}.", run["workflow"]));
+    }
+    if let Some(given) = given {
+        if !args_match(&run["inputs"], given) {
+            return zodchi_core::util::fail(format!(
+                "The args differ from those run {id} started with."
+            ));
+        }
+    }
+    if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
+        return Ok(exit);
+    }
+    if approval.is_some()
+        || zodchi_flow_engine::external_wait::checkpoint(&journal.snapshot()?)
+            .is_some_and(|wait| wait["stopReason"] == "timed_out")
+    {
+        let still_expired = {
+            let _lock = journal.lock()?;
+            journal.load()?;
+            if let Some(approval) = approval {
+                zodchi_flow_engine::external_wait::approve_extension(
+                    &mut journal,
+                    &run,
+                    id,
+                    approval,
+                    now_ms(),
+                )?;
+            }
+            zodchi_flow_engine::external_wait::checkpoint(journal.events())
+                .is_some_and(|wait| wait["stopReason"] == "timed_out")
+        };
+        if still_expired {
+            return status(id);
+        }
+    }
+    if let Some(exit) = refused_rerun(&journal, id, rerun)? {
+        return Ok(exit);
+    }
+    if journal.active() && rerun.is_none() {
+        return status(id);
+    }
+    if detach && !journal.file("result.json").is_file() && !journal.active() {
+        return launch(&journal, id, rerun);
+    }
+    registry::resume(workflow, id, given, rerun).map(cleanup::after_run)
+}
+
+pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
+    zodchi_core::job::mark_flow_worker();
+    let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if run["workflow"] == "wave" && rerun.is_none() {
+        return wave_worker(&journal, id);
+    }
+    if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
+        return Ok(exit);
+    }
+    if let Some(exit) = refused_rerun(&journal, id, rerun)? {
+        return Ok(exit);
+    }
+    let exit = match registry::resume(run["workflow"].as_str().unwrap_or(""), id, None, rerun) {
+        Ok(exit) => cleanup::after_run(exit),
+        Err(error) => {
+            let infra = registry::for_run(&run)
+                .and_then(|entry| entry.worker_error)
+                .map(str::to_owned)
+                .unwrap_or(error.0);
+            Exit {
+                result: json!({ "runId": id, "status": "stopped", "stoppedAt": "worker", "infra": infra }),
+                code: 2,
+            }
+        }
+    };
+    journal.write_value("worker-result.json", &exit.result)?;
+    Ok(exit)
+}

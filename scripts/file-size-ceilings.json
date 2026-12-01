@@ -22,9 +22,7 @@
     "rust/crates/zodchi-flow-incident-triage/src/incident_triage.rs": 62662,
     "rust/crates/zodchi-flow-ops-script/src/ops_script.rs": 140231,
     "rust/crates/zodchi-flow-research/src/research.rs": 70673,
-    "rust/crates/zodchi-flow/src/control.rs": 81134,
     "rust/crates/zodchi-flow/src/release_sequence.rs": 90523,
-    "rust/crates/zodchi-flow/src/runs.rs": 83090,
     "rust/crates/zodchi-flow/tests/characterization.rs": 64372,
     "scripts/e2e-pair.mjs": 79112,
     "scripts/e2e-pair.test.mjs": 65624
