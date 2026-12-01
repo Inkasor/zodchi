@@ -1,0 +1,644 @@
+use super::*;
+
+pub fn credits(
+    run: &Value,
+    events: &[Value],
+    result: &mut Value,
+    max_chars: usize,
+    max_bytes: usize,
+) {
+    if let Some(credits) = gateway::credits_report(events, None) {
+        result["credits"] = credits;
+    }
+    let receipts: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn receipt")
+        .cloned()
+        .collect();
+    if !receipts.is_empty() {
+        result["writerTurns"] = json!(receipts);
+    }
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn warning")
+        .cloned()
+        .collect();
+    if !warnings.is_empty() {
+        result["writerTurnWarnings"] = json!(warnings);
+    }
+    if events
+        .iter()
+        .any(|event| event["kind"] == "findings ledger")
+    {
+        result["findings"] = json!(findings_ledger(events));
+    }
+    if result["status"] == "waiting" {
+        if let Some(waiting) = journal::last_state_event(events) {
+            let id = result["runId"]
+                .as_str()
+                .expect("status has a run ID")
+                .to_owned();
+            if waiting["reason"] == CHECK_FIX_LIMIT && waiting["fixesGranted"].is_null() {
+                let wait_index = events
+                    .iter()
+                    .position(|event| std::ptr::eq(event, waiting))
+                    .unwrap_or(events.len());
+                if let Some(done) = events[..wait_index].iter().rev().find(|event| {
+                    event["kind"] == "done"
+                        && event["step"] == waiting["step"]
+                        && waiting["attempt"]
+                            .as_u64()
+                            .is_none_or(|attempt| event["attempt"].as_u64().unwrap_or(1) == attempt)
+                }) {
+                    let evidence = done["result"]["evidence"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let failures: Vec<_> = evidence
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e["exitCode"] != 0)
+                        .map(|(i, e)| {
+                            format!(
+                                "{} exit {}",
+                                checks::name(&evidence, i),
+                                if e["exitCode"].is_null() {
+                                    "none".into()
+                                } else {
+                                    e["exitCode"].to_string()
+                                }
+                            )
+                        })
+                        .collect();
+                    let used = waiting["fixesUsed"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .min(u64::from(u32::MAX)) as u32;
+                    let instruction = match check_fix_decision(used, used, 0, false, waiting["expertUsed"] == true, None).0 {
+                        CheckFixAction::WaitForFix { max: 1 } => "Reply fix 1 for an additional fix, optionally followed by direction: <one sentence>, or close the run.".to_string(),
+                        CheckFixAction::WaitForFix { max } => format!("Reply fix 1 to fix {max} for additional fixes, optionally followed by direction: <one sentence>, or close the run."),
+                        CheckFixAction::WaitForExpert => {
+                            let proposal = Config::new(run["repo"].as_str().map(Path::new)).map_err(|error| error.0)
+                                .and_then(|config| expert_pick(&config, run, None));
+                            let note = match proposal {
+                                Ok(pick) => format!("Proposed expert: hardWriter {} {} {}.", pick.provider, pick.model, pick.effort),
+                                Err(why) => format!("No proposed hardWriter model is available: {why}. Specify model in the answer."),
+                            };
+                            format!("{note} Reply expert for one expert fix, optionally followed by model: <provider model effort> and direction: <one sentence>, or close the run.")
+                        },
+                        _ => "The expert fix also failed. Close or redefine the package.".to_string(),
+                    };
+                    result["question"] = json!(format!(
+                        "Checks are still failing after {used} {}: {}. {instruction}",
+                        if used == 1 { "fix" } else { "fixes" },
+                        failures.join("; ")
+                    ));
+                }
+            }
+            if let Some(form) = answer_form(&id, run, waiting, max_chars, max_bytes) {
+                result["answerForm"] = form;
+            }
+        }
+    }
+}
+
+pub(super) fn resume_command(id: &str) -> String {
+    format!("zodchi flow {WORKFLOW} --resume {id} --detach")
+}
+
+pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+    if waiting["reason"] == CHECK_FIX_LIMIT {
+        let action = check_fix_snapshot(run, waiting, None).0;
+        return Some(AnswerForm {
+            choices: check_fix_choices(action),
+            command: vec![
+                "zodchi".into(),
+                "flow".into(),
+                "reply".into(),
+                id.into(),
+                "--file".into(),
+                "<answer.txt>".into(),
+            ],
+            flags: vec![],
+            close_command: Some(vec![
+                "zodchi".into(),
+                "flow".into(),
+                "close".into(),
+                id.into(),
+                "--reason".into(),
+                "<text>".into(),
+            ]),
+        });
+    }
+    if waiting["reason"] == PRIVACY_GATE {
+        return Some(AnswerForm {
+            choices: ["allow", "revise"]
+                .into_iter()
+                .map(|name| Choice {
+                    name: name.into(),
+                    description: if name == "allow" {
+                        "Allow the named exact lines for this candidate and run".into()
+                    } else {
+                        "Ask the writer to revise the named locations".into()
+                    },
+                    argument: None,
+                    fields: vec![Field {
+                        name: "line".into(),
+                        description: if name == "allow" {
+                            "file:line:digest"
+                        } else {
+                            "file:line"
+                        }
+                        .into(),
+                        kind: FieldType::Text,
+                        required: true,
+                        repeated: true,
+                    }],
+                })
+                .collect(),
+            command: vec![
+                "zodchi".into(),
+                "flow".into(),
+                "reply".into(),
+                id.into(),
+                "--file".into(),
+                "<answer.txt>".into(),
+            ],
+            flags: vec![],
+            close_command: Some(vec![
+                "zodchi".into(),
+                "flow".into(),
+                "close".into(),
+                id.into(),
+                "--reason".into(),
+                "<text>".into(),
+            ]),
+        });
+    }
+    let options: Vec<&str> = if waiting["reason"] == WRITER_LIMIT {
+        vec!["continue"]
+    } else {
+        word_reply_options(run, waiting)?
+    };
+    let direction = matches!(
+        waiting["reason"].as_str(),
+        Some(WRITER_LIMIT | WRITER_NO_PROGRESS)
+    );
+    Some(AnswerForm {
+        choices: options
+            .into_iter()
+            .map(|name| Choice {
+                name: name.into(),
+                description: format!("Choose {name}"),
+                argument: if waiting["reason"] == WRITER_LIMIT {
+                    Some((1, 32))
+                } else {
+                    None
+                },
+                fields: if waiting["reason"] == REVIEW_ROUND_LIMIT && name == "expert" {
+                    vec![
+                        Field {
+                            name: "model".into(),
+                            description: "provider model effort".into(),
+                            kind: FieldType::Text,
+                            required: false,
+                            repeated: false,
+                        },
+                        Field {
+                            name: "direction".into(),
+                            description: "one sentence".into(),
+                            kind: FieldType::Text,
+                            required: false,
+                            repeated: false,
+                        },
+                    ]
+                } else if direction {
+                    vec![Field {
+                        name: "direction".into(),
+                        description: "one sentence".into(),
+                        kind: FieldType::Text,
+                        required: false,
+                        repeated: false,
+                    }]
+                } else {
+                    vec![]
+                },
+            })
+            .collect(),
+        command: vec![
+            "zodchi".into(),
+            "flow".into(),
+            "reply".into(),
+            id.into(),
+            "--file".into(),
+            "<answer.txt>".into(),
+        ],
+        flags: vec!["--allow-files <file.json> (optional scope approval)".into()],
+        close_command: Some(vec![
+            "zodchi".into(),
+            "flow".into(),
+            "close".into(),
+            id.into(),
+            "--reason".into(),
+            "<text>".into(),
+        ]),
+    })
+}
+
+pub(super) fn answer_form(
+    id: &str,
+    run: &Value,
+    waiting: &Value,
+    max_chars: usize,
+    max_bytes: usize,
+) -> Option<Value> {
+    if is_apply_refusal(waiting) {
+        return Some(json!({
+            "kind": "resolve-and-resume", "command": resume_command(id),
+            "instruction": waiting["next"].as_str().unwrap_or("Resolve the patch refusal before resuming, or close the run."),
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
+        }));
+    }
+    let text_command = format!("zodchi flow reply {id} --file <answer.txt>");
+    if waiting["reason"] == REVIEW_GAPS {
+        let gaps = waiting["gaps"].as_array()?;
+        return Some(json!({
+            "kind": "review-gaps", "command": text_command,
+            "gapIds": gap_ids(gaps).collect::<Vec<_>>(), "options": GapOption::ALL.map(GapOption::label),
+            "template": format!("For every gap, write <gap id>: <option>, followed by optional explanation lines. Options: {}.\n{}\nAnswer file: at most {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings.", GapOption::ALL.map(GapOption::label).join(", "), gap_template(gaps)),
+            "flags": ["--allow-files <file.json> (optional scope approval)"],
+            "maxChars": max_chars, "maxBytes": max_bytes,
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
+        }));
+    }
+    if waiting["scope"].is_array() {
+        let mut form = json!({
+            "kind": "allow-files", "command": format!("zodchi flow reply {id} --allow-files <file.json>"),
+            "options": ["--allow-files", "--file"], "paths": waiting["scope"],
+            "template": scope_template(&waiting["scope"]), "textCommand": text_command,
+            "instruction": format!("The --allow-files argument names a JSON file containing exactly the listed distinct relative paths (at most {SCOPE_MAX_BYTES} bytes). An answer supplied with --file does not approve those paths. The answer file is limited to {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."),
+            "maxChars": max_chars, "maxBytes": max_bytes,
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
+        });
+        if waiting["reason"] == "protected change" {
+            form["textTemplate"] = json!("drop");
+            form["instruction"] = json!(format!("Choose either --allow-files with a JSON file containing exactly the listed distinct relative paths (at most {SCOPE_MAX_BYTES} bytes), or --file with the single word drop to discard the protected changes. The answer file is limited to {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."));
+        }
+        return Some(form);
+    }
+    if let Some(form) = choice_form(id, run, waiting) {
+        let options: Vec<_> = form
+            .choices
+            .iter()
+            .map(|choice| choice.name.clone())
+            .collect();
+        let mut rendered = form.render(max_chars, max_bytes);
+        rendered["options"] = json!(options);
+        if waiting["reason"] == CHECK_FIX_LIMIT && waiting["expertUsed"] == true {
+            rendered["template"] =
+                json!("The expert fix also failed. Close or redefine the package.");
+            if let Some(object) = rendered.as_object_mut() {
+                object.remove("command");
+                object.remove("commandArgs");
+            }
+        }
+        return Some(rendered);
+    }
+    if waiting["reason"] == "budget" {
+        return Some(
+            json!({ "kind": "budget", "command": format!("zodchi flow budget {id} --add-calls <n> or --add-minutes <n>"),
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"] }),
+        );
+    }
+    waiting["question"].as_str()?;
+    Some(json!({ "kind": "text", "command": text_command,
+        "template": format!("Write the owner's answer in the file. At most {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."),
+        "flags": ["--allow-files <file.json> (optional scope approval)"],
+        "maxChars": max_chars, "maxBytes": max_bytes,
+        "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"] }))
+}
+
+pub(super) fn word_reply_options(run: &Value, waiting: &Value) -> Option<Vec<&'static str>> {
+    let isolated = run["inputs"]["args"]["isolated"] == true;
+    match waiting["reason"].as_str()? {
+        NOT_CONVERGING if isolated => Some(vec!["accept", "continue", "close"]),
+        NOT_CONVERGING => Some(vec!["continue", "close"]),
+        REVIEW_ROUND_LIMIT => Some(round_limit_options(waiting["expertUsed"] == true, isolated)),
+        WRITER_NO_PROGRESS => Some(WRITER_PROGRESS_REPLIES.to_vec()),
+        _ => None,
+    }
+}
+
+pub(super) fn reply_word(text: &str) -> String {
+    text.trim().to_ascii_lowercase()
+}
+
+pub fn handle_reply(
+    journal: &mut Journal,
+    reply: ReplyInput<'_>,
+    input: &ReplyHooks,
+    record_standard_reply: impl FnOnce(&mut Journal, &str, Option<Value>) -> Result<Exit>,
+) -> Result<Exit> {
+    let ReplyInput {
+        id, config, run, ..
+    } = reply;
+    let events = journal.snapshot()?;
+    let wait = journal::last_state_event(&events).filter(|event| event["kind"] == "waiting");
+    let gap_wait = wait.filter(|event| event["reason"] == REVIEW_GAPS);
+    let word_options = wait.and_then(|event| word_reply_options(run, event));
+    let protected_wait = wait.filter(|event| event["reason"] == "protected change");
+    (input.check_reply_open)(journal, id)?;
+    if let Some(waiting) = wait.filter(|event| is_apply_refusal(event)) {
+        let reason = waiting["reason"]
+            .as_str()
+            .expect("apply refusal has a reason");
+        if let Some(next) = waiting["next"].as_str() {
+            return fail(format!("Reply needs an owner question. {next}"));
+        }
+        return fail(format!(
+            "Reply needs an owner question. Resolve the {reason}, then run {} or close the run.",
+            resume_command(id)
+        ));
+    }
+    if let Some(waiting) = wait.filter(|event| event["reason"] == PRIVACY_GATE) {
+        if reply.allow_files.is_some() || reply.answered.is_some() || reply.no_new_decisions {
+            return fail("Privacy choices use only --file; path approval is a separate decision.");
+        }
+        let file = reply
+            .file
+            .ok_or_else(|| GatewayError("Reply needs --file <answer.txt>.".into()))?;
+        let raw = (input.read_input)(file, false)?;
+        let form = choice_form(id, run, waiting).expect("privacy choice form");
+        let parsed = form
+            .parse(raw.as_bytes(), input.max_chars, input.max_bytes)
+            .map_err(|error| {
+                GatewayError(format!("Reply needs a valid privacy choice. {}", error.0))
+            })?;
+        let offered = waiting["lines"]
+            .as_array()
+            .ok_or_else(|| GatewayError("The privacy question has no line receipts.".into()))?;
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for value in &parsed.fields["line"] {
+            let value = value
+                .as_str()
+                .ok_or_else(|| GatewayError("Invalid line entry.".into()))?;
+            let entry = offered
+                .iter()
+                .find(|entry| {
+                    let location = format!(
+                        "{}:{}",
+                        entry["file"].as_str().unwrap_or(""),
+                        entry["line"].as_u64().unwrap_or(0)
+                    );
+                    let expected = if parsed.choice == "allow" {
+                        format!("{location}:{}", entry["digest"].as_str().unwrap_or(""))
+                    } else {
+                        location
+                    };
+                    value == expected
+                })
+                .ok_or_else(|| GatewayError("Reply names an unknown line or digest.".into()))?;
+            if !seen.insert(value.to_string()) {
+                return fail("Reply repeats a line.");
+            }
+            selected.push(entry.clone());
+        }
+        let event = json!({
+            "kind": "rerun", "step": waiting["step"], "ownerAnswer": parsed.choice,
+            "answerType": PRIVACY_GATE, "questionSeq": waiting["seq"],
+            "candidate": waiting["candidate"], "tree": waiting["tree"],
+            "round": waiting["round"], "lines": selected,
+        });
+        journal.load()?;
+        let mut result = (input.record_answer)(journal, id, event, None)?;
+        result.result["answeredQuestions"] = json!([1]);
+        return Ok(result);
+    }
+    if wait.is_some_and(|event| event["reason"] == CHECK_FIX_LIMIT && event["expertUsed"] == true)
+        && reply.file.is_none()
+    {
+        return fail(
+            "Reply needs an answer. The expert fix was used; close or redefine the package.",
+        );
+    }
+    let scope = reply
+        .allow_files
+        .map(|scope| -> Result<_> {
+            let wait = wait.ok_or_else(|| (input.no_scope_wait)(id))?;
+            Ok((wait, scope_paths(run, wait, scope)?))
+        })
+        .transpose()?;
+    let approval =
+        |journal: &Journal| scope.map(|(wait, files)| scope_approval(journal, wait, files));
+    let Some(file) = reply.file else {
+        journal.load()?;
+        let mut approval = approval(journal).expect("reply has an answer or a scope file");
+        let awaiting_reply = !wait.is_some_and(|event| event["scope"].is_array());
+        approval["kind"] = json!("scope allowed");
+        approval["awaitingReply"] = json!(awaiting_reply);
+        let mut result = json!({
+            "runId": id, "status": if awaiting_reply { "waiting" } else { "ready" },
+            "step": approval["step"], "allowFiles": approval["files"],
+        });
+        if let Some(waiting) = gap_wait {
+            let gaps = waiting["gaps"].as_array().expect("waiting review gaps");
+            result["remainingGaps"] = json!(gap_ids(gaps).collect::<Vec<_>>());
+        } else if !awaiting_reply {
+            result["answeredQuestions"] = json!([1]);
+        } else if word_options.is_some()
+            || wait.is_some_and(|event| event["questionCount"].as_u64() == Some(1))
+        {
+            result["remainingQuestions"] = json!([1]);
+        } else if let Some(question) = wait.and_then(|event| event["question"].as_str()) {
+            result["remainingQuestion"] = json!(question);
+        }
+        journal.append(approval)?;
+        return Ok(Exit { result, code: 0 });
+    };
+    if let Some(waiting) = protected_wait {
+        if reply.answered.is_some() || reply.no_new_decisions || reply.allow_files.is_some() {
+            return fail("Reply needs either drop in the answer file or --allow-files with the proposed paths.");
+        }
+        let answer = (input.read_input)(file, false)?.trim().to_ascii_lowercase();
+        if answer != "drop" {
+            return fail("Reply needs drop in the answer file. You can also approve the proposed paths with --allow-files or close the run.");
+        }
+        journal.load()?;
+        journal.append(json!({
+            "kind": "protected dropped", "step": waiting["step"], "round": waiting["round"],
+            "paths": waiting["scope"],
+        }))?;
+        return Ok(Exit {
+            result: json!({"runId": id, "status": "ready", "step": waiting["step"], "answeredQuestions": [1]}),
+            code: 0,
+        });
+    }
+    if let Some(waiting) = wait.filter(|event| event["reason"] == CHECK_FIX_LIMIT) {
+        if reply.answered.is_some() || reply.no_new_decisions {
+            return fail("Reply needs a check-fix answer.");
+        }
+        let raw = (input.read_input)(file, false)?;
+        if raw.len() > input.max_bytes
+            || raw.chars().count() > input.max_chars
+            || raw.contains('\0')
+        {
+            return fail("Reply needs an answer within the input limits and without NUL.");
+        }
+        let parsed = check_fix_snapshot(run, waiting, Some(&raw))
+            .1
+            .expect("supplied reply")
+            .map_err(|why| GatewayError(format!("Reply needs {why}")))?;
+        let mut event = json!({ "step": waiting["step"], "round": waiting["round"],
+            "privacyCycle": waiting["privacyCycle"], "fixesUsed": waiting["fixesUsed"], "questionSeq": waiting["seq"] });
+        let (direction, field) = match parsed {
+            CheckFixReply::Grant { turns, direction } => {
+                event["kind"] = json!("writer grant");
+                event["grantType"] = json!("check fixes");
+                event["ownerAnswer"] = json!("fix");
+                event["turns"] = json!(turns);
+                (direction, "fixDirection")
+            }
+            CheckFixReply::Expert { model, direction } => {
+                let pick = if model.is_none() && waiting["expertModel"].is_object() {
+                    Ok(Pick::from_json(&waiting["expertModel"]))
+                } else {
+                    expert_pick(config, run, model.as_deref())
+                }
+                .map_err(|why| {
+                    GatewayError(format!("Reply needs an available expert model: {why}"))
+                })?;
+                event["kind"] = json!("rerun");
+                event["answerType"] = json!(CHECK_FIX_LIMIT);
+                event["ownerAnswer"] = json!("expert");
+                event["expertModel"] = pick.to_json();
+                (direction, "expertDirection")
+            }
+        };
+        if let Some(direction) = direction {
+            let scrubber = Scrubber::new(config)?;
+            event[field] = json!(scrubber.text(&direction, &(input.private_places)(config, run)));
+        }
+        journal.load()?;
+        let approval = approval(journal);
+        let mut exit = (input.record_answer)(journal, id, event, approval)?;
+        exit.result["answeredQuestions"] = json!([1]);
+        return Ok(exit);
+    }
+    if let Some(waiting) = wait.filter(|waiting| choice_form(id, run, waiting).is_some()) {
+        if reply.answered.is_some() || reply.no_new_decisions {
+            return fail("--answered and --no-new-decisions apply only to design-brief.");
+        }
+        let raw = (input.read_input)(file, false)?;
+        let form = choice_form(id, run, waiting).expect("choice form");
+        // Old word-only replies accepted surrounding whitespace. Keep that form
+        // while validating the complete file limits before trimming it.
+        let legacy_word = form.choices.iter().any(|choice| {
+            choice.argument.is_none() && choice.name.eq_ignore_ascii_case(raw.trim())
+        });
+        if raw.len() > input.max_bytes
+            || raw.chars().count() > input.max_chars
+            || raw.contains('\0')
+        {
+            return fail("Reply needs an answer within the input limits and without NUL.");
+        }
+        let parsed = form
+            .parse(
+                if legacy_word { raw.trim() } else { &raw }.as_bytes(),
+                input.max_chars,
+                input.max_bytes,
+            )
+            .map_err(|error| {
+                if waiting["reason"] == REVIEW_ROUND_LIMIT {
+                    let rendered = form.render(input.max_chars, input.max_bytes);
+                    GatewayError(format!(
+                        "Reply needs a valid answer. {}\n\n{}",
+                        error.0,
+                        rendered["template"].as_str().unwrap_or("")
+                    ))
+                } else {
+                    GatewayError(format!("Reply needs a valid answer. {}", error.0))
+                }
+            })?;
+        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
+        if waiting["reason"] == REVIEW_ROUND_LIMIT {
+            event["answerType"] = json!(REVIEW_ROUND_LIMIT);
+            event["round"] = waiting["round"].clone();
+            if parsed.choice == "expert" {
+                let requested = parsed
+                    .fields
+                    .get("model")
+                    .and_then(|v| v.first())
+                    .and_then(Value::as_str);
+                let pick = if requested.is_none() && waiting["expertModel"].is_object() {
+                    Ok(Pick::from_json(&waiting["expertModel"]))
+                } else {
+                    expert_pick(config, run, requested)
+                }
+                .map_err(|why| {
+                    GatewayError(format!(
+                        "Reply needs an available expert model: {why}\n\n{}",
+                        form.render(input.max_chars, input.max_bytes)["template"]
+                            .as_str()
+                            .unwrap_or("")
+                    ))
+                })?;
+                event["expertModel"] = pick.to_json();
+            }
+        }
+        if let Some(direction) = parsed
+            .fields
+            .get("direction")
+            .and_then(|values| values.first())
+            .and_then(Value::as_str)
+        {
+            let scrubber = Scrubber::new(config)?;
+            let field = if waiting["reason"] == REVIEW_ROUND_LIMIT {
+                "expertDirection"
+            } else {
+                "writerDirection"
+            };
+            event[field] = json!(scrubber.text(direction, &(input.private_places)(config, run)));
+        }
+        if waiting["reason"] == NOT_CONVERGING {
+            event["attempt"] = waiting["attempt"].clone();
+        }
+        journal.load()?;
+        let approval = approval(journal);
+        let mut exit = (input.record_answer)(journal, id, event, approval)?;
+        exit.result["answeredQuestions"] = json!([1]);
+        return Ok(exit);
+    }
+    if let Some(waiting) = gap_wait {
+        // Validate the entire gap reply before appending or repairing the journal.
+        if reply.answered.is_some() || reply.no_new_decisions {
+            return fail("--answered and --no-new-decisions apply only to design-brief.");
+        }
+        let gaps = waiting["gaps"].as_array().expect("waiting review gaps");
+        let answer = (input.read_input)(file, false)?;
+        let mut decisions =
+            gap_decisions(&answer, gaps).map_err(|error| invalid_gap_reply(gaps, error))?;
+        let scrubber = Scrubber::new(config)?;
+        let places = (input.private_places)(config, run);
+        for decision in &mut decisions {
+            decision.material = scrubber.text(decision.material.trim_end_matches('\n'), &places);
+        }
+        let step = &waiting["step"];
+        journal.load()?;
+        let event = json!({
+            "kind": "rerun", "step": step, "attempt": waiting["attempt"],
+            "ownerAnswer": decisions.iter().map(GapDecision::to_json).collect::<Vec<_>>(),
+        });
+        let approval = approval(journal);
+        let mut result = (input.record_answer)(journal, id, event, approval)?;
+        result.result["answeredGaps"] = json!(decisions
+            .iter()
+            .map(|decision| &decision.id)
+            .collect::<Vec<_>>());
+        cut("review gap reply");
+        return Ok(result);
+    }
+    journal.load()?;
+    let approval = approval(journal);
+    record_standard_reply(journal, file, approval)
+}
