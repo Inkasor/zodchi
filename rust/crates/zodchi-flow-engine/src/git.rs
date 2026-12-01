@@ -46,6 +46,32 @@ fn trace_batch(expression: &str, started: std::time::Instant, at: &std::panic::L
     }
 }
 
+/// Dispatch records are separate from process starts, including a local hit in the program backend.
+fn trace_dispatch(operation: &str, selected: Backend, rejection: Option<&str>) {
+    if std::env::var("ZODCHI_GIT_TRACE_DISPATCH").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(file) = std::env::var_os("ZODCHI_GIT_TRACE") else {
+        return;
+    };
+    let backend = match selected {
+        Backend::Program => "program",
+        Backend::Gix => "gix",
+        Backend::Both => "both",
+    };
+    let line = serde_json::json!({
+        "pid": std::process::id(), "via": "dispatch", "operation": operation,
+        "backend": backend, "fast_hit": rejection.is_none(), "rejection": rejection,
+    });
+    if let Ok(mut out) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
 fn compare_backend<T: std::fmt::Debug + PartialEq>(
     operation: &str,
     answer: T,
@@ -977,9 +1003,30 @@ mod reader_tests {
 
     #[test]
     fn blob_hash_oracle_is_read_only() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../.agent-tmp")
-            .join(format!("gix-blob-{:08x}", rand::random::<u32>()));
+        const CHILD: &str = "ZODCHI_BLOB_ORACLE_DIR";
+        let Some(dir) = std::env::var_os(CHILD) else {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../.agent-tmp")
+                .join(format!("gix-blob-{:08x}", rand::random::<u32>()));
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                    child.env_remove(key);
+                }
+            }
+            let status = child
+                .args(["--exact", "git::reader_tests::blob_hash_oracle_is_read_only"])
+                .env(CHILD, &dir)
+                .env("GIT_CONFIG_GLOBAL", dir.join("missing-global"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Blob Oracle")
+                .env("GIT_COMMITTER_NAME", "Blob Oracle")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
         let git = Git::new(&dir);
         git.run(&["init", "-q", "--object-format=sha1"]).unwrap();
@@ -990,6 +1037,8 @@ mod reader_tests {
                     .unwrap()
                     .to_string();
             assert_eq!(direct, expected);
+            assert_eq!(git.blob_of_local(bytes).unwrap(), expected);
+            assert_eq!(git.blob_of_with_backend(bytes, Backend::Program).unwrap(), expected);
             assert_eq!(
                 git.blob_of_with_backend(bytes, Backend::Both).unwrap(),
                 expected
@@ -2740,33 +2789,75 @@ impl Git {
 
     #[track_caller]
     fn blob_of_with_backend(&self, bytes: &[u8], selected: Backend) -> Result<String> {
-        if selected != Backend::Program {
-            // Avoid claiming equivalence when repository selection or configuration can be
-            // redirected by Git's environment. Discovery failures also retain Git's errors.
-            let redirected = std::env::vars_os().any(|(key, _)| {
-                key.to_string_lossy()
-                    .to_ascii_uppercase()
-                    .starts_with("GIT_")
-            });
-            if !redirected {
-                if let Ok(repo) = gix::discover(&self.root) {
-                    if repo.object_hash() == gix::hash::Kind::Sha1 {
-                        if let Ok(id) = gix::objs::compute_hash(
-                            repo.object_hash(),
-                            gix::objs::Kind::Blob,
-                            bytes,
-                        ) {
-                            let answer = id.to_string();
-                            if selected == Backend::Gix {
-                                return Ok(answer);
-                            }
-                            return compare_backend("blob_of", answer, self.blob_of_program(bytes));
-                        }
-                    }
+        match self.blob_of_local(bytes) {
+            Ok(answer) => {
+                trace_dispatch("blob_of", selected, None);
+                if selected == Backend::Both {
+                    compare_backend("blob_of", answer, self.blob_of_program(bytes))
+                } else {
+                    Ok(answer)
                 }
             }
+            Err(reason) => {
+                trace_dispatch("blob_of", selected, Some(&reason));
+                self.blob_of_program(bytes)
+            }
         }
-        self.blob_of_program(bytes)
+    }
+
+    fn blob_of_local(&self, bytes: &[u8]) -> std::result::Result<String, String> {
+        // Identities cannot select a repository. Config selectors can, so only admit
+        // the disabled system file and an absolute global file known not to exist.
+        for (key, value) in std::env::vars_os() {
+            let key = key.to_string_lossy().to_ascii_uppercase();
+            if !key.starts_with("GIT_") {
+                continue;
+            }
+            match key.as_str() {
+                "GIT_AUTHOR_NAME" | "GIT_AUTHOR_EMAIL" | "GIT_AUTHOR_DATE"
+                | "GIT_COMMITTER_NAME" | "GIT_COMMITTER_EMAIL" | "GIT_COMMITTER_DATE" => continue,
+                "GIT_CONFIG_NOSYSTEM" if value == "1" => continue,
+                "GIT_CONFIG_GLOBAL" => {
+                    let path = Path::new(&value);
+                    if path.is_absolute()
+                        && std::fs::symlink_metadata(path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            return Err(format!("environment: {key}"));
+        }
+
+        // Discovery can walk out of an empty .git directory. Require the actual
+        // worktree and git directory, comparing physical paths for Windows too.
+        let root = std::fs::canonicalize(&self.root).map_err(|_| "unresolved worktree")?;
+        let git_dir = root.join(".git");
+        if !git_dir.is_dir() || !self.full_ownership_trust() {
+            return Err("not an owned conventional worktree".into());
+        }
+        let repo = gix::discover(&root).map_err(|_| "repository discovery failed")?;
+        let worktree = repo.workdir().and_then(|path| std::fs::canonicalize(path).ok());
+        if worktree.as_deref() != Some(root.as_path())
+            || std::fs::canonicalize(repo.git_dir()).ok().as_deref() != Some(git_dir.as_path())
+        {
+            return Err("repository layout mismatch".into());
+        }
+        let kind = repo.object_hash();
+        let config = repo.config_snapshot();
+        if kind != gix::hash::Kind::Sha1
+            || config.string("extensions.objectFormat").is_some()
+            || !config
+                .string("core.repositoryFormatVersion")
+                .is_some_and(|version| version.to_string() == "0")
+        {
+            return Err("not a conventional SHA-1 repository format".into());
+        }
+        gix::objs::compute_hash(kind, gix::objs::Kind::Blob, bytes)
+            .map(|id| id.to_string())
+            .map_err(|_| "blob hash failed".into())
     }
 
     #[track_caller]
