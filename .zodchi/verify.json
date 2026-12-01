@@ -10,8 +10,7 @@
     "version": 1,
     "package": [
       "node scripts/check.mjs",
-      "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner",
-      "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --test check_slots"
+      "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner"
     ],
     "integration": {
       "areas": [
@@ -101,7 +100,7 @@
           "cargo": ["zodchi-flow-engine"],
           "e2e": ["flow-check-slot"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow-engine --lib",
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow-engine --lib --test check_slots",
             "node scripts/e2e.mjs --cargo-profile check flow-check-slot"
           ]
         },
