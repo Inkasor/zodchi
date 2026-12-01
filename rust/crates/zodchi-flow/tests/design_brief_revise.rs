@@ -490,6 +490,54 @@ fn screened_review_is_reported_without_removed_text() {
 }
 
 #[test]
+fn screened_owner_decisions_report_fields_and_request_rephrasing() {
+    let f = Fixture::new("nit");
+    let private_word = ["fixture", "hidden", "marker"].concat();
+    fs::write(f.root.join("zodchi/private-words.txt"), format!("{private_word}\n")).unwrap();
+    let hidden = ["api", "_key", " = ", "\"fixture", "-value\""].concat();
+    let mut candidate = draft("Original candidate.");
+    candidate["ownerDecisions"] = json!([
+        {"question": format!("{private_word}\n{hidden}"), "options": ["One", "Two"], "default": "One"},
+        {"question": "Which option?", "options": ["One", hidden], "default": "One"},
+        {"question": format!("Which scope?\n{private_word}"), "options": ["One", "Two"], "default": "One"},
+        {"question": "Which clean option?", "options": ["One", "Two"], "default": "One"}
+    ]);
+    f.answer("draft", candidate);
+    let file = f.root.join("args.json");
+    fs::write(&file, json!({"label":"limit", "goal":"Document the limit.", "repos":[f.repo], "out":f.root.join("brief.md"), "questions":[{"question":"Which value is exported?", "files":["limit.mjs"]}]}).to_string()).unwrap();
+    let waiting = f.flow(&["design-brief", "--args", file.to_str().unwrap()], None, 2);
+    assert_eq!(waiting["status"], "waiting");
+    assert_eq!(waiting["ownerDecisions"][0]["question"], "Question 1 withheld by screening.");
+    assert_eq!(waiting["ownerDecisions"][0]["screened"], true);
+    assert_eq!(waiting["ownerDecisions"][1]["options"], json!(["One"]));
+    assert_eq!(waiting["ownerDecisions"][1]["screened"], true);
+    assert_eq!(waiting["ownerDecisions"][1]["withheldOptions"], 1);
+    assert_eq!(waiting["ownerDecisions"][2]["question"], "Which scope?\n");
+    assert!(waiting["ownerDecisions"][2]["screened"].is_null());
+    assert!(waiting["ownerDecisions"][3]["screened"].is_null());
+    let next = "Rephrase each screened owner decision in your reply.";
+    assert_eq!(waiting["next"], next);
+    let question = waiting["question"].as_str().unwrap();
+    let notice = waiting["decisionScreening"].as_str().unwrap();
+    assert!(question.contains(next) && question.contains(notice));
+    assert!(notice.contains("3 field(s)") && notice.contains("ownerDecisions[1].question (credential, private-word)"));
+    assert!(notice.contains("ownerDecisions[2].options[2]") && notice.contains("ownerDecisions[3].question"));
+    assert!(!question.contains("[removed by screening:"));
+    let id = waiting["runId"].as_str().unwrap();
+    let events = f.events(id);
+    let event = events.iter().rev().find(|event| event["kind"] == "waiting").unwrap();
+    assert_eq!(event["question"], waiting["question"]);
+    let hidden_value = ["fixture", "-value"].concat();
+    for serialized in [waiting.to_string(), serde_json::to_string(&events).unwrap()] {
+        assert!(!serialized.contains(&private_word));
+        assert!(!serialized.contains(&hidden_value));
+    }
+    let repeated = f.flow(&["design-brief", "--resume", id], None, 2);
+    assert_eq!(repeated["question"], waiting["question"]);
+    assert_eq!(repeated["decisionScreening"], waiting["decisionScreening"]);
+}
+
+#[test]
 fn approved_review_reports_screening_and_clean_approval_is_unchanged() {
     for screened in [false, true] {
         let f = Fixture::new("nit");

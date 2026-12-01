@@ -302,6 +302,10 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
             Next::Wait(step) => {
                 let draft = &steps[step];
                 let path = journal.write_text(&format!("{step}.md"), &brief(&run, draft))?;
+                let mut context = context;
+                if let Some(screening) = decision_screening(step, draft) {
+                    context["decisionScreening"] = json!(screening);
+                }
                 return wait_for_owner(
                     &mut journal,
                     step,
@@ -867,6 +871,33 @@ fn next_step<'a>(
     unreachable!("the final review produces an outcome")
 }
 
+fn decision_screening(step: &str, draft: &Value) -> Option<String> {
+    let mut fields: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for entry in draft["rejectedLines"].as_array().into_iter().flatten() {
+        if let (Some(field), Some(reason)) =
+            (entry["field"].as_str(), entry["reason"].as_str())
+        {
+            if field.starts_with("ownerDecisions[") {
+                fields.entry(field).or_default().insert(reason);
+            }
+        }
+    }
+    (!fields.is_empty()).then(|| {
+        format!(
+            "Decision screening removed text from {} field(s): {}.",
+            fields.len(),
+            fields
+                .into_iter()
+                .map(|(field, reasons)| format!(
+                    "{step}: {field} ({})",
+                    reasons.into_iter().collect::<Vec<_>>().join(", ")
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })
+}
+
 fn review_screening(steps: &Map<String, Value>) -> Option<String> {
     let mut fields: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
     for (step, review) in steps
@@ -900,6 +931,121 @@ fn review_screening(steps: &Map<String, Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn test_scrubber() -> engine::input_common::Scrubber {
+        let config = Config {
+            root: None,
+            jobs_dir: None,
+            home: std::env::temp_dir().join(format!(
+                "zodchi-design-brief-no-denylist-{}",
+                std::process::id()
+            )),
+            roles_dir: PathBuf::new(),
+            codex_bin: PathBuf::new(),
+            accounts: Vec::new(),
+            max_parallel_jobs: 1,
+            standalone: false,
+        };
+        engine::input_common::Scrubber::new(&config).unwrap()
+    }
+
+    fn sensitive_line() -> String {
+        ["api", "_key", " = ", "\"fixture", "-value\""].concat()
+    }
+
+    #[test]
+    fn draft_screening_distinguishes_withheld_and_partial_fields() {
+        let scrubber = test_scrubber();
+        let supplied = BTreeSet::new();
+        let mut screening = AnswerScreening {
+            scrubber: &scrubber,
+            places: &[],
+            public: false,
+            supplied: &supplied,
+            rejected: Vec::new(),
+        };
+        let hidden = sensitive_line();
+        let partial = format!("Which scope?\n{hidden}");
+        let mut draft = json!({
+            "markdown": "# Brief\n\n## Review boundary\nScope.\n\n## Checks\nCheck it.",
+            "ownerDecisions": [
+                {"question": hidden, "options": ["One", "Two"], "default": "One"},
+                {"question": "Which option?", "options": ["One", hidden], "default": "One"},
+                {"question": partial, "options": ["One", "Two"], "default": "One"},
+                {"question": "Which clean option?", "options": ["One", "Two"], "default": "One"},
+                {"question": "Which remaining option?", "options": ["One", "Two", hidden], "default": hidden},
+                {"question": "Which partial option?", "options": ["One", format!("Two\n{hidden}")], "default": "One"}
+            ],
+            "unverified": [hidden, format!("Keep this.\n{hidden}")]
+        });
+        screen_draft(&mut draft, &mut screening).unwrap();
+        let decisions = draft["ownerDecisions"].as_array().unwrap();
+        assert_eq!(decisions[0]["question"], "Question 1 withheld by screening.");
+        assert_eq!(decisions[0]["screened"], true);
+        assert_eq!(decisions[0]["default"], Value::Null);
+        assert_eq!(decisions[1]["options"], json!(["One"]));
+        assert_eq!(decisions[1]["screened"], true);
+        assert_eq!(decisions[1]["withheldOptions"], 1);
+        assert_eq!(decisions[2]["question"], "Which scope?\n");
+        assert!(decisions[2]["screened"].is_null());
+        assert!(decisions[3]["screened"].is_null());
+        assert_eq!(decisions[4]["options"], json!(["One", "Two"]));
+        assert_eq!(decisions[4]["default"], Value::Null);
+        assert!(decisions[4]["screened"].is_null());
+        assert_eq!(decisions[5]["options"], json!(["One", "Two\n"]));
+        assert!(decisions[5]["screened"].is_null());
+        assert_eq!(draft["unverified"], json!(["Keep this.\n"]));
+        assert!(!draft.to_string().contains(&hidden));
+    }
+
+    #[test]
+    fn screening_lists_and_plans_drop_only_wholly_removed_fields() {
+        let scrubber = test_scrubber();
+        let supplied = BTreeSet::new();
+        let mut screening = AnswerScreening {
+            scrubber: &scrubber,
+            places: &[],
+            public: false,
+            supplied: &supplied,
+            rejected: Vec::new(),
+        };
+        let hidden = sensitive_line();
+        let mut review = json!({"verdict": "blocked", "summary": "Review.", "findings": [],
+            "notVerified": [hidden, format!("Still open.\n{hidden}"), "Clean."]});
+        screen_review(&mut review, &mut screening).unwrap();
+        assert_eq!(review["notVerified"], json!(["Still open.\n", "Clean."]));
+        let material = json!({"questions": [], "extracts": {}, "sources": []});
+        let mut plan = json!({"questions": [
+            {"question": hidden, "files": []},
+            {"question": format!("Useful question?\n{hidden}"), "files": []},
+            {"question": "Clean question?", "files": []}
+        ]});
+        validate_plan(&material, &mut plan, &mut screening).unwrap();
+        assert_eq!(plan["questions"].as_array().unwrap().len(), 2);
+        assert_eq!(plan["questions"][0]["question"], "Useful question?\n");
+
+        let mut facts = json!({"facts": [], "unknowns": [hidden]});
+        assert!(screen_unknowns(&mut facts, &mut screening).is_err());
+        let mut facts = json!({"facts": [{"claim": "A fact."}], "unknowns": [hidden, "Open."]});
+        screen_unknowns(&mut facts, &mut screening).unwrap();
+        assert_eq!(facts["withheldUnknowns"], 1);
+        assert_eq!(facts["unknowns"], json!(["Open.", "Some unresolved points were withheld by screening."]));
+    }
+
+    #[test]
+    fn decision_notice_counts_fields_not_reasons() {
+        let draft = json!({"rejectedLines": [
+            {"field": "ownerDecisions[1].question", "reason": "private-word"},
+            {"field": "ownerDecisions[1].question", "reason": "credential"},
+            {"field": "ownerDecisions[1].question", "reason": "credential"},
+            {"field": "ownerDecisions[2].options[2]", "reason": "private-word"},
+            {"field": "markdown", "reason": "credential"}
+        ]});
+        assert_eq!(decision_screening("draft", &draft).as_deref(), Some(
+            "Decision screening removed text from 2 field(s): draft: ownerDecisions[1].question (credential, private-word); draft: ownerDecisions[2].options[2] (private-word)."
+        ));
+    }
 
     #[test]
     fn review_screening_counts_fields_once_and_sorts_reasons() {
@@ -979,6 +1125,10 @@ fn wait_for_owner(
         prompt.push('\n');
         prompt.push_str(next);
         result["next"] = json!(next);
+    }
+    if let Some(screening) = result["decisionScreening"].as_str() {
+        prompt.push('\n');
+        prompt.push_str(screening);
     }
     if !journal.last_event().is_some_and(|event| {
         event["kind"] == "waiting" && event["step"] == step && event["decisions"] == *questions
@@ -1358,16 +1508,39 @@ fn screen_unknowns(
     Ok(())
 }
 
-fn screen_field(value: &mut Value, field: &str, screening: &mut AnswerScreening<'_>) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldScreening {
+    Unchanged,
+    Partial,
+    Withheld,
+}
+
+fn screen_field(
+    value: &mut Value,
+    field: &str,
+    screening: &mut AnswerScreening<'_>,
+) -> FieldScreening {
     let Some(text) = value.as_str() else {
-        return false;
+        return FieldScreening::Unchanged;
     };
+    let start = screening.rejected.len();
     let visible = screening.keep_lines(field, text);
-    if visible == text {
-        return false;
+    let rejected = &screening.rejected[start..];
+    if rejected.is_empty() {
+        return FieldScreening::Unchanged;
     }
+    let has_remaining_text = text.split_inclusive('\n').enumerate().any(|(index, line)| {
+        !line.trim().is_empty()
+            && !rejected
+                .iter()
+                .any(|entry| entry["line"].as_u64() == Some((index + 1) as u64))
+    });
     *value = json!(visible);
-    true
+    if has_remaining_text {
+        FieldScreening::Partial
+    } else {
+        FieldScreening::Withheld
+    }
 }
 
 fn screen_list(items: &mut Vec<Value>, field: &str, screening: &mut AnswerScreening<'_>) -> usize {
@@ -1375,9 +1548,9 @@ fn screen_list(items: &mut Vec<Value>, field: &str, screening: &mut AnswerScreen
     let mut changed = 0;
     items.retain_mut(|item| {
         index += 1;
-        let withheld = screen_field(item, &format!("{field}[{index}]"), screening);
-        changed += withheld as usize;
-        !withheld || item.as_str().is_some_and(|text| !text.trim().is_empty())
+        let outcome = screen_field(item, &format!("{field}[{index}]"), screening);
+        changed += (outcome != FieldScreening::Unchanged) as usize;
+        outcome != FieldScreening::Withheld
     });
     changed
 }
@@ -1386,10 +1559,10 @@ fn screen_draft(
     answer: &mut Value,
     screening: &mut AnswerScreening<'_>,
 ) -> std::result::Result<(), String> {
-    let markdown = answer["markdown"].as_str().expect("normalized Markdown");
-    let visible = screening.keep_lines("markdown", markdown);
-    if visible != markdown {
-        if !visible
+    let outcome = screen_field(&mut answer["markdown"], "markdown", screening);
+    if outcome != FieldScreening::Unchanged {
+        let visible = answer["markdown"].as_str().expect("normalized Markdown");
+        if outcome == FieldScreening::Withheld || !visible
             .lines()
             .map(str::trim)
             .any(|line| !line.is_empty() && !REQUIRED_HEADINGS.contains(&line))
@@ -1412,15 +1585,11 @@ fn screen_draft(
     {
         let index = index + 1;
         let field = format!("ownerDecisions[{index}]");
-        let changed = screen_field(
+        let question_withheld = screen_field(
             &mut item["question"],
             &format!("{field}.question"),
             screening,
-        );
-        let question_withheld = changed
-            && item["question"]
-                .as_str()
-                .is_some_and(|text| text.trim().is_empty());
+        ) == FieldScreening::Withheld;
         screen_field(&mut item["default"], &format!("{field}.default"), screening);
         let options = item["options"].as_array_mut().expect("validated options");
         let prior_options = options.len();
@@ -1490,7 +1659,7 @@ fn screen_review(
                 value,
                 &format!("findings[{}].{field}", index + 1),
                 screening,
-            ) && was_blocking
+            ) != FieldScreening::Unchanged && was_blocking
             {
                 // Screening finding text must never turn a blocking review into approval.
                 *value = json!("important");
@@ -1711,7 +1880,9 @@ fn validate_plan(
                     .as_str()
                     .expect("screened question")
                     .trim_end();
-                if !changed || requested["question"].as_str().map(str::trim_end) != Some(question) {
+                if changed == FieldScreening::Unchanged
+                    || requested["question"].as_str().map(str::trim_end) != Some(question)
+                {
                     return Err(format!(
                         "{field}.question must match the supplied question."
                     ));
@@ -1719,11 +1890,13 @@ fn validate_plan(
                 item["question"] = requested["question"].clone();
             }
         } else {
-            screen_field(
+            if screen_field(
                 &mut item["question"],
                 &format!("{field}.question"),
                 screening,
-            );
+            ) == FieldScreening::Withheld {
+                item["question"] = Value::Null;
+            }
         }
         if has_repos {
             // Guessed paths outside the pinned inventory cannot supply evidence.
