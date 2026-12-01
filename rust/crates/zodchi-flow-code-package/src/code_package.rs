@@ -16,6 +16,13 @@ mod privacy;
     dead_code,
     reason = "reviewer repairs have no production caller until the opt-in round is wired"
 )]
+mod review_repair_checks;
+#[cfg(test)]
+mod review_repair_checks_tests;
+#[allow(
+    dead_code,
+    reason = "reviewer repairs have no production caller until the opt-in round is wired"
+)]
 mod review_repair_effects;
 #[cfg(test)]
 mod review_repair_effects_tests;
