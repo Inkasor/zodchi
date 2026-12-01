@@ -3,6 +3,8 @@
 mod land;
 mod recovery;
 mod runner;
+#[cfg(test)]
+mod withdraw_tests;
 pub(crate) use land::land;
 pub(crate) use recovery::resolve_head;
 pub(crate) use runner::{drain, PRIVATE_PREFIX};

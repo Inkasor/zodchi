@@ -299,6 +299,7 @@ fn control_help_uses_the_public_command_forms() {
                 "--drain refs/heads/<branch>",
                 "--skip <run-id>",
                 "--replace <run-id> --with <approved-run-id>",
+                "--withdraw <run-id>",
             ],
         ),
         (

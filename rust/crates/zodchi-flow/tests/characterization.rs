@@ -610,6 +610,7 @@ fn cli_catalog_controls_and_invalid_calls() {
             "       zodchi flow integrate --drain refs/heads/<branch>\n",
             "       zodchi flow integrate --skip <run-id> --onto refs/heads/<branch> --reason <text>\n",
             "       zodchi flow integrate --replace <run-id> --with <approved-run-id> --onto refs/heads/<branch> --reason <text>\n",
+            "       zodchi flow integrate --withdraw <run-id> --onto refs/heads/<branch> --reason <text>\n",
             "       zodchi flow land <ref> [--expect <commit>]
 ",
             "       zodchi flow land <queue-ref> --onto refs/heads/<branch> --tip <commit>\n",

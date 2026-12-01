@@ -137,6 +137,7 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow integrate --drain refs/heads/<branch>
        zodchi flow integrate --skip <run-id> --onto refs/heads/<branch> --reason <text>
        zodchi flow integrate --replace <run-id> --with <approved-run-id> --onto refs/heads/<branch> --reason <text>
+       zodchi flow integrate --withdraw <run-id> --onto refs/heads/<branch> --reason <text>
        zodchi flow land <ref> [--expect <commit>]
        zodchi flow land <queue-ref> --onto refs/heads/<branch> --tip <commit>
        zodchi flow wave validate <plan>
