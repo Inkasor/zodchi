@@ -1,3 +1,6 @@
+use super::review_repair_writer::{
+    rr_writer_approved, rr_writer_receipt, RrWriterBinding, RrWriterReceipt,
+};
 use super::*;
 
 // Resolve the expert against the reviewer already pinned for this run. This is
@@ -255,10 +258,35 @@ impl Run {
         round: u32,
         template: &str,
         vars: Vec<(&str, String)>,
-        mut extra: Vec<(String, Vec<u8>)>,
+        extra: Vec<(String, Vec<u8>)>,
         failed_tree: Option<&str>,
         expert: Option<&Value>,
     ) -> Step<Patch> {
+        self.writer_turn_with_repair(
+            step,
+            round,
+            template,
+            vars,
+            extra,
+            failed_tree,
+            expert,
+            None,
+        )
+        .map(|(patch, _)| patch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn writer_turn_with_repair(
+        &mut self,
+        step: &str,
+        round: u32,
+        template: &str,
+        vars: Vec<(&str, String)>,
+        mut extra: Vec<(String, Vec<u8>)>,
+        failed_tree: Option<&str>,
+        expert: Option<&Value>,
+        repair: Option<&RrWriterBinding<'_>>,
+    ) -> Step<(Patch, Option<RrWriterReceipt>)> {
         self.step = step.to_string();
         if matches!(step, "write" | "expert round") && self.history.is_object() {
             extra.push((
@@ -267,7 +295,12 @@ impl Run {
             ));
         }
         if self.args.agent && expert.is_none() && !step.starts_with("privacy revise ") {
-            return self.agent_turn(step, round, vars, extra);
+            return if repair.is_some() {
+                self.agent_turn_inner(step, round, vars, extra, repair)
+            } else {
+                self.agent_turn(step, round, vars, extra)
+                    .map(|patch| (patch, None))
+            };
         }
         // A recorded answer or request is replayed or polled before anything is read from the live work tree.
         let attempt = self.attempt(step);
@@ -279,8 +312,60 @@ impl Run {
             (|| -> Result<ScreenedPrompt> {
                 let scrubber = Scrubber::new(&self.cfg)?;
                 let places = self.private_places();
-                let (files, attached, mut omissions) =
-                    self.files_view(&scrubber, failed_tree, &self.writer_files(round))?;
+                let writer_files = if let Some(binding) = repair {
+                    let mut paths: Vec<_> = binding.claimed.keys().cloned().collect();
+                    paths.extend(rr_writer_approved(&self.journal, binding)?);
+                    paths
+                } else {
+                    self.writer_files(round)
+                };
+                let (files, attached, mut omissions) = if let Some(binding) = repair {
+                    let mut lines = Vec::new();
+                    let mut attached = Vec::new();
+                    let mut omissions = Vec::new();
+                    for (index, path) in writer_files.iter().enumerate() {
+                        if let Some((_, reason)) = scrubber.input_withholdings(path).next() {
+                            omissions.push(format!(
+                                "claimed file #{} (file name, {})",
+                                index + 1,
+                                reason.reason()
+                            ));
+                            continue;
+                        }
+                        let Some((mode, kind, id)) = self.git.entry_at(binding.tree, path)? else {
+                            lines.push(writer_file_line(path, None, ""));
+                            continue;
+                        };
+                        if (mode != "100644" && mode != "100755") || kind != "blob" {
+                            return fail("Invalid repair writer tree entry.");
+                        }
+                        let bytes = self.git.show(binding.tree, path)?.ok_or_else(|| {
+                            GatewayError("Missing repair writer tree blob.".into())
+                        })?;
+                        let withheld = if bytes.contains(&0) {
+                            Vec::new()
+                        } else {
+                            withheld_input_lines(&scrubber, &bytes, &self.allowed_input_digests)
+                        };
+                        let (bytes, note) = if withheld.is_empty() {
+                            (bytes, "")
+                        } else {
+                            let preview = if self.step.starts_with("privacy revise ") {
+                                privacy_preview(&self.id, path, &bytes, &withheld)?
+                            } else {
+                                Scrubber::redact_lines(&String::from_utf8_lossy(&bytes), &withheld)
+                                    .into_bytes()
+                            };
+                            (preview, " (screened preview. Use only visible text in exact old fragments. \
+                            Give complete replacement content to remove or replace withheld lines.)")
+                        };
+                        lines.push(writer_file_line(path, Some(&id), note));
+                        attached.push((path.clone(), bytes));
+                    }
+                    (lines.join("\n"), attached, omissions)
+                } else {
+                    self.files_view(&scrubber, failed_tree, &writer_files)?
+                };
                 omissions.extend(self.withheld_brief(&scrubber));
                 if !omissions.is_empty() {
                     return Ok(ScreenedPrompt::Withheld(omissions));
@@ -315,6 +400,9 @@ impl Run {
                 );
             }
             Err(e) => {
+                if repair.is_some() {
+                    return self.rr_writer_evidence(step, Err(e));
+                }
                 // A binary claimed file cannot be shown to the expert.
                 self.out
                     .insert("stoppedAt".into(), json!(format!("context at {step}: {e}")));
@@ -340,6 +428,12 @@ impl Run {
                 None,
                 |v| patch::parse(v).map(|_| ()),
             )?
+        };
+        let receipt = if let Some(binding) = repair {
+            let result = rr_writer_receipt(&self.journal, binding, step, attempt, &data);
+            Some(self.rr_writer_evidence(step, result)?)
+        } else {
+            None
         };
         let p = patch::parse(&data).expect("validated");
         if p.status == "done" && !p.changes.is_empty() {
@@ -374,7 +468,7 @@ impl Run {
         if !self.questions.is_empty() {
             self.out.insert("questions".into(), json!(self.questions));
         }
-        Ok(p)
+        Ok((p, receipt))
     }
 
     #[allow(clippy::too_many_arguments)]

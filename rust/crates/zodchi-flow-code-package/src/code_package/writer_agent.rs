@@ -1,3 +1,7 @@
+use super::review_repair_writer::{
+    rr_verify_writer_snapshot, rr_writer_approved, rr_writer_receipt, RrWriterBinding,
+    RrWriterReceipt,
+};
 use super::*;
 
 // Include clean tracked files as well as dirty and claimed paths. A recreated
@@ -168,8 +172,64 @@ impl Run {
     }
 
     pub(super) fn writer_snapshot(&mut self, step: &str, round: u32) -> Step<Value> {
+        self.writer_snapshot_with_baseline(step, round, None)
+    }
+
+    fn writer_snapshot_with_baseline(
+        &mut self,
+        step: &str,
+        round: u32,
+        expected_tree: Option<&str>,
+    ) -> Step<Value> {
+        if expected_tree.is_some() {
+            let prepared: Vec<_> = self
+                .journal
+                .events()
+                .iter()
+                .filter(|event| event["kind"] == "writer prepared" && event["step"] == step)
+                .collect();
+            let bound = self
+                .journal
+                .events()
+                .iter()
+                .find(|event| event["kind"] == "rr writer bound" && event["step"] == step)
+                .and_then(|event| event["seq"].as_u64())
+                .unwrap_or(0);
+            if prepared.len() > 1
+                || prepared.first().is_some_and(|event| {
+                    event["round"] != round
+                        || event["attempt"] != 1
+                        || event["seq"].as_u64().unwrap_or(0) <= bound
+                })
+            {
+                return self.rr_writer_evidence(step, fail("Invalid repair writer preparation."));
+            }
+            if prepared.is_empty()
+                && self.journal.events().iter().any(|event| {
+                    event["step"].as_str().is_some_and(|turn| {
+                        turn == step || turn.starts_with(&format!("{step} continue "))
+                    }) && matches!(
+                        event["kind"].as_str(),
+                        Some(
+                            "intent"
+                                | "submitted"
+                                | "done"
+                                | "writer turn started"
+                                | "safety blocked"
+                        )
+                    )
+                })
+            {
+                return self.rr_writer_evidence(step, fail("Missing repair writer workspace."));
+            }
+        }
         if let Some(saved) = self.journal.last("writer prepared", step, 1) {
-            return Ok(saved["snapshot"].clone());
+            let snapshot = saved["snapshot"].clone();
+            if let Some(tree) = expected_tree {
+                let verified = rr_verify_writer_snapshot(tree, &snapshot);
+                self.rr_writer_evidence(step, verified)?;
+            }
+            return Ok(snapshot);
         }
         self.owns(step)?;
         let setup_step = format!("setup {step}");
@@ -191,6 +251,10 @@ impl Run {
             &scratch,
         );
         let prepared = self.infra(step, prepared)?;
+        if let Some(tree) = expected_tree {
+            let verified = rr_verify_writer_snapshot(tree, &prepared);
+            self.rr_writer_evidence(step, verified)?;
+        }
         let mut event = json!({ "kind": "writer prepared", "step": step, "round": round, "attempt": 1, "snapshot": prepared });
         if has_setup {
             // One receipt admits both the snapshot and the setup. A continuation only reuses a prepared workspace.
@@ -577,15 +641,35 @@ impl Run {
         vars: Vec<(&str, String)>,
         extra: Vec<(String, Vec<u8>)>,
     ) -> Step<Patch> {
-        let apply_step = format!("apply {step}");
+        self.agent_turn_inner(step, round, vars, extra, None)
+            .map(|(patch, _)| patch)
+    }
+
+    pub(super) fn agent_turn_inner(
+        &mut self,
+        step: &str,
+        round: u32,
+        vars: Vec<(&str, String)>,
+        extra: Vec<(String, Vec<u8>)>,
+        repair: Option<&RrWriterBinding<'_>>,
+    ) -> Step<(Patch, Option<RrWriterReceipt>)> {
+        let apply_step = repair.map_or_else(
+            || format!("apply {step}"),
+            |binding| binding.apply_step.clone(),
+        );
         // A recorded plan is already validated. Reconcile it without collecting
         // changes against a checkout that the interrupted apply may have updated.
-        let planned = self.done(&apply_step).is_some()
-            || self
-                .journal
-                .last("intent", &apply_step, self.attempt(&apply_step))
-                .is_some();
-        let snapshot = self.writer_snapshot(step, round)?;
+        let planned = repair.is_none()
+            && (self.done(&apply_step).is_some()
+                || self
+                    .journal
+                    .last("intent", &apply_step, self.attempt(&apply_step))
+                    .is_some());
+        let snapshot = if let Some(binding) = repair {
+            self.writer_snapshot_with_baseline(step, round, Some(binding.tree))?
+        } else {
+            self.writer_snapshot(step, round)?
+        };
         let root = if planned {
             PathBuf::new()
         } else {
@@ -594,7 +678,14 @@ impl Run {
         };
         let mut writer = self.writer.clone();
         let output_schema = schema(agent::SCHEMA);
-        let allowed = self.writer_files(round);
+        let allowed = if let Some(binding) = repair {
+            let approved = rr_writer_approved(&self.journal, binding);
+            let mut paths: Vec<_> = binding.claimed.keys().cloned().collect();
+            paths.extend(self.rr_writer_evidence(step, approved)?);
+            paths
+        } else {
+            self.writer_files(round)
+        };
         let boundary = agent_boundary(&allowed);
         let notes = vars
             .into_iter()
@@ -739,21 +830,35 @@ impl Run {
                         }),
                     )?;
                     let outside = continuation_snapshot_changes(&before_source, &after_source);
-                    let approval = self.approved_paths(round);
+                    if let Some(binding) = repair {
+                        self.rr_writer_verify(binding)?;
+                    }
+                    let approval = if let Some(binding) = repair {
+                        let approved = rr_writer_approved(&self.journal, binding);
+                        self.rr_writer_evidence(&turn, approved)?
+                    } else {
+                        self.approved_paths(round)
+                    };
                     let mut scope = self.claimed.clone();
                     let dirty = self.infra(&turn, Git::new(&root).dirty())?;
-                    scope.extend(
-                        dirty
-                            .into_iter()
-                            .filter(|path| self.scope_allows(&approval, path)),
-                    );
+                    scope.extend(dirty.into_iter().filter(|path| {
+                        if repair.is_some() {
+                            approval.contains(path)
+                        } else {
+                            self.scope_allows(&approval, path)
+                        }
+                    }));
                     if !(same_turn && prior["result"]["status"] == "done") {
                         match Git::with_preview(|| {
                             agent::changes(&root, &self.git, &snapshot, &scope)
                         }) {
                             Ok(agent::Changes::Scoped(_)) => {}
                             Ok(agent::Changes::Outside(paths)) => {
-                                return self.scope_decision(&apply_step, &turn, round, &paths);
+                                return if let Some(binding) = repair {
+                                    self.rr_writer_scope_wait(binding, &turn, &paths)
+                                } else {
+                                    self.scope_decision(&apply_step, &turn, round, &paths)
+                                };
                             }
                             Err(error) => return self.infra(&turn, Err(error)),
                         }
@@ -804,11 +909,14 @@ impl Run {
                             .as_str()
                             .or(previous_summary.as_deref())
                             .unwrap_or("");
-                        let prompt = format!(
+                        let mut prompt = format!(
                             "Step: {turn} (code-package v1, run {})\n\nContinue the assigned writer task in the same conversation. Workspace root: {}. Files changed outside the writer since the last turn: {}. Preserve completed work and report the remaining work.\n\n{turn_budget}\n\nPrevious summary: {}",
                             self.id, root.display(), scrubber.text(&if outside.is_empty() { "none".into() } else { outside.join(", ") }, &self.private_places()),
                             scrubber.text(summary, &self.private_places())
                         );
+                        if repair.is_some() {
+                            prompt.push_str(&format!("\n\nAllowed files: {}", allowed.join(", ")));
+                        }
                         self.record_writer_start(step, &turn, round, &root, &allowed)?;
                         Some(prompt)
                     }
@@ -993,8 +1101,21 @@ impl Run {
                     continue;
                 }
             }
+            let receipt = if status != "more" || !questions.is_empty() {
+                if let Some(binding) = repair {
+                    let receipt = rr_writer_receipt(&self.journal, binding, &turn, attempt, &data);
+                    Some(self.rr_writer_evidence(&turn, receipt)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut changes = Vec::new();
             if status == "done" && questions.is_empty() && !planned {
+                if let Some(binding) = repair {
+                    self.rr_writer_verify(binding)?;
+                }
                 let before = self.infra(
                     &turn,
                     snapshot["before"].as_object().ok_or_else(|| {
@@ -1046,19 +1167,30 @@ impl Run {
                 if !conflicts.is_empty() {
                     return self.wait_for_claim(&apply_step, round, conflicts, owners);
                 }
-                let approval = self.approved_paths(round);
+                let approval = if let Some(binding) = repair {
+                    let approved = rr_writer_approved(&self.journal, binding);
+                    self.rr_writer_evidence(&turn, approved)?
+                } else {
+                    self.approved_paths(round)
+                };
                 let mut paths = self.claimed.clone();
-                paths.extend(
-                    outside
-                        .into_iter()
-                        .filter(|path| self.scope_allows(&approval, path)),
-                );
+                paths.extend(outside.into_iter().filter(|path| {
+                    if repair.is_some() {
+                        approval.contains(path)
+                    } else {
+                        self.scope_allows(&approval, path)
+                    }
+                }));
                 let observed =
                     Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &paths));
                 match observed {
                     Ok(agent::Changes::Scoped(scoped)) => changes = scoped,
                     Ok(agent::Changes::Outside(paths)) => {
-                        return self.scope_decision(&apply_step, &turn, round, &paths)
+                        return if let Some(binding) = repair {
+                            self.rr_writer_scope_wait(binding, &turn, &paths)
+                        } else {
+                            self.scope_decision(&apply_step, &turn, round, &paths)
+                        }
                     }
                     Err(error) => {
                         return self.wait_apply_refusal(
@@ -1109,13 +1241,16 @@ impl Run {
             if done {
                 gateway::delete_writer_threads(&mut self.journal, Some((step, round)));
             }
-            return Ok(Patch {
-                status: if done { "done" } else { "blocked" }.into(),
-                summary,
-                changes,
-                unverified: vec![],
-                questions,
-            });
+            return Ok((
+                Patch {
+                    status: if done { "done" } else { "blocked" }.into(),
+                    summary,
+                    changes,
+                    unverified: vec![],
+                    questions,
+                },
+                receipt,
+            ));
         }
     }
 }
