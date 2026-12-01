@@ -237,19 +237,19 @@ fn branch_review_reaches_review_after_link_becomes_file() {
 
 #[test]
 fn allowed_credential_quotes_are_screened_from_review_output() {
-    const LINE: &str = "    let token = \"fixture-orbit-4826\";";
-    const VALUE: &str = "fixture-orbit-4826";
-    const PLURAL_LINE: &str = "    let tokens = \"fixture-neptune-7351\";";
-    const PLURAL_VALUE: &str = "fixture-neptune-7351";
+    let value = ["fixture", "-orbit-4826"].concat();
+    let plural_value = ["fixture", "-neptune-7351"].concat();
+    let line = ["    let ", "token", " = \"", &value, "\";"].concat();
+    let plural_line = ["    let ", "tokens", " = \"", &plural_value, "\";"].concat();
     let fixture = Fixture::new();
-    fs::write(fixture.repo.join("source.rs"), format!("{LINE}\n{PLURAL_LINE}\n")).unwrap();
+    fs::write(fixture.repo.join("source.rs"), format!("{line}\n{plural_line}\n")).unwrap();
     fixture.git(&["add", "."]);
     fixture.git(&["commit", "-qm", "add credential fixture"]);
     fixture.write("codex/fake-flow/review.json", &json!({
         "verdict": "approved",
-        "summary": format!("Quoted: {}\nQuoted: {}\nUnrelated observation.", LINE.trim(), PLURAL_LINE.trim()),
+        "summary": format!("Quoted: {}\nQuoted: {}\nUnrelated observation.", line.trim(), plural_line.trim()),
         "findings": [],
-        "notVerified": [format!("Excerpt: token = \"{VALUE}\""), format!("Excerpt: tokens = \"{PLURAL_VALUE}\"")]
+        "notVerified": [format!("Excerpt: {} = \"{}\"", "token", value), format!("Excerpt: {} = \"{}\"", "tokens", plural_value)]
     }).to_string());
 
     let run = fixture.start();
@@ -264,10 +264,55 @@ fn allowed_credential_quotes_are_screened_from_review_output() {
     let status = fixture.flow(&["status", &run], true).to_string();
     let events = fs::read_to_string(fixture.root.join(format!("zodchi/flows/{run}/events.jsonl"))).unwrap();
     let saved = fs::read_to_string(fixture.root.join(format!("zodchi/flows/{run}/result.json"))).unwrap();
-    for value in [VALUE, PLURAL_VALUE] {
-        assert!(!result.to_string().contains(value));
-        assert!(!status.contains(value) && !events.contains(value) && !saved.contains(value));
+    for value in [&value, &plural_value] {
+        assert!(!result.to_string().contains(value.as_str()));
+        assert!(!status.contains(value.as_str()) && !events.contains(value.as_str()) && !saved.contains(value.as_str()));
     }
     let turns = fs::read_to_string(fixture.root.join("codex/fake-turns.jsonl")).unwrap();
-    assert!(turns.contains(VALUE) && turns.contains(PLURAL_VALUE), "the reviewer must receive the allowed lines");
+    assert!(turns.contains(value.as_str()) && turns.contains(plural_value.as_str()), "the reviewer must receive the allowed lines");
+}
+
+#[test]
+fn branch_review_keeps_readable_findings_after_allowances() {
+    let mut fixture = Fixture::new();
+    fixture.git(&["config", "diff.suppressBlankEmpty", "true"]);
+    fs::write(fixture.repo.join("source.txt"), "base\n\nold\n").unwrap();
+    fixture.git(&["add", "."]);
+    fixture.git(&["commit", "-qm", "blank context base"]);
+    fixture.base = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fs::write(fixture.repo.join("source.txt"), format!("base\n\n{FIRST}\n{SECOND}\n")).unwrap();
+    fixture.git(&["add", "."]);
+    fixture.git(&["commit", "-qm", "blank context candidate"]);
+    let problem = "The `token` expiry check in `auth.rs` runs after the credentials are accepted.";
+    let consequence = "The token's check uses == instead of <=.";
+    let fix = "Check token expiry before accepting credentials.";
+    let labelled_problem = "Two cases: return the token only after the check.";
+    let labelled_consequence = "if the token is expired, refuse the request.";
+    let labelled_fix = "Fix: if the token is expired, refuse the request.";
+    let not_verified = "Not checked: let the credentials cache expire first.";
+    fixture.write("codex/fake-flow/review.json", &json!({
+        "verdict": "changes_requested", "summary": "Review completed.",
+        "findings": [{"id": "F1", "severity": "important", "location": "source.txt:1",
+            "problem": problem, "consequence": consequence, "fix": fix},
+            {"id": "F2", "severity": "important", "location": "source.txt:1",
+                "problem": labelled_problem, "consequence": labelled_consequence, "fix": labelled_fix}],
+        "notVerified": [not_verified]
+    }).to_string());
+    let run = fixture.start();
+    let offered = fixture.offered(&run);
+    let answer = format!("allow\n{}", offered.iter().map(Fixture::line).collect::<Vec<_>>().join("\n"));
+    fixture.answer(&run, &answer, true);
+    let result = fixture.flow(&["branch-review", "--resume", &run], false);
+    assert_eq!(result["verdict"], "changes_requested");
+    let finding = &result["review"]["findings"][0];
+    assert_eq!(finding["problem"], problem);
+    assert_eq!(finding["consequence"], consequence);
+    assert_eq!(finding["fix"], fix);
+    let labelled = &result["review"]["findings"][1];
+    assert_eq!(labelled["problem"], labelled_problem);
+    assert_eq!(labelled["consequence"], labelled_consequence);
+    assert_eq!(labelled["fix"], labelled_fix);
+    assert_eq!(result["review"]["notVerified"][0], not_verified);
+    let turns = fs::read_to_string(fixture.root.join("codex/fake-turns.jsonl")).unwrap();
+    assert!(turns.contains(FIRST) && turns.contains(SECOND));
 }

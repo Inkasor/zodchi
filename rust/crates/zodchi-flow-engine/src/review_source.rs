@@ -19,14 +19,64 @@ const LITERAL: &str = "[literal withheld]";
 // An approved line may reach a reviewer but must not be echoed into records.
 pub fn scrub_review(value: &mut Value, scrubber: &Scrubber, places: &[(String, &str)], lines: &[String]) {
     fn clean(text: &str, scrubber: &Scrubber, places: &[(String, &str)], lines: &[String]) -> String {
-        let (screened, _) = screen_with_locations(text, &[], scrubber, places);
-        let mut text = scrubber.text(&screened, places);
+        fn reconstructed(code: &str, scrubber: &Scrubber, quoted: bool) -> String {
+            let trimmed = code.trim();
+            let assignment = trimmed.split_once('=').is_some_and(|(left, right)| {
+                let name = left.trim();
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !right.starts_with('=')
+            });
+            if checks::credential_line(trimmed) {
+                if let Some(screened) = source_line(code) {
+                    return screened;
+                }
+                if trimmed.starts_with("//") || (quoted && trimmed.starts_with('#')) || assignment {
+                    return screen_with_locations(trimmed, &[], scrubber, &[]).0;
+                }
+            }
+            code.to_owned()
+        }
+
+        let mut text = text.to_owned();
         for line in lines {
             for spelling in [line.as_str(), line.trim_end_matches('\r'), line.trim()] {
                 if !spelling.is_empty() { text = text.replace(spelling, "[withheld line]"); }
             }
         }
-        text
+        let mut fenced = false;
+        let screened: Vec<_> = scrubber.design_lines(&text).map(|(line, reason)| {
+            let fence = line.trim_start().starts_with("```");
+            let quoted = fenced;
+            if fence { fenced = !fenced; }
+            if let Some(reason) = reason {
+                reason.marker().to_owned()
+            } else if fence {
+                line.to_owned()
+            } else {
+                // Screen code on its own, so quoted identifiers do not turn prose
+                // into a source line. Also handle an unquoted excerpt after a label.
+                let whole = reconstructed(line, scrubber, quoted);
+                if whole != line {
+                    whole
+                } else {
+                    let mut parts = line.split('`');
+                    let mut result = parts.next().unwrap_or("").to_owned();
+                    for (index, part) in parts.enumerate() {
+                        result.push('`');
+                        if index % 2 == 0 { result.push_str(&reconstructed(part, scrubber, true)); }
+                        else { result.push_str(part); }
+                    }
+                    if let Some((label, excerpt)) = result.split_once(':') {
+                        let screened = reconstructed(excerpt, scrubber, quoted);
+                        if screened != excerpt {
+                            return format!("{label}: {}", screened.trim_start());
+                        }
+                    }
+                    result
+                }
+            }
+        }).collect();
+        checks::screen_paths(screened.iter().map(String::as_str), places)
     }
     match value {
         Value::String(text) => *text = clean(text, scrubber, places, lines),
@@ -143,31 +193,35 @@ pub fn branch_privacy(
 }
 
 fn hunk_start(header: &str) -> Option<(usize, usize)> {
+    let ((base, _), (candidate, _)) = hunk_ranges(header)?;
+    Some((base, candidate))
+}
+
+fn hunk_ranges(header: &str) -> Option<((usize, usize), (usize, usize))> {
     let mut fields = header.strip_prefix("@@ ")?.split_ascii_whitespace();
-    let start = |field: &str, prefix: char| {
-        field
-            .strip_prefix(prefix)?
-            .split(',')
-            .next()?
-            .parse::<usize>()
-            .ok()
+    let range = |field: &str, prefix: char| {
+        let mut parts = field.strip_prefix(prefix)?.split(',');
+        let start = parts.next()?.parse::<usize>().ok()?;
+        let count = match parts.next() { Some(count) => count.parse::<usize>().ok()?, None => 1 };
+        if parts.next().is_some() || (start == 0 && count != 0) || start.checked_add(count).is_none() { return None; }
+        Some((start, count))
     };
-    let base = start(fields.next()?, '-')?;
-    let candidate = start(fields.next()?, '+')?;
+    let base = range(fields.next()?, '-')?;
+    let candidate = range(fields.next()?, '+')?;
     (fields.next()? == "@@").then_some((base, candidate))
 }
 
 fn hunk_line((base, candidate): &mut (usize, usize), line: &str) -> Option<FileLine> {
-    match *line.as_bytes().first()? {
-        b'-' => {
+    match line.as_bytes().first() {
+        Some(b'-') => {
             let location = FileLine::Base(*base);
             *base += 1;
             Some(location)
         }
-        b'+' | b' ' => {
+        Some(b'+' | b' ') | None => {
             let location = FileLine::Candidate(*candidate);
             *candidate += 1;
-            *base += line.starts_with(' ') as usize;
+            *base += (line.is_empty() || line.starts_with(' ')) as usize;
             Some(location)
         }
         _ => None,
@@ -260,6 +314,49 @@ fn marker_path(value: &str, prefix: &str, path: &str) -> bool {
     })
 }
 
+fn empty_blob(id: &str) -> bool {
+    const EMPTY: [&str; 2] = [
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+    ];
+    id.len() >= 7 && EMPTY.iter().any(|empty| empty.starts_with(id))
+}
+
+fn text_hunks(lines: &[&str]) -> bool {
+    let mut remaining: Option<(usize, usize)> = None;
+    let mut marker_sides = None;
+    let (mut old_ended, mut new_ended) = (false, false);
+    let mut changed = false;
+    for line in lines {
+        if line.starts_with("@@ ") {
+            if remaining.is_some_and(|counts| counts != (0, 0)) { return false; }
+            let Some(((_, old_count), (_, new_count))) = hunk_ranges(line) else { return false };
+            if old_count == 0 && new_count == 0 { return false; }
+            remaining = Some((old_count, new_count));
+            marker_sides = None;
+        } else if *line == "\\ No newline at end of file" {
+            let Some((old, new)) = marker_sides.take() else { return false };
+            old_ended |= old;
+            new_ended |= new;
+        } else {
+            let Some((old, new)) = remaining.as_mut() else { return false };
+            let (old_used, new_used) = match line.as_bytes().first() {
+                Some(b' ') | None => (1, 1),
+                Some(b'-') => (1, 0),
+                Some(b'+') => (0, 1),
+                _ => return false,
+            };
+            if (old_used != 0 && old_ended) || (new_used != 0 && new_ended) { return false; }
+            changed |= old_used != new_used;
+            let (Some(next_old), Some(next_new)) = (old.checked_sub(old_used), new.checked_sub(new_used)) else { return false };
+            *old = next_old;
+            *new = next_new;
+            marker_sides = Some((old_used != 0, new_used != 0));
+        }
+    }
+    remaining == Some((0, 0)) && changed
+}
+
 fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mode: &str, old_id: &str, new_id: &str, kind: char) -> bool {
     if !lines.first().is_some_and(|line| section_path(line, old, new)) { return false; }
     let mut index = false;
@@ -269,12 +366,29 @@ fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mod
     let mut to = false;
     let mut old_marker = false;
     let mut new_marker = false;
-    for line in &lines[1..] {
+    let mut content = false;
+    for (offset, line) in lines[1..].iter().enumerate() {
         if line.starts_with("@@ ") {
-            if !old_marker || !new_marker || hunk_start(line).is_none() { return false; }
+            if !old_marker || !new_marker || !text_hunks(&lines[offset + 1..]) { return false; }
+            content = true;
             break;
         }
-        if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") { break; }
+        if line.starts_with("Binary files ") {
+            let valid = [true, false].into_iter().any(|quote| {
+                let before = if old_mode == "000000" { "/dev/null".to_owned() } else { patch_path("a/", old, quote) };
+                let after = if new_mode == "000000" { "/dev/null".to_owned() } else { patch_path("b/", new, quote) };
+                *line == format!("Binary files {before} and {after} differ")
+            });
+            if !valid || offset + 2 != lines.len() { return false; }
+            content = true;
+            break;
+        }
+        if *line == "GIT binary patch" {
+            let payload = &lines[offset + 2..];
+            if payload.len() < 2 || !["literal ", "delta "].iter().any(|prefix| payload[0].strip_prefix(*prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))) || payload[1].is_empty() { return false; }
+            content = true;
+            break;
+        }
         if let Some(mode) = line.strip_prefix("deleted file mode ").or_else(|| line.strip_prefix("old mode ")) {
             if old_header || mode != old_mode { return false; }
             old_header = true;
@@ -303,6 +417,8 @@ fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mod
         } else if let Some(path) = line.strip_prefix("+++ ") {
             if new_marker || (if new_mode == "000000" { path != "/dev/null" } else { !marker_path(path, "b/", new) }) { return false; }
             new_marker = true;
+        } else if !line.starts_with("similarity index ") && !line.starts_with("dissimilarity index ") {
+            return false;
         }
     }
     let headers = match kind {
@@ -311,7 +427,9 @@ fn section_matches(lines: &[&str], old: &str, new: &str, old_mode: &str, new_mod
         'R' | 'C' => from && to && (old_mode == new_mode || (old_header && new_header)),
         _ => if old_mode == new_mode { !old_header && !new_header } else { old_header && new_header },
     };
-    headers && old_marker == new_marker && (index || old_id == new_id)
+    let empty_change = (kind == 'A' && empty_blob(new_id)) || (kind == 'D' && empty_blob(old_id));
+    headers && old_marker == new_marker && (index || old_id == new_id || empty_change)
+        && (content || old_id == new_id || empty_change)
 }
 
 /// Candidate coordinates of added regular-text lines in a Git diff whose raw
@@ -757,6 +875,130 @@ mod tests {
         assert!(added_candidate_lines(diff, &non_regular, raw)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn changed_sections_require_complete_hunks() {
+        let repo = Repo::new();
+        repo.entry("entry.txt", "100644", b"one\ntwo\nthree\n");
+        let base = repo.commit(None);
+        repo.entry("entry.txt", "100644", b"one\nchanged\nthree\nlast");
+        let head = repo.commit(Some(&base));
+        let (diff, raw) = repo.diff(&base, &head, false);
+        assert!(aligned(&diff, &raw).is_some(), "{diff}");
+        let header_only = diff.split("--- ").next().unwrap();
+        assert!(aligned(header_only, &raw).is_none());
+        assert!(aligned(&diff.replace("+changed\n", ""), &raw).is_none());
+        assert!(aligned(&diff.replace("+changed\n", "+changed\n+extra\n"), &raw).is_none());
+        assert!(aligned(&diff.replace("@@ -1,3 +1,4 @@", "@@ -1,3,2 +1,4 @@"), &raw).is_none());
+        assert!(aligned(&format!("{header_only}--- a/entry.txt\n+++ b/entry.txt\n@@ -0,0 +0,0 @@\n"), &raw).is_none());
+        assert!(aligned(&format!("{header_only}--- a/entry.txt\n+++ b/entry.txt\n@@ -1 +1 @@\n one\n"), &raw).is_none());
+        assert!(aligned(&diff.replace("+changed\n", "+changed\n\\ No newline at end of file\n"), &raw).is_none());
+        assert!(aligned(&diff.replace("\\ No newline at end of file\n", "\\ No newline at end of file\n\\ No newline at end of file\n"), &raw).is_none());
+    }
+
+    #[test]
+    fn empty_files_and_multiple_hunks_align() {
+        let repo = Repo::new();
+        repo.entry("empty-deleted.txt", "100644", b"");
+        let before = (0..30).map(|n| format!("line {n}\n")).collect::<String>();
+        repo.entry("entry.txt", "100644", before.as_bytes());
+        let base = repo.commit(None);
+        repo.git(&["update-index", "--force-remove", "empty-deleted.txt"]);
+        repo.entry("empty-added.txt", "100644", b"");
+        let after = before.replace("line 1\n", "first change\n").replace("line 28\n", "second change\n");
+        repo.entry("entry.txt", "100644", after.as_bytes());
+        let head = repo.commit(Some(&base));
+        let (diff, raw) = repo.diff(&base, &head, false);
+        assert_eq!(diff.matches("@@ -").count(), 2, "{diff}");
+        let added = aligned(&diff, &raw).expect("empty files and both hunks align");
+        assert_eq!(added, HashSet::from([("entry.txt".to_owned(), 2), ("entry.txt".to_owned(), 29)]));
+        assert!(aligned(&diff.replace("+second change\n", ""), &raw).is_none());
+        assert!(aligned(&diff.replace("+first change\n", "+first change\n+extra\n"), &raw).is_none());
+    }
+
+    #[test]
+    fn suppressed_blank_context_preserves_alignment_and_locations() {
+        let repo = Repo::new();
+        repo.git(&["config", "diff.suppressBlankEmpty", "true"]);
+        repo.entry("entry.txt", "100644", b"first\n\nold\n");
+        let base = repo.commit(None);
+        let changed = ["// ", "token", " reference"].concat();
+        repo.entry("entry.txt", "100644", format!("first\n\n{changed}\n").as_bytes());
+        let head = repo.commit(Some(&base));
+        let (diff, raw) = repo.diff(&base, &head, false);
+        assert!(diff.contains(" first\n\n-old\n"), "{diff:?}");
+        assert_eq!(aligned(&diff, &raw).unwrap(), HashSet::from([("entry.txt".to_owned(), 3)]));
+        assert!(aligned(&diff.replace(" first\n\n-old", " first\n-old"), &raw).is_none());
+        let files = [File { path: "entry.txt", regular: true }];
+        let (_, omissions) = screen_with_locations(&diff, &files, &Scrubber::with_private_words(""), &[]);
+        assert!(omissions.iter().any(|omission| matches!(omission.file_line, Some(FileLine::Candidate(3)))));
+    }
+
+    #[test]
+    fn no_newline_markers_cover_both_sides() {
+        let repo = Repo::new();
+        repo.entry("entry.txt", "100644", b"before");
+        let base = repo.commit(None);
+        repo.entry("entry.txt", "100644", b"after");
+        let head = repo.commit(Some(&base));
+        let (diff, raw) = repo.diff(&base, &head, false);
+        assert_eq!(diff.matches("\\ No newline at end of file").count(), 2);
+        assert_eq!(aligned(&diff, &raw).unwrap(), HashSet::from([("entry.txt".to_owned(), 1)]));
+        assert!(aligned(&diff.replace("+after\n", "+after\n+extra\n"), &raw).is_none());
+    }
+
+    #[test]
+    fn review_prose_uses_answer_screening_and_hides_approved_lines() {
+        let word = ["hushed", "asteroid"].join("-");
+        let scrubber = Scrubber::with_private_words(&word);
+        let path = ["private", "location"].join("-");
+        let places = [(path.clone(), "<private-path>")];
+        let allowed = ["    ordinary ", "quoted line"].concat();
+        let cr_allowed = ["    another ", "quoted line\r"].concat();
+        let other = ["tokens", " = ", "\"", "fixture", "-planet-7351", "\""].concat();
+        let reconstructed = ["`// ", "token", " reference`"].concat();
+        let fenced_comment = ["# ", "token", " reference"].concat();
+        let secret = ["Bearer", " ", "fixture", "-orbit-4826"].concat();
+        let problem = "The `token` expiry check in `auth.rs` runs after the credentials are accepted.";
+        let consequence = "The token's check uses == instead of <=.";
+        let fix = "Check token expiry before accepting credentials.";
+        let heading = "# Token expiry and credentials";
+        let prose = [
+            "Fix: if the token is expired, refuse the request.",
+            "Note: return the token only after the check.",
+            "Not checked: let the credentials cache expire first.",
+            "if the token is expired, refuse the request.",
+            "return the token only after the check.",
+        ];
+        let excerpt_value = ["fixture", "-mercury-1294"].concat();
+        let excerpt = ["Quoted: let ", "token", " = \"", &excerpt_value, "\";"].concat();
+        let plural_excerpt = ["Quoted: let ", "tokens", " = \"", &excerpt_value, "\";"].concat();
+        let assignment = ["Excerpt: ", "tokens", " = \"", &excerpt_value, "\""].concat();
+        let screened_excerpt = ["Quoted: let ", "tokens", " = \"", LITERAL, "\";"].concat();
+        let mut value = json!({"finding": {"problem": problem, "consequence": consequence, "fix": fix},
+            "heading": heading, "inline": format!("Reconstructed: {reconstructed} in the finding."),
+            "fenced": format!("```shell\n{fenced_comment}\n```"),
+            "prose": prose, "excerpts": [excerpt, plural_excerpt, assignment],
+            "quotes": [allowed, format!("  {}", allowed.trim()), format!("{}\r", allowed), cr_allowed.trim_end_matches('\r'), other, reconstructed, word, path, secret]});
+        scrub_review(&mut value, &scrubber, &places, &[allowed.clone(), cr_allowed.clone()]);
+        assert_eq!(value["finding"]["problem"], problem);
+        assert_eq!(value["finding"]["consequence"], consequence);
+        assert_eq!(value["finding"]["fix"], fix);
+        assert_eq!(value["heading"], heading);
+        for (actual, expected) in value["prose"].as_array().unwrap().iter().zip(prose) {
+            assert_eq!(actual.as_str().unwrap(), expected);
+        }
+        assert!(!value["excerpts"].to_string().contains(&excerpt_value));
+        assert_eq!(value["excerpts"][1], screened_excerpt);
+        assert!(!value["inline"].as_str().unwrap().contains(reconstructed.as_str()));
+        assert!(!value["fenced"].as_str().unwrap().contains(fenced_comment.as_str()));
+        for quote in value["quotes"].as_array().unwrap().iter().take(4) {
+            assert!(quote.as_str().unwrap().contains("[withheld line]"));
+            assert!(!quote.as_str().unwrap().contains(allowed.trim()));
+        }
+        let result = value.to_string();
+        for withheld in [&other, &reconstructed, &word, &path, &secret] { assert!(!result.contains(withheld.as_str())); }
     }
 
     #[test]
