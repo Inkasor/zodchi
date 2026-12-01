@@ -126,6 +126,7 @@ pub(crate) struct Reply<'a> {
     pub allow_files: Option<&'a str>,
     pub answered: Option<&'a str>,
     pub no_new_decisions: bool,
+    pub(crate) context: Vec<&'a str>,
 }
 
 pub(crate) struct ReplyRun<'a> {
@@ -172,6 +173,10 @@ pub fn reply(id: &str, args: &[String]) -> Result<Exit> {
                         .ok_or_else(|| GatewayError("--allow-files needs a scope file.".into()))?,
                 );
             }
+            "--context" => reply.context.push(
+                args.next()
+                    .ok_or_else(|| GatewayError("--context needs a repository path.".into()))?,
+            ),
             "--answered" if reply.answered.is_none() => {
                 reply.answered = Some(args.next().ok_or_else(|| {
                     zodchi_core::util::GatewayError(
@@ -182,6 +187,9 @@ pub fn reply(id: &str, args: &[String]) -> Result<Exit> {
             "--no-new-decisions" if !reply.no_new_decisions => reply.no_new_decisions = true,
             _ => return fail(format!("Unexpected reply option {flag}.")),
         }
+    }
+    if reply.file.is_none() && !reply.context.is_empty() {
+        return fail("Reply needs --file <answer.txt> when using --context.");
     }
     if reply.file.is_none()
         && (reply.allow_files.is_none() || reply.answered.is_some() || reply.no_new_decisions)
@@ -202,7 +210,33 @@ fn record_reply(id: &str, reply: &Reply<'_>) -> Result<Exit> {
         run: &run,
     };
     let entry = registry::for_run(&run);
-    let mut exit = if let Some(handle_reply) = entry.and_then(|entry| entry.handle_reply) {
+    let mut exit = if !reply.context.is_empty() {
+        if run["workflow"] != zodchi_flow_code_package::WORKFLOW {
+            return fail("Reply needs --context at a review-gap wait.");
+        }
+        zodchi_flow_code_package::ReplyInput {
+            id,
+            config: &config,
+            run: &run,
+            file: reply.file,
+            allow_files: reply.allow_files,
+            answered: reply.answered,
+            no_new_decisions: reply.no_new_decisions,
+        }
+        .handle_with_context(
+            &mut journal,
+            &zodchi_flow_code_package::ReplyHooks {
+                check_reply_open,
+                no_scope_wait,
+                read_input,
+                private_places,
+                record_answer,
+                max_chars: MAX_TEXT_CHARS,
+                max_bytes: MAX_INPUT_BYTES,
+            },
+            &reply.context,
+        )?
+    } else if let Some(handle_reply) = entry.and_then(|entry| entry.handle_reply) {
         handle_reply(&mut journal, &target, reply)?
     } else {
         journal.load()?;

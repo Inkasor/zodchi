@@ -670,7 +670,7 @@ impl Run {
             }
             self.show_review_round(round, &outcome);
             if waiting {
-                let answer = self.review_gap_reply(round.n, &step)?;
+                let answer = self.review_gap_reply(round.n, &step, round.candidate)?;
                 if answer
                     .decisions
                     .iter()
@@ -793,7 +793,12 @@ impl Run {
         Ok(writer_findings)
     }
 
-    pub(super) fn review_gap_reply(&mut self, round: u32, review_step: &str) -> Step<GapReply> {
+    pub(super) fn review_gap_reply(
+        &mut self,
+        round: u32,
+        review_step: &str,
+        candidate: &str,
+    ) -> Step<GapReply> {
         let step = format!("{REVIEW_GAPS} {}", self.review_number);
         let attempt = self.attempt(review_step);
         if let Some(event) = self.journal.last("rerun", &step, attempt) {
@@ -842,17 +847,15 @@ impl Run {
         let question = format!(
             "The reviewer needs a decision on each of these evidence gaps.\n{}\n\n\
              For each gap, use `<gap id>: accept`, `<gap id>: attach context or verification`, or `<gap id>: review again`. \
-             Put any supporting material under that gap's line.", items.join("\n"),
+             Put any supporting material under that gap's line. Repeat --context <path> for exact repository-relative paths from the checked candidate when choosing attach context or verification.", items.join("\n"),
         );
         let gaps: Vec<_> = gaps.into_iter().map(ReviewGap::to_json).collect();
-        if !self.journal.last_event().is_some_and(|event| {
-            event["kind"] == "waiting"
-                && event["step"] == step
-                && event["attempt"] == attempt
-                && event["reason"] == REVIEW_GAPS
-        }) {
+        if self.journal.last("waiting", &step, attempt).is_none() {
+            let repo = self.git.run(&["rev-parse", "--show-toplevel"]);
+            let repo = self.infra(&step, repo)?;
             let record = self.journal.append(json!({
                 "kind": "waiting", "step": step, "round": round, "attempt": attempt, "reason": REVIEW_GAPS,
+                "candidate": candidate, "contextRepo": repo.trim(),
                 "question": question, "gaps": gaps, "options": GapOption::ALL.map(GapOption::label),
             }));
             self.infra(&step, record)?;
@@ -864,7 +867,7 @@ impl Run {
         self.out.insert(
             "next".into(),
             json!(format!(
-                "Use zodchi flow reply {} --file <text>, then resume.",
+                "Use zodchi flow reply {} --file <answer.txt> [--context <path> ...], then resume.",
                 self.id
             )),
         );

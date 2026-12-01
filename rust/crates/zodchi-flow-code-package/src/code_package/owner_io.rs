@@ -266,7 +266,7 @@ pub(super) fn answer_form(
             "kind": "review-gaps", "command": text_command,
             "gapIds": gap_ids(gaps).collect::<Vec<_>>(), "options": GapOption::ALL.map(GapOption::label),
             "template": format!("For every gap, write <gap id>: <option>, followed by optional explanation lines. Options: {}.\n{}\nAnswer file: at most {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings.", GapOption::ALL.map(GapOption::label).join(", "), gap_template(gaps)),
-            "flags": ["--allow-files <file.json> (optional scope approval)"],
+            "flags": ["--allow-files <file.json> (optional scope approval)", "--context <path> (repeat for exact repository-relative paths from the checked candidate when choosing attach context or verification)"],
             "maxChars": max_chars, "maxBytes": max_bytes,
             "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
         }));
@@ -339,12 +339,41 @@ pub fn handle_reply(
     input: &ReplyHooks,
     record_standard_reply: impl FnOnce(&mut Journal, &str, Option<Value>) -> Result<Exit>,
 ) -> Result<Exit> {
+    handle_reply_inner(journal, reply, input, &[], record_standard_reply)
+}
+
+impl ReplyInput<'_> {
+    pub fn handle_with_context(
+        self,
+        journal: &mut Journal,
+        input: &ReplyHooks,
+        context: &[&str],
+    ) -> Result<Exit> {
+        if !context.is_empty() && self.file.is_none() {
+            return fail("Reply needs --file <answer.txt> when using --context.");
+        }
+        handle_reply_inner(journal, self, input, context, |_, _, _| {
+            fail("Reply needs --context at a review-gap wait.")
+        })
+    }
+}
+
+fn handle_reply_inner(
+    journal: &mut Journal,
+    reply: ReplyInput<'_>,
+    input: &ReplyHooks,
+    context: &[&str],
+    record_standard_reply: impl FnOnce(&mut Journal, &str, Option<Value>) -> Result<Exit>,
+) -> Result<Exit> {
     let ReplyInput {
         id, config, run, ..
     } = reply;
     let events = journal.snapshot()?;
     let wait = journal::last_state_event(&events).filter(|event| event["kind"] == "waiting");
     let gap_wait = wait.filter(|event| event["reason"] == REVIEW_GAPS);
+    if !context.is_empty() && gap_wait.is_none() {
+        return fail("Reply needs --context at a review-gap wait.");
+    }
     let word_options = wait.and_then(|event| word_reply_options(run, event));
     let protected_wait = wait.filter(|event| event["reason"] == "protected change");
     (input.check_reply_open)(journal, id)?;
@@ -623,12 +652,27 @@ pub fn handle_reply(
         for decision in &mut decisions {
             decision.material = scrubber.text(decision.material.trim_end_matches('\n'), &places);
         }
+        let receipts = if context.is_empty() {
+            None
+        } else if decisions
+            .iter()
+            .any(|decision| decision.option == GapOption::Attach)
+        {
+            Some(admit_owner_review_context(
+                waiting, run, &events, context, &scrubber, &places,
+            )?)
+        } else {
+            return fail("Reply needs at least one 'attach context or verification' decision when using --context.");
+        };
         let step = &waiting["step"];
         journal.load()?;
-        let event = json!({
+        let mut event = json!({
             "kind": "rerun", "step": step, "attempt": waiting["attempt"],
             "ownerAnswer": decisions.iter().map(GapDecision::to_json).collect::<Vec<_>>(),
         });
+        if let Some(receipts) = receipts {
+            event["ownerReviewContext"] = receipts;
+        }
         let approval = approval(journal);
         let mut result = (input.record_answer)(journal, id, event, approval)?;
         result.result["answeredGaps"] = json!(decisions

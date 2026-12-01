@@ -33,9 +33,17 @@ pub(super) fn review_context(
     commit: &str,
     files: &[String],
 ) -> Result<Vec<(String, String)>> {
+    review_context_with_limit(git, commit, files, LIMIT_PROMPT / 2)
+}
+
+fn review_context_with_limit(
+    git: &Git,
+    commit: &str,
+    files: &[String],
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
     let mut context = Vec::with_capacity(files.len());
     let mut size = 0;
-    let limit = LIMIT_PROMPT / 2;
     for file in files {
         let (_, _, blob) = git
             .entry_at(commit, file)?
@@ -68,6 +76,250 @@ pub(super) fn review_context(
         context.push((file.clone(), text));
     }
     Ok(context)
+}
+
+fn valid_context_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && !path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+fn safe_context(path: &str, text: &str, scrubber: &Scrubber, places: &[(String, &str)]) -> bool {
+    if !review_source::source_path(path)
+        || scrubber.input_withholdings(path).next().is_some()
+        || scrubber.text(path, places) != path
+    {
+        return false;
+    }
+    let screened = scrubber.text(text, places);
+    if !text.is_empty() && !text.lines().eq(screened.split('\n')) {
+        return false;
+    }
+    let mut diff = String::from("diff --git a/file b/file\n@@ -0,0 +1 @@\n");
+    for line in text.lines() {
+        diff.push('+');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    let files = [review_source::File {
+        path,
+        regular: true,
+    }];
+    let (_, omissions) = review_source::screen_with_locations(&diff, &files, scrubber, places);
+    omissions.is_empty()
+}
+
+fn blob_size(git: &Git, blob: &str) -> Result<usize> {
+    let format = git.run(&["rev-parse", "--show-object-format=storage"])?;
+    let length = match format.trim() {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => return fail("Invalid owner review context receipt."),
+    };
+    if blob.len() != length || !blob.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fail("Invalid owner review context receipt.");
+    }
+    let kind = git.run(&["cat-file", "-t", blob])?;
+    if kind.trim() != "blob" {
+        return fail("Invalid owner review context receipt.");
+    }
+    git.run(&["cat-file", "-s", blob])?
+        .trim()
+        .parse()
+        .map_err(|_| GatewayError("Invalid owner review context receipt.".into()))
+}
+
+fn blob_text(git: &Git, blob: &str, size: usize) -> Result<String> {
+    let output = git.output(&["cat-file", "blob", blob], &[], None)?;
+    if !output.status.success() || output.stdout.len() != size || output.stdout.contains(&0) {
+        return fail("Invalid owner review context blob.");
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| GatewayError("Invalid owner review context blob.".into()))
+}
+
+fn owner_receipts(events: &[Value], before: Option<u64>) -> Result<Vec<(String, String)>> {
+    let mut receipts = Vec::new();
+    let mut seen = HashSet::new();
+    for event in events {
+        if event["kind"] != "rerun" {
+            continue;
+        }
+        let Some(step) = event["step"]
+            .as_str()
+            .and_then(|step| step.strip_prefix("review gaps "))
+        else {
+            continue;
+        };
+        let Some(value) = event.get("ownerReviewContext") else {
+            continue;
+        };
+        let number = step
+            .parse::<u64>()
+            .map_err(|_| GatewayError("Invalid owner review context receipt.".into()))?;
+        if before.is_some_and(|limit| number >= limit) {
+            continue;
+        }
+        for item in value
+            .as_array()
+            .ok_or_else(|| GatewayError("Invalid owner review context receipt.".into()))?
+        {
+            let path = item["path"]
+                .as_str()
+                .filter(|p| valid_context_path(p))
+                .ok_or_else(|| GatewayError("Invalid owner review context receipt.".into()))?;
+            let blob = item["blob"]
+                .as_str()
+                .ok_or_else(|| GatewayError("Invalid owner review context receipt.".into()))?;
+            if !seen.insert(path.to_string()) {
+                return fail("Invalid owner review context receipt.");
+            }
+            receipts.push((path.to_string(), blob.to_string()));
+        }
+    }
+    Ok(receipts)
+}
+
+fn load_owner_context(
+    git: &Git,
+    receipts: &[(String, String)],
+    scrubber: &Scrubber,
+    places: &[(String, &str)],
+) -> Result<Vec<(String, String)>> {
+    let mut total = 0usize;
+    let mut result = Vec::new();
+    for (path, blob) in receipts {
+        let size = blob_size(git, blob)?;
+        total = total
+            .checked_add(size)
+            .filter(|n| *n <= LIMIT_PROMPT / 2)
+            .ok_or_else(|| GatewayError("Invalid owner review context reservation.".into()))?;
+        let text = blob_text(git, blob, size)?;
+        if !safe_context(path, &text, scrubber, places) {
+            return fail("Owner review context failed screening.");
+        }
+        result.push((path.clone(), text));
+    }
+    Ok(result)
+}
+
+pub(super) fn admit_owner_review_context(
+    waiting: &Value,
+    run: &Value,
+    events: &[Value],
+    paths: &[&str],
+    scrubber: &Scrubber,
+    places: &[(String, &str)],
+) -> Result<Value> {
+    let pin_error = || GatewayError("Reply needs a checked candidate pin to use --context.".into());
+    let candidate = waiting["candidate"]
+        .as_str()
+        .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(pin_error)?;
+    let repo = waiting["contextRepo"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(pin_error)?;
+    let git = Git::new(Path::new(repo));
+    let explicit: Vec<String> = run["inputs"]["args"]["reviewContext"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let prior = owner_receipts(events, None)?;
+    let retained = load_owner_context(&git, &prior, scrubber, places)?;
+    let limit = LIMIT_PROMPT / 2;
+    let budget_error = || {
+        GatewayError(format!(
+            "Reply needs explicit and owner review context within {limit} bytes."
+        ))
+    };
+    let mut used = retained
+        .iter()
+        .try_fold(0usize, |n, (_, text)| n.checked_add(text.len()))
+        .ok_or_else(budget_error)?;
+    let explicit_files = review_context(&git, candidate, &explicit).map_err(|_| budget_error())?;
+    for (_, text) in &explicit_files {
+        used = used
+            .checked_add(text.len())
+            .filter(|n| *n <= limit)
+            .ok_or_else(budget_error)?;
+    }
+    let mut seen: HashSet<String> = explicit
+        .into_iter()
+        .chain(prior.into_iter().map(|(path, _)| path))
+        .collect();
+    let mut result = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let number = index + 1;
+        if !valid_context_path(path) {
+            return fail(format!(
+                "Reply needs --context path #{number} to be an exact repository-relative Git path."
+            ));
+        }
+        if !seen.insert((*path).to_string()) {
+            continue;
+        }
+        let regular = || {
+            GatewayError(format!(
+                "Reply needs --context path #{number} to be a regular file in the checked candidate."
+            ))
+        };
+        let out = git
+            .output(
+                &[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "-z",
+                    candidate,
+                    "--",
+                    path,
+                ],
+                &[],
+                None,
+            )
+            .map_err(|_| regular())?;
+        let entry = std::str::from_utf8(&out.stdout).map_err(|_| regular())?;
+        let (meta, actual) = entry
+            .strip_suffix('\0')
+            .and_then(|s| s.split_once('\t'))
+            .ok_or_else(regular)?;
+        let parts: Vec<_> = meta.split(' ').collect();
+        if !out.status.success()
+            || actual != *path
+            || parts.len() != 3
+            || !matches!(parts[0], "100644" | "100755")
+            || parts[1] != "blob"
+        {
+            return Err(regular());
+        }
+        let size = blob_size(&git, parts[2]).map_err(|_| regular())?;
+        used = used
+            .checked_add(size)
+            .filter(|n| *n <= limit)
+            .ok_or_else(budget_error)?;
+        let text = blob_text(&git, parts[2], size).map_err(|_| {
+            GatewayError(format!(
+                "Reply needs --context path #{number} to be UTF-8 text without NUL."
+            ))
+        })?;
+        if !safe_context(path, &text, scrubber, places) {
+            return fail(format!(
+                "Reply needs --context path #{number} that review screening does not withhold."
+            ));
+        }
+        result.push(json!({ "path": path, "blob": parts[2] }));
+    }
+    Ok(json!(result))
 }
 
 impl Run {
@@ -517,7 +769,7 @@ impl Run {
             "The base commit has no REVIEW.md: judge by the brief."
         };
         let summary = scrubber.text(summary, &places);
-        let text = render(
+        let mut text = render(
             REVIEW,
             &[
                 ("step", step.to_string()),
@@ -638,14 +890,47 @@ impl Run {
                 json!({ "decisions": decisions }).to_string().into_bytes(),
             ));
         }
+        let receipts = owner_receipts(self.journal.events(), Some(u64::from(n)))?;
+        let owner = load_owner_context(&self.git, &receipts, &scrubber, &places)?;
+        let owner_bytes = owner
+            .iter()
+            .try_fold(0usize, |n, (_, text)| n.checked_add(text.len()))
+            .ok_or_else(|| GatewayError("Invalid owner review context reservation.".into()))?;
         let mut explicit_bytes = 0usize;
         if !self.args.review_context.is_empty() {
-            for (number, (file, text)) in
-                review_context(&self.git, candidate, &self.args.review_context)?
-                    .into_iter()
-                    .enumerate()
-            {
-                explicit_bytes = explicit_bytes.saturating_add(text.len());
+            let limit = if owner.is_empty() {
+                LIMIT_PROMPT / 2
+            } else {
+                (LIMIT_PROMPT / 2).checked_sub(owner_bytes).ok_or_else(|| {
+                    GatewayError("Invalid owner review context reservation.".into())
+                })?
+            };
+            let explicit =
+                review_context_with_limit(&self.git, candidate, &self.args.review_context, limit)
+                    .map_err(|error| {
+                        if !owner.is_empty() && error.0.starts_with("The review context exceeds ") {
+                            GatewayError(format!(
+                                "Explicit review context conflicts with the owner review context reservation ({} bytes).",
+                                LIMIT_PROMPT / 2
+                            ))
+                        } else {
+                            error
+                        }
+                    })?;
+            for (number, (file, text)) in explicit.into_iter().enumerate() {
+                explicit_bytes = explicit_bytes.checked_add(text.len()).ok_or_else(|| {
+                    GatewayError("Invalid explicit review context reservation.".into())
+                })?;
+                if !owner.is_empty()
+                    && explicit_bytes
+                        .checked_add(owner_bytes)
+                        .is_none_or(|total| total > LIMIT_PROMPT / 2)
+                {
+                    return fail(format!(
+                        "Explicit review context conflicts with the owner review context reservation ({} bytes).",
+                        LIMIT_PROMPT / 2
+                    ));
+                }
                 if self.claimed.contains(&file) {
                     required.push((file, input_attachment(&text, &places)));
                     continue;
@@ -656,6 +941,24 @@ impl Run {
                     format!("context-{}.txt", number + 1)
                 };
                 required.push((label, scrubber.text(&text, &places).into_bytes()));
+            }
+        }
+        if !owner.is_empty() {
+            text.push_str("\n\nOwner review context from checked candidates:");
+            let mut label_number = 1usize;
+            for (path, body) in &owner {
+                let label = loop {
+                    let label = format!("owner-context-{label_number}.txt");
+                    label_number += 1;
+                    if !required.iter().any(|(name, _)| name == &label)
+                        && !files.iter().any(|(name, _)| name == &label)
+                        && label != "writer-checks.json"
+                    {
+                        break label;
+                    }
+                };
+                text.push_str(&format!("\n{label}: {path}"));
+                required.push((label, body.as_bytes().to_vec()));
             }
         }
         let run = self.journal.read_value("run.json").ok_or_else(|| {
@@ -706,7 +1009,8 @@ impl Run {
                     .ok_or_else(invalid)?;
                 automatic_omissions.push((path.to_string(), reason.to_string()));
             }
-            let mut remaining = (LIMIT_PROMPT / 2).saturating_sub(explicit_bytes);
+            let mut remaining =
+                (LIMIT_PROMPT / 2).saturating_sub(explicit_bytes.saturating_add(owner_bytes));
             let mut pinned_remaining = LIMIT_PROMPT / 2;
             let mut full = false;
             let mut next_label = 1usize;
@@ -736,7 +1040,9 @@ impl Run {
                 if actual_size != size {
                     return Err(invalid());
                 }
-                if self.args.review_context.iter().any(|p| p.as_str() == path) {
+                if self.args.review_context.iter().any(|p| p.as_str() == path)
+                    || owner.iter().any(|(p, _)| p == path)
+                {
                     continue;
                 }
                 if full || size > remaining {
@@ -824,6 +1130,12 @@ impl Run {
             }
             if !compact_omissions && (!automatic_omissions.is_empty() || unsafe_count > 0) {
                 compact_omissions = true;
+                continue;
+            }
+            if !owner.is_empty() && !automatic.is_empty() {
+                let (_, path, _) = automatic.pop().expect("automatic context is nonempty");
+                automatic_omissions.push((path, "size".into()));
+                compact_omissions = false;
                 continue;
             }
             if !optional.is_empty() {
