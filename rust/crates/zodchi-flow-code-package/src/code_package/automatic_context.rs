@@ -133,7 +133,7 @@ pub fn plan_automatic_context(
             unsafe_count += 1;
             continue;
         };
-        if explicit_paths.contains(path.as_str()) || !args::is_protected(args, &path) {
+        if explicit_paths.contains(path.as_str()) || args.files.contains(&path) {
             continue;
         }
         if !review_source::source_path(&path) {
