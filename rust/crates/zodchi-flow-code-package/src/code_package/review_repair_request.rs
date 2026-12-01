@@ -2,12 +2,121 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use zodchi_flow_engine::models::{ClaudeGate, Pick};
 use zodchi_flow_engine::patch::{self, Patch};
 
 use super::super::review_repair_plan::{
     Admission, FileFindings, PathFact, RepairOffer, ReviewVerdict, SizeVerdict,
 };
+
+pub(crate) fn resolve_repair_confirmer(
+    table: &Map<String, Value>,
+    repairer: &Pick,
+    mut codex: impl FnMut() -> Result<(), String>,
+) -> Result<(Pick, Vec<String>), String> {
+    let mut gate = ClaudeGate::of(table);
+    let mut skipped = Vec::new();
+    let mut availability = None;
+    let pick = gate.one_shot(table, "repairConfirmer", None, &mut skipped, |pick| {
+        if pick.provider == repairer.provider && pick.model == repairer.model {
+            return Err("the same model as the repairer".into());
+        }
+        if pick.model.trim().is_empty() || pick.effort.trim().is_empty() {
+            return Err("model and effort must be nonblank".into());
+        }
+        if pick.provider == "codex" {
+            return availability.get_or_insert_with(&mut codex).clone();
+        }
+        Ok(())
+    })?;
+    Ok((pick, skipped))
+}
+
+fn valid_pick(pick: &Pick) -> Result<(), String> {
+    if pick.model.trim().is_empty() || pick.effort.trim().is_empty() {
+        return Err("model and effort must be nonblank".into());
+    }
+    match pick.provider.as_str() {
+        "codex" if pick.account.is_empty() => Ok(()),
+        "claude" if !pick.account.trim().is_empty() => Ok(()),
+        _ => Err("invalid provider or account".into()),
+    }
+}
+
+fn stored_pick(value: &Value) -> Result<Pick, String> {
+    let fields = value.as_object().ok_or("pick must be an object")?;
+    for name in ["provider", "model", "effort"] {
+        if !fields.get(name).is_some_and(Value::is_string) {
+            return Err(format!("invalid {name}"));
+        }
+    }
+    if fields.get("provider").and_then(Value::as_str) == Some("codex")
+        && fields.contains_key("account")
+    {
+        return Err("codex account must be absent".into());
+    }
+    if fields.contains_key("account") && !fields["account"].is_string() {
+        return Err("invalid account".into());
+    }
+    let pick = Pick::from_json(value);
+    valid_pick(&pick)?;
+    Ok(pick)
+}
+
+fn reviewer(run: &Value) -> Result<Pick, String> {
+    if run.pointer("/inputs/args/reviewRepair") != Some(&Value::Bool(true)) {
+        return Err("review repair is not enabled".into());
+    }
+    let pair = run
+        .get("pair")
+        .and_then(Value::as_object)
+        .ok_or("invalid pair")?;
+    stored_pick(pair.get("reviewer").ok_or("missing reviewer")?)
+}
+
+fn independent(reviewer: &Pick, confirmer: &Pick) -> Result<(), String> {
+    if reviewer.provider == confirmer.provider && reviewer.model == confirmer.model {
+        return Err("the same model as the repairer".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn pinned_repair_confirmer(run: &Value) -> Result<Pick, String> {
+    let reviewer = reviewer(run)?;
+    if run
+        .get("reviewRepairProtocolVersion")
+        .and_then(Value::as_u64)
+        != Some(1)
+    {
+        return Err("invalid repair protocol version".into());
+    }
+    let value = run
+        .pointer("/pair/repairConfirmer")
+        .ok_or("missing confirmer")?;
+    let pick = stored_pick(value)?;
+    if *value != pick.to_json() {
+        return Err("noncanonical confirmer".into());
+    }
+    independent(&reviewer, &pick)?;
+    Ok(pick)
+}
+
+pub(crate) fn pin_repair_confirmer(run: &mut Value, pick: &Pick) -> Result<(), String> {
+    let reviewer = reviewer(run)?;
+    valid_pick(pick)?;
+    independent(&reviewer, pick)?;
+    let pair = run["pair"].as_object().expect("validated pair");
+    if pair.contains_key("repairConfirmer") || run.get("reviewRepairProtocolVersion").is_some() {
+        if pinned_repair_confirmer(run)?.to_json() != pick.to_json() {
+            return Err("confirmer differs from saved pin".into());
+        }
+        return Ok(());
+    }
+    run["pair"]["repairConfirmer"] = pick.to_json();
+    run["reviewRepairProtocolVersion"] = json!(1);
+    Ok(())
+}
 
 fn string() -> Value {
     json!({"type": "string"})
