@@ -110,7 +110,7 @@ fn canonical(path: &str) -> bool {
     patch::plain(path) && claims::norm(path).is_ok_and(|normalized| normalized == path)
 }
 
-fn has_claim_case_collision(claimed: &BTreeMap<String, bool>) -> bool {
+pub(in crate::code_package) fn has_claim_case_collision(claimed: &BTreeMap<String, bool>) -> bool {
     let mut spellings = BTreeMap::new();
     for path in claimed.keys() {
         for spelling in path
