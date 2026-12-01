@@ -12,6 +12,7 @@ mod checkout;
 mod evidence;
 mod output;
 mod runner;
+mod slot_workspaces;
 mod slots;
 mod workspace;
 
@@ -31,6 +32,7 @@ pub use self::runner::{
     end_group, find_bash, preflight, preflight_tools, reap_unended, record_process, run_commands,
     run_list, run_setup, valid_browser_variable,
 };
+pub use self::slot_workspaces::CheckWorkspace;
 #[cfg(test)]
 use self::slots::*;
 pub(crate) use self::slots::{live_slot_owners, with_idle_slot};
@@ -117,22 +119,7 @@ pub struct CheckSlot {
     damaged_receipt: bool,
     descendant_dir: Option<PathBuf>,
     wildcard_slot_one: bool,
-}
-
-impl Drop for CheckSlot {
-    fn drop(&mut self) {
-        // Keep an unsettled child's identity for the next holder, even on a journal or process error.
-        if self.remove_descendant_dir() {
-            for files in &self.files {
-                let _ = fs::remove_file(&files.receipt);
-            }
-        }
-        // On macOS, a concurrent fork can keep the flock held through an inherited descriptor.
-        #[cfg(unix)]
-        for files in &self.files {
-            let _ = files.lock.unlock();
-        }
-    }
+    workspace_home: PathBuf,
 }
 
 pub struct ProjectPaths {

@@ -1,4 +1,21 @@
+use super::slot_workspaces::{scan_other_slots, usable_slug, workspace_slot_dirs};
 use super::*;
+
+impl Drop for CheckSlot {
+    fn drop(&mut self) {
+        // Keep an unsettled child's identity for the next holder, even on a journal or process error.
+        if self.remove_descendant_dir() {
+            for files in &self.files {
+                let _ = fs::remove_file(&files.receipt);
+            }
+        }
+        // On macOS, a concurrent fork can keep the flock held through an inherited descriptor.
+        #[cfg(unix)]
+        for files in &self.files {
+            let _ = files.lock.unlock();
+        }
+    }
+}
 
 pub(super) fn slot_directory(variable: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
@@ -97,108 +114,6 @@ pub(super) fn conflicts(owner: &Value, repo: Option<&str>) -> bool {
         (Some(left), Some(right)) => left == right,
         _ => true,
     }
-}
-
-// The repository gate serializes this scan with other admissions. All probes are nonblocking.
-pub(super) fn scan_other_slots(
-    dirs: &[PathBuf],
-    home: &Path,
-    nested: bool,
-    number: usize,
-    repo: Option<&str>,
-    step: &str,
-) -> Result<Option<Option<Value>>> {
-    let mut unknown = false;
-    for other in 1..=8 {
-        if other == number {
-            continue;
-        }
-        let mut paths: Vec<_> = dirs.to_vec();
-        if other == 1 && !nested {
-            let legacy = fs::canonicalize(home.join("locks"))?;
-            if !paths.contains(&legacy) {
-                paths.push(legacy);
-            }
-        }
-        let mut held = Vec::new();
-        let mut busy = false;
-        let mut blocker = None;
-        let mut recover_needed = false;
-        for dir in &paths {
-            let Some(files) = existing_slot_in(dir, other)? else {
-                continue;
-            };
-            match files.lock.try_lock() {
-                Ok(()) => {
-                    if let SlotReceipt::Owner(owner) = read_slot_receipt(&files.receipt) {
-                        if conflicts(&owner, repo)
-                            && (!owner["child"].is_null() || !owner["descendantSlot"].is_null())
-                        {
-                            recover_needed = true;
-                        }
-                    }
-                    held.push(files);
-                }
-                Err(TryLockError::WouldBlock) => {
-                    busy = true;
-                    match read_slot_receipt(&files.receipt) {
-                        SlotReceipt::Owner(owner)
-                            if is_current_holder(&owner) && !conflicts(&owner, repo) => {}
-                        SlotReceipt::Owner(mut owner) if is_current_holder(&owner) => {
-                            if other == 1
-                                && !nested
-                                && *dir == fs::canonicalize(home.join("locks"))?
-                                && owner["home"].is_null()
-                            {
-                                owner["home"] = json!(home.display().to_string());
-                            }
-                            blocker = Some(owner);
-                        }
-                        _ => unknown = true,
-                    }
-                }
-                Err(TryLockError::Error(error)) => return Err(error.into()),
-            }
-        }
-        if let Some(owner) = blocker {
-            return Ok(Some(Some(owner)));
-        }
-        if recover_needed {
-            if busy {
-                unknown = true;
-                continue;
-            }
-            let recover: Vec<_> = held
-                .into_iter()
-                .map(|files| {
-                    let owner = match read_slot_receipt(&files.receipt) {
-                        SlotReceipt::Owner(owner)
-                            if conflicts(&owner, repo)
-                                && (!owner["child"].is_null()
-                                    || !owner["descendantSlot"].is_null()) =>
-                        {
-                            owner
-                        }
-                        _ => Value::Null,
-                    };
-                    (files, owner)
-                })
-                .collect();
-            let mut descendants = Vec::new();
-            for (_, owner) in &recover {
-                collect_descendant_dirs(owner, &mut descendants)?;
-            }
-            reclaim_descendant_dirs(&recover, descendants, step, |child, step| {
-                settle_process(child, step).map(|_| ())
-            })?;
-            for (files, owner) in recover {
-                if !owner.is_null() {
-                    fs::remove_file(&files.receipt)?;
-                }
-            }
-        }
-    }
-    Ok(unknown.then_some(None))
 }
 
 pub(super) fn open_check_slot() -> Result<Vec<SlotFiles>> {
@@ -479,7 +394,7 @@ impl CheckSlot {
 
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub fn acquire_in_for(
+    pub fn acquire_in_for<'a>(
         home: &Path,
         journal: &mut Journal,
         step: &str,
@@ -487,29 +402,29 @@ impl CheckSlot {
         slot_dirs: &[PathBuf],
         nested: bool,
         setting: Option<&std::ffi::OsStr>,
-        repo_slug: Option<&str>,
+        workspace: impl Into<CheckWorkspace<'a>>,
     ) -> Result<Self> {
         let count = slot_count(setting)?;
-        let dirs = canonical_slot_dirs(slot_dirs)?;
-        let repo = repo_slug.map(str::to_owned);
+        let mut workspace = workspace.into();
+        if let CheckWorkspace::PerSlot(slug) = workspace {
+            if nested || count == 1 {
+                workspace = CheckWorkspace::Shared(Some(slug));
+            } else if !usable_slug(slug) {
+                return fail("The check workspace slug is invalid.");
+            }
+        }
+        let repo = workspace.repo();
         if count > 1 && repo.is_some() {
+            let dirs = workspace_slot_dirs(home, slot_dirs, nested)?;
             return Self::acquire_numbered(
-                home, journal, step, attempt, &dirs, nested, count, repo,
+                home, journal, step, attempt, &dirs, nested, count, workspace,
             );
         }
-        let opened = dirs
+        let opened = canonical_slot_dirs(slot_dirs)?
             .iter()
             .map(|dir| open_slot_in(dir))
             .collect::<io::Result<Vec<_>>>()?;
-        Self::acquire_open_mode(
-            home,
-            journal,
-            step,
-            attempt,
-            opened,
-            nested,
-            repo.as_deref(),
-        )
+        Self::acquire_open_mode(home, journal, step, attempt, opened, nested, repo)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -521,15 +436,12 @@ impl CheckSlot {
         dirs: &[PathBuf],
         nested: bool,
         count: usize,
-        repo: Option<String>,
+        workspace: CheckWorkspace<'_>,
     ) -> Result<Self> {
         let home = std::path::absolute(home)?;
-        if !nested {
-            fs::create_dir_all(home.join("locks"))?;
-        }
         let pid = std::process::id();
         let owner = json!({ "runId": journal.dir.file_name().and_then(|n| n.to_str()),
-            "home": home.display().to_string(), "repoSlug": repo, "step": step,
+            "home": home.display().to_string(), "repoSlug": workspace.repo(), "step": step,
             "pid": pid, "start": process_start(pid), "child": null });
         let mut waiting = false;
         loop {
@@ -564,15 +476,8 @@ impl CheckSlot {
             if !blocked {
                 for number in 1..=count {
                     let mut candidate = Vec::new();
-                    let mut paths = dirs.to_vec();
-                    if number == 1 && !nested {
-                        let legacy = fs::canonicalize(home.join("locks"))?;
-                        if !paths.contains(&legacy) {
-                            paths.push(legacy);
-                        }
-                    }
                     let mut complete = true;
-                    for dir in &paths {
+                    for dir in dirs {
                         let files = open_numbered_slot(dir, number)?;
                         match files.lock.try_lock() {
                             Ok(()) => candidate.push(files),
@@ -589,7 +494,7 @@ impl CheckSlot {
                                     }
                                     if is_current_holder(&owner)
                                         && (observed.is_none()
-                                            || conflicts(&owner, repo.as_deref()))
+                                            || workspace.conflicts(&owner, number, number))
                                     {
                                         observed = Some(owner);
                                     }
@@ -603,13 +508,19 @@ impl CheckSlot {
                     if !complete {
                         continue;
                     }
-                    let conflict =
-                        scan_other_slots(dirs, &home, nested, number, repo.as_deref(), step)?;
+                    let conflict = scan_other_slots(dirs, &home, nested, number, workspace, step)?;
                     if let Some(holder) = conflict {
                         if holder.is_some() {
                             observed = holder;
                         }
+                        if matches!(workspace, CheckWorkspace::PerSlot(_)) {
+                            continue;
+                        }
                         break;
+                    }
+                    let mut owner = owner.clone();
+                    if number > 1 && matches!(workspace, CheckWorkspace::PerSlot(_)) {
+                        owner["workspaceSlot"] = json!(number);
                     }
                     let mut slot = Self {
                         files: Vec::new(),
@@ -617,6 +528,7 @@ impl CheckSlot {
                         damaged_receipt: false,
                         descendant_dir: None,
                         wildcard_slot_one: false,
+                        workspace_home: home.clone(),
                     };
                     let mut recover = Vec::new();
                     for files in candidate {
@@ -688,6 +600,7 @@ impl CheckSlot {
             .iter()
             .filter_map(|files| files.receipt.parent().map(Path::to_path_buf))
             .collect();
+        let scan_dirs = workspace_slot_dirs(&home, &dirs, nested)?;
         let mut first = Some(opened);
         let mut contended = false;
         let mut waiting = false;
@@ -755,6 +668,7 @@ impl CheckSlot {
                 damaged_receipt,
                 descendant_dir: None,
                 wildcard_slot_one: repo.is_none(),
+                workspace_home: home.clone(),
             };
             let mut recover = Vec::new();
             // The home-local lock comes last. Name this run while it waits, keeping any unsettled child recoverable.
@@ -787,7 +701,7 @@ impl CheckSlot {
             }
             let mut gates = Vec::new();
             let mut gate_busy = false;
-            for dir in &dirs {
+            for dir in &scan_dirs {
                 let lock = match OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -808,11 +722,11 @@ impl CheckSlot {
             }
             let conflict = if !gate_busy && !gates.is_empty() {
                 scan_other_slots(
-                    &dirs,
+                    &scan_dirs,
                     &home,
                     nested,
                     1,
-                    slot.owner["repoSlug"].as_str(),
+                    CheckWorkspace::Shared(slot.owner["repoSlug"].as_str()),
                     step,
                 )?
             } else {
