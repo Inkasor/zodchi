@@ -1,6 +1,91 @@
 use super::*;
 
+pub(super) struct BoundSnapshotLayout<'a> {
+    git: &'a Git,
+    top_level: String,
+    common: String,
+    object_format: String,
+    objects: String,
+}
+
+impl BoundSnapshotLayout<'_> {
+    pub(super) fn top_level(&self) -> &str {
+        &self.top_level
+    }
+
+    pub(super) fn common_dir(&self) -> PathBuf {
+        self.git.common_path(&self.common)
+    }
+
+    pub(super) fn object_format(&self) -> &str {
+        &self.object_format
+    }
+
+    pub(super) fn objects(&self) -> &str {
+        &self.objects
+    }
+}
+
 impl Git {
+    pub(super) fn try_bind_snapshot_layout(
+        &self,
+        selected: Backend,
+    ) -> Option<BoundSnapshotLayout<'_>> {
+        if selected != Backend::Program {
+            return None;
+        }
+        let out = self
+            .output(
+                &[
+                    "rev-parse",
+                    "--show-toplevel",
+                    "--git-common-dir",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "objects",
+                    "--show-object-format",
+                ],
+                &[],
+                None,
+            )
+            .ok()?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            return None;
+        }
+        let text = std::str::from_utf8(&out.stdout).ok()?;
+        let records: Vec<_> = text.split_inclusive('\n').collect();
+        if records.len() != 4
+            || records.iter().any(|s| {
+                let Some(line) = s.strip_suffix('\n') else {
+                    return true;
+                };
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                line.trim().is_empty() || line.starts_with('-') || line.contains(['\r', '\0'])
+            })
+            || !Path::new(records[0].trim_end_matches(['\r', '\n'])).is_absolute()
+            || !Path::new(records[2].trim_end_matches(['\r', '\n'])).is_absolute()
+            || !matches!(records[3].trim_end_matches(['\r', '\n']), "sha1" | "sha256")
+        {
+            return None;
+        }
+        Some(BoundSnapshotLayout {
+            git: self,
+            top_level: records[0].into(),
+            common: records[1].into(),
+            objects: records[2].into(),
+            object_format: records[3].into(),
+        })
+    }
+
+    fn common_path(&self, common: &str) -> PathBuf {
+        let common = Path::new(common.trim());
+        if common.is_absolute() {
+            common.to_path_buf()
+        } else {
+            self.root.join(common)
+        }
+    }
+
     #[track_caller]
     pub fn run(&self, args: &[&str]) -> Result<String> {
         if args == ["rev-parse", "--show-object-format"] {
@@ -140,15 +225,7 @@ impl Git {
         // info belongs to the common directory, including for linked worktrees.
         // Do not ask rev-parse for the attributes path: it resolves symlinks.
         let common = self.run(&["rev-parse", "--git-common-dir"])?;
-        let common = Path::new(common.trim());
-        // Verbatim Windows paths do not accept forward slashes passed to the OS.
-        Ok(if common.is_absolute() {
-            common.to_path_buf()
-        } else {
-            self.root.join(common)
-        }
-        .join("info")
-        .join("attributes"))
+        Ok(self.common_path(&common).join("info").join("attributes"))
     }
 
     #[doc(hidden)]

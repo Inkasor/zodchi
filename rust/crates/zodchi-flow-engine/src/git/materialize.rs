@@ -1,3 +1,4 @@
+use super::layout::BoundSnapshotLayout;
 use super::*;
 
 pub(super) fn reuse_settings() -> bool {
@@ -112,21 +113,52 @@ impl Git {
         tree: &str,
         checkout: impl FnOnce(&Git) -> Result<()>,
     ) -> Result<()> {
-        let (snapshot, setting) = self.init_snapshot_with_setting(dir)?;
-        self.prepare_snapshot_attributes_using(&snapshot, tree, setting.as_deref())?;
+        let (snapshot, setting) = {
+            let setting = self.attributes_setting()?;
+            let layout = if reuse_settings() && setting == "/dev/null" {
+                self.try_bind_snapshot_layout(backend())
+            } else {
+                None
+            };
+            let (snapshot, setting) =
+                self.init_snapshot_using_layout(dir, setting, layout.as_ref())?;
+            self.prepare_snapshot_attributes_with_layout(
+                &snapshot,
+                tree,
+                setting.as_deref(),
+                layout.as_ref(),
+            )?;
+            (snapshot, setting)
+        };
         checkout(&snapshot)?;
         self.finish_snapshot_attributes_using(&snapshot, setting.as_deref())
     }
 
     pub(super) fn init_snapshot_with_setting(&self, dir: &Path) -> Result<(Git, Option<String>)> {
-        let (setting, info) = self.validated_attributes_sources()?;
-        let format = self.run(&["rev-parse", "--show-object-format"])?;
-        let objects = self.run(&[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "objects",
-        ])?;
+        self.init_snapshot_using_layout(dir, self.attributes_setting()?, None)
+    }
+
+    fn init_snapshot_using_layout(
+        &self,
+        dir: &Path,
+        setting: String,
+        layout: Option<&BoundSnapshotLayout<'_>>,
+    ) -> Result<(Git, Option<String>)> {
+        let (setting, info) = self.validate_attributes_sources_using(setting, layout)?;
+        let format;
+        let objects;
+        let (format, objects) = if let Some(layout) = layout {
+            (layout.object_format(), layout.objects())
+        } else {
+            format = self.run(&["rev-parse", "--show-object-format"])?;
+            objects = self.run(&[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ])?;
+            (format.as_str(), objects.as_str())
+        };
         let snapshot = Git::new(dir);
         snapshot.run(&[
             "init",
@@ -337,8 +369,25 @@ impl Git {
         destination: &Path,
         setting: Option<&str>,
     ) -> Result<PathBuf> {
+        self.attributes_for_tree_with_layout(tree, destination, setting, None)
+    }
+
+    fn attributes_for_tree_with_layout(
+        &self,
+        tree: &str,
+        destination: &Path,
+        setting: Option<&str>,
+        layout: Option<&BoundSnapshotLayout<'_>>,
+    ) -> Result<PathBuf> {
         let configured = PathBuf::from(self.attributes_file_using(setting)?);
-        let root = self.run(&["rev-parse", "--show-toplevel"])?;
+        let root;
+        let root = match layout {
+            Some(layout) => layout.top_level(),
+            None => {
+                root = self.run(&["rev-parse", "--show-toplevel"])?;
+                root.as_str()
+            }
+        };
         let Ok(relative) = configured.strip_prefix(Path::new(root.trim())) else {
             return Ok(configured);
         };
@@ -397,9 +446,19 @@ impl Git {
         tree: &str,
         setting: Option<&str>,
     ) -> Result<()> {
+        self.prepare_snapshot_attributes_with_layout(snapshot, tree, setting, None)
+    }
+
+    fn prepare_snapshot_attributes_with_layout(
+        &self,
+        snapshot: &Git,
+        tree: &str,
+        setting: Option<&str>,
+        layout: Option<&BoundSnapshotLayout<'_>>,
+    ) -> Result<()> {
         // Keep this inside .git so reset cannot overwrite it before conversion.
         let destination = snapshot.root.join(".git").join("zodchi-attributes");
-        let source = self.attributes_for_tree(tree, &destination, setting)?;
+        let source = self.attributes_for_tree_with_layout(tree, &destination, setting, layout)?;
         if source == destination {
             // A relative config survives moving the newly created snapshot.
             snapshot.run(&[
@@ -444,9 +503,19 @@ impl Git {
     }
 
     pub(super) fn validated_attributes_sources(&self) -> Result<(Option<String>, PathBuf)> {
-        let setting = self.attributes_setting()?;
+        self.validate_attributes_sources_using(self.attributes_setting()?, None)
+    }
+
+    fn validate_attributes_sources_using(
+        &self,
+        setting: String,
+        layout: Option<&BoundSnapshotLayout<'_>>,
+    ) -> Result<(Option<String>, PathBuf)> {
         let configured = self.resolve_attributes_file(&setting)?;
-        let info = self.info_attributes_path()?;
+        let info = match layout {
+            Some(layout) => layout.common_dir().join("info").join("attributes"),
+            None => self.info_attributes_path()?,
+        };
         for path in [Path::new(&configured), info.as_path()] {
             Self::validate_attributes_path(path)?;
         }
