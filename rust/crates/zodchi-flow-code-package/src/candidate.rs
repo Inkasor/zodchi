@@ -145,9 +145,7 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
         .with_extension(format!("prepare-{:08x}", rand::random::<u32>()));
     fs::create_dir_all(tmp.parent().expect("private checkout parent"))?;
     fs::create_dir(&tmp)?;
-    let create = || -> Result<()> {
-        let snapshot = project.init_snapshot(&tmp)?;
-        project.prepare_snapshot_attributes(&snapshot, base)?;
+    let create = |snapshot: &Git| -> Result<()> {
         let config = project
             .run(&["config", "--null", "--get-regexp", r"^user\.(name|email)$"])
             .unwrap_or_default();
@@ -177,11 +175,12 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
             &[("GIT_ATTR_NOSYSTEM", "1".into())],
             None,
         )?;
-        project.finish_snapshot_attributes(&snapshot)?;
-        fs::rename(&tmp, &stage.root)?;
         Ok(())
     };
-    let result = create();
+    let result = project.materialize_snapshot(&tmp, base, create).and_then(|_| {
+        fs::rename(&tmp, &stage.root)?;
+        Ok(())
+    });
     if result.is_err() {
         checks::remove(&tmp);
     }

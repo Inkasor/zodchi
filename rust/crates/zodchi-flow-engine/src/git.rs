@@ -483,6 +483,36 @@ mod reader_tests {
     }
 
     #[test]
+    fn folded_line_endings_match_separate_reads() {
+        let dir = std::env::temp_dir().join(format!("zodchi-eol-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        let config = dir.join(".git/config");
+        let original = std::fs::read(&config).unwrap();
+        std::fs::write(dir.join(".git/included"), "[core]\n eol = crlf\n").unwrap();
+        for (extra, ordinary) in [
+            ("", true),
+            ("[core]\n autocrlf = true", true),
+            ("[core]\n autocrlf = input\n eol = lf", true),
+            ("[include]\n path = included", true),
+            ("[core]\n autocrlf = true\n autocrlf = false", false),
+            ("[core]\n autocrlf", false),
+            ("[core]\n autocrlf =", false),
+            ("[core]\n autocrlf = invalid", false),
+            ("[broken", false),
+        ] {
+            let mut bytes = original.clone();
+            bytes.extend_from_slice(format!("\n{extra}\n").as_bytes());
+            std::fs::write(&config, bytes).unwrap();
+            assert_eq!(git.ordinary_line_endings().is_some(), ordinary, "{extra}");
+            let answer = |folded| git.line_endings_using(folded).map_err(|e| e.to_string());
+            assert_eq!(answer(true), answer(false), "{extra}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn group_two_program_oracle_baseline() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../.agent-tmp")
@@ -1678,6 +1708,10 @@ enum Backend {
     Both,
 }
 
+fn reuse_settings() -> bool {
+    std::env::var("ZODCHI_GIT_CACHE").as_deref() != Ok("0")
+}
+
 fn backend() -> Backend {
     match std::env::var("ZODCHI_GIT_BACKEND").as_deref() {
         Ok("gix") => Backend::Gix,
@@ -2769,7 +2803,7 @@ impl Git {
         exec: &[String],
         scratch: &Path,
     ) -> Result<String> {
-        self.validate_attributes_sources()?;
+        let (setting, _) = self.validated_attributes_sources()?;
         std::fs::create_dir_all(scratch)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
         let env = [("GIT_INDEX_FILE", index.clone().into_os_string())];
@@ -2781,7 +2815,8 @@ impl Git {
                 present.push(p.as_str());
             }
         }
-        let attributes = format!("core.attributesFile={}", self.attributes_file()?);
+        let configured = self.attributes_file_using(setting.as_deref())?;
+        let attributes = format!("core.attributesFile={configured}");
         let mut args = vec!["-c", attributes.as_str(), "add", "-A", "-f", "--"];
         args.extend(present.iter().copied());
         let added = if present.is_empty() {
@@ -2835,7 +2870,7 @@ impl Git {
         scratch: &Path,
         paths: Option<&[String]>,
     ) -> Result<()> {
-        self.validate_attributes_sources()?;
+        let (setting, _) = self.validated_attributes_sources()?;
         std::fs::create_dir_all(dir)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
         // Attribute lookup must use the exported tree's index, not the source worktree.
@@ -2852,7 +2887,7 @@ impl Git {
         let autocrlf_arg = format!("core.autocrlf={autocrlf}");
         let eol_arg = format!("core.eol={eol}");
         let tree_attributes = scratch.join(format!("attributes-{}", rand::random::<u32>()));
-        let source = self.attributes_for_tree(tree, &tree_attributes)?;
+        let source = self.attributes_for_tree(tree, &tree_attributes, setting.as_deref())?;
         let attributes_arg = format!("core.attributesFile={}", source.display());
         let mut checkout = vec![
             "-c",
@@ -2887,38 +2922,55 @@ impl Git {
     /// source repository. The snapshot keeps the fork marker for the publish guard.
     #[track_caller]
     pub fn checkout_for_checks(&self, tree: &str, dir: &Path) -> Result<()> {
-        let snapshot = self.init_snapshot(dir)?;
-        self.prepare_snapshot_attributes(&snapshot, tree)?;
-        let head = snapshot.run(&[
-            "-c",
-            "user.name=Zodchi",
-            "-c",
-            "user.email=flow@localhost",
-            "-c",
-            "commit.gpgsign=false",
-            "commit-tree",
-            tree,
-            "-m",
-            "Flow verification snapshot",
-        ])?;
-        snapshot.run_env(
-            &[
-                "reset",
-                "--hard",
-                "--quiet",
-                "--no-recurse-submodules",
-                head.trim(),
-            ],
-            &[("GIT_ATTR_NOSYSTEM", "1".into())],
-            None,
-        )?;
-        self.finish_snapshot_attributes(&snapshot)?;
-        Ok(())
+        self.materialize_snapshot(dir, tree, |snapshot| {
+            let head = snapshot.run(&[
+                "-c",
+                "user.name=Zodchi",
+                "-c",
+                "user.email=flow@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                tree,
+                "-m",
+                "Flow verification snapshot",
+            ])?;
+            snapshot.run_env(
+                &[
+                    "reset",
+                    "--hard",
+                    "--quiet",
+                    "--no-recurse-submodules",
+                    head.trim(),
+                ],
+                &[("GIT_ATTR_NOSYSTEM", "1".into())],
+                None,
+            )?;
+            Ok(())
+        })
     }
 
     #[track_caller]
     pub fn init_snapshot(&self, dir: &Path) -> Result<Git> {
-        self.validate_attributes_sources()?;
+        let (snapshot, _) = self.init_snapshot_with_setting(dir)?;
+        Ok(snapshot)
+    }
+
+    /// Scope the source setting to initialization, tree preparation and the final config write.
+    pub fn materialize_snapshot(
+        &self,
+        dir: &Path,
+        tree: &str,
+        checkout: impl FnOnce(&Git) -> Result<()>,
+    ) -> Result<()> {
+        let (snapshot, setting) = self.init_snapshot_with_setting(dir)?;
+        self.prepare_snapshot_attributes_using(&snapshot, tree, setting.as_deref())?;
+        checkout(&snapshot)?;
+        self.finish_snapshot_attributes_using(&snapshot, setting.as_deref())
+    }
+
+    fn init_snapshot_with_setting(&self, dir: &Path) -> Result<(Git, Option<String>)> {
+        let (setting, info) = self.validated_attributes_sources()?;
         let format = self.run(&["rev-parse", "--show-object-format"])?;
         let objects = self.run(&[
             "rev-parse",
@@ -2941,9 +2993,13 @@ impl Git {
             "config",
             "--local",
             "core.attributesFile",
-            &self.attributes_file()?,
+            &self.attributes_file_using(setting.as_deref())?,
         ])?;
-        let info = self.info_attributes_path()?;
+        let info = if setting.is_some() {
+            info
+        } else {
+            self.info_attributes_path()?
+        };
         match std::fs::symlink_metadata(&info) {
             Ok(meta) if meta.is_file() => {
                 std::fs::create_dir_all(dir.join(".git").join("info"))?;
@@ -2966,12 +3022,60 @@ impl Git {
             objects,
         )?;
         self.copy_fork_marker(&snapshot)?;
-        Ok(snapshot)
+        Ok((snapshot, setting))
+    }
+
+    fn ordinary_line_endings(&self) -> Option<(String, String)> {
+        let out = self
+            .output(
+                &[
+                    "config",
+                    "--local",
+                    "--includes",
+                    "--null",
+                    "--get-regexp",
+                    r"^core\.(autocrlf|eol)$",
+                ],
+                &[],
+                None,
+            )
+            .ok()?;
+        if !out.stderr.is_empty() {
+            return None;
+        }
+        match out.status.code() {
+            Some(1) if out.stdout.is_empty() => return Some(("false".into(), "native".into())),
+            Some(0) => {}
+            _ => return None,
+        }
+        let records = std::str::from_utf8(&out.stdout).ok()?.strip_suffix('\0')?;
+        let mut autocrlf = None;
+        let mut eol = None;
+        for record in records.split('\0') {
+            let (key, value) = record.split_once('\n')?;
+            match (key, value) {
+                ("core.autocrlf", "true" | "false" | "input") if autocrlf.is_none() => {
+                    autocrlf = Some(value);
+                }
+                ("core.eol", "native" | "lf" | "crlf") if eol.is_none() => eol = Some(value),
+                _ => return None,
+            }
+        }
+        Some((autocrlf.unwrap_or("false").into(), eol.unwrap_or("native").into()))
     }
 
     // `native` is Git's default when core.eol is unset. Set it explicitly to
     // mask a global value, including in snapshots initialized by Git itself.
     fn line_endings(&self) -> Result<(String, String)> {
+        self.line_endings_using(reuse_settings())
+    }
+
+    fn line_endings_using(&self, folded: bool) -> Result<(String, String)> {
+        if folded {
+            if let Some(settings) = self.ordinary_line_endings() {
+                return Ok(settings);
+            }
+        }
         let read = |key: &str, default: &str, boolean: bool| -> Result<String> {
             let mut args = vec!["config", "--local", "--includes"];
             if boolean {
@@ -3001,6 +3105,18 @@ impl Git {
 
     /// Repository-only attributes configuration, anchored to the original worktree.
     pub fn attributes_file(&self) -> Result<String> {
+        let setting = self.attributes_setting()?;
+        self.resolve_attributes_file(&setting)
+    }
+
+    fn attributes_file_using(&self, setting: Option<&str>) -> Result<String> {
+        match setting {
+            Some(value) => self.resolve_attributes_file(value),
+            None => self.attributes_file(),
+        }
+    }
+
+    fn attributes_setting(&self) -> Result<String> {
         let out = self.output(
             &[
                 "config",
@@ -3015,44 +3131,9 @@ impl Git {
         )?;
         match out.status.code() {
             Some(1) => Ok("/dev/null".into()),
-            Some(0) => {
-                let value = String::from_utf8_lossy(&out.stdout)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned();
-                // Git accepts this sentinel on Windows too, although Rust treats
-                // its leading slash as rooted without a drive, not absolute.
-                if value == "/dev/null" {
-                    return Ok(value);
-                }
-                let path = Path::new(&value);
-                let absolute = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    let root = self.run(&["rev-parse", "--show-toplevel"])?;
-                    let root = Path::new(root.trim());
-                    Self::validate_attributes_path(&root.join(path))?;
-                    let mut relative = PathBuf::new();
-                    for part in path.components() {
-                        match part {
-                            std::path::Component::CurDir => {}
-                            std::path::Component::ParentDir => {
-                                if !relative.pop() {
-                                    return fail("Relative attributes file leaves the repository.");
-                                }
-                            }
-                            std::path::Component::Normal(part) => relative.push(part),
-                            _ => return fail("Invalid relative attributes file path."),
-                        }
-                    }
-                    root.join(relative)
-                };
-                let value = absolute.to_string_lossy();
-                #[cfg(windows)]
-                let value = value.replace('\\', "/");
-                #[cfg(not(windows))]
-                let value = value.into_owned();
-                Ok(value)
-            }
+            Some(0) => Ok(String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()),
             _ => fail(format!(
                 "cannot read local Git configuration core.attributesFile: {}",
                 String::from_utf8_lossy(&out.stderr)
@@ -3060,10 +3141,51 @@ impl Git {
         }
     }
 
+    fn resolve_attributes_file(&self, value: &str) -> Result<String> {
+        // Git accepts this sentinel on Windows too, although Rust treats
+        // its leading slash as rooted without a drive, not absolute.
+        if value == "/dev/null" {
+            return Ok(value.to_owned());
+        }
+        let path = Path::new(value);
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            let root = self.run(&["rev-parse", "--show-toplevel"])?;
+            let root = Path::new(root.trim());
+            Self::validate_attributes_path(&root.join(path))?;
+            let mut relative = PathBuf::new();
+            for part in path.components() {
+                match part {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        if !relative.pop() {
+                            return fail("Relative attributes file leaves the repository.");
+                        }
+                    }
+                    std::path::Component::Normal(part) => relative.push(part),
+                    _ => return fail("Invalid relative attributes file path."),
+                }
+            }
+            root.join(relative)
+        };
+        let value = absolute.to_string_lossy();
+        #[cfg(windows)]
+        let value = value.replace('\\', "/");
+        #[cfg(not(windows))]
+        let value = value.into_owned();
+        Ok(value)
+    }
+
     // A tracked configured source belongs to the materialized tree, even when
     // that tree deletes it. Untracked sources retain their live lookup.
-    fn attributes_for_tree(&self, tree: &str, destination: &Path) -> Result<PathBuf> {
-        let configured = PathBuf::from(self.attributes_file()?);
+    fn attributes_for_tree(
+        &self,
+        tree: &str,
+        destination: &Path,
+        setting: Option<&str>,
+    ) -> Result<PathBuf> {
+        let configured = PathBuf::from(self.attributes_file_using(setting)?);
         let root = self.run(&["rev-parse", "--show-toplevel"])?;
         let Ok(relative) = configured.strip_prefix(Path::new(root.trim())) else {
             return Ok(configured);
@@ -3114,9 +3236,18 @@ impl Git {
     }
 
     pub fn prepare_snapshot_attributes(&self, snapshot: &Git, tree: &str) -> Result<()> {
+        self.prepare_snapshot_attributes_using(snapshot, tree, None)
+    }
+
+    fn prepare_snapshot_attributes_using(
+        &self,
+        snapshot: &Git,
+        tree: &str,
+        setting: Option<&str>,
+    ) -> Result<()> {
         // Keep this inside .git so reset cannot overwrite it before conversion.
         let destination = snapshot.root.join(".git").join("zodchi-attributes");
-        let source = self.attributes_for_tree(tree, &destination)?;
+        let source = self.attributes_for_tree(tree, &destination, setting)?;
         if source == destination {
             // A relative config survives moving the newly created snapshot.
             snapshot.run(&[
@@ -3130,10 +3261,14 @@ impl Git {
     }
 
     pub fn finish_snapshot_attributes(&self, snapshot: &Git) -> Result<()> {
+        self.finish_snapshot_attributes_using(snapshot, None)
+    }
+
+    fn finish_snapshot_attributes_using(&self, snapshot: &Git, setting: Option<&str>) -> Result<()> {
         let current = snapshot.attributes_file()?;
         let snapshot_root = snapshot.run(&["rev-parse", "--show-toplevel"])?;
         if Path::new(&current) == Path::new(snapshot_root.trim()).join(".git/zodchi-attributes") {
-            let configured = self.attributes_file()?;
+            let configured = self.attributes_file_using(setting)?;
             let root = self.run(&["rev-parse", "--show-toplevel"])?;
             let Ok(relative) = Path::new(&configured).strip_prefix(Path::new(root.trim())) else {
                 return fail("Tracked attributes source is outside the repository.");
@@ -3165,12 +3300,17 @@ impl Git {
     }
 
     pub fn validate_attributes_sources(&self) -> Result<()> {
-        let configured = self.attributes_file()?;
+        self.validated_attributes_sources().map(|_| ())
+    }
+
+    fn validated_attributes_sources(&self) -> Result<(Option<String>, PathBuf)> {
+        let setting = self.attributes_setting()?;
+        let configured = self.resolve_attributes_file(&setting)?;
         let info = self.info_attributes_path()?;
         for path in [Path::new(&configured), info.as_path()] {
             Self::validate_attributes_path(path)?;
         }
-        Ok(())
+        Ok((reuse_settings().then_some(setting), info))
     }
 
     pub fn validate_attributes_path(path: &Path) -> Result<()> {
