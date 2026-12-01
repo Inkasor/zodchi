@@ -1276,10 +1276,19 @@ fn finish_result(journal: &mut Journal, args: &Args, id: &str, mut result: Value
     Ok(exit_of(result))
 }
 
-fn refused(label: &str, why: String) -> Exit {
-    exit_of(
-        json!({ "label": label, "mode": "expert", "workflow": WORKFLOW, "version": VERSION, "rounds": [], "openFindings": [], "verifiedBy": "none", "refused": why }),
-    )
+fn add_refusal(result: &mut Map<String, Value>, mode: Option<&str>, why: String) {
+    if let Some(mode) = mode {
+        result.insert("mode".into(), json!(mode));
+    } else {
+        result.remove("mode");
+    }
+    result.insert("refused".into(), json!(why));
+}
+
+fn refused(label: &str, mode: Option<&str>, why: String) -> Exit {
+    let mut result = json!({ "label": label, "workflow": WORKFLOW, "version": VERSION, "rounds": [], "openFindings": [], "verifiedBy": "none" });
+    add_refusal(result.as_object_mut().expect("refusal object"), mode, why);
+    exit_of(result)
 }
 
 fn claim_keys(files: &[String]) -> Vec<String> {
@@ -2104,13 +2113,14 @@ pub(crate) fn start_run(
         .and_then(|args| args.remove("allowInputLines"));
     let mut args = match args::parse(&package_args) {
         Ok(a) => a,
-        Err(why) => return Ok(refused(&label, why)),
+        Err(why) => return Ok(refused(&label, None, why)),
     };
     let repo = PathBuf::from(&args.repo);
     let git = Git::new(&repo);
     let Ok(brief) = std::fs::read_to_string(&args.brief) else {
         return Ok(refused(
             &label,
+            Some(args.mode()),
             format!("Cannot read the brief {}", args.brief),
         ));
     };
@@ -2131,7 +2141,7 @@ pub(crate) fn start_run(
         && top.as_deref().map(|t| claims::fold(&args.repo_norm, t))
             != Some(claims::fold(&args.repo_norm, &args.repo_norm))
     {
-        return Ok(refused(&label, format!("{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.", args.repo)));
+        return Ok(refused(&label, Some(args.mode()), format!("{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.", args.repo)));
     }
     let base = match &args.base {
         Some(base) => match git.rev(&format!("{base}^{{commit}}")) {
@@ -2139,6 +2149,7 @@ pub(crate) fn start_run(
             Err(_) => {
                 return Ok(refused(
                     &label,
+                    Some(args.mode()),
                     format!("args.base {base} is not a commit of {}.", args.repo),
                 ))
             }
@@ -2148,6 +2159,7 @@ pub(crate) fn start_run(
             Err(_) => {
                 return Ok(refused(
                     &label,
+                    Some(args.mode()),
                     format!(
                         "{} has no commit yet: commit the current state first.",
                         args.repo
@@ -2157,18 +2169,19 @@ pub(crate) fn start_run(
         },
     };
     if let Err(error) = require_workflow(&git, &base, WORKFLOW) {
-        return Ok(refused(&label, error.0));
+        return Ok(refused(&label, Some(args.mode()), error.0));
     }
     let Some(branch) = git.branch()? else {
         return Ok(refused(
             &label,
+            Some(args.mode()),
             "HEAD is detached: check out the branch the package commits on.".into(),
         ));
     };
     let cfg = Config::new(Some(&repo))?;
     let scrubber = match Scrubber::new(&cfg) {
         Ok(scrubber) => scrubber,
-        Err(error) => return Ok(refused(&label, error.0)),
+        Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
     };
     let allowances = allowances
         .as_ref()
@@ -2184,10 +2197,10 @@ pub(crate) fn start_run(
         &allowed_input_digests,
     ) {
         Ok(omissions) => omissions,
-        Err(error) => return Ok(refused(&label, error.0)),
+        Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
     };
     if !omissions.is_empty() {
-        return Ok(refused(&label, format!(
+        return Ok(refused(&label, Some(args.mode()), format!(
             "Package inputs contain lines that would be withheld: {}. Rewrite the brief, remove the marked files from the claim, or list the lines in allowInputLines after checking they are not secrets.",
             omissions.join(", "),
         )));
@@ -2210,19 +2223,19 @@ pub(crate) fn start_run(
             };
             match load() {
                 Ok(source) => source,
-                Err(error) => return Ok(refused(&label, error.0)),
+                Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
             }
         }
         None => (base.clone(), Value::Null, vec![]),
     };
     if let Err(error) = review_context(&git, &seed, &args.review_context) {
-        return Ok(refused(&label, error.0));
+        return Ok(refused(&label, Some(args.mode()), error.0));
     }
     // check-ignore takes path names, and refuses the literal pathspec mode the engine's other calls run in.
     match git.output(&["check-ignore", "-q", "--", ".agent-tmp/gateway/"], &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?.status.code() {
         Some(0) => {}
-        Some(1) => return Ok(refused(&label, format!("{} does not ignore .agent-tmp/, so the gateway would refuse this package's calls. Add \".agent-tmp/\" to its .gitignore and commit it first.", args.repo))),
-        _ => return Ok(refused(&label, "Git could not check the ignore rules of the repository.".into())),
+        Some(1) => return Ok(refused(&label, Some(args.mode()), format!("{} does not ignore .agent-tmp/, so the gateway would refuse this package's calls. Add \".agent-tmp/\" to its .gitignore and commit it first.", args.repo))),
+        _ => return Ok(refused(&label, Some(args.mode()), "Git could not check the ignore rules of the repository.".into())),
     }
     let dirty = git.dirty()?;
     let overlap: Vec<String> = dirty
@@ -2237,6 +2250,7 @@ pub(crate) fn start_run(
     if !overlap.is_empty() {
         return Ok(refused(
             &label,
+            Some(args.mode()),
             format!(
                 "Uncommitted changes in package files: {}. Commit or stash them first.",
                 overlap.join(", ")
@@ -2250,7 +2264,7 @@ pub(crate) fn start_run(
                 .entry_at(&base, f)?
                 .is_some_and(|(_, kind, _)| kind == "tree");
         if folder {
-            return Ok(refused(&label, format!("args.files names files only; {f} is a folder. List the files of the package one by one.")));
+            return Ok(refused(&label, Some(args.mode()), format!("args.files names files only; {f} is a folder. List the files of the package one by one.")));
         }
     }
     let review_md = git
@@ -2260,11 +2274,11 @@ pub(crate) fn start_run(
     // the server's roles and sign-in are asked below, before the claim.
     let server = executor::flow_server(&cfg);
     if args.agent && server.is_some() {
-        return Ok(refused(&label, "Agent mode needs the local Codex gateway for its writable workspace. This installation has a Flow server configured.".into()));
+        return Ok(refused(&label, Some(args.mode()), "Agent mode needs the local Codex gateway for its writable workspace. This installation has a Flow server configured.".into()));
     }
     let table = match models::table(&cfg, &repo, &args.models) {
         Ok(t) => t,
-        Err(why) => return Ok(refused(&label, why)),
+        Err(why) => return Ok(refused(&label, Some(args.mode()), why)),
     };
     let codex = match &server {
         None => models::local_codex_usable(&cfg),
@@ -2279,11 +2293,11 @@ pub(crate) fn start_run(
         dry_run,
     ) {
         Ok(p) => p,
-        Err(models::ResolveError::Unavailable(why)) => return Ok(refused(&label, why)),
+        Err(models::ResolveError::Unavailable(why)) => return Ok(refused(&label, Some(args.mode()), why)),
         Err(models::ResolveError::PreflightRequired(why)) => {
             return Ok(Exit {
                 code: 1,
-                ..refused(&label, why)
+                ..refused(&label, Some(args.mode()), why)
             })
         }
     };
@@ -2305,6 +2319,7 @@ pub(crate) fn start_run(
             if let Err(e) = role {
                 return Ok(refused(
                     &label,
+                    Some(args.mode()),
                     format!("The gateway role {name} is unavailable for this package: {e}"),
                 ));
             }
@@ -2317,7 +2332,7 @@ pub(crate) fn start_run(
     {
         let url = if dry_run {
             let Some((endpoint, origin)) = preview_server(url) else {
-                return Ok(refused(&label, "The flow server named in flow.json (\"server\") needs an HTTP or HTTPS origin.".into()));
+                return Ok(refused(&label, Some(args.mode()), "The flow server named in flow.json (\"server\") needs an HTTP or HTTPS origin.".into()));
             };
             preview_origin = Some(origin);
             endpoint
@@ -2330,7 +2345,7 @@ pub(crate) fn start_run(
                 Some(origin) => error.0.replace(url.trim_end_matches('/'), origin),
                 None => error.0,
             };
-            return Ok(refused(&label, why));
+            return Ok(refused(&label, Some(args.mode()), why));
         }
     }
     let executors = if server.is_some() {
@@ -2345,7 +2360,7 @@ pub(crate) fn start_run(
     let browser = match &args.browser {
         Some((variable, path)) => match gateway::pin_browser(variable, Path::new(path)) {
             Ok(pin) => pin,
-            Err(why) => return Ok(refused(&label, why)),
+            Err(why) => return Ok(refused(&label, Some(args.mode()), why)),
         },
         None => Value::Null,
     };
@@ -2394,7 +2409,7 @@ pub(crate) fn start_run(
             },
         ) {
             Ok(plan) => plan,
-            Err(error) => return Ok(refused(&label, error.0)),
+            Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
         };
     if grouped {
         verify_plan.setup.clear();
@@ -2410,19 +2425,18 @@ pub(crate) fn start_run(
         || !verify_plan.full_local.is_empty()
     {
         if let Err(error) = checks::preflight() {
-            return Ok(refused(&label, error.0));
+            return Ok(refused(&label, Some(args.mode()), error.0));
         }
     }
     if let Err(error) = checks::preflight_tools(&verify_plan.project().tools) {
-        return Ok(refused(&label, error.0));
+        return Ok(refused(&label, Some(args.mode()), error.0));
     }
     // A preview leaves the shared gate before creating the journal, launching a worker, or claiming the files.
     if dry_run {
         let dir = claims::claims_dir(&args.repo_norm);
         let conflicts = claims::preview_conflicts(&dir, &label, &id, &claim_keys(&args.files));
         if !conflicts.is_empty() {
-            let mut exit = refused(&label, claim_refusal(&dir, &conflicts));
-            exit.result["mode"] = json!(args.mode());
+            let mut exit = refused(&label, Some(args.mode()), claim_refusal(&dir, &conflicts));
             exit.result["conflicts"] = json!(conflicts);
             return Ok(exit);
         }
@@ -2773,9 +2787,10 @@ impl Run {
         };
         if !conflicts.is_empty() {
             self.out.insert("conflicts".into(), json!(conflicts));
-            self.out.insert(
-                "refused".into(),
-                json!(claim_refusal(&self.claims_dir, &conflicts)),
+            add_refusal(
+                &mut self.out,
+                Some(self.args.mode()),
+                claim_refusal(&self.claims_dir, &conflicts),
             );
             return self.finish(false);
         }
@@ -3112,6 +3127,18 @@ impl Run {
                     round["verdict"] = json!("changes_requested");
                 }
             }
+            if n > self.args.rounds && word == "blocked" && verdict == "approved" {
+                verdict = "blocked";
+                self.out.insert("verdict".into(), json!("blocked"));
+                if let Some(round) = self
+                    .out
+                    .get_mut("rounds")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|rounds| rounds.last_mut())
+                {
+                    round["verdict"] = json!("blocked");
+                }
+            }
             let mut accepted_open = false;
             if self.gaps.iter().all(|gap| gap.state != GapState::Open)
                 && (word != "blocked" || self.gaps.iter().all(|gap| gap.state != GapState::Finding))
@@ -3136,8 +3163,11 @@ impl Run {
                 }
             }
             let mut expert_answer = None;
-            if n >= self.args.rounds && verdict == "changes_requested" {
-                let answer = self.round_limit_reply(n)?;
+            if n >= self.args.rounds
+                && (verdict == "changes_requested"
+                    || (n > self.args.rounds && word == "blocked"))
+            {
+                let answer = self.round_limit_reply(n, &review)?;
                 if answer["ownerAnswer"] == "accept" {
                     verdict = "approved";
                     accepted_open = true;
@@ -3283,7 +3313,7 @@ impl Run {
         Ok(())
     }
 
-    fn round_limit_reply(&mut self, round: u32) -> Step<Value> {
+    fn round_limit_reply(&mut self, round: u32, review: &Value) -> Step<Value> {
         let step = format!(
             "stop rule: {} review rounds without approval",
             self.args.rounds
@@ -3335,7 +3365,11 @@ impl Run {
             "the close command"
         };
         let question = if used {
-            format!("After {} ordinary rounds, {model_note} Open important findings and history: {}. Choose {choices}.", self.args.rounds, json!(open))
+            let raw = self
+                .journal
+                .read_value(&format!("reviews/review-{}.json", self.review_number))
+                .unwrap_or(Value::Null);
+            format!("After {} ordinary rounds, {model_note} Expert review verdict: {}. Summary: {}. Not verified: {}. Open important findings and history: {}. Choose {choices}.", self.args.rounds, review["verdict"].as_str().unwrap_or(""), review["summary"].as_str().unwrap_or(""), raw["notVerified"], json!(open))
         } else {
             format!("After {} review rounds, open important findings and history: {}. {model_note} Choose expert, {choices}.", self.args.rounds, json!(open))
         };

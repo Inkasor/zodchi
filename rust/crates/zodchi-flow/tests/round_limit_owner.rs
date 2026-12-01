@@ -368,6 +368,90 @@ fn failed_expert_round_waits_again_then_owner_can_accept() {
 }
 
 #[test]
+fn blocked_expert_review_returns_to_owner_with_verification_details() {
+    for with_finding in [false, true] {
+        let f = Fixture::new();
+        let start = f.start(true, false);
+        let id = start["runId"].as_str().unwrap();
+        f.writer("expert round", "still uncertain\n");
+        let findings = if with_finding {
+            vec![json!({"id":"F1", "severity":"important", "location":"code.txt:1", "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null})]
+        } else {
+            vec![]
+        };
+        f.answer("review 2", json!({"verdict":"blocked", "summary":"Cannot judge the boundary", "findings":findings, "notVerified":["Missing boundary evidence"], "gaps":[]}));
+        f.reply(id, "expert", 0);
+        let mut waiting = f.resume(id, 2);
+        if !with_finding {
+            assert_eq!(waiting["status"], "waiting");
+            f.reply(id, "g2-0: accept", 0);
+            waiting = f.resume(id, 2);
+        }
+        assert_eq!(waiting["status"], "waiting");
+        assert_eq!(waiting["stoppedAt"], "review round limit");
+        let status = f.flow(&["status", id], 0);
+        assert_eq!(status["reason"], "review round limit");
+        assert_eq!(status["answerForm"]["options"], json!(["accept"]));
+        let question = status["question"].as_str().unwrap();
+        for text in ["blocked", "Cannot judge the boundary", "Missing boundary evidence", "close"] {
+            assert!(question.contains(text), "{question}");
+        }
+        let turns = f.turns();
+        f.resume(id, 2);
+        assert_eq!(f.turns(), turns);
+        f.reply(id, "expert", 1);
+        if with_finding {
+            let closed = f.flow(&["close", id, "--reason", "Owner stopped"], 0);
+            assert_eq!(closed["stoppedAt"], "stop rule: 1 review rounds without approval");
+        } else {
+            f.reply(id, "accept", 0);
+            let result = f.resume(id, 0);
+            assert_eq!(result["approved"], true);
+            assert_eq!(result["ownerDecision"], "accept");
+        }
+        assert_eq!(f.turns(), turns);
+    }
+}
+
+#[test]
+fn ordinary_blocked_review_still_stops() {
+    let f = Fixture::new();
+    let model = |name| json!({"provider":"codex", "model":name, "effort":"medium"});
+    let args = json!({"label":"ordinary-blocked", "repo":f.repo, "brief":f.root.join("brief.md"),
+        "files":["code.txt"], "mode":"agent", "isolated":true, "rounds":1, "checks":[], "verify":[],
+        "models":{"writer":{"candidates":[model("fake-writer")]},
+            "reviewer":{"candidates":[model("fake-reviewer")]}}});
+    let file = f.root.join("blocked-args.json");
+    fs::write(&file, args.to_string()).unwrap();
+    f.writer("write", "first\n");
+    f.answer("review 1", json!({"verdict":"blocked", "summary":"Cannot judge", "findings":[{"id":"F1", "severity":"important", "location":"code.txt:1", "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null}], "notVerified":["Missing evidence"], "gaps":[]}));
+    let result = f.flow(&["code-package", "--args", file.to_str().unwrap()], 2);
+    assert_eq!(result["stoppedAt"], "review verdict blocked");
+    assert_ne!(result["status"], "waiting");
+}
+
+#[test]
+fn refused_preview_reports_only_a_parsed_mode() {
+    let f = Fixture::new();
+    let file = f.root.join("refused-args.json");
+    let mut args = json!({"label":"refused-preview", "repo":f.repo,
+        "brief":f.root.join("missing-brief.md"), "files":["code.txt"], "mode":"agent"});
+    fs::write(&file, args.to_string()).unwrap();
+    for extra in [Some("--dry-run"), None] {
+        let mut command = vec!["code-package", "--args", file.to_str().unwrap()];
+        command.extend(extra);
+        let refused = f.flow(&command, 2);
+        assert_eq!(refused["mode"], "agent");
+        assert!(refused["refused"].as_str().unwrap().contains("Cannot read the brief"));
+    }
+    args["mode"] = json!("unknown");
+    fs::write(&file, args.to_string()).unwrap();
+    let refused = f.flow(&["code-package", "--args", file.to_str().unwrap(), "--dry-run"], 2);
+    assert!(refused.get("mode").is_none());
+    assert!(refused["refused"].as_str().unwrap().contains("args.mode"));
+}
+
+#[test]
 fn acceptance_is_isolated_and_ordinary_approval_is_unchanged() {
     let f = Fixture::new();
     let waiting = f.start(true, false);
