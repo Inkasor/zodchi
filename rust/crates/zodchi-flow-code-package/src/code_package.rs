@@ -16,6 +16,8 @@ mod privacy;
 mod review_repair_plan_tests;
 #[cfg(test)]
 mod review_repair_request_tests;
+#[cfg(test)]
+mod review_repair_role_tests;
 mod review_request;
 mod review_rounds;
 mod run_loop;
