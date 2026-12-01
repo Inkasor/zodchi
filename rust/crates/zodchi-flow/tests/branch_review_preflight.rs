@@ -540,7 +540,7 @@ fn preview_keeps_pins_and_does_not_run_gates() {
 }
 
 #[test]
-fn split_matches_excluded_cli_previews_and_screens_private_paths() {
+fn split_matches_excluded_cli_previews() {
     let f = scenario();
     let mut args = args(&f);
     let home = f.root().join("zodchi");
@@ -590,7 +590,15 @@ fn split_matches_excluded_cli_previews_and_screens_private_paths() {
     assert_eq!(launch["split"], out["split"]);
     assert!(reason(&launch).contains("gateway limit"));
     assert!(!reason(&launch).contains("requires a model distinct"));
+    assert!(!home.join("flows").exists());
+}
 
+// A test of its own, so that it runs next to the split scenario above instead of after it.
+#[test]
+fn oversized_private_path_is_screened_in_preview_and_launch() {
+    let f = scenario();
+    let mut args = args(&f);
+    let home = f.root().join("zodchi");
     fs::write(home.join("private-words.txt"), "fixturesecretword\n").unwrap();
     let large = ("A large plain fixture line. ".repeat(40) + "\n").repeat(512);
     fs::write(f.repo().join("fixturesecretword.txt"), large).unwrap();
