@@ -614,6 +614,76 @@ fn protected_before_exceptions(args: &Args, path: &str) -> bool {
             .any(|p| lower == *p || lower.starts_with(&format!("{p}/")))
 }
 
+pub(super) fn rr_record_reviewer_intent(
+    journal: &mut Journal,
+    step: &str,
+    round: u32,
+    attempt: u32,
+    intent: Value,
+) -> Result<()> {
+    let mut data = intent["data"].clone();
+    let plan = data["plan"].clone();
+    data["plan"] = Value::Null;
+    let file = format!("plans/{}.json", gateway::slug(step));
+    journal.write_value(&file, &plan)?;
+    journal.append(json!({
+        "kind": "intent", "step": step, "round": round, "attempt": attempt,
+        "effect": "apply patch", "digest": sha256_hex(plan.to_string()),
+        "plan": file, "paths": plan["after"].as_object().map(|m| m.keys().collect::<Vec<_>>()),
+        "claimAdded": [], "rrData": data, "rrDigest": intent["digest"],
+    }))
+}
+
+pub(super) fn rr_read_reviewer_intent(
+    journal: &Journal,
+    step: &str,
+    event: &Value,
+) -> Result<Value> {
+    if event["effect"] != "apply patch" {
+        return fail("unexpected repair effect");
+    }
+    let name = event["plan"]
+        .as_str()
+        .ok_or_else(|| GatewayError("missing plan name".into()))?;
+    if name != format!("plans/{}.json", gateway::slug(step)) {
+        return fail("unexpected plan name");
+    }
+    let raw = journal
+        .read_value(name)
+        .ok_or_else(|| GatewayError("missing repair artifact".into()))?;
+    if event["digest"] != sha256_hex(raw.to_string()) {
+        return fail("repair artifact digest differs");
+    }
+    let plan = patch::Plan::from_json(&raw)
+        .ok_or_else(|| GatewayError("invalid repair artifact".into()))?;
+    if plan.to_json() != raw
+        || event["paths"] != json!(plan.after.keys().collect::<Vec<_>>())
+        || event["claimAdded"] != json!([])
+    {
+        return fail("repair artifact metadata differs");
+    }
+    let mut data = event["rrData"].clone();
+    if !data
+        .as_object()
+        .is_some_and(|object| object.contains_key("plan"))
+        || !data["plan"].is_null()
+    {
+        return fail("missing repair binding");
+    }
+    data["plan"] = raw;
+    if event["rrDigest"] != sha256_hex(data.to_string()) {
+        return fail("repair binding digest differs");
+    }
+    if !data["source"]["seq"]
+        .as_u64()
+        .zip(event["seq"].as_u64())
+        .is_some_and(|(source, effect)| source < effect)
+    {
+        return fail("repair source follows its intent");
+    }
+    Ok(json!({ "digest": event["rrDigest"], "data": data }))
+}
+
 impl RrApplyLog for RunLog<'_> {
     fn load(&self) -> Result<RrApplySaved> {
         let events = self.run.journal.events();
@@ -629,51 +699,11 @@ impl RrApplyLog for RunLog<'_> {
             return fail("ambiguous repair journal");
         }
         let intent = if let Some(event) = intents.first() {
-            if event["effect"] != "apply patch" {
-                return fail("unexpected repair effect");
-            }
-            let name = event["plan"]
-                .as_str()
-                .ok_or_else(|| GatewayError("missing plan name".into()))?;
-            if name != format!("plans/{}.json", gateway::slug(&self.step)) {
-                return fail("unexpected plan name");
-            }
-            let raw = self
-                .run
-                .journal
-                .read_value(name)
-                .ok_or_else(|| GatewayError("missing repair artifact".into()))?;
-            if event["digest"] != sha256_hex(raw.to_string()) {
-                return fail("repair artifact digest differs");
-            }
-            let plan = patch::Plan::from_json(&raw)
-                .ok_or_else(|| GatewayError("invalid repair artifact".into()))?;
-            if plan.to_json() != raw
-                || event["paths"] != json!(plan.after.keys().collect::<Vec<_>>())
-                || event["claimAdded"] != json!([])
-            {
-                return fail("repair artifact metadata differs");
-            }
-            let mut data = event["rrData"].clone();
-            if !data
-                .as_object()
-                .is_some_and(|object| object.contains_key("plan"))
-                || !data["plan"].is_null()
-            {
-                return fail("missing repair binding");
-            }
-            data["plan"] = raw;
-            if event["rrDigest"] != sha256_hex(data.to_string()) {
-                return fail("repair binding digest differs");
-            }
-            if !data["source"]["seq"]
-                .as_u64()
-                .zip(event["seq"].as_u64())
-                .is_some_and(|(source, effect)| source < effect)
-            {
-                return fail("repair source follows its intent");
-            }
-            Some(json!({ "digest": event["rrDigest"], "data": data }))
+            Some(rr_read_reviewer_intent(
+                &self.run.journal,
+                &self.step,
+                event,
+            )?)
         } else {
             None
         };
@@ -717,20 +747,13 @@ impl RrApplyLog for RunLog<'_> {
     }
 
     fn save_intent(&mut self, intent: Value) -> Result<()> {
-        let mut data = intent["data"].clone();
-        let plan = data["plan"].clone();
-        data["plan"] = Value::Null;
-        let file = format!("plans/{}.json", gateway::slug(&self.step));
-        self.run.journal.write_value(&file, &plan)?;
-        self.run.record_intent(
+        let attempt = self.run.attempt(&self.step);
+        rr_record_reviewer_intent(
+            &mut self.run.journal,
             &self.step,
             self.round,
-            "apply patch",
-            &sha256_hex(plan.to_string()),
-            json!({
-                "plan": file, "paths": plan["after"].as_object().map(|m| m.keys().collect::<Vec<_>>()),
-                "claimAdded": [], "rrData": data, "rrDigest": intent["digest"],
-            }),
+            attempt,
+            intent,
         )?;
         cut(&format!("intent {}", self.step));
         Ok(())
