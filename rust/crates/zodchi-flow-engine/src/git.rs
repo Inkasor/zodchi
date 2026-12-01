@@ -3061,7 +3061,10 @@ impl Git {
                 _ => return None,
             }
         }
-        Some((autocrlf.unwrap_or("false").into(), eol.unwrap_or("native").into()))
+        Some((
+            autocrlf.unwrap_or("false").into(),
+            eol.unwrap_or("native").into(),
+        ))
     }
 
     // `native` is Git's default when core.eol is unset. Set it explicitly to
@@ -3264,7 +3267,11 @@ impl Git {
         self.finish_snapshot_attributes_using(snapshot, None)
     }
 
-    fn finish_snapshot_attributes_using(&self, snapshot: &Git, setting: Option<&str>) -> Result<()> {
+    fn finish_snapshot_attributes_using(
+        &self,
+        snapshot: &Git,
+        setting: Option<&str>,
+    ) -> Result<()> {
         let current = snapshot.attributes_file()?;
         let snapshot_root = snapshot.run(&["rev-parse", "--show-toplevel"])?;
         if Path::new(&current) == Path::new(snapshot_root.trim()).join(".git/zodchi-attributes") {

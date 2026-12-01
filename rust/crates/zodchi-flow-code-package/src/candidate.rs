@@ -177,10 +177,12 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
         )?;
         Ok(())
     };
-    let result = project.materialize_snapshot(&tmp, base, create).and_then(|_| {
-        fs::rename(&tmp, &stage.root)?;
-        Ok(())
-    });
+    let result = project
+        .materialize_snapshot(&tmp, base, create)
+        .and_then(|_| {
+            fs::rename(&tmp, &stage.root)?;
+            Ok(())
+        });
     if result.is_err() {
         checks::remove(&tmp);
     }
