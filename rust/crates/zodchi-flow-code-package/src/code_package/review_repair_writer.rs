@@ -79,7 +79,7 @@ fn receipt_event<'a>(
     Ok(rows[0])
 }
 
-fn rr_writer_binding<'a>(
+pub(super) fn rr_writer_binding<'a>(
     journal: &Journal,
     source: RrWriterSource<'a>,
 ) -> Result<RrWriterBinding<'a>> {
@@ -218,7 +218,10 @@ fn rr_writer_gate(journal: &Journal, binding: &RrWriterBinding<'_>) -> Result<Rr
     })
 }
 
-fn rr_record_writer_binding(journal: &mut Journal, binding: &RrWriterBinding<'_>) -> Result<()> {
+pub(super) fn rr_record_writer_binding(
+    journal: &mut Journal,
+    binding: &RrWriterBinding<'_>,
+) -> Result<()> {
     if rr_writer_gate(journal, binding)? != RrWriterGate::Fresh {
         return fail("Repair writer already bound.");
     }

@@ -77,7 +77,7 @@ fn valid_hex(value: &str, sizes: &[usize]) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn validate_result(result: &Value, tree: &str, started: bool) -> Result<()> {
+pub(super) fn validate_result(result: &Value, tree: &str, started: bool) -> Result<()> {
     let ok = result["ok"].as_bool();
     let Some(evidence) = result["evidence"].as_array() else {
         return fail("Invalid repair check receipt.");
