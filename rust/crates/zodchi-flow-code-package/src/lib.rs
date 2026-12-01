@@ -28,9 +28,10 @@ pub use code_package::{
 pub use automatic_branch::apply;
 #[doc(hidden)]
 pub use code_package::{
-    choice_form, credits, dry_run, handle_reply, queue_remark, recorded_findings,
-    check_fix_decision, review_round_action, shutdown_candidate, start_child, unknown_shutdown_files,
-    CheckFixAction, CheckFixReply, PinnedClaim, ReplyHooks, ReplyInput, ReviewAction,
+    check_fix_decision, choice_form, credits, dry_run, handle_reply, queue_remark,
+    recorded_findings, review_round_action, shutdown_candidate, start_child,
+    unknown_shutdown_files, CheckFixAction, CheckFixReply, PinnedClaim, ReplyHooks, ReplyInput,
+    ReviewAction,
 };
 #[doc(hidden)]
 pub use integrate::{integrate, land};
