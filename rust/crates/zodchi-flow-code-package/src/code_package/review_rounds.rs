@@ -872,3 +872,10 @@ impl Run {
         Err(Halt)
     }
 }
+
+#[allow(
+    dead_code,
+    reason = "repair admission has no production caller until the opt-in round is wired"
+)]
+#[path = "review_repair_plan.rs"]
+pub(super) mod review_repair_plan;
