@@ -428,6 +428,68 @@ fn advance_findings_ledger(
 const REVIEW_GAPS: &str = "review gaps";
 const NOT_CONVERGING: &str = "not-converging";
 const REVIEW_ROUND_LIMIT: &str = "review round limit";
+const EXPERT_ROLE: &str = "hardWriter";
+
+fn round_limit_options(expert_used: bool, isolated: bool) -> Vec<&'static str> {
+    let mut options = Vec::new();
+    if !expert_used {
+        options.push("expert");
+    }
+    if isolated {
+        options.push("accept");
+    }
+    options
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ReviewAction<'a> {
+    Wait { expert_used: bool },
+    Expert { role: &'static str, answer: &'a Value },
+    Accept,
+    Approve,
+    Stop(&'static str),
+    CloseFindings,
+}
+
+/// `assessed` includes the findings ledger and any resolved gap decisions. An
+/// open gap waits in the review step, before this decision can be reached.
+pub fn review_round_action<'a>(
+    round: u32,
+    limit: u32,
+    word: &str,
+    assessed: &'static str,
+    events: &'a [Value],
+) -> (&'static str, ReviewAction<'a>) {
+    let expert_used = round > limit;
+    let verdict = match (expert_used, assessed, word) {
+        (true, "approved", "changes_requested") => "changes_requested",
+        (true, "approved", "blocked") => "blocked",
+        _ => assessed,
+    };
+    let action = if round >= limit
+        && (verdict == "changes_requested" || (expert_used && word == "blocked"))
+    {
+        // Admission happened at reply time. Replay the pinned model and direction,
+        // without consulting the current model table or revalidating an old receipt.
+        match events.iter().rfind(|event| {
+            event["kind"] == "rerun"
+                && event["answerType"] == REVIEW_ROUND_LIMIT
+                && event["round"] == round
+        }) {
+            Some(answer) if answer["ownerAnswer"] == "accept" => ReviewAction::Accept,
+            Some(answer) => ReviewAction::Expert { role: EXPERT_ROLE, answer },
+            None => ReviewAction::Wait { expert_used },
+        }
+    } else {
+        match verdict {
+            "approved" => ReviewAction::Approve,
+            "blocked" if word == "blocked" => ReviewAction::Stop("review verdict blocked"),
+            "blocked" => ReviewAction::Stop("review verdict changes_requested without findings"),
+            _ => ReviewAction::CloseFindings,
+        }
+    };
+    (verdict, action)
+}
 
 // Resolve the expert against the reviewer already pinned for this run. This is
 // the same candidate gate used at launch, including provider preflight.
@@ -452,7 +514,7 @@ fn expert_pick(
             return Err("the expert model is the same model as the reviewer".into());
         }
         table.insert(
-            "hardWriter".into(),
+            EXPERT_ROLE.into(),
             json!({ "candidates": [{
             "provider": parts[0], "model": parts[1], "effort": parts[2]
         }] }),
@@ -463,7 +525,7 @@ fn expert_pick(
     } else {
         models::local_codex_usable(cfg)
     };
-    models::resolve(&table, &codex, "hardWriter", args.agent, &[]).map(|(writer, _, _)| writer)
+    models::resolve(&table, &codex, EXPERT_ROLE, args.agent, &[]).map(|(writer, _, _)| writer)
 }
 
 fn open_important(ledger: &[Value]) -> Vec<Value> {
@@ -578,7 +640,7 @@ fn resume_command(id: &str) -> String {
     format!("zodchi flow {WORKFLOW} --resume {id} --detach")
 }
 
-fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
     if waiting["reason"] == PRIVACY_GATE {
         return Some(AnswerForm {
             choices: ["allow", "revise"]
@@ -629,7 +691,7 @@ fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
     } else if waiting["reason"] == CHECK_FIX_LIMIT {
         vec!["fix"]
     } else {
-        word_reply_options(run, waiting)?.to_vec()
+        word_reply_options(run, waiting)?
     };
     let direction = matches!(
         waiting["reason"].as_str(),
@@ -763,23 +825,13 @@ fn answer_form(
         "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"] }))
 }
 
-fn word_reply_options(run: &Value, waiting: &Value) -> Option<&'static [&'static str]> {
+fn word_reply_options(run: &Value, waiting: &Value) -> Option<Vec<&'static str>> {
+    let isolated = run["inputs"]["args"]["isolated"] == true;
     match waiting["reason"].as_str()? {
-        NOT_CONVERGING if run["inputs"]["args"]["isolated"] == true => {
-            Some(&["accept", "continue", "close"])
-        }
-        NOT_CONVERGING => Some(&["continue", "close"]),
-        REVIEW_ROUND_LIMIT
-            if waiting["expertUsed"] == true && run["inputs"]["args"]["isolated"] == true =>
-        {
-            Some(&["accept"])
-        }
-        REVIEW_ROUND_LIMIT if waiting["expertUsed"] == true => Some(&[]),
-        REVIEW_ROUND_LIMIT if run["inputs"]["args"]["isolated"] == true => {
-            Some(&["expert", "accept"])
-        }
-        REVIEW_ROUND_LIMIT => Some(&["expert"]),
-        WRITER_NO_PROGRESS => Some(&WRITER_PROGRESS_REPLIES),
+        NOT_CONVERGING if isolated => Some(vec!["accept", "continue", "close"]),
+        NOT_CONVERGING => Some(vec!["continue", "close"]),
+        REVIEW_ROUND_LIMIT => Some(round_limit_options(waiting["expertUsed"] == true, isolated)),
+        WRITER_NO_PROGRESS => Some(WRITER_PROGRESS_REPLIES.to_vec()),
         _ => None,
     }
 }
@@ -3198,33 +3250,6 @@ impl Run {
                 commit: &receipt,
             })?;
             let word = review["verdict"].as_str().unwrap_or("");
-            // The extra pass succeeds only on an approving review. Ordinary
-            // rounds retain their existing treatment of deferred findings.
-            if n > self.args.rounds && word == "changes_requested" && verdict == "approved" {
-                verdict = "changes_requested";
-                self.out
-                    .insert("verdict".into(), json!("changes_requested"));
-                if let Some(round) = self
-                    .out
-                    .get_mut("rounds")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|rounds| rounds.last_mut())
-                {
-                    round["verdict"] = json!("changes_requested");
-                }
-            }
-            if n > self.args.rounds && word == "blocked" && verdict == "approved" {
-                verdict = "blocked";
-                self.out.insert("verdict".into(), json!("blocked"));
-                if let Some(round) = self
-                    .out
-                    .get_mut("rounds")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|rounds| rounds.last_mut())
-                {
-                    round["verdict"] = json!("blocked");
-                }
-            }
             let mut accepted_open = false;
             if self.gaps.iter().all(|gap| gap.state != GapState::Open)
                 && (word != "blocked" || self.gaps.iter().all(|gap| gap.state != GapState::Finding))
@@ -3248,13 +3273,25 @@ impl Run {
                     _ => {}
                 }
             }
+            let (effective, action) =
+                review_round_action(n, self.args.rounds, word, verdict, self.journal.events());
+            if effective != verdict {
+                self.out.insert("verdict".into(), json!(effective));
+                if let Some(round) = self
+                    .out
+                    .get_mut("rounds")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|rounds| rounds.last_mut())
+                {
+                    round["verdict"] = json!(effective);
+                }
+            }
             let mut expert_answer = None;
-            if n >= self.args.rounds
-                && (verdict == "changes_requested" || (n > self.args.rounds && word == "blocked"))
-            {
-                let answer = self.round_limit_reply(n, &review)?;
-                if answer["ownerAnswer"] == "accept" {
-                    verdict = "approved";
+            let approved = match action {
+                ReviewAction::Wait { expert_used } => {
+                    return self.wait_round_limit(n, &review, expert_used);
+                }
+                ReviewAction::Accept => {
                     accepted_open = true;
                     self.out.insert("verdict".into(), json!("approved"));
                     self.out.insert("ownerDecision".into(), json!("accept"));
@@ -3262,11 +3299,21 @@ impl Run {
                         "acceptedFindings".into(),
                         json!(open_important(&findings_ledger(self.journal.events()))),
                     );
-                } else {
-                    expert_answer = Some(answer);
+                    true
                 }
-            }
-            if verdict == "approved" {
+                ReviewAction::Expert { role, answer } => {
+                    expert_answer = Some((role, answer.clone()));
+                    false
+                }
+                ReviewAction::Approve => true,
+                ReviewAction::CloseFindings => false,
+                ReviewAction::Stop(reason) => {
+                    self.out.insert("stoppedAt".into(), json!(reason));
+                    self.out.insert("question".into(), json!(format!("The reviewer could not approve or name what to change ({word}): {} See {}.", review["summary"].as_str().unwrap_or(""), review["reviewFile"].as_str().unwrap_or(""))));
+                    return Err(Halt);
+                }
+            };
+            if approved {
                 if self.verify_plan.full_in_ci {
                     self.out
                         .insert("fullVerification".into(), json!({ "status": "pending_ci" }));
@@ -3331,16 +3378,6 @@ impl Run {
                 }
                 return Ok(());
             }
-            if verdict == "blocked" {
-                let stopped_at = if word == "blocked" {
-                    "review verdict blocked"
-                } else {
-                    "review verdict changes_requested without findings"
-                };
-                self.out.insert("stoppedAt".into(), json!(stopped_at));
-                self.out.insert("question".into(), json!(format!("The reviewer could not approve or name what to change ({word}): {} See {}.", review["summary"].as_str().unwrap_or(""), review["reviewFile"].as_str().unwrap_or(""))));
-                return Err(Halt);
-            }
             let step = if expert_answer.is_some() {
                 "expert round".to_string()
             } else {
@@ -3362,11 +3399,11 @@ impl Run {
                 std::fs::read(review["reviewFile"].as_str().unwrap_or("")).unwrap_or_default();
             let mut attachments = vec![(format!("review-{review_number}.json"), review_file)];
             let original_writer = self.writer.clone();
-            if let Some(answer) = &expert_answer {
+            if let Some((role, answer)) = &expert_answer {
                 let pick = Pick::from_json(&answer["expertModel"]);
                 self.out.insert(
                     "expertRound".into(),
-                    json!({ "used": true, "role": "hardWriter", "model": pick.to_json() }),
+                    json!({ "used": true, "role": role, "model": pick.to_json() }),
                 );
                 self.writer = pick;
                 let open = open_important(&findings_ledger(self.journal.events()));
@@ -3429,26 +3466,11 @@ impl Run {
         Ok(())
     }
 
-    fn round_limit_reply(&mut self, round: u32, review: &Value) -> Step<Value> {
+    fn wait_round_limit(&mut self, round: u32, review: &Value, used: bool) -> Step<()> {
         let step = format!(
             "stop rule: {} review rounds without approval",
             self.args.rounds
         );
-        if let Some(answer) = self
-            .journal
-            .events()
-            .iter()
-            .rev()
-            .find(|event| {
-                event["kind"] == "rerun"
-                    && event["answerType"] == REVIEW_ROUND_LIMIT
-                    && event["round"] == round
-            })
-            .cloned()
-        {
-            return Ok(answer);
-        }
-        let used = round > self.args.rounds;
         let open = open_important(&findings_ledger(self.journal.events()));
         let prior = self
             .journal
@@ -3475,11 +3497,12 @@ impl Run {
                 Err(why) => (Value::Null, format!("No proposed hardWriter model is available: {why}. Specify model in the answer.")),
             }
         };
-        let choices = if self.args.isolated {
-            "accept or the close command"
-        } else {
-            "the close command"
-        };
+        let mut choices = String::new();
+        for option in round_limit_options(used, self.args.isolated) {
+            choices.push_str(option);
+            choices.push_str(if option == "accept" { " or " } else { ", " });
+        }
+        choices.push_str("the close command");
         let question = if used {
             let raw = self
                 .journal
@@ -3487,7 +3510,7 @@ impl Run {
                 .unwrap_or(Value::Null);
             format!("After {} ordinary rounds, {model_note} Expert review verdict: {}. Summary: {}. Not verified: {}. Open important findings and history: {}. Choose {choices}.", self.args.rounds, review["verdict"].as_str().unwrap_or(""), review["summary"].as_str().unwrap_or(""), raw["notVerified"], json!(open))
         } else {
-            format!("After {} review rounds, open important findings and history: {}. {model_note} Choose expert, {choices}.", self.args.rounds, json!(open))
+            format!("After {} review rounds, open important findings and history: {}. {model_note} Choose {choices}.", self.args.rounds, json!(open))
         };
         if !self.journal.last_event().is_some_and(|event| {
             event["kind"] == "waiting"
