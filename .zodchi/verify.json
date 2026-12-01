@@ -100,7 +100,7 @@
           "cargo": ["zodchi-flow-engine"],
           "e2e": ["flow-check-slot"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow-engine --lib --test check_slots",
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow-engine --lib --test check_slots --test check_slot_workspaces",
             "node scripts/e2e.mjs --cargo-profile check flow-check-slot"
           ]
         },
@@ -246,7 +246,7 @@
           { "id": "design-brief.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-design-brief --lib", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-engine/": [
-          { "id": "engine.unit-and-slots", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib --test check_slots", "timeoutSec": 600 }
+          { "id": "engine.unit-and-slots", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib --test check_slots --test check_slot_workspaces", "timeoutSec": 600 }
         ]
       }
     },
