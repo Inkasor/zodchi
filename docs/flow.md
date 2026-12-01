@@ -197,6 +197,49 @@ with the revised file.
 Video and YouTube media replies use a JSON decision file with an 8,192-byte limit for the entire file.
 The `ownerWords` field must contain nonblank text without NUL characters and can contain up to 2,000 characters.
 
+`zodchi flow status <run-id>` shows the current question and its answer form, including the applicable limits,
+command flags and close command. Put only the selected form in the UTF-8 file; pass flags to the command, not in
+the file. Structured forms reject malformed, extra, empty or improperly repeated fields, invalid UTF-8, NUL and files over
+either limit before recording the answer. Direction fields are optional single-line text: give one sentence.
+Use `zodchi flow close <run-id> --reason <text>` to close a run instead of answering, when offered.
+
+For an agent writer's continuation limit, the file contains `continue <N>`, with N from 1 to 32. An optional
+second line is `direction: <one sentence>`. Each grant adds turns to that step; a separately pinned budget still
+limits submissions. At a no-progress stop, use `continue` to reset the counter or `rerun` to select another
+writer from the role table, with the same optional direction line. Submit either form with
+`zodchi flow reply <run-id> --file <answer.txt>` and resume the same run. Completed journaled steps are reused.
+
+At the code-package check fix limit, the answer is `fix <N>`, with N from 1 to 5, optionally followed on the next
+line by `direction: <one sentence>`. At the review round limit, `expert` requests the one additional expert round;
+optional following lines are `model: <provider> <model> <effort>` and `direction: <one sentence>`. If no model is
+specified, Flow uses the proposed available hardWriter model. The expert must differ from the reviewer. An isolated
+package may instead answer `accept`; after the expert round it may accept or close, while a non-isolated package
+can close. The question and status show the choices available at that point.
+
+At design-brief review clarifications, answer `accept` (the earlier `Accept with clarifications` is also accepted),
+`stop`, or `revise` followed by `answer: <owner instruction>` on the next line. Revise supplies the instruction to
+one extra fix and review pair in the same run. If offered, `--answered <numbers|all>` and `--no-new-decisions` are
+reply command flags, not answer-file fields.
+
+### Withheld review lines
+
+Code-package can stop at candidate privacy choice before review when a checked candidate contains withheld lines
+written by the package. The question names each location, reason and opaque digest without showing its contents.
+To approve selected entries, put `allow` on the first line and repeat `line: <file>:<line>:<digest>` for the exact
+displayed entries. To ask the writer to correct selected entries in the same run, put `revise` first and repeat
+`line: <file>:<line>`. Use the reply command above and resume; Flow checks and screens the corrected candidate
+again before review. Answer in bounded batches if needed: unnamed lines remain withheld and the question recurs.
+The allowance is tied to the run, candidate and exact line bytes. It is separate from path approval with
+`--allow-files <file.json>`; approving a path does not approve a withheld line. Existing base material and other
+screening failures retain their own stop behavior.
+
+Branch-review's review privacy choice covers added lines in the reviewed commits relative to the pinned base.
+The question gives the location, reason and digest, not the withheld text. Its answer file accepts `allow` with
+one or more `line: <file>:<line>:<digest>` entries, or the single word `stop`. Copy displayed entries exactly;
+unnamed lines remain unresolved, so approvals can be submitted in batches. Approval applies to this run and pinned
+head and exact line bytes. Submit with `zodchi flow reply <run-id> --file <answer.txt>` and resume the review, or
+use the close command. The original branch is not changed by this decision.
+
 Each new model job in Codex opens an ephemeral thread. In agent mode the writer works in a private export of
 the candidate and uses local tools to read and edit the claimed files. The writer stays on its current step while
 the scope and time limit permit. A `more` result hands the workspace and the writer's summary
@@ -569,6 +612,11 @@ must name the step the run stopped at. It can spend again. Use `zodchi flow stat
 step and the gateway lookup diagnostic, then use `zodchi flow code-package --resume <run-id> --rerun "<step>"`
 if you choose a new attempt. A finished run resumed returns its result and runs nothing. `--args` with
 `--resume` must be the args the run started with.
+
+For a gateway work job with a retained thread, `zodchi run --resume <prior-key> --key <new-key> --prompt <file>`
+re-asks on that thread under a new job key. This is a new model submission and can spend again; it is distinct from
+resuming a Flow run. To explicitly accept a terminal gateway job after inspection, use `zodchi accept <key>`.
+Acceptance does not call a model or change the job's status.
 
 The local gateway sweeps terminal jobs after seven days on new submissions to the same job store. If the matching
 Flow intent is still awaiting a durable disposition, the sweep keeps the original response. The next sweep can
