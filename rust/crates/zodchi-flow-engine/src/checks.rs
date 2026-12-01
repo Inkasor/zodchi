@@ -675,7 +675,14 @@ impl CheckSlot {
             .read_value("run.json")
             .and_then(|run| repo_slug(run["repo"].as_str()?).ok());
         Self::acquire_in_for(
-            home, journal, step, attempt, slot_dirs, nested, setting, repo.as_deref(),
+            home,
+            journal,
+            step,
+            attempt,
+            slot_dirs,
+            nested,
+            setting,
+            repo.as_deref(),
         )
     }
 
@@ -704,7 +711,13 @@ impl CheckSlot {
             .map(|dir| open_slot_in(dir))
             .collect::<io::Result<Vec<_>>>()?;
         Self::acquire_open_mode(
-            home, journal, step, attempt, opened, nested, repo.as_deref(),
+            home,
+            journal,
+            step,
+            attempt,
+            opened,
+            nested,
+            repo.as_deref(),
         )
     }
 

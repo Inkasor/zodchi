@@ -581,8 +581,12 @@ fn start_with_workspace(
 ) -> Pending {
     let path = fixture.root.join("repos").join(repo);
     fs::create_dir_all(&path).unwrap();
-    let mut journal =
-        Journal::create(&fixture.home, id, &json!({ "repo": path.to_str().unwrap() })).unwrap();
+    let mut journal = Journal::create(
+        &fixture.home,
+        id,
+        &json!({ "repo": path.to_str().unwrap() }),
+    )
+    .unwrap();
     let (observer, _) = Journal::open(&fixture.home, id).unwrap();
     let (send, recv) = mpsc::channel();
     let fixture = Arc::clone(fixture);
