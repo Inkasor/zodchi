@@ -68,35 +68,6 @@ fn review_prompt(review: &ReviewStep, version: &str, id: &str, material: &str) -
     )
 }
 
-// An approved line can be sent to a reviewer, but it must not be echoed into
-// public status or event records, even as a JSON object key.
-fn scrub_review(value: &mut Value, scrubber: &input_common::Scrubber, places: &[(String, &str)], lines: &[String]) {
-    fn clean(text: &str, scrubber: &input_common::Scrubber, places: &[(String, &str)], lines: &[String]) -> String {
-        // Treat reviewer prose as untrusted output, not as source code: a
-        // credential-shaped fragment must be withheld even without a diff hunk.
-        let (screened, _) = review_source::screen_with_locations(text, &[], scrubber, places);
-        let mut text = scrubber.text(&screened, places);
-        for line in lines {
-            for spelling in [line.as_str(), line.trim_end_matches('\r'), line.trim()] {
-                if !spelling.is_empty() { text = text.replace(spelling, "[withheld line]"); }
-            }
-        }
-        text
-    }
-    match value {
-        Value::String(text) => *text = clean(text, scrubber, places, lines),
-        Value::Array(items) => for item in items { scrub_review(item, scrubber, places, lines); },
-        Value::Object(fields) => {
-            let original = std::mem::take(fields);
-            for (key, mut item) in original {
-                scrub_review(&mut item, scrubber, places, lines);
-                fields.insert(clean(&key, scrubber, places, lines), item);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn review_models(
     table: &Map<String, Value>,
     claude: &mut models::ClaudeGate,
@@ -1551,7 +1522,7 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
         let output_places = [(cfg.home.to_string_lossy().into_owned(), "<zodchi-home>")];
         match gateway::ask_normalizing(&mut journal, &cfg, call, |data| {
             if run["privacyGate"] == true {
-                scrub_review(data, &output_scrubber, &output_places, &approved_lines);
+                review_source::scrub_review(data, &output_scrubber, &output_places, &approved_lines);
             }
             review_contract::check_review(data)
         }) {
@@ -1568,7 +1539,7 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
                 };
                 let mut reason = json!(reason);
                 if run["privacyGate"] == true {
-                    scrub_review(&mut reason, &output_scrubber, &output_places, &approved_lines);
+                    review_source::scrub_review(&mut reason, &output_scrubber, &output_places, &approved_lines);
                 }
                 return stopped(&mut journal, result, step, &at, reason.as_str().unwrap_or("Review failed."));
             }

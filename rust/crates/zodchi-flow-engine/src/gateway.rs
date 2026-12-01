@@ -393,6 +393,24 @@ pub fn ask_without_resubmission(
     )
 }
 
+pub fn ask_without_resubmission_normalizing(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Value, CallError> {
+    ask_with(
+        journal,
+        cfg,
+        call,
+        CallOptions {
+            no_resubmission: true,
+            ..Default::default()
+        },
+        validate,
+    )
+}
+
 pub fn ask_normalizing(
     journal: &mut Journal,
     cfg: &Config,
@@ -422,6 +440,29 @@ pub fn ask_budgeted(
             ..Default::default()
         },
         |data| validate(data),
+    )
+}
+
+pub fn ask_budgeted_normalizing(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    budget: Option<Budget>,
+    browser: Option<&Value>,
+    owner_private_places: &[(String, &str)],
+    validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Value, CallError> {
+    ask_with(
+        journal,
+        cfg,
+        call,
+        CallOptions {
+            budget,
+            browser,
+            owner_private_places,
+            ..Default::default()
+        },
+        validate,
     )
 }
 

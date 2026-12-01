@@ -16,6 +16,32 @@ use zodchi_core::util::{fail, sha256_hex, GatewayError, Result};
 
 const LITERAL: &str = "[literal withheld]";
 
+// An approved line may reach a reviewer but must not be echoed into records.
+pub fn scrub_review(value: &mut Value, scrubber: &Scrubber, places: &[(String, &str)], lines: &[String]) {
+    fn clean(text: &str, scrubber: &Scrubber, places: &[(String, &str)], lines: &[String]) -> String {
+        let (screened, _) = screen_with_locations(text, &[], scrubber, places);
+        let mut text = scrubber.text(&screened, places);
+        for line in lines {
+            for spelling in [line.as_str(), line.trim_end_matches('\r'), line.trim()] {
+                if !spelling.is_empty() { text = text.replace(spelling, "[withheld line]"); }
+            }
+        }
+        text
+    }
+    match value {
+        Value::String(text) => *text = clean(text, scrubber, places, lines),
+        Value::Array(items) => for item in items { scrub_review(item, scrubber, places, lines); },
+        Value::Object(fields) => {
+            let original = std::mem::take(fields);
+            for (key, mut item) in original {
+                scrub_review(&mut item, scrubber, places, lines);
+                fields.insert(clean(&key, scrubber, places, lines), item);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn source_path(path: &str) -> bool {
     if !patch::plain(path) {
         return false;

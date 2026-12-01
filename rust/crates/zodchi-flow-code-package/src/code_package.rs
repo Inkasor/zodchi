@@ -6571,6 +6571,7 @@ impl Run {
         pick: &Pick,
         mut prompt: String,
         reply_seq: u64,
+        validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
     ) -> std::result::Result<Value, gateway::CallError> {
         let attempt = self.attempt(step);
         let schema = package_review_schema(pick);
@@ -6683,7 +6684,33 @@ impl Run {
             prompt: String::new(),
             writer_workspace: None,
         };
-        gateway::ask_without_resubmission(&mut self.journal, &self.cfg, call, check_package_review)
+        gateway::ask_without_resubmission_normalizing(&mut self.journal, &self.cfg, call, validate)
+    }
+
+    fn allowed_review_lines(&self, candidate: &str) -> Result<Vec<String>> {
+        let mut approved = Vec::new();
+        for event in self.journal.events().iter().filter(|event| {
+            event["answerType"] == PRIVACY_GATE
+                && event["ownerAnswer"] == "allow"
+                && event["candidate"] == candidate
+        }) {
+            for entry in event["lines"].as_array().into_iter().flatten() {
+                let file = entry["file"].as_str().ok_or_else(|| GatewayError("Invalid privacy receipt.".into()))?;
+                let number = entry["line"].as_u64().and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n > 0).ok_or_else(|| GatewayError("Invalid privacy receipt.".into()))?;
+                let bytes = self.git.show(candidate, file)?
+                    .ok_or_else(|| GatewayError("The allowed candidate line is missing.".into()))?;
+                let original = bytes.split_inclusive(|byte| *byte == b'\n').nth(number - 1)
+                    .ok_or_else(|| GatewayError("The allowed candidate line is missing.".into()))?;
+                let content = original.strip_suffix(b"\r\n")
+                    .or_else(|| original.strip_suffix(b"\n")).unwrap_or(original);
+                if entry["digest"] != privacy_line_digest(&self.id, candidate, content) {
+                    return fail("The allowed candidate line does not match its privacy receipt.");
+                }
+                approved.push(String::from_utf8_lossy(content).into_owned());
+            }
+        }
+        Ok(approved)
     }
 
     fn review(
@@ -6732,21 +6759,54 @@ impl Run {
             }
         };
         let reviewer = self.reviewer.clone();
-        let data = if let Some(reply) = reply {
-            let call = self.call_gap_review(step, round.n, &reviewer, prompt, reply.seq);
-            self.call_result(step, round.n, call)?
+        // A completed answer is already normalized in the journal and replays as-is.
+        let approved = if self.done(step).is_some() {
+            Vec::new()
         } else {
-            self.ask(
-                step,
-                round.n,
-                REVIEWER_GATEWAY_ROLE,
-                &reviewer,
-                &package_review_schema(&reviewer),
-                prompt,
-                None,
-                check_package_review,
-            )?
+            let approved = self.allowed_review_lines(round.candidate);
+            self.infra(step, approved)?
         };
+        let scrubber = if approved.is_empty() { None } else {
+            let scrubber = Scrubber::new(&self.cfg);
+            Some(self.infra(step, scrubber)?)
+        };
+        let places = self.private_places();
+        let normalize = |data: &mut Value| {
+            if let Some(scrubber) = &scrubber {
+                review_source::scrub_review(data, scrubber, &places, &approved);
+            }
+            check_package_review(data)
+        };
+        let call_result = if let Some(reply) = reply {
+            self.call_gap_review(step, round.n, &reviewer, prompt, reply.seq, normalize)
+        } else {
+            let mut prompt = prompt;
+            let attached = self.attach_remarks(step, round.n, REVIEWER_GATEWAY_ROLE, &mut prompt);
+            self.infra(step, attached)?;
+            let schema = package_review_schema(&reviewer);
+            let call = gateway::Call {
+                id: &self.id, step, round: round.n, role: REVIEWER_GATEWAY_ROLE,
+                pick: &reviewer, schema: &schema, prompt, writer_workspace: None,
+            };
+            let owner_private_places: Vec<_> = ["configuredPath", "path"]
+                .into_iter()
+                .filter_map(|key| self.browser[key].as_str().filter(|path| !path.is_empty()))
+                .map(|path| (path.to_string(), "<browser>"))
+                .collect();
+            gateway::ask_budgeted_normalizing(
+                &mut self.journal, &self.cfg, call, self.args.budget(), None,
+                &owner_private_places, normalize,
+            )
+        };
+        let call_result = call_result.map_err(|error| match error {
+            gateway::CallError::Stop { at, reason } if scrubber.is_some() => {
+                let mut reason = json!(reason);
+                review_source::scrub_review(&mut reason, scrubber.as_ref().unwrap(), &places, &approved);
+                gateway::CallError::Stop { at, reason: reason.as_str().unwrap_or("Review failed.").to_string() }
+            }
+            other => other,
+        });
+        let data = self.call_result(step, round.n, call_result)?;
         let w = self.journal.write_value(&reviews, &data);
         self.infra(step, w)?;
         let gaps = self.infra(step, review_gap_evidence(&data).map_err(GatewayError))?;
