@@ -1010,12 +1010,19 @@ mod reader_tests {
                 .join(format!("gix-blob-{:08x}", rand::random::<u32>()));
             let mut child = Command::new(std::env::current_exe().unwrap());
             for (key, _) in std::env::vars_os() {
-                if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                if key
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("GIT_")
+                {
                     child.env_remove(key);
                 }
             }
             let status = child
-                .args(["--exact", "git::reader_tests::blob_hash_oracle_is_read_only"])
+                .args([
+                    "--exact",
+                    "git::reader_tests::blob_hash_oracle_is_read_only",
+                ])
                 .env(CHILD, &dir)
                 .env("GIT_CONFIG_GLOBAL", dir.join("missing-global"))
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1038,7 +1045,10 @@ mod reader_tests {
                     .to_string();
             assert_eq!(direct, expected);
             assert_eq!(git.blob_of_local(bytes).unwrap(), expected);
-            assert_eq!(git.blob_of_with_backend(bytes, Backend::Program).unwrap(), expected);
+            assert_eq!(
+                git.blob_of_with_backend(bytes, Backend::Program).unwrap(),
+                expected
+            );
             assert_eq!(
                 git.blob_of_with_backend(bytes, Backend::Both).unwrap(),
                 expected
@@ -2814,8 +2824,12 @@ impl Git {
                 continue;
             }
             match key.as_str() {
-                "GIT_AUTHOR_NAME" | "GIT_AUTHOR_EMAIL" | "GIT_AUTHOR_DATE"
-                | "GIT_COMMITTER_NAME" | "GIT_COMMITTER_EMAIL" | "GIT_COMMITTER_DATE" => continue,
+                "GIT_AUTHOR_NAME"
+                | "GIT_AUTHOR_EMAIL"
+                | "GIT_AUTHOR_DATE"
+                | "GIT_COMMITTER_NAME"
+                | "GIT_COMMITTER_EMAIL"
+                | "GIT_COMMITTER_DATE" => continue,
                 "GIT_CONFIG_NOSYSTEM" if value == "1" => continue,
                 "GIT_CONFIG_GLOBAL" => {
                     let path = Path::new(&value);
@@ -2839,7 +2853,9 @@ impl Git {
             return Err("not an owned conventional worktree".into());
         }
         let repo = gix::discover(&root).map_err(|_| "repository discovery failed")?;
-        let worktree = repo.workdir().and_then(|path| std::fs::canonicalize(path).ok());
+        let worktree = repo
+            .workdir()
+            .and_then(|path| std::fs::canonicalize(path).ok());
         if worktree.as_deref() != Some(root.as_path())
             || std::fs::canonicalize(repo.git_dir()).ok().as_deref() != Some(git_dir.as_path())
         {
