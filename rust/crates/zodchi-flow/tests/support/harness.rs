@@ -78,10 +78,8 @@ fn command(repo: &Path, program: &Path) -> Command {
             command.env(key, value);
         }
     }
-    // Measuring only: the engine appends its Git starts to this file when the caller asks for a trace.
-    if let Some(value) = env::var_os("ZODCHI_GIT_TRACE") {
-        command.env("ZODCHI_GIT_TRACE", value);
-    }
+    // The engine appends every Git start of the scenario to this file.
+    command.env("ZODCHI_GIT_TRACE", root.join("git-trace.jsonl"));
     for key in [
         "HOME",
         "USERPROFILE",
@@ -275,6 +273,15 @@ impl Scenario {
     pub(super) fn turns(&self) -> Vec<Value> {
         rows(&self.root.join("codex/fake-turns.jsonl"))
     }
+
+    /// Git processes the engine has started in this scenario so far. A request to the long-lived object reader
+    /// is not a start.
+    pub(super) fn git_starts(&self) -> usize {
+        rows(&self.root.join("git-trace.jsonl"))
+            .iter()
+            .filter(|row| row.get("via").is_none())
+            .count()
+    }
 }
 
 fn rows(path: &Path) -> Vec<Value> {
@@ -287,6 +294,14 @@ fn rows(path: &Path) -> Vec<Value> {
 
 impl Drop for Scenario {
     fn drop(&mut self) {
+        // Measuring only: a caller that names a trace file gets every scenario's Git starts appended to it.
+        if let Some(file) = env::var_os("ZODCHI_GIT_TRACE") {
+            if let Ok(text) = fs::read(self.root.join("git-trace.jsonl")) {
+                if let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(file) {
+                    let _ = out.write_all(&text);
+                }
+            }
+        }
         for _ in 0..3 {
             checks::remove(&self.root);
             if !self.root.exists() {
