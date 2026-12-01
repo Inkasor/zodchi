@@ -1160,10 +1160,12 @@ mod thread_identity_tests {
         }
         let (ok, calls, receipts, note) = scenario(true, true, 2, false, None);
         assert!(ok);
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert!(calls.iter().all(|call| call["threadId"] == "thread"
-            && call["expectedTurnId"] == "turn"
-            && call["input"][0]["text"] == "task and attachment"));
+            && call["expectedTurnId"] == "turn"));
+        assert_eq!(calls[0]["input"][0]["text"], "task and attachment");
+        assert_eq!(calls[1]["input"][0]["text"], TIME_WARNING);
+        assert_eq!(calls[2]["input"][0]["text"], "task and attachment");
         assert_eq!(receipts.last().unwrap()["compactions"], 2);
         assert_eq!(receipts.last().unwrap()["endReason"], "completed");
         assert!(receipts.last().unwrap()["requestCount"].is_null());
@@ -1260,6 +1262,105 @@ mod thread_identity_tests {
                 assert!(receipt["timeLimitWarning"].is_null());
             }
             fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn warning_is_sent_during_queued_notifications() {
+        fn scenario(steering: bool, early: bool, conflicting_first: bool, timeout: Duration) -> (Vec<Value>, Vec<u64>, Value) {
+            let root = std::env::temp_dir();
+            let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+            *server.capabilities.lock().unwrap() = ProtocolCapabilities { compaction: true, steer: steering };
+            let shared = Arc::clone(&server.shared);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&calls);
+            let receipt_count = Arc::new(AtomicU64::new(0));
+            let observed_count = Arc::clone(&receipt_count);
+            let warning_counts = Arc::new(Mutex::new(Vec::new()));
+            let recorded_counts = Arc::clone(&warning_counts);
+            *server.fake_send.lock().unwrap() = Some(Box::new(move |method, params| match method {
+                "config/read" => Ok(json!({ "config": {} })),
+                "thread/resume" => Ok(json!({ "thread": { "id": "thread" } })),
+                "mcpServerStatus/list" => Ok(json!({ "data": [], "nextCursor": null })),
+                "turn/start" => {
+                    if !early {
+                        if conflicting_first {
+                            shared.dispatch(json!({ "method": "item/completed", "params": {
+                                "threadId": "thread", "turnId": "other", "item": { "type": "other" }
+                            }}));
+                        }
+                        shared.dispatch(json!({ "method": "item/completed", "params": {
+                            "threadId": "thread", "turnId": "turn",
+                            "item": { "type": "contextCompaction", "id": "compact" }
+                        }}));
+                        for id in 0..12 {
+                            shared.dispatch(json!({ "method": "item/completed", "params": {
+                                "threadId": "thread", "turnId": "turn", "item": { "type": "other", "id": id }
+                            }}));
+                        }
+                    }
+                    if early || !steering {
+                        shared.dispatch(json!({ "method": "turn/completed", "params": {
+                            "threadId": "thread", "turn": { "id": "turn", "status": "completed" }
+                        }}));
+                    }
+                    Ok(json!({ "turn": { "id": "turn" } }))
+                }
+                "turn/steer" => {
+                    let is_warning = params["input"][0]["text"] == TIME_WARNING;
+                    recorded.lock().unwrap().push(params);
+                    if is_warning {
+                        recorded_counts.lock().unwrap().push(observed_count.load(Ordering::SeqCst));
+                        shared.dispatch(json!({ "method": "turn/completed", "params": {
+                            "threadId": "thread", "turn": { "id": "turn", "status": "completed" }
+                        }}));
+                    }
+                    Ok(json!({ "turnId": "turn" }))
+                }
+                _ => panic!("unexpected fake request {method}"),
+            }));
+            let mut receipts = Vec::new();
+            let mut on_thread = |_: &str, _: &Value| {};
+            let mut on_request = || Ok(());
+            let mut on_start = || {};
+            let mut on_receipt = |value: &Value| {
+                receipt_count.fetch_add(1, Ordering::SeqCst);
+                receipts.push(value.clone());
+                Ok(())
+            };
+            let mut on_recovery = |_: Option<&str>| Ok(());
+            let mut on_tokens = |_: &Value| Ok(());
+            server.run_turn("task", &json!({ "mode": "work" }), "model", "medium", &root, &[],
+                None, Some("thread"), true, timeout, TurnHooks {
+                    on_thread: &mut on_thread, on_turn_request: &mut on_request, on_turn_start: &mut on_start,
+                    on_turn_receipt: &mut on_receipt, on_compaction_recovery: &mut on_recovery, on_tokens: &mut on_tokens,
+                }).unwrap();
+            let calls = calls.lock().unwrap().clone();
+            let warning_counts = warning_counts.lock().unwrap().clone();
+            (calls, warning_counts, receipts.last().unwrap().clone())
+        }
+
+        let (calls, warning_counts, receipt) = scenario(true, false, false, Duration::from_secs(5));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["input"][0]["text"], "task");
+        assert_eq!(calls[1]["input"][0]["text"], TIME_WARNING);
+        assert_eq!(warning_counts, vec![2]);
+        assert_eq!(receipt["timeLimitWarning"], true);
+        assert_eq!(receipt["endReason"], "completed");
+
+        let (calls, warning_counts, _) = scenario(true, false, true, Duration::from_secs(5));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["input"][0]["text"], TIME_WARNING);
+        assert_eq!(calls[1]["input"][0]["text"], "task");
+        assert_eq!(warning_counts, vec![1]);
+
+        let (calls, _, receipt) = scenario(false, false, false, Duration::from_secs(5));
+        assert!(calls.is_empty());
+        assert!(receipt["timeLimitWarning"].is_null());
+        for timeout in [Duration::from_secs(5), Duration::from_secs(3600)] {
+            let (calls, _, receipt) = scenario(true, true, false, timeout);
+            assert!(calls.is_empty());
+            assert!(receipt["timeLimitWarning"].is_null());
         }
     }
 }
@@ -1899,18 +2000,15 @@ impl AppServer {
                     Ok(message) => {
                         let params = message.get("params").cloned().unwrap_or(json!({}));
                         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-                        if matches!(
+                        let conflicting = matches!(
                             method,
                             "item/completed"
                                 | "thread/tokenUsage/updated"
                                 | "turn/completed"
                                 | "error"
                                 | "model/rerouted"
-                        ) && conflicts_with_turn(&message, &turn_id)
-                        {
-                            continue;
-                        }
-                        match method {
+                        ) && conflicts_with_turn(&message, &turn_id);
+                        match if conflicting { "" } else { method } {
                             "model/rerouted" => {
                                 record_model_reroute(receipt.as_mut().unwrap(), &message, &turn_id);
                                 (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
@@ -1958,12 +2056,7 @@ impl AppServer {
                             _ => {}
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) if work && capabilities.steer && !warning_sent && Instant::now() < deadline => {
-                        warning_sent = true;
-                        let warning = send_steer(&[json!({ "type": "text", "text": TIME_WARNING })]);
-                        receipt.as_mut().unwrap()["timeLimitWarning"] = if warning.is_ok() { json!(true) } else { json!("failed") };
-                        (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
-                    }
+                    Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
                     Err(_) => {
                         let _ = self.send(
                             "turn/interrupt",
@@ -1975,6 +2068,13 @@ impl AppServer {
                             "The model did not finish in the allowed time.",
                         ));
                     }
+                }
+                let now = Instant::now();
+                if work && capabilities.steer && !warning_sent && now >= warning_at && now < deadline {
+                    warning_sent = true;
+                    let warning = send_steer(&[json!({ "type": "text", "text": TIME_WARNING })]);
+                    receipt.as_mut().unwrap()["timeLimitWarning"] = if warning.is_ok() { json!(true) } else { json!("failed") };
+                    (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
                 }
             }
             if gone {
