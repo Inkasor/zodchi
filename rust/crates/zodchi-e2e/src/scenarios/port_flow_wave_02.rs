@@ -318,12 +318,26 @@ pub fn flow_wave_skip_retry(bin: &Path, out: &Path, scratch: Option<&Path>) -> i
         wave.check(
             "the independent node integrated before the stop",
             node_states(&quiet)
-                == json!({"math":"failed", "other":"integrated", "leaf":"blocked-by"}),
+                == json!({"math":"waiting", "other":"integrated", "leaf":"pending"}),
         )?;
+        let escalation = &quiet["escalations"][0];
+        let package = run_id(&escalation["runId"])?.to_owned();
         wave.check(
-            "one escalation with the node-level owner commands",
-            field_rows(rows(&quiet["escalations"]), &["node", "reply"])
-                == vec![json!(["math", owner_commands(&id)])],
+            "one escalation carries the round limit question and package reply command",
+            rows(&quiet["escalations"]).len() == 1
+                && escalation["node"] == "math"
+                && escalation["kind"] == "review round limit"
+                && contains(&escalation["question"], "F1")
+                && contains(&escalation["question"], "expert")
+                && escalation["reply"] == format!("zodchi flow reply {package} --file <text>"),
+        )?;
+        let (code, status) = wave.flow.status(wave.w, exe, &package, &[])?;
+        let status = status.unwrap_or(Value::Null);
+        wave.check(
+            "the package reports the reason and expert answer form",
+            code == 0 && status["reason"] == "review round limit"
+                && contains(&status["answerForm"]["template"], "model: <provider model effort>")
+                && contains(&status["answerForm"]["template"], "direction: <one sentence>"),
         )?;
         let escalated = wave
             .events(&id)?
@@ -331,6 +345,25 @@ pub fn flow_wave_skip_retry(bin: &Path, out: &Path, scratch: Option<&Path>) -> i
             .any(|event| event["kind"] == "wave-escalated");
         wave.observe("escalatedStopInJournal", json!(escalated));
         wave.check("the stop is journaled", escalated)?;
+
+        let (code, closed) = wave.flow.command(
+            wave.w, exe,
+            &["close".into(), package.clone(), "--reason".into(), "Stop this attempt".into()],
+            &[],
+        )?;
+        wave.check(
+            "the owner closes the waiting package",
+            code == 0 && closed.unwrap_or(Value::Null)["status"] == "closed",
+        )?;
+        let (code, failed) = wave.command(&["status", &id, "--json"])?;
+        wave.check(
+            "closure fails the node and blocks its leaf",
+            code == 0
+                && node_states(&failed) == json!({"math":"failed", "other":"integrated", "leaf":"blocked-by"})
+                && failed["nodes"][2]["cause"] == "math"
+                && field_rows(rows(&failed["escalations"]), &["node", "kind", "cause", "reply"])
+                    == vec![json!(["math", "failed", "package closed", owner_commands(&id)])],
+        )?;
 
         let (code, refused) = wave.command(&["retry", &id, "other", "--reason", "not failed"])?;
         wave.check(

@@ -822,7 +822,62 @@ pub fn flow_wave_failure(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
             )?;
             wave.run_detached(w, exe, observations, &plan, |w, observations, id| {
                 let (code, waited) = wave.wait(w, exe, observations, id, 3)?;
-                w.assertion("wait returns 2 for a failed node".into(), code == 2)?;
+                w.assertion("wait returns 2 for the waiting node".into(), code == 2)?;
+                w.assertion(
+                    "the round limit leaves dependents pending".into(),
+                    node_states(&waited) == json!({
+                        "math": "waiting", "dep": "pending", "leaf": "pending",
+                    }),
+                )?;
+                let escalations = items(&waited["escalations"]);
+                w.assertion(
+                    "the round limit escalates the package question".into(),
+                    escalations.len() == 1
+                        && escalations[0]["node"] == "math"
+                        && escalations[0]["kind"] == "review round limit"
+                        && escalations[0]["question"]
+                            .as_str()
+                            .is_some_and(|q| q.contains("F1") && q.contains("expert")),
+                )?;
+                let package = run_id(&escalations[0]["runId"])?.to_owned();
+                w.assertion(
+                    "the escalation gives the package reply command".into(),
+                    escalations[0]["reply"] == format!("zodchi flow reply {package} --file <text>"),
+                )?;
+                let (_, status) = wave.flow_command(w, exe, &["status", &package])?;
+                w.assertion(
+                    "the package reports the reason and expert answer form".into(),
+                    status["reason"] == "review round limit"
+                        && status["answerForm"]["template"].as_str().is_some_and(|form| {
+                            form.contains("model: <provider model effort>")
+                                && form.contains("direction: <one sentence>")
+                        }),
+                )?;
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let (_, status) = wave.command(w, exe, &["status", id, "--json"])?;
+                    if status["reconciler"] == "escalated" {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "wave did not stop as escalated",
+                        ));
+                    }
+                    thread::sleep(POLL);
+                }
+                let (code, closed) = wave.flow_command(
+                    w, exe, &["close", &package, "--reason", "Stop this attempt"],
+                )?;
+                w.assertion(
+                    "the owner closes the waiting package".into(),
+                    code == 0 && closed["status"] == "closed",
+                )?;
+                let (code, _) = wave.command(w, exe, &["resume", id, "--detach"])?;
+                w.assertion("the wave resumes after closure".into(), code == 0)?;
+                let (code, waited) = wave.wait(w, exe, observations, id, 3)?;
+                w.assertion("wait returns 2 for the closed node".into(), code == 2)?;
                 w.assertion(
                     "failure propagates to every dependent".into(),
                     serde_json::to_vec(&node_states(&waited))?
@@ -849,10 +904,8 @@ pub fn flow_wave_failure(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::
                     json!(reasons) == json!([["math", "failed"]]),
                 )?;
                 w.assertion(
-                    "the escalation carries the package verdict".into(),
-                    escalations[0]["cause"]
-                        .as_str()
-                        .is_some_and(|cause| cause.contains("changes_requested")),
+                    "the escalation identifies the closed package".into(),
+                    escalations[0]["cause"] == "package closed",
                 )?;
                 let packages = wave.runs("code-package")?;
                 observe(
