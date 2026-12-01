@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "automatic_context.rs"]
+mod automatic_context;
+pub(super) use automatic_context::plan_automatic_context;
+
 pub(super) fn check_package_review(review: &Value) -> std::result::Result<(), String> {
     check_review(review)?;
     review_gap_evidence(review).map(|_| ())
@@ -445,6 +449,26 @@ impl Run {
         } = *round;
         let scrubber = Scrubber::new(&self.cfg)?;
         let places = self.private_places();
+        // Reserve the material appended by gap dispatch, without recording remarks yet.
+        let mut tail_bytes = 0usize;
+        {
+            let pending = self
+                .journal
+                .pending_remarks_for_role(self.journal.events(), Some(REVIEWER_GATEWAY_ROLE))?;
+            if !pending.is_empty() {
+                tail_bytes +=
+                    "\n\nOwner remarks for this step. Use them as context within the agreed scope."
+                        .len();
+                for remark in &pending {
+                    tail_bytes = tail_bytes.saturating_add("\n\nOwner remark:\n".len());
+                    tail_bytes =
+                        tail_bytes.saturating_add(scrubber.text(&remark.text, &places).len());
+                }
+            }
+            tail_bytes = tail_bytes
+                .saturating_add(gateway::owner_suffix(&self.journal, &self.cfg, &places)?.len());
+        }
+        let prompt_limit = LIMIT_PROMPT.saturating_sub(tail_bytes);
         let omissions = self.withheld_brief(&scrubber);
         if !omissions.is_empty() {
             return Ok(ScreenedPrompt::Withheld(omissions));
@@ -612,12 +636,14 @@ impl Run {
                 json!({ "decisions": decisions }).to_string().into_bytes(),
             ));
         }
+        let mut explicit_bytes = 0usize;
         if !self.args.review_context.is_empty() {
             for (number, (file, text)) in
                 review_context(&self.git, candidate, &self.args.review_context)?
                     .into_iter()
                     .enumerate()
             {
+                explicit_bytes = explicit_bytes.saturating_add(text.len());
                 if self.claimed.contains(&file) {
                     required.push((file, input_attachment(&text, &places)));
                     continue;
@@ -630,6 +656,111 @@ impl Run {
                 required.push((label, scrubber.text(&text, &places).into_bytes()));
             }
         }
+        let run = self.journal.read_value("run.json").ok_or_else(|| {
+            GatewayError("Cannot read run.json for automatic review context.".into())
+        })?;
+        let mut automatic: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut automatic_omissions: Vec<(String, String)> = Vec::new();
+        let mut unsafe_count = 0u64;
+        if run.get("automaticReviewContextVersion").is_some()
+            && run.get("automaticReviewContext").is_none()
+        {
+            return fail("Missing automatic review context pin in run.json.");
+        }
+        if let Some(pin) = run.get("automaticReviewContext") {
+            let invalid =
+                || GatewayError("Invalid automatic review context pin in run.json.".into());
+            let selected = pin
+                .get("selected")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?;
+            let omitted = pin
+                .get("omitted")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?;
+            let limit = pin
+                .get("limitBytes")
+                .and_then(Value::as_u64)
+                .ok_or_else(invalid)?;
+            if limit != (LIMIT_PROMPT / 2) as u64
+                || pin.get("targetTip").and_then(Value::as_str).is_none()
+            {
+                return Err(invalid());
+            }
+            unsafe_count = pin
+                .get("unsafePathCount")
+                .and_then(Value::as_u64)
+                .ok_or_else(invalid)?;
+            for item in omitted {
+                let path = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|p| review_source::source_path(p))
+                    .ok_or_else(invalid)?;
+                let reason = item
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|r| matches!(*r, "size" | "deleted" | "non-text" | "not-regular"))
+                    .ok_or_else(invalid)?;
+                automatic_omissions.push((path.to_string(), reason.to_string()));
+            }
+            let mut remaining = (LIMIT_PROMPT / 2).saturating_sub(explicit_bytes);
+            let mut pinned_remaining = LIMIT_PROMPT / 2;
+            let mut full = false;
+            let mut next_label = 1usize;
+            for item in selected {
+                let path = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|p| review_source::source_path(p))
+                    .ok_or_else(invalid)?;
+                let size = item
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(invalid)?;
+                pinned_remaining = pinned_remaining.checked_sub(size).ok_or_else(invalid)?;
+                let (mode, kind, blob) =
+                    self.git.entry_at(&self.base, path)?.ok_or_else(invalid)?;
+                if !mode.starts_with("100") || kind != "blob" {
+                    return Err(invalid());
+                }
+                let actual_size = self
+                    .git
+                    .run(&["cat-file", "-s", &blob])?
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| invalid())?;
+                if actual_size != size {
+                    return Err(invalid());
+                }
+                if self.args.review_context.iter().any(|p| p.as_str() == path) {
+                    continue;
+                }
+                if full || size > remaining {
+                    full = true;
+                    automatic_omissions.push((path.to_string(), "size".into()));
+                    continue;
+                }
+                remaining -= size;
+                let bytes = self.git.show(&self.base, path)?.ok_or_else(invalid)?;
+                if bytes.len() != size || std::str::from_utf8(&bytes).is_err() || bytes.contains(&0)
+                {
+                    return Err(invalid());
+                }
+                let label = loop {
+                    let label = format!("frozen-context-{next_label}.txt");
+                    next_label += 1;
+                    if !required.iter().any(|(name, _)| name == &label)
+                        && !files.iter().any(|(name, _)| name == &label)
+                    {
+                        break label;
+                    }
+                };
+                let body = screen_attachment(&scrubber, bytes, &places);
+                automatic.push((label, path.to_string(), body));
+            }
+        }
         // Drop the largest optional attachments first when the request is too large.
         let mut optional: Vec<(String, Vec<u8>)> = Vec::new();
         if let Some(checks) = self.review_writer_checks(previous_writer_review)? {
@@ -637,25 +768,84 @@ impl Run {
         }
         optional.extend(files);
         let mut dropped: Vec<String> = Vec::new();
+        let mut compact_omissions = false;
         loop {
-            let note = if dropped.is_empty() {
+            let mut note = if dropped.is_empty() {
                 String::new()
             } else {
                 format!("\n\nNot attached for size: {}", dropped.join(", "))
             };
+            if !automatic.is_empty() {
+                note.push_str(&format!(
+                    "\n\nAutomatic review context from base {}:",
+                    self.base
+                ));
+                for (label, path, _) in &automatic {
+                    let display = scrubber.text(path, &places).replace(['\r', '\n'], " ");
+                    note.push_str(&format!("\n{label}: {display}"));
+                }
+            }
+            let mut omission_note = String::new();
+            for (path, reason) in &automatic_omissions {
+                let display = scrubber.text(path, &places).replace(['\r', '\n'], " ");
+                omission_note.push_str(&format!(
+                    "\nAutomatic review context not attached ({reason}): {display}"
+                ));
+            }
+            if unsafe_count > 0 {
+                omission_note.push_str(&format!(
+                    "\nAutomatic review context: {unsafe_count} unsafe paths omitted."
+                ));
+            }
+            if compact_omissions {
+                let short = format!("\nAutomatic review context omissions: {} paths and {} unsafe paths; see run.json for launch lists.", automatic_omissions.len(), unsafe_count);
+                if short.len() < omission_note.len() {
+                    omission_note = short;
+                }
+                if compose_prompt(&format!("{text}{omission_note}"), &required)?.len()
+                    > prompt_limit
+                {
+                    omission_note.clear();
+                }
+            }
+            note.push_str(&omission_note);
             let mut all = required.clone();
             all.extend(optional.iter().cloned());
+            all.extend(
+                automatic
+                    .iter()
+                    .map(|(label, _, body)| (label.clone(), body.clone())),
+            );
             let prompt = compose_prompt(&format!("{text}{note}"), &all)?;
-            if prompt.len() <= LIMIT_PROMPT || optional.is_empty() {
+            if prompt.len() <= prompt_limit {
                 return Ok(ScreenedPrompt::Prompt(prompt));
             }
-            let largest = optional
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, (_, b))| b.len())
-                .map(|(i, _)| i)
-                .unwrap();
-            dropped.push(optional.remove(largest).0);
+            if !compact_omissions && (!automatic_omissions.is_empty() || unsafe_count > 0) {
+                compact_omissions = true;
+                continue;
+            }
+            if !optional.is_empty() {
+                let largest = optional
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, (_, b))| b.len())
+                    .map(|(i, _)| i)
+                    .unwrap();
+                dropped.push(optional.remove(largest).0);
+                compact_omissions = false;
+                continue;
+            }
+            if let Some((_, path, _)) = automatic.pop() {
+                automatic_omissions.push((path, "size".into()));
+                compact_omissions = false;
+                continue;
+            }
+            let short = format!("\nAutomatic review context omissions: {} paths and {} unsafe paths; see run.json for launch lists.", automatic_omissions.len(), unsafe_count);
+            let prompt = compose_prompt(&format!("{text}{short}"), &required)?;
+            if prompt.len() <= prompt_limit {
+                return Ok(ScreenedPrompt::Prompt(prompt));
+            }
+            return Ok(ScreenedPrompt::Prompt(compose_prompt(&text, &required)?));
         }
     }
 }

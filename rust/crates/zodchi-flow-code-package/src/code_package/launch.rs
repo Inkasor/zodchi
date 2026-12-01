@@ -72,6 +72,24 @@ pub(crate) fn start_run(
     {
         return Ok(refused(&label, Some(args.mode()), format!("{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.", args.repo)));
     }
+    if git.rev("HEAD^{commit}").is_err() {
+        return Ok(refused(
+            &label,
+            Some(args.mode()),
+            format!(
+                "{} has no commit yet: commit the current state first.",
+                args.repo
+            ),
+        ));
+    }
+    let Some(branch) = git.branch()? else {
+        return Ok(refused(
+            &label,
+            Some(args.mode()),
+            "HEAD is detached: check out the branch the package commits on.".into(),
+        ));
+    };
+    let target_tip = git.rev(&format!("{branch}^{{commit}}"))?;
     let base = match &args.base {
         Some(base) => match git.rev(&format!("{base}^{{commit}}")) {
             Ok(base) => base,
@@ -83,30 +101,11 @@ pub(crate) fn start_run(
                 ))
             }
         },
-        None => match git.rev("HEAD^{commit}") {
-            Ok(base) => base,
-            Err(_) => {
-                return Ok(refused(
-                    &label,
-                    Some(args.mode()),
-                    format!(
-                        "{} has no commit yet: commit the current state first.",
-                        args.repo
-                    ),
-                ))
-            }
-        },
+        None => target_tip.clone(),
     };
     if let Err(error) = require_workflow(&git, &base, WORKFLOW) {
         return Ok(refused(&label, Some(args.mode()), error.0));
     }
-    let Some(branch) = git.branch()? else {
-        return Ok(refused(
-            &label,
-            Some(args.mode()),
-            "HEAD is detached: check out the branch the package commits on.".into(),
-        ));
-    };
     let cfg = Config::new(Some(&repo))?;
     let scrubber = match Scrubber::new(&cfg) {
         Ok(scrubber) => scrubber,
@@ -158,9 +157,12 @@ pub(crate) fn start_run(
         }
         None => (base.clone(), Value::Null, vec![]),
     };
-    if let Err(error) = review_context(&git, &seed, &args.review_context) {
-        return Ok(refused(&label, Some(args.mode()), error.0));
-    }
+    let explicit_context = match review_context(&git, &seed, &args.review_context) {
+        Ok(context) => context,
+        Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
+    };
+    let automatic_context =
+        plan_automatic_context(&git, &args, &target_tip, &base, &explicit_context)?;
     // check-ignore takes path names, and refuses the literal pathspec mode the engine's other calls run in.
     match git.output(&["check-ignore", "-q", "--", ".agent-tmp/gateway/"], &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?.status.code() {
         Some(0) => {}
@@ -394,7 +396,7 @@ pub(crate) fn start_run(
             code: 0,
             result: json!({
                 "dryRun": true, "label": args.label, "repo": args.repo, "branch": branch, "base": base,
-                "files": args.files, "protected": args.protected_paths(), "allowCheckChanges": args.allow_check_changes_display,
+                "automaticReviewContext": automatic_context, "files": args.files, "protected": args.protected_paths(), "allowCheckChanges": args.allow_check_changes_display,
                 "models": {
                     (args.writer_role()): preview_pick(&writer, preview_origin.as_deref()),
                     "reviewer": preview_pick(&reviewer, preview_origin.as_deref()),
@@ -414,7 +416,7 @@ pub(crate) fn start_run(
     let mut run = json!({
         "runId": id, "workflow": WORKFLOW, "version": VERSION, "mode": args.mode(), "patchSchema": 2,
         "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
-        "repo": args.repo, "base": base, "branch": branch, "isolated": args.isolated,
+        "repo": args.repo, "base": base, "automaticReviewContextVersion": 1, "automaticReviewContext": automatic_context, "branch": branch, "isolated": args.isolated,
         "seed": seed, "history": history, "priorWriters": prior_writers,
         "screening": screening,
         "branchAdmission": admission,
