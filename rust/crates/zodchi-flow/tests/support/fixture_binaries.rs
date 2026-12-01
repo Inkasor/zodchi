@@ -11,6 +11,27 @@ pub(super) struct FixtureBinaries {
 pub(super) fn binaries() -> &'static FixtureBinaries {
     static BINARIES: OnceLock<FixtureBinaries> = OnceLock::new();
     BINARIES.get_or_init(|| {
+        if let Some(file) = std::env::var_os("ZODCHI_TEST_BINARIES") {
+            let manifest = std::env::current_dir().unwrap().join(file);
+            let bytes = std::fs::read(&manifest).unwrap_or_else(|error| {
+                panic!("cannot read ZODCHI_TEST_BINARIES {}: {error}", manifest.display())
+            });
+            let paths: Value = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                panic!("invalid ZODCHI_TEST_BINARIES {}: {error}", manifest.display())
+            });
+            let executable = |key: &str| {
+                let path = paths[key].as_str().filter(|path| !path.is_empty()).unwrap_or_else(|| {
+                    panic!("missing {key} executable path in ZODCHI_TEST_BINARIES {}", manifest.display())
+                });
+                let path = manifest.parent().unwrap().join(path);
+                assert!(path.is_file(), "ZODCHI_TEST_BINARIES {key} executable not found: {}", path.display());
+                path
+            };
+            return FixtureBinaries {
+                cli: executable("cli"),
+                flow_codex: executable("flowCodex"),
+            };
+        }
         // These binaries belong to sibling packages. Cargo reports their paths in the build output.
         const FAKE: &str = "zodchi-e2e-fake-codex-flow";
         let test = std::env::current_exe().unwrap();

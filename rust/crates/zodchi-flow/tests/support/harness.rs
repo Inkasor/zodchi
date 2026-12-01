@@ -1,0 +1,264 @@
+//! Process backend for workflow scenarios.
+// Each integration test target includes this module and uses a different subset of the API.
+#![allow(dead_code)]
+
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{Mutex, OnceLock},
+    thread,
+    time::Duration,
+};
+use zodchi_flow::journal::new_run_id;
+use zodchi_flow_engine::checks;
+
+#[path = "fixture_binaries.rs"]
+mod fixture_binaries;
+
+fn checkout() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+}
+
+fn private_root(tag: &str) -> PathBuf {
+    let temp = env::temp_dir().canonicalize().unwrap();
+    assert!(!temp.starts_with(checkout().canonicalize().unwrap()), "test temp directory is inside the checkout");
+    let root = env::temp_dir().join(format!("zodchi-{tag}-{}", new_run_id()));
+    fs::create_dir(&root).unwrap();
+    for dir in ["home", "zodchi", "slot", "codex/fake-flow", "tmp"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    root
+}
+
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let target = destination.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            assert!(kind.is_file(), "not a regular file: {}", entry.path().display());
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn command(repo: &Path, program: &Path) -> Command {
+    let root = repo.parent().unwrap();
+    let mut command = Command::new(program);
+    command.current_dir(repo).env_clear();
+    // Keep executable discovery and the platform shell, not the caller's accounts or configuration.
+    for key in ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for key in zodchi_flow::environment_keys() {
+        command.env_remove(key);
+    }
+    for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"] {
+        command.env(key, root.join("home"));
+    }
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        command.env(key, root.join("tmp"));
+    }
+    command
+        .env("ZODCHI_HOME", root.join("zodchi"))
+        .env("CODEX_HOME", root.join("codex"))
+        .env("ZODCHI_CHECK_SLOT_DIR", root.join("slot"))
+        .env("ZODCHI_ROLES", root.join("roles"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("missing-gitconfig"))
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@localhost")
+        .env("GIT_COMMITTER_EMAIL", "fixture@localhost");
+    command
+}
+
+pub(super) fn git(repo: &Path, args: &[&str]) -> String {
+    let output = command(repo, Path::new("git")).args(args).output().unwrap();
+    Out::from(output).expect_code(0).stdout.trim_end().to_owned()
+}
+
+pub(super) struct Template {
+    repo: PathBuf,
+}
+
+impl Template {
+    pub(super) fn prepared(seed: &str, build: fn(&Path)) -> &'static Self {
+        static TEMPLATES: OnceLock<Mutex<HashMap<String, &'static Template>>> = OnceLock::new();
+        let mut templates = TEMPLATES.get_or_init(Mutex::default).lock().unwrap();
+        templates.entry(seed.to_owned()).or_insert_with(|| {
+            let repo = private_root("template").join("repo");
+            fs::create_dir(&repo).unwrap();
+            build(&repo);
+            Box::leak(Box::new(Self { repo }))
+        })
+    }
+}
+
+pub(super) struct Scenario {
+    root: PathBuf,
+    repo: PathBuf,
+    brief: PathBuf,
+}
+
+impl Scenario {
+    pub(super) fn copy_from(template: &Template, brief: &str) -> Self {
+        let root = private_root("scenario");
+        let scenario = Self { repo: root.join("repo"), brief: root.join("brief.md"), root };
+        copy_tree(&template.repo, scenario.repo());
+        copy_tree(&checkout().join("roles"), &scenario.root.join("roles"));
+        fs::write(scenario.root.join("codex/fake-auth.json"), "{}").unwrap();
+        fs::write(scenario.brief(), brief).unwrap();
+        scenario
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn repo(&self) -> &Path {
+        &self.repo
+    }
+
+    pub(super) fn brief(&self) -> &Path {
+        &self.brief
+    }
+
+    pub(super) fn git(&self, args: &[&str]) -> String {
+        git(self.repo(), args)
+    }
+
+    pub(super) fn answer(&self, step: &str, response: Value) {
+        let filename = format!("{}.json", step.replace(' ', "-"));
+        fs::write(self.root.join("codex/fake-flow").join(filename), response.to_string()).unwrap();
+    }
+
+    pub(super) fn writer(&self, step: &str, text: &str) {
+        self.answer(step, json!({"status":"done", "flowWrites":{"code.txt":text}, "summary":"Edited",
+            "criteria":[], "questions":[], "changedFiles":[], "checks":[]}));
+    }
+
+    pub(super) fn patch(&self, step: &str, before: &str, after: &str) {
+        let mut child = command(self.repo(), Path::new("git"))
+            .args(["hash-object", "--no-filters", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        child.stdin.take().unwrap().write_all(before.as_bytes()).unwrap();
+        let blob = Out::from(child.wait_with_output().unwrap()).expect_code(0).stdout;
+        self.answer(step, json!({"status":"done", "summary":"Edited", "unverified":[], "questions":[],
+            "changes":[{"op":"modify", "path":"code.txt", "from":null, "baseBlob":blob.trim(), "content":after, "edits":null}]}));
+    }
+
+    pub(super) fn review(&self, round: u32, approved: bool) {
+        let (verdict, findings) = if approved {
+            ("approved", vec![])
+        } else {
+            ("changes_requested", vec![json!({"id":"F1", "severity":"important", "location":"code.txt:1",
+                "problem":"Incorrect text", "consequence":"Wrong result", "fix":"Correct it", "blocker":null})])
+        };
+        self.answer(&format!("review {round}"), json!({"verdict":verdict, "summary":"Reviewed",
+            "findings":findings, "notVerified":[], "gaps":[]}));
+    }
+
+    fn cli(&self) -> Command {
+        let binaries = fixture_binaries::binaries();
+        let mut cli = command(self.repo(), &binaries.cli);
+        cli.env("ZODCHI_CODEX_BIN", &binaries.flow_codex);
+        cli
+    }
+
+    pub(super) fn invoke(&self, args: &[&str]) -> Out {
+        self.cli().args(args).output().unwrap().into()
+    }
+
+    pub(super) fn start(&self, workflow: &str, args: Value) -> Out {
+        let file = self.root.join("args.json");
+        fs::write(&file, args.to_string()).unwrap();
+        self.invoke(&["flow", workflow, "--args", file.to_str().unwrap()])
+    }
+
+    pub(super) fn reply(&self, id: &str, text: &str) -> Out {
+        let file = self.root.join("reply.txt");
+        fs::write(&file, text).unwrap();
+        self.invoke(&["flow", "reply", id, "--file", file.to_str().unwrap()])
+    }
+
+    pub(super) fn resume(&self, id: &str) -> Out {
+        self.invoke(&["flow", "code-package", "--resume", id])
+    }
+
+    pub(super) fn resume_with_cut(&self, id: &str, point: &str) -> Out {
+        self.cli().args(["flow", "code-package", "--resume", id])
+            .env("ZODCHI_FLOW_CUT", point).output().unwrap().into()
+    }
+
+    pub(super) fn status(&self, id: &str) -> Out {
+        self.invoke(&["flow", "status", id])
+    }
+
+    pub(super) fn events(&self, id: &str) -> Vec<Value> {
+        rows(&self.root.join("zodchi/flows").join(id).join("events.jsonl"))
+    }
+
+    pub(super) fn turns(&self) -> Vec<Value> {
+        rows(&self.root.join("codex/fake-turns.jsonl"))
+    }
+}
+
+fn rows(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+impl Drop for Scenario {
+    fn drop(&mut self) {
+        for _ in 0..3 {
+            checks::remove(&self.root);
+            if !self.root.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        checks::remove(&self.root);
+    }
+}
+
+pub(super) struct Out {
+    pub(super) code: i32,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+}
+
+impl From<Output> for Out {
+    fn from(output: Output) -> Self {
+        Self {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
+impl Out {
+    pub(super) fn expect_code(self, expected: i32) -> Self {
+        assert_eq!(self.code, expected, "stdout: {}\nstderr: {}", self.stdout, self.stderr);
+        self
+    }
+
+    pub(super) fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout).unwrap_or_else(|error| panic!("invalid JSON: {error}\nstdout: {}\nstderr: {}", self.stdout, self.stderr))
+    }
+}
