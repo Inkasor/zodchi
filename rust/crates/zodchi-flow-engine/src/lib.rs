@@ -33,6 +33,7 @@ pub mod package_source;
 pub mod patch;
 pub mod publish;
 pub mod review_contract;
+mod review_diff;
 #[cfg(test)]
 mod review_diff_tests;
 pub mod review_source;

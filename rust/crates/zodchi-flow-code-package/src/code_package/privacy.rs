@@ -721,49 +721,20 @@ impl Run {
         Ok((attachments, binary, omissions, choices))
     }
 
-    pub(super) fn candidate_added_lines(
-        &self,
-        candidate: &str,
-    ) -> Result<HashSet<(String, usize)>> {
-        let alignment_error = "The candidate diff cannot be aligned for privacy screening.";
-        let (diff, raw, stats) = review_source::read_review_diff(
-            &self.git,
-            &self.seed,
-            candidate,
-            &["--no-renames"],
-            &self.claimed,
-            &[],
-            alignment_error,
-        )?;
-        let mut fields = raw.split_terminator('\0');
-        let files: Vec<_> = std::iter::from_fn(|| {
-            let mut header = fields.next()?.split_ascii_whitespace();
-            let path = fields.next()?;
-            let regular = matches!(header.next(), Some(":000000" | ":100644" | ":100755"))
-                && matches!(header.next(), Some("000000" | "100644" | "100755"));
-            Some(review_source::File { path, regular })
-        })
-        .collect();
-        let added = review_source::added_candidate_lines(&diff, &files, &raw, &stats)
-            .ok_or_else(|| GatewayError(alignment_error.into()))?;
-        Ok(added
-            .into_iter()
-            .map(|(file, line)| (file.to_string(), line))
-            .collect())
-    }
-
     pub(super) fn review_material(
         &self,
         candidate: &str,
         scrubber: &Scrubber,
         places: &[(String, &str)],
     ) -> Result<(String, Attachments, Vec<String>, Vec<Value>)> {
-        let mut args = review_source::DIFF_ARGS.to_vec();
-        args.extend(["--no-renames", &self.base, candidate, "--"]);
-        args.extend(self.claimed.iter().map(String::as_str));
-        let diff = self.git.run(&args)?;
-        args.splice(1..1, ["--raw", "-z"]);
-        let raw = self.git.run(&args)?;
+        let comparison = review_source::PackageReviewDiff {
+            git: &self.git,
+            base: &self.base,
+            seed: &self.seed,
+            candidate,
+            paths: &self.claimed,
+        };
+        let (diff, raw) = comparison.read_material()?;
         // --no-renames gives one path per raw record, in the same order as the patch.
         let mut fields = raw.split_terminator('\0');
         let files: Vec<_> = std::iter::from_fn(|| {
@@ -774,7 +745,7 @@ impl Run {
             Some(review_source::File { path, regular })
         })
         .collect();
-        let added = self.candidate_added_lines(candidate)?;
+        let added = comparison.candidate_added_lines()?;
         let (attachments, binary, mut locations, choices) =
             self.review_files(candidate, &files, &added, scrubber, places)?;
         if !locations.is_empty() || !choices.is_empty() {
