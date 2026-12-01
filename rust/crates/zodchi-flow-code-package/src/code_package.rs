@@ -33,6 +33,8 @@ mod review_repair_prepare_tests;
 #[cfg(test)]
 mod review_repair_request_tests;
 #[cfg(test)]
+mod review_repair_review_prepare_tests;
+#[cfg(test)]
 mod review_repair_role_tests;
 mod review_request;
 mod review_rounds;
