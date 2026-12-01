@@ -681,6 +681,43 @@ impl Run {
                         fail("The completed checks do not match the saved integration plan."),
                     );
                 }
+                if full_tree.is_none() {
+                    let pinned = verify::levels::pre_review::pin_pre_review(
+                        &mut self.journal,
+                        self.levels.as_ref().expect("managed verification"),
+                        step,
+                        round,
+                        &plan,
+                    );
+                    if let Some(selection) = self.infra(step, pinned)? {
+                        let receipts: Vec<_> = d["evidence"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|row| row["source"] == checks::PRE_REVIEW_SOURCE)
+                            .collect();
+                        if receipts.len() != selection.checks.len()
+                            || receipts.iter().zip(&selection.checks).any(|(row, check)| {
+                                row["checkId"] != check.id
+                                    || row["command"] != check.cmd
+                                    || row["timeoutSec"] != check.timeout_sec
+                                    || row.get("exitCode").is_none()
+                            })
+                        {
+                            return self.infra(
+                                step,
+                                fail("The completed checks lack matching pre-review receipts."),
+                            );
+                        }
+                        let evidence = d["evidence"].as_array().cloned().unwrap_or_default();
+                        if d["ok"].as_bool() != Some(checks::passed(&evidence)) {
+                            return self.infra(
+                                step,
+                                fail("The completed checks verdict disagrees with its evidence."),
+                            );
+                        }
+                    }
+                }
             }
             return self.checks_result(step, d);
         }
@@ -718,6 +755,22 @@ impl Run {
         } else {
             None
         };
+        let pre_review = if !full {
+            if let Some((plan, _)) = &integration {
+                let pinned = verify::levels::pre_review::pin_pre_review(
+                    &mut self.journal,
+                    self.levels.as_ref().expect("managed verification"),
+                    step,
+                    round,
+                    plan,
+                );
+                self.infra(step, pinned)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let integration_checks = integration.as_ref().map(|(_, commands)| {
             if self.args.wave {
                 &[][..]
@@ -732,7 +785,9 @@ impl Run {
                 Some(commands) => !commands.is_empty(),
                 None => !self.verify_plan.verify.is_empty(),
             };
-            !self.verify_plan.checks.is_empty() || has_verify
+            !self.verify_plan.checks.is_empty()
+                || has_verify
+                || pre_review.as_ref().is_some_and(|p| !p.checks.is_empty())
         };
         if !has_commands {
             let result = json!({ "ok": true, "tree": tree, "evidence": [] });
@@ -794,13 +849,24 @@ impl Run {
                 ),
             },
         };
-        let run = batch.run(
-            &mut slot,
-            &mut self.journal,
-            &self.check_paths,
-            &self.verify_plan.project().cache,
-            |staging| self.git.checkout_for_checks(&tree, staging),
-        );
+        let run = if let Some(selected) = &pre_review {
+            batch.run_with_pre_review(
+                &mut slot,
+                &mut self.journal,
+                &self.check_paths,
+                &self.verify_plan.project().cache,
+                &selected.checks,
+                |staging| self.git.checkout_for_checks(&tree, staging),
+            )
+        } else {
+            batch.run(
+                &mut slot,
+                &mut self.journal,
+                &self.check_paths,
+                &self.verify_plan.project().cache,
+                |staging| self.git.checkout_for_checks(&tree, staging),
+            )
+        };
         let (checkout, evidence) = match self.infra(step, run)? {
             checks::CheckOutcome::Finished { checkout, evidence } => (checkout, evidence),
             checks::CheckOutcome::Unknown(why) => {

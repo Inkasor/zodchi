@@ -1,4 +1,6 @@
 //! Committed verification policy and a candidate-specific integration plan.
+pub mod pre_review;
+
 use super::{parse_config, Args, Git, Plan, ProjectPaths, ProjectSettings, WriterSettings, CONFIG};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -31,6 +33,7 @@ pub struct Policy {
     areas: Vec<Area>,
     fallback: Coverage,
     release: ReleasePolicy,
+    pre_review: Option<pre_review::PreReview>,
 }
 
 #[derive(Debug)]
@@ -336,10 +339,12 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
     // The JSON was already validated. Consume complete string tokens, and
     // track object fields by scope so escaped spellings count as the same key.
     static TOKENS: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
-        regex::bytes::Regex::new(r#"(?-u:("(?:[^"\\]|\\.)*")[ \r\n\t]*:|"(?:[^"\\]|\\.)*"|[{}])"#)
+        regex::bytes::Regex::new(r#"(?-u:("(?:[^"\\]|\\.)*")[ \r\n\t]*:|"(?:[^"\\]|\\.)*"|[{}\[\]])"#)
             .expect("JSON token pattern")
     });
     let mut objects = Vec::<BTreeSet<String>>::new();
+    let mut scopes = Vec::<bool>::new();
+    let mut pending = false;
     for token in TOKENS.captures_iter(bytes) {
         if let Some(key) = token.get(1) {
             let key: String = serde_json::from_slice(key.as_bytes()).expect("validated JSON key");
@@ -348,17 +353,27 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
                 .expect("JSON object key scope")
                 .insert(key.clone())
             {
-                return fail(format!(
-                    "{CONFIG}: duplicate field {key:?} in the committed policy."
-                ));
+                let section = if scopes.last().copied().unwrap_or(false) { " preReview" } else { "" };
+                return fail(format!("{CONFIG}: duplicate field {key:?} in the committed{section} policy."));
             }
+            pending = key == "preReview";
         } else {
             match token.get(0).unwrap().as_bytes() {
-                b"{" => objects.push(BTreeSet::new()),
+                b"{" => {
+                    objects.push(BTreeSet::new());
+                    scopes.push(pending || scopes.last().copied().unwrap_or(false));
+                    pending = false;
+                }
                 b"}" => {
                     objects.pop();
+                    scopes.pop();
                 }
-                _ => {}
+                b"[" => {
+                    scopes.push(pending || scopes.last().copied().unwrap_or(false));
+                    pending = false;
+                }
+                b"]" => { scopes.pop(); }
+                _ => { pending = false; }
             }
         }
     }
@@ -461,11 +476,17 @@ impl Policy {
         Ok((policy, plan))
     }
 
-    fn parse(trust: &str, seed: &str, blob: String, value: &Value) -> Result<(Self, Vec<String>)> {
+    #[doc(hidden)]
+    pub fn parse(
+        trust: &str,
+        seed: &str,
+        blob: String,
+        value: &Value,
+    ) -> Result<(Self, Vec<String>)> {
         object(
             value,
             "policy",
-            &["version", "package", "integration", "release"],
+            &["version", "package", "integration", "release", "preReview"],
         )?;
         if value["version"].as_u64() != Some(1) {
             return Err(invalid("version", "expected version 1"));
@@ -495,6 +516,10 @@ impl Policy {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let pre_review = value
+            .get("preReview")
+            .map(|v| pre_review::PreReview::parse(v, &areas))
+            .transpose()?;
         let field = "integration.fallback";
         object(
             &integration["fallback"],
@@ -530,6 +555,7 @@ impl Policy {
         };
         Ok((
             Self {
+                pre_review,
                 trust: trust.into(),
                 seed: seed.into(),
                 blob,

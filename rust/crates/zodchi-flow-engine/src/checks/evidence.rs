@@ -43,6 +43,9 @@ pub fn command_failure(item: &Value) -> &'static str {
 /// A stable label for a command in the evidence, such as "args.verify #1".
 pub fn name(evidence: &[Value], i: usize) -> String {
     let source = evidence[i]["source"].as_str().unwrap_or("?");
+    if source == PRE_REVIEW_SOURCE {
+        return evidence[i]["checkId"].as_str().unwrap_or("?").to_owned();
+    }
     let n = evidence[..=i]
         .iter()
         .filter(|e| e["source"].as_str() == Some(source))

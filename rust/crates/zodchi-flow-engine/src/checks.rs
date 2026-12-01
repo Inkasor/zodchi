@@ -7,6 +7,7 @@
 //! network and read what the user can read. Recorded in docs/flow.md.
 
 mod batch;
+pub use self::batch::{TimedCheck, PRE_REVIEW_SOURCE};
 mod checkout;
 mod evidence;
 mod output;

@@ -1,5 +1,14 @@
 use super::*;
 
+pub const PRE_REVIEW_SOURCE: &str = "project.levels.preReview";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimedCheck {
+    pub id: String,
+    pub cmd: String,
+    pub timeout_sec: u64,
+}
+
 impl CheckBatch<'_> {
     pub fn run(
         &self,
@@ -19,6 +28,26 @@ impl CheckBatch<'_> {
         )
     }
 
+    pub fn run_with_pre_review(
+        &self,
+        slot: &mut CheckSlot,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        cache: &[String],
+        selected: &[TimedCheck],
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<CheckOutcome> {
+        self.run_inner(
+            slot,
+            journal,
+            paths,
+            cache,
+            AdditionalChecks::default(),
+            selected,
+            export,
+        )
+    }
+
     pub(crate) fn run_prepared(
         &self,
         slot: &mut CheckSlot,
@@ -28,12 +57,30 @@ impl CheckBatch<'_> {
         additional: AdditionalChecks<'_>,
         export: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<CheckOutcome> {
-        let groups = [
+        self.run_inner(slot, journal, paths, cache, additional, &[], export)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner(
+        &self,
+        slot: &mut CheckSlot,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        cache: &[String],
+        additional: AdditionalChecks<'_>,
+        selected: &[TimedCheck],
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<CheckOutcome> {
+        let fast_commands: Vec<String> = selected.iter().map(|c| c.cmd.clone()).collect();
+        let mut groups: Vec<CommandGroup<'_>> = vec![
             ("setup", additional.setup, true),
             (self.checks.0, self.checks.1, false),
-            (self.verify.0, self.verify.1, false),
-            ("project.full", additional.full, false),
         ];
+        if !selected.is_empty() {
+            groups.push((PRE_REVIEW_SOURCE, &fast_commands, false));
+        }
+        groups.push((self.verify.0, self.verify.1, false));
+        groups.push(("project.full", additional.full, false));
         slot.set_repository(paths)?;
         let step = self.step;
         let attempt = self.attempt;
@@ -44,12 +91,17 @@ impl CheckBatch<'_> {
                 "the candidate tree changed after this check attempt began".into(),
             ));
         }
-        let mut evidence = match self.recover(journal, &groups) {
+        let recovered = if selected.is_empty() {
+            self.recover(journal, &groups)
+        } else {
+            self.recover_inner(journal, &groups, selected)
+        };
+        let mut evidence = match recovered {
             Ok(evidence) => evidence,
             Err(why) => return Ok(CheckOutcome::Unknown(why)),
         };
         let mut checkout = paths.parent.join("checkout");
-        if next_command(&groups, &evidence).is_some() {
+        if next_combined(&groups, &evidence).is_some() {
             if evidence.is_empty() {
                 let workspace = match intent.and_then(|event| event["workspaceId"].as_str()) {
                     Some(id) => id.to_string(),
@@ -86,7 +138,7 @@ impl CheckBatch<'_> {
             let bash = find_bash();
             let _ = fs::create_dir_all(self.logs);
             let descendant_dir = slot.descendant_dir(paths.check_root())?.to_path_buf();
-            while let Some((source, cmd, number)) = next_command(&groups, &evidence) {
+            while let Some((source, cmd, number)) = next_combined(&groups, &evidence) {
                 let log = command_log(self.logs, source, number);
                 let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
                 let exit = run_one(
@@ -94,12 +146,20 @@ impl CheckBatch<'_> {
                     cmd,
                     &checkout,
                     &log,
-                    self.limit,
+                    if source == PRE_REVIEW_SOURCE {
+                        Duration::from_secs(selected[number - 1].timeout_sec)
+                    } else {
+                        self.limit
+                    },
                     &self.environment,
                     Some(&descendant_dir),
                     |pid, job| slot.record_start(journal, event.clone(), pid, job),
                 )?;
                 let mut result = exit.evidence(cmd, source, &log);
+                if source == PRE_REVIEW_SOURCE {
+                    result["checkId"] = json!(selected[number - 1].id);
+                    result["timeoutSec"] = json!(selected[number - 1].timeout_sec);
+                }
                 if evidence.is_empty() {
                     slot.annotate_damage(std::slice::from_mut(&mut result));
                 }
@@ -121,6 +181,15 @@ impl CheckBatch<'_> {
         journal: &Journal,
         groups: &[CommandGroup<'_>],
     ) -> std::result::Result<Vec<Value>, String> {
+        self.recover_inner(journal, groups, &[])
+    }
+
+    fn recover_inner(
+        &self,
+        journal: &Journal,
+        groups: &[CommandGroup<'_>],
+        selected: &[TimedCheck],
+    ) -> std::result::Result<Vec<Value>, String> {
         let mut evidence = Vec::new();
         let mut started = None;
         let unknown = |index| {
@@ -135,7 +204,7 @@ impl CheckBatch<'_> {
                 )
         }) {
             let index = evidence.len() + 1;
-            let Some((source, cmd, number)) = next_command(groups, &evidence) else {
+            let Some((source, cmd, number)) = next_combined(groups, &evidence) else {
                 return Err(unknown(index));
             };
             if event["tree"] != self.tree || event["commandIndex"] != index {
@@ -155,6 +224,9 @@ impl CheckBatch<'_> {
                     || result["source"] != source
                     || result["log"] != log.display().to_string()
                     || result.get("exitCode").is_none()
+                    || (source == PRE_REVIEW_SOURCE
+                        && (result["checkId"] != selected[number - 1].id
+                            || result["timeoutSec"] != selected[number - 1].timeout_sec))
                 {
                     return Err(unknown(index));
                 }
@@ -187,6 +259,44 @@ pub(super) fn next_command<'a>(
             return None;
         }
         evidence = &evidence[commands.len()..];
+    }
+    None
+}
+
+fn next_combined<'a>(
+    groups: &[CommandGroup<'a>],
+    mut evidence: &[Value],
+) -> Option<(&'a str, &'a str, usize)> {
+    if !groups.iter().any(|g| g.0 == PRE_REVIEW_SOURCE) {
+        return next_command(groups, evidence);
+    }
+    let mut gate_passed = true;
+    for (group_index, &(source, commands, stop_on_failure)) in groups.iter().enumerate() {
+        if source == PRE_REVIEW_SOURCE {
+            if let Some(command) = commands.get(evidence.len()) {
+                return Some((source, command, evidence.len() + 1));
+            }
+            gate_passed &= passed(&evidence[..commands.len()]);
+            evidence = &evidence[commands.len()..];
+            if !gate_passed {
+                return None;
+            }
+            continue;
+        }
+        if let Some(command) = commands.get(evidence.len()) {
+            return (!stop_on_failure || passed(evidence)).then_some((
+                source,
+                command,
+                evidence.len() + 1,
+            ));
+        }
+        let ok = passed(&evidence[..commands.len()]);
+        evidence = &evidence[commands.len()..];
+        if group_index == 1 {
+            gate_passed &= ok;
+        } else if !ok {
+            return None;
+        }
     }
     None
 }
