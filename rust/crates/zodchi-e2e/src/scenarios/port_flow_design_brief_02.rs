@@ -270,16 +270,15 @@ pub fn flow_design_brief_decision(
                 ])
             })
             .collect::<Vec<_>>();
-        equal(w, "decisions with missing options or a fully withheld question remain visible without the withheld text",
+        equal(w, "decisions retain placeholders for fully screened fields without the withheld text",
             json!(screened), json!([
-                ["Who should review the draft?", ["A maintainer"], true, 1],
-                ["Question 4 withheld by screening.", ["The scope", "The checks"], true, 0],
+                ["Who should review the draft?", ["A maintainer", "[removed by screening: private-word]"], null, null],
+                ["[removed by screening: private-word]", ["The scope", "The checks"], null, null],
             ]))?;
         check(
             w,
-            "the result asks the owner to rephrase the affected decisions",
-            contains(&initial["next"], "Rephrase")
-                && !initial.to_string().contains("Fixture Person"),
+            "the result asks the owner to rephrase screened decisions without exposing the private word",
+            contains(&initial["next"], "Rephrase") && !initial.to_string().contains("Fixture Person"),
         )?;
 
         let input = w.dir.join("choice.txt");
@@ -304,10 +303,9 @@ pub fn flow_design_brief_decision(
         let mut nit = FlowWorld::finding("F2");
         nit["severity"] = json!("nit");
         nit["problem"] = json!("The module layout could be described in more detail.");
-        f.answer(
-            "review fix",
-            &FlowWorld::review("approved", vec![nit.clone()]),
-        )?;
+        let mut final_review = FlowWorld::review("approved", vec![nit.clone()]);
+        final_review["summary"] = json!("Fixture Person first note.\nFixture Person second note.");
+        f.answer("review fix", &final_review)?;
         let (code, review_choice) = resume(w, exe, id, &env, None)?;
         let published = observed_exists(w, observations, "briefBeforeAcceptance", &output)?;
         equal(
@@ -336,6 +334,11 @@ pub fn flow_design_brief_decision(
             review_choice["review"]["findings"].clone(),
             json!([nit]),
         )?;
+        let notice = "Review screening removed text from 1 field(s): review fix: summary (private-word).";
+        check(w, "the review question counts screened fields and hides both private lines",
+            contains(&review_choice["question"], notice)
+                && review_choice["review"]["summary"] == "[removed by screening: private-word]"
+                && !review_choice.to_string().contains("Fixture Person"))?;
         fs::write(&input, "Accept with clarifications")?;
         let (code, _) = flow(
             w,
@@ -376,6 +379,8 @@ pub fn flow_design_brief_decision(
             ]),
             json!([0, true, 1, digest]),
         )?;
+        check(w, "the result reports the same screened field without private text",
+            result["reviewScreening"] == notice && !result.to_string().contains("Fixture Person"))?;
         let steps = observed_steps(w, observations, &f, "stepsAfterPublication")?;
         check(
             w,
@@ -563,8 +568,14 @@ pub fn flow_design_brief_unsafe_evidence(
         let steps = observed_steps(w, observations, &f, "stepsAfterBlockedReview")?;
         let published = observed_exists(w, observations, "briefAfterBlockedReview", &output)?;
         equal(w, "planning supplies the source, the bad quote yields no fact, and a blocked review stops before a fix or publication",
-            json!([code, result["facts"], result["rejectedFacts"], result["review"]["verdict"], steps, published]),
-            json!([2, 0, 1, "blocked", ["plan", "replan", "facts 1", "draft", "review"], false]))?;
+            json!([code, result["status"], result["facts"], result["rejectedFacts"], result["review"]["verdict"], steps, published]),
+            json!([2, "waiting", 0, 1, "blocked", ["plan", "replan", "facts 1", "draft", "review"], false]))?;
+        check(w, "the blocked review asks the owner how to proceed",
+            contains(&result["question"], "The reviewer could not judge the brief.")
+                && result["ownerDecisions"][0]["options"] == json!(["Accept with clarifications", "Revise with the owner's answer", "Stop"]))?;
+        let (_, status) = flow(w, exe, &["status", &id], &[], None)?;
+        check(w, "the blocked review exposes the structured owner answer form",
+            ["accept", "revise", "answer:", "stop"].iter().all(|part| contains(&status["answerForm"]["template"], part)))?;
         let turns = observed_prompts(w, observations, &f, "blockedReviewPrompts")?;
         check(
             w,

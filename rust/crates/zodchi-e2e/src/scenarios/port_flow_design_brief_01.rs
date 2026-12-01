@@ -311,8 +311,8 @@ impl BriefFixture<'_> {
             "the question identifies the affected goal line and reason",
             contains(question, "goal:2 (private-word)"),
         )?;
-        self.check("the question reports goal lines matched by the original task rule, including a line that also contains a private word",
-            ["goal:4 (credential)", "goal:5 (credential)"].iter().all(|location| contains(question, location)))?;
+        self.check("the question reports the mixed goal line as a private word and keeps the marker-only line",
+            contains(question, "goal:5 (private-word)") && !contains(question, "goal:4 ("))?;
 
         let journal = waiting.journal()?;
         let pin = read_json(&journal.join("run.json"))?;
@@ -499,13 +499,12 @@ fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
     let invented = ["sk", "live", &"fixturevalue".repeat(3)].join("-");
     let context_line = format!("Keep the rollout notes from {denied}.");
     let context_keyword_line = "Describe how the cookie is scoped.";
-    let keyword_lines = [
+    let marker_lines = [
         goal_keyword_line,
-        &mixed_goal_line,
         question_keyword_line,
         context_keyword_line,
     ];
-    let hidden = [&[denied, invented.as_str()][..], &keyword_lines].concat();
+    let hidden = [denied, invented.as_str(), mixed_goal_line.as_str()];
     fs::write(
         &extract,
         format!(
@@ -516,7 +515,7 @@ fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
     f.flow.answer("facts 1", &clamp_facts())?;
     f.flow.answer("draft", &draft("Check both limits."))?;
 
-    let screened_question = format!("{QUESTION}\n[private text removed]\n[source line withheld]");
+    let screened_question = format!("{QUESTION}\n[private text removed]\n{question_keyword_line}");
     let continued = f.begin_screening(
         "without-lines",
         false,
@@ -546,16 +545,16 @@ fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
     )?;
     let locations = [
         "questions[1]:2 (private-word)",
-        "questions[1]:3 (credential)",
         "context-1.md:2 (credential)",
         "context-1.md:3 (private-word)",
-        "context-1.md:4 (credential)",
     ];
     f.check(
         "the owner can identify affected lines in questions and context documents",
         locations
             .iter()
-            .all(|location| contains(&continued.waiting.json["question"], location)),
+            .all(|location| contains(&continued.waiting.json["question"], location))
+            && !contains(&continued.waiting.json["question"], "questions[1]:3 (")
+            && !contains(&continued.waiting.json["question"], "context-1.md:4 ("),
     )?;
     let keep = f.choose(&continued, CONTINUE)?;
     f.plan(
@@ -591,8 +590,8 @@ fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
             && !prompt.contains(&zhome_path),
     )?;
     f.check(
-        "continuing with screened input withholds each line matched by the original rule",
-        keyword_lines.iter().all(|&line| !prompt.contains(line)),
+        "continuing keeps marker-only lines and withholds the mixed private-word line",
+        marker_lines.iter().all(|&line| prompt.contains(line)) && !prompt.contains(&mixed_goal_line),
     )?;
     f.no_leak(&continued, &[&waiting, &repeated, &keep, &resumed], &hidden)?;
 
@@ -676,8 +675,10 @@ fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
             && !prompt.contains("An edit after the run"),
     )?;
     f.check(
-        "the word exception leaves lines matched by the original rule withheld",
-        keyword_lines.iter().all(|&line| !prompt.contains(line)),
+        "the word exception restores the mixed line and marker-only lines stay visible",
+        prompt.contains(&mixed_goal_line)
+            && prompt.contains(goal_keyword_line)
+            && prompt.contains(context_keyword_line),
     )?;
     let approved = f.resume(id, None, None)?;
     let steps = f.flow.steps()?;
