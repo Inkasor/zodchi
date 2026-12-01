@@ -3,6 +3,7 @@
 
 use crate::{
     checks,
+    git::Git,
     input_common::{key_or_credential_shape, Scrubber, PRIVATE_WITHHELD},
     patch,
 };
@@ -11,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
+use zodchi_core::util::{fail, sha256_hex, GatewayError, Result};
 
 const LITERAL: &str = "[literal withheld]";
 
@@ -43,6 +45,75 @@ pub struct Omission<'a> {
     pub reason: &'static str,
     scope: &'static str,
     pub file_line: Option<FileLine>,
+}
+
+/// Recompute the branch-review screening from pinned commits. The returned receipts
+/// contain no line text; their digests bind the exact blob bytes to this run and head.
+pub fn branch_privacy(
+    git: &Git,
+    run: &Value,
+    id: &str,
+    scrubber: &Scrubber,
+    places: &[(String, &str)],
+    allowed: &[Value],
+) -> Result<(String, Vec<Value>, Vec<String>)> {
+    let base = run["base"].as_str().ok_or_else(|| GatewayError("Missing review base.".into()))?;
+    let head = run["head"].as_str().ok_or_else(|| GatewayError("Missing review head.".into()))?;
+    let head_ref = run["inputs"]["args"]["head"].as_str().unwrap_or("HEAD");
+    if git.rev(&format!("{head_ref}^{{commit}}"))? != head {
+        return fail("The reviewed head changed after screening; start a new review.");
+    }
+    let excluded: Vec<String> = run["excludedDiff"].as_array().into_iter().flatten()
+        .filter_map(|row| row["path"].as_str())
+        .map(|path| format!(":(exclude,literal){path}"))
+        .collect();
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", base, head, "--"];
+    args.extend(excluded.iter().map(String::as_str));
+    let diff = git.run_env(&args, &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?;
+    args.splice(1..1, ["--raw", "-z"]);
+    let raw = git.run_env(&args, &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?;
+    let mut fields = raw.split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(header) = fields.next() {
+        let path = fields.next().ok_or_else(|| GatewayError("Cannot align review diff.".into()))?;
+        let mut header = header.split_ascii_whitespace();
+        let regular = matches!(header.next(), Some(":000000" | ":100644" | ":100755"))
+            && matches!(header.next(), Some("000000" | "100644" | "100755"));
+        files.push(File { path, regular });
+    }
+    let added = added_candidate_lines(&diff, &files)
+        .ok_or_else(|| GatewayError("Cannot align review diff for privacy screening.".into()))?;
+    let (screened, omissions) = screen_with_locations(&diff, &files, scrubber, places);
+    let mut lines: Vec<String> = screened.split('\n').map(String::from).collect();
+    let mut receipts = Vec::new();
+    let mut approved_lines = Vec::new();
+    let mut blobs: HashMap<&str, Vec<u8>> = HashMap::new();
+    for omission in omissions {
+        let (Some(file), Some(FileLine::Candidate(number))) = (omission.file, omission.file_line) else { continue };
+        if !added.contains(&(file, number)) { continue; }
+        let visible_file = scrubber.text(file, places).replace('\r', "\\r").replace('\n', "\\n");
+        if !blobs.contains_key(file) {
+            let bytes = git.show(head, file)?.ok_or_else(|| GatewayError("Missing review blob.".into()))?;
+            blobs.insert(file, bytes);
+        }
+        let bytes = blobs[file].split(|byte| *byte == b'\n').nth(number - 1)
+            .ok_or_else(|| GatewayError("Cannot locate a withheld review line.".into()))?;
+        let mut binding = Vec::new();
+        let line_number = number.to_string();
+        for part in [b"branch-review privacy line v1".as_slice(), id.as_bytes(), head.as_bytes(), file.as_bytes(), line_number.as_bytes(), bytes] {
+            binding.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            binding.extend_from_slice(part);
+        }
+        let digest = sha256_hex(binding);
+        let receipt = json!({"file": visible_file, "line": number, "reason": omission.reason, "digest": digest});
+        if allowed.iter().any(|entry| entry == &receipt) {
+            let content = std::str::from_utf8(bytes).map_err(|_| GatewayError("A withheld line is not UTF-8.".into()))?;
+            lines[omission.diff_line - 1] = format!("+{content}");
+            approved_lines.push(content.to_string());
+        }
+        receipts.push(receipt);
+    }
+    Ok((checks::screen_paths(lines.iter().map(String::as_str), places), receipts, approved_lines))
 }
 
 fn hunk_start(header: &str) -> Option<(usize, usize)> {

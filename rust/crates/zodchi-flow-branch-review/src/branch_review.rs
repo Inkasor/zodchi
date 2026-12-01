@@ -30,6 +30,7 @@ const VERSION: &str = "2";
 const VERSION_ONE_DIGEST: &str = "637c33df2680a4cc321421dd523d45430dc8a5a01246ee25fea9451553f395a1";
 const DIFF_ARGS: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
 const VERIFY_STEP: &str = "verify";
+const PRIVACY_STEP: &str = "review privacy";
 const MAX_ROUNDS: u64 = 3;
 const PROMPT_RESERVE: usize = 1024;
 const START_COMMAND: &str = "zodchi flow branch-review --args <file.json>";
@@ -65,6 +66,35 @@ fn review_prompt(review: &ReviewStep, version: &str, id: &str, material: &str) -
         "Step: {} ({NAME} v{version}, run {id})\n\n{}\n\n{material}",
         review.name, review.instruction
     )
+}
+
+// An approved line can be sent to a reviewer, but it must not be echoed into
+// public status or event records, even as a JSON object key.
+fn scrub_review(value: &mut Value, scrubber: &input_common::Scrubber, places: &[(String, &str)], lines: &[String]) {
+    fn clean(text: &str, scrubber: &input_common::Scrubber, places: &[(String, &str)], lines: &[String]) -> String {
+        // Treat reviewer prose as untrusted output, not as source code: a
+        // credential-shaped fragment must be withheld even without a diff hunk.
+        let (screened, _) = review_source::screen_with_locations(text, &[], scrubber, places);
+        let mut text = scrubber.text(&screened, places);
+        for line in lines {
+            for spelling in [line.as_str(), line.trim_end_matches('\r'), line.trim()] {
+                if !spelling.is_empty() { text = text.replace(spelling, "[withheld line]"); }
+            }
+        }
+        text
+    }
+    match value {
+        Value::String(text) => *text = clean(text, scrubber, places, lines),
+        Value::Array(items) => for item in items { scrub_review(item, scrubber, places, lines); },
+        Value::Object(fields) => {
+            let original = std::mem::take(fields);
+            for (key, mut item) in original {
+                scrub_review(&mut item, scrubber, places, lines);
+                fields.insert(clean(&key, scrubber, places, lines), item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn review_models(
@@ -223,6 +253,7 @@ fn review_diff(
     raw: bool,
 ) -> Result<String> {
     let mut args = DIFF_ARGS.to_vec();
+    args.push("--no-renames");
     if raw {
         args.extend(["--raw", "-z"]);
     }
@@ -234,7 +265,7 @@ fn review_diff(
         .iter()
         .map(|path| format!(":(exclude,literal){path}"))
         .collect();
-    args.extend(["--no-renames", base, head, "--"]);
+    args.extend([base, head, "--"]);
     args.extend(pathspecs.iter().map(String::as_str));
     git.run_env(&args, &[("GIT_LITERAL_PATHSPECS", "0".into())], None)
 }
@@ -891,6 +922,15 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
     };
     let (screened, omissions) =
         review_source::screen(&diff, &diff_files(&paths), &scrubber, &places);
+    let diff_entries = diff_files(&paths);
+    let added = review_source::added_candidate_lines(&diff, &diff_entries)
+        .ok_or_else(|| GatewayError("Cannot align review diff for privacy screening.".into()))?;
+    let (_, locations) = review_source::screen_with_locations(&diff, &diff_entries, &scrubber, &places);
+    let privacy_gate = locations.iter().any(|location| match (location.file, location.file_line) {
+        (Some(file), Some(review_source::FileLine::Candidate(line))) => added.contains(&(file, line)),
+        _ => false,
+    });
+    let screened_diff = screened.clone();
     let withheld = omissions.len();
     let screening = json!({ "diffLines": diff.lines().count(), "diffLinesWithheld": withheld,
         "withheld": omissions, "forkAllowlistApplied": !allowed.is_empty() });
@@ -1309,6 +1349,12 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
         },
     )?;
     let id = journal::new_run_id();
+    let marker = "<attachment path=\"candidate.diff\">\n";
+    let diff_start = material.find(marker).ok_or_else(|| GatewayError("Missing review diff attachment.".into()))? + marker.len();
+    let diff_end = diff_start + screened_diff.trim_end().len();
+    if material.get(diff_start..diff_end) != Some(screened_diff.trim_end()) {
+        return fail("Cannot locate the screened review diff.");
+    }
     let run = json!({
         "runId": id, "workflow": NAME, "version": VERSION, "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
         "label": label, "repo": repo, "base": base, "head": head, "files": files, "architecture": architecture,
@@ -1321,6 +1367,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
         "previousReview": history.previous, "reviewRound": history.round, "reviewLimit": history.limit,
         "reviewHistory": history.reviews,
         "reviewPolicy": { "forkWords": allowed }, "screening": screening,
+        "privacyGate": privacy_gate, "materialDiffStart": diff_start, "materialDiffEnd": diff_end,
         "inputs": { "args": raw, "materialSha256": sha256_hex(&material) },
     });
     let journal = Journal::create(&cfg.home, &id, &run)?;
@@ -1345,7 +1392,9 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
         if retry.is_some() {
             return fail("This review has finished.");
         }
-        if !journal
+        if result["stoppedAt"] == "privacy screening" && !journal.events().iter().any(|event| event["kind"] == "stop" && event["step"] == PRIVACY_STEP) {
+            journal.append(json!({"kind": "stop", "step": PRIVACY_STEP, "stoppedAt": "privacy screening", "what": "Owner stopped the review."}))?;
+        } else if result["stoppedAt"] != "privacy screening" && !journal
             .events()
             .iter()
             .any(|event| event["kind"] == "finished")
@@ -1388,6 +1437,60 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
         if let Some(value) = run.get(name).filter(|v| !v.is_null()) {
             result[name] = value.clone();
         }
+    }
+    let mut approved_lines = Vec::new();
+    if run["privacyGate"] == true {
+        let repo = run["repo"].as_str().map(Path::new).ok_or_else(|| GatewayError("Missing review repository.".into()))?;
+        let git = Git::new(repo);
+        let words: Vec<String> = run["reviewPolicy"]["forkWords"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(String::from).collect();
+        let scrubber = input_common::Scrubber::new(&cfg)?.allow_words(&words);
+        let places = [(repo.to_string_lossy().into_owned(), "<repo>"), (cfg.home.to_string_lossy().into_owned(), "<zodchi-home>")];
+        let mut allowed = Vec::new();
+        let mut stop = false;
+        for event in journal.events().iter().filter(|event| event["answerType"] == PRIVACY_STEP && event["head"] == run["head"]) {
+            if event["ownerAnswer"] == "stop" { stop = true; }
+            if event["ownerAnswer"] == "allow" {
+                allowed.extend(event["lines"].as_array().into_iter().flatten().cloned());
+            }
+        }
+        let (visible, receipts, lines) = review_source::branch_privacy(&git, &run, id, &scrubber, &places, &allowed)?;
+        if allowed.iter().any(|entry| !receipts.contains(entry)) {
+            return fail("A saved privacy allowance no longer matches the reviewed head.");
+        }
+        let remaining: Vec<Value> = receipts.iter().filter(|entry| !allowed.contains(entry)).cloned().collect();
+        if stop {
+            result["privacyLocations"] = json!(receipts);
+            result["stoppedAt"] = json!("privacy screening");
+            result["approved"] = json!(false);
+            journal.write_value("result.json", &result)?;
+            journal.append(json!({"kind": "stop", "step": PRIVACY_STEP, "stoppedAt": "privacy screening", "what": "Owner stopped the review."}))?;
+            return Ok(exit(result));
+        }
+        if !remaining.is_empty() {
+            let descriptions: Vec<String> = remaining.iter().map(|line| format!("{}:{} ({}) digest {}", line["file"].as_str().unwrap_or_default(), line["line"], line["reason"].as_str().unwrap_or_default(), line["digest"].as_str().unwrap_or_default())).collect();
+            let question = format!("The reviewed commits add withheld lines:\n{}\nAllow one or more listed lines, or stop. Copy each displayed location and digest exactly; file paths may be screened. Unnamed lines remain unresolved.", descriptions.join("\n"));
+            if !journal.last_event().is_some_and(|event| event["kind"] == "waiting" && event["step"] == PRIVACY_STEP && event["lines"] == json!(remaining)) {
+                journal.append(json!({"kind": "waiting", "step": PRIVACY_STEP, "reason": "review privacy choice", "question": question, "lines": remaining}))?;
+            }
+            result["status"] = json!("waiting");
+            result["question"] = json!(question);
+            return Ok(Exit { code: 2, result });
+        }
+        approved_lines = lines;
+        let start = run["materialDiffStart"].as_u64().ok_or_else(|| GatewayError("Missing review diff offset.".into()))? as usize;
+        let end = run["materialDiffEnd"].as_u64().ok_or_else(|| GatewayError("Missing review diff offset.".into()))? as usize;
+        if material.get(start..end).is_none() { return fail("Invalid review diff offsets."); }
+        material.replace_range(start..end, visible.trim_end());
+        let withheld = run["screening"]["diffLinesWithheld"].as_u64().unwrap_or(0) as usize;
+        let old_notice = format!(" Screening omitted material from {withheld} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.");
+        let still_withheld = withheld.saturating_sub(allowed.len());
+        let new_notice = if still_withheld == 0 { String::new() } else {
+            format!(" Screening omitted material from {still_withheld} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.")
+        };
+        material = material.replacen(&old_notice, &new_notice, 1);
+        result["privacyAllowances"] = json!(allowed);
+        if material.len() + PROMPT_RESERVE > LIMIT_PROMPT { return fail("The allowed review material exceeds the gateway limit."); }
     }
     if run["localVerification"].is_object() {
         let available = LIMIT_PROMPT.saturating_sub(material.len() + PROMPT_RESERVE);
@@ -1444,7 +1547,14 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
             writer_workspace: None,
             prompt: review_prompt(review, version, id, &material),
         };
-        match gateway::ask(&mut journal, &cfg, call, review_contract::check_review) {
+        let output_scrubber = input_common::Scrubber::new(&cfg)?;
+        let output_places = [(cfg.home.to_string_lossy().into_owned(), "<zodchi-home>")];
+        match gateway::ask_normalizing(&mut journal, &cfg, call, |data| {
+            if run["privacyGate"] == true {
+                scrub_review(data, &output_scrubber, &output_places, &approved_lines);
+            }
+            review_contract::check_review(data)
+        }) {
             Ok(data) => {
                 reviews.insert(step.into(), data);
             }
@@ -1456,7 +1566,11 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
                         "The review material and owner remarks exceed the gateway limit.".into(),
                     ),
                 };
-                return stopped(&mut journal, result, step, &at, &reason);
+                let mut reason = json!(reason);
+                if run["privacyGate"] == true {
+                    scrub_review(&mut reason, &output_scrubber, &output_places, &approved_lines);
+                }
+                return stopped(&mut journal, result, step, &at, reason.as_str().unwrap_or("Review failed."));
             }
         }
     }
