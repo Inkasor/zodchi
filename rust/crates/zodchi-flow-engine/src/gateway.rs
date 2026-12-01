@@ -425,6 +425,67 @@ pub fn ask_budgeted(
     )
 }
 
+/// Code-package writers can produce screened source in their answer. Keep the
+/// complete result in a separately pinned receipt, rather than in events.jsonl.
+pub fn ask_budgeted_writer(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    budget: Option<Budget>,
+    browser: Option<&Value>,
+    owner_private_places: &[(String, &str)],
+    validate: impl Fn(&Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Value, CallError> {
+    ask_with(
+        journal,
+        cfg,
+        call,
+        CallOptions {
+            budget,
+            browser,
+            owner_private_places,
+            private_writer_result: true,
+            ..Default::default()
+        },
+        |data| validate(data),
+    )
+}
+
+fn writer_result_is_private(value: &Value, scrubber: &input_common::Scrubber) -> bool {
+    match value {
+        Value::String(text) => scrubber.input_withholdings(text).next().is_some(),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| writer_result_is_private(value, scrubber)),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            scrubber.input_withholdings(key).next().is_some()
+                || writer_result_is_private(value, scrubber)
+        }),
+        _ => false,
+    }
+}
+
+fn screen_writer_metadata(
+    value: &mut Value,
+    scrubber: &input_common::Scrubber,
+    owner_private_places: &[(String, &str)],
+) {
+    match value {
+        Value::String(text) => {
+            let withheld: Vec<_> = scrubber.input_withholdings(text).collect();
+            let screened = input_common::Scrubber::redact_lines(text, &withheld);
+            *text = scrubber.text(&screened, owner_private_places);
+        }
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| screen_writer_metadata(value, scrubber, owner_private_places)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| screen_writer_metadata(value, scrubber, owner_private_places)),
+        _ => {}
+    }
+}
+
 pub fn ask_decision(
     journal: &mut Journal,
     cfg: &Config,
@@ -453,6 +514,7 @@ struct CallOptions<'a> {
     local: Option<LocalMode<'a>>,
     scrub: Option<&'a dyn Fn(&str) -> String>,
     no_resubmission: bool,
+    private_writer_result: bool,
 }
 
 fn ask_with(
@@ -577,6 +639,7 @@ fn run_call(
         local,
         scrub,
         no_resubmission,
+        private_writer_result,
     } = options;
     let Call {
         id,
@@ -590,7 +653,22 @@ fn run_call(
     } = call;
     let attempt = journal.attempt(step);
     if let Some(done) = journal.last("done", step, attempt) {
-        return Ok(Step::Done(done["result"].clone()));
+        let result = &done["result"];
+        if private_writer_result && result["writerReceipt"].is_object() {
+            let receipt = &result["writerReceipt"];
+            let restored = receipt["file"]
+                .as_str()
+                .filter(|file| file.starts_with("writer-results/") && !file.contains(".."))
+                .and_then(|file| journal.read_value(file))
+                .filter(|value| receipt["sha256"] == sha256_hex(value.to_string()))
+                .ok_or_else(|| CallError::Stop {
+                    at: format!("unknown outcome at {step}"),
+                    reason: "The saved writer result is missing or does not match its receipt."
+                        .into(),
+                })?;
+            return Ok(Step::Done(restored));
+        }
+        return Ok(Step::Done(result.clone()));
     }
     let stop = |at: &str, reason| CallError::Stop {
         at: format!("{at} at {step}"),
@@ -960,7 +1038,7 @@ fn run_call(
                 pick.name(), pick.effort,
             )));
         }
-        let data = if status == "succeeded" {
+        let mut data = if status == "succeeded" {
             let mut data = fin["result"]["data"].clone();
             if decision.is_some() && data.is_object() {
                 data["inputTokens"] = fin["tokens"]["inputTokens"].clone();
@@ -1018,7 +1096,36 @@ fn run_call(
                 format!("job {key}: {}", fin["error"].as_str().unwrap_or(status)),
             ));
         };
-        let mut done = json!({ "kind": "done", "step": step, "round": round, "attempt": attempt, "key": key, "result": data });
+        let writer_scrubber = if private_writer_result {
+            Some(input_common::Scrubber::new(cfg).map_err(infra)?)
+        } else {
+            None
+        };
+        let result = if writer_scrubber
+            .as_ref()
+            .is_some_and(|scrubber| writer_result_is_private(&data, scrubber))
+        {
+            let mut saved = data.clone();
+            let scrubber = writer_scrubber.as_ref().expect("private writer scrubber");
+            for field in ["summary", "questions", "unverified"] {
+                if let Some(value) = saved.get_mut(field) {
+                    screen_writer_metadata(value, scrubber, owner_private_places);
+                }
+            }
+            let file = format!("writer-results/{}.json", slug(&base));
+            journal.write_value(&file, &saved).map_err(infra)?;
+            let visible = json!({
+                "status": saved["status"], "summary": saved["summary"],
+                "questions": saved["questions"],
+                "writerReceipt": { "file": file, "sha256": sha256_hex(saved.to_string()) },
+            });
+            // Return the same screened metadata on the first call and replay.
+            data = saved;
+            visible
+        } else {
+            data.clone()
+        };
+        let mut done = json!({ "kind": "done", "step": step, "round": round, "attempt": attempt, "key": key, "result": result });
         if let Some(credits) = credits {
             done["credits"] = credits;
         }
@@ -1030,6 +1137,88 @@ fn run_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_gateway_replays_done_events_without_interpreting_writer_receipts() {
+        let root = checks::temp_dir("test", "gateway-default-replay").unwrap();
+        let cfg = Config {
+            root: Some(root.clone()),
+            jobs_dir: Some(root.join("jobs")),
+            home: root.clone(),
+            roles_dir: root.join("roles"),
+            codex_bin: root.join("unused"),
+            accounts: Vec::new(),
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let mut journal =
+            Journal::create(&root, "ordinary-replay", &json!({"workflow":"research"})).unwrap();
+        let data =
+            json!({"answer":"ordinary result", "writerReceipt":{"file":"not-a-private-receipt"}});
+        journal
+            .append(json!({"kind":"done", "step":"write", "attempt":1, "round":0, "result":data}))
+            .unwrap();
+        let pick = Pick {
+            provider: "codex".into(),
+            model: "fixture".into(),
+            effort: "low".into(),
+            account: String::new(),
+        };
+        let schema = Value::Null;
+        let call = || Call {
+            id: "ordinary-replay",
+            step: "write",
+            round: 0,
+            role: WRITER_GATEWAY_ROLE,
+            pick: &pick,
+            schema: &schema,
+            prompt: String::new(),
+            writer_workspace: None,
+        };
+        let before = journal.events().to_vec();
+        let replay = match ask_budgeted(&mut journal, &cfg, call(), None, None, &[], |_| Ok(())) {
+            Ok(value) => value,
+            Err(_) => panic!("default gateway did not replay its existing result"),
+        };
+        assert_eq!(replay, data);
+        assert_eq!(journal.events(), before.as_slice());
+
+        let legacy = json!({"status":"done", "summary":"legacy writer result", "changes":[]});
+        let mut old =
+            Journal::create(&root, "legacy-writer", &json!({"workflow":"code-package"})).unwrap();
+        old.append(json!({"kind":"done", "step":"write", "attempt":1, "round":0, "result":legacy}))
+            .unwrap();
+        let legacy_call = Call {
+            id: "legacy-writer",
+            ..call()
+        };
+        let replay =
+            match ask_budgeted_writer(&mut old, &cfg, legacy_call, None, None, &[], |_| Ok(())) {
+                Ok(value) => value,
+                Err(_) => panic!("writer gateway did not replay a legacy result"),
+            };
+        assert_eq!(replay, legacy);
+        checks::remove(&root);
+    }
+
+    #[test]
+    fn writer_metadata_keeps_question_structure_and_screens_whole_blocks() {
+        let scrubber = input_common::Scrubber::with_private_words("");
+        let begin = ["-----BEGIN ", "PRIVATE", " KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE", " KEY-----"].concat();
+        let inner = "fixture material inside the block";
+        let mut questions = json!([{
+            "id": "choice", "text": format!("{begin}\n{inner}\n{end}"),
+            "options": ["first", "second"]
+        }]);
+        screen_writer_metadata(&mut questions, &scrubber, &[]);
+        assert_eq!(questions[0]["id"], "choice");
+        assert_eq!(questions[0]["options"], json!(["first", "second"]));
+        let text = questions[0]["text"].as_str().unwrap();
+        assert!(!text.contains(&begin));
+        assert!(!text.contains(inner));
+        assert!(!text.contains(&end));
+    }
 
     #[test]
     fn writer_config_merges_the_environment_and_appends_only_the_writer_cache() {

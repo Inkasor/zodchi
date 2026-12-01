@@ -45,6 +45,7 @@ const AGENT_RULES: &str = include_str!("../flows/code-package/v1/agent-rules.md"
 const CHECK_RULES: &str = include_str!("../flows/code-package/v1/check-rules.md");
 const WRITE: &str = include_str!("../flows/code-package/v1/write.md");
 const FIX: &str = include_str!("../flows/code-package/v1/fix.md");
+const PRIVACY_REVISION: &str = "Step: {{step}} (code-package v1, run {{run}})\n\n{{failures}}\n\nFiles you may change, with blob IDs. The attachments contain placeholders for withheld lines. Use full replacement content for any file containing placeholders; preserve each unselected placeholder exactly once.\n{{files}}\n\n{{rules}}";
 const CLOSE: &str = include_str!("../flows/code-package/v1/close.md");
 const REVIEW: &str = include_str!("../flows/code-package/v1/review.md");
 const PATCH_SCHEMA_V1: &str = include_str!("../flows/code-package/v1/patch.schema.json");
@@ -56,6 +57,7 @@ const WAVE_WRITER_RULE: &str =
 const WRITER_NO_PROGRESS: &str = "writer no progress";
 const WRITER_LIMIT: &str = "writer continuation limit";
 const CHECK_FIX_LIMIT: &str = "check fix limit";
+const PRIVACY_GATE: &str = "candidate privacy choice";
 const WRITER_PROGRESS_REPLIES: [&str; 2] = ["continue", "rerun"];
 const MAX_STALLED_TURNS: u64 = 2;
 const SCOPE_MAX_BYTES: usize = 32_768;
@@ -92,7 +94,12 @@ fn writer_effort_label(actual: Option<&str>, selected: Option<&str>) -> String {
 }
 
 /// Accept only jobs belonging to prepared writer workspaces, after every job is terminal.
-fn accept_writer_jobs(cfg: &Config, journal: &Journal, events: &[Value], filter: Option<(&str, u32)>) -> Result<()> {
+fn accept_writer_jobs(
+    cfg: &Config,
+    journal: &Journal,
+    events: &[Value],
+    filter: Option<(&str, u32)>,
+) -> Result<()> {
     let mut jobs: Vec<(Config, String)> = Vec::new();
     for prepared in events
         .iter()
@@ -131,7 +138,10 @@ fn accept_writer_jobs(cfg: &Config, journal: &Journal, events: &[Value], filter:
                 let dir = zodchi_core::job::job_dir(&local, key)?;
                 let receipt = format!("writer-acceptance-{key}.json");
                 if journal.file(&receipt).try_exists()? {
-                    if journal.read_value(&receipt).is_some_and(|value| value["jobKey"] == key && value["accepted"] == true) {
+                    if journal
+                        .read_value(&receipt)
+                        .is_some_and(|value| value["jobKey"] == key && value["accepted"] == true)
+                    {
                         continue;
                     }
                     return fail(format!("Writer acceptance record for {key} is invalid."));
@@ -162,7 +172,10 @@ fn accept_writer_jobs(cfg: &Config, journal: &Journal, events: &[Value], filter:
         zodchi_core::job::accept(&local, &key)?;
         // A separate durable journal receipt does not change the run's state or the sequence
         // of a control command holding its own Journal instance while closing the claim.
-        journal.write_value(&format!("writer-acceptance-{key}.json"), &json!({ "jobKey": key, "accepted": true }))?;
+        journal.write_value(
+            &format!("writer-acceptance-{key}.json"),
+            &json!({ "jobKey": key, "accepted": true }),
+        )?;
     }
     Ok(())
 }
@@ -535,6 +548,51 @@ fn resume_command(id: &str) -> String {
 }
 
 fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+    if waiting["reason"] == PRIVACY_GATE {
+        return Some(AnswerForm {
+            choices: ["allow", "revise"]
+                .into_iter()
+                .map(|name| Choice {
+                    name: name.into(),
+                    description: if name == "allow" {
+                        "Allow the named exact lines for this candidate and run".into()
+                    } else {
+                        "Ask the writer to revise the named locations".into()
+                    },
+                    argument: None,
+                    fields: vec![Field {
+                        name: "line".into(),
+                        description: if name == "allow" {
+                            "file:line:digest"
+                        } else {
+                            "file:line"
+                        }
+                        .into(),
+                        kind: FieldType::Text,
+                        required: true,
+                        repeated: true,
+                    }],
+                })
+                .collect(),
+            command: vec![
+                "zodchi".into(),
+                "flow".into(),
+                "reply".into(),
+                id.into(),
+                "--file".into(),
+                "<answer.txt>".into(),
+            ],
+            flags: vec![],
+            close_command: Some(vec![
+                "zodchi".into(),
+                "flow".into(),
+                "close".into(),
+                id.into(),
+                "--reason".into(),
+                "<text>".into(),
+            ]),
+        });
+    }
     let options: Vec<&str> = if waiting["reason"] == WRITER_LIMIT {
         vec!["continue"]
     } else if waiting["reason"] == CHECK_FIX_LIMIT {
@@ -850,6 +908,61 @@ pub fn handle_reply(
             resume_command(id)
         ));
     }
+    if let Some(waiting) = wait.filter(|event| event["reason"] == PRIVACY_GATE) {
+        if reply.allow_files.is_some() || reply.answered.is_some() || reply.no_new_decisions {
+            return fail("Privacy choices use only --file; path approval is a separate decision.");
+        }
+        let file = reply
+            .file
+            .ok_or_else(|| GatewayError("Reply needs --file <answer.txt>.".into()))?;
+        let raw = (input.read_input)(file, false)?;
+        let form = choice_form(id, run, waiting).expect("privacy choice form");
+        let parsed = form
+            .parse(raw.as_bytes(), input.max_chars, input.max_bytes)
+            .map_err(|error| {
+                GatewayError(format!("Reply needs a valid privacy choice. {}", error.0))
+            })?;
+        let offered = waiting["lines"]
+            .as_array()
+            .ok_or_else(|| GatewayError("The privacy question has no line receipts.".into()))?;
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for value in &parsed.fields["line"] {
+            let value = value
+                .as_str()
+                .ok_or_else(|| GatewayError("Invalid line entry.".into()))?;
+            let entry = offered
+                .iter()
+                .find(|entry| {
+                    let location = format!(
+                        "{}:{}",
+                        entry["file"].as_str().unwrap_or(""),
+                        entry["line"].as_u64().unwrap_or(0)
+                    );
+                    let expected = if parsed.choice == "allow" {
+                        format!("{location}:{}", entry["digest"].as_str().unwrap_or(""))
+                    } else {
+                        location
+                    };
+                    value == expected
+                })
+                .ok_or_else(|| GatewayError("Reply names an unknown line or digest.".into()))?;
+            if !seen.insert(value.to_string()) {
+                return fail("Reply repeats a line.");
+            }
+            selected.push(entry.clone());
+        }
+        let event = json!({
+            "kind": "rerun", "step": waiting["step"], "ownerAnswer": parsed.choice,
+            "answerType": PRIVACY_GATE, "questionSeq": waiting["seq"],
+            "candidate": waiting["candidate"], "tree": waiting["tree"],
+            "round": waiting["round"], "lines": selected,
+        });
+        journal.load()?;
+        let mut result = (input.record_answer)(journal, id, event, None)?;
+        result.result["answeredQuestions"] = json!([1]);
+        return Ok(result);
+    }
     let scope = reply
         .allow_files
         .map(|scope| -> Result<_> {
@@ -928,7 +1041,11 @@ pub fn handle_reply(
             .map_err(|error| {
                 if waiting["reason"] == CHECK_FIX_LIMIT || waiting["reason"] == REVIEW_ROUND_LIMIT {
                     let rendered = form.render(input.max_chars, input.max_bytes);
-                    GatewayError(format!("Reply needs a valid answer. {}\n\n{}", error.0, rendered["template"].as_str().unwrap_or("")))
+                    GatewayError(format!(
+                        "Reply needs a valid answer. {}\n\n{}",
+                        error.0,
+                        rendered["template"].as_str().unwrap_or("")
+                    ))
                 } else {
                     GatewayError(format!("Reply needs a valid answer. {}", error.0))
                 }
@@ -963,6 +1080,7 @@ pub fn handle_reply(
             event["grantType"] = json!("check fixes");
             event["round"] = waiting["round"].clone();
             event["fixesUsed"] = waiting["fixesUsed"].clone();
+            event["privacyCycle"] = waiting["privacyCycle"].clone();
         }
         if let Some(direction) = parsed
             .fields
@@ -1082,14 +1200,25 @@ pub fn shutdown_candidate(run: &Value, id: &str) -> Option<Value> {
         .lines()
         .filter_map(|reference| {
             let (round, fixes) = reference.strip_prefix(&prefix)?.split_once('/')?;
-            Some((round.parse::<u32>().ok()?, fixes.parse::<u32>().ok()?, reference))
+            Some((
+                round.parse::<u32>().ok()?,
+                fixes.parse::<u32>().ok()?,
+                reference,
+            ))
         })
         .max_by_key(|(round, fixes, _)| (*round, *fixes));
     if let Some((round, _, reference)) = waiting {
-        if normal.as_ref().and_then(|value| value["round"].as_u64()).unwrap_or(0) < u64::from(round) {
+        if normal
+            .as_ref()
+            .and_then(|value| value["round"].as_u64())
+            .unwrap_or(0)
+            < u64::from(round)
+        {
             let commit = project.rev(reference).ok()?;
             let tree = project.rev(&format!("{commit}^{{tree}}")).ok()?;
-            return Some(json!({ "commit": commit, "tree": tree, "ref": reference, "round": round }));
+            return Some(
+                json!({ "commit": commit, "tree": tree, "ref": reference, "round": round }),
+            );
         }
     }
     normal
@@ -1406,6 +1535,64 @@ fn input_locations<'a>(
     lines
         .into_iter()
         .map(move |(line, reason)| format!("{name}:{line}{suffix} ({})", reason.reason()))
+}
+
+fn privacy_line_digest(run: &str, candidate: &str, bytes: &[u8]) -> String {
+    sha256_hex(
+        json!([
+            "code-package privacy line v1",
+            run,
+            candidate,
+            sha256_hex(bytes)
+        ])
+        .to_string(),
+    )
+}
+
+// Keep the displayed reason in one place so a future rule identifier can replace it.
+fn privacy_line_description(line: &Value) -> String {
+    format!(
+        "{}:{} ({}) digest {}",
+        line["file"].as_str().unwrap_or(""),
+        line["line"].as_u64().unwrap_or(0),
+        line["reason"].as_str().unwrap_or(""),
+        line["digest"].as_str().unwrap_or("")
+    )
+}
+
+fn privacy_placeholder(run: &str, file: &str, line: usize, bytes: &[u8]) -> String {
+    let key = sha256_hex(json!([run, file, line, sha256_hex(bytes)]).to_string());
+    format!("[withheld line {line} {key}]")
+}
+
+fn privacy_preview(
+    run: &str,
+    file: &str,
+    bytes: &[u8],
+    withheld: &[(usize, Withholding)],
+) -> Result<Vec<u8>> {
+    let mut preview = Vec::new();
+    for (index, original) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        let number = index + 1;
+        if withheld.iter().any(|(line, _)| *line == number) {
+            let content = original
+                .strip_suffix(b"\r\n")
+                .or_else(|| original.strip_suffix(b"\n"))
+                .unwrap_or(original);
+            let marker = privacy_placeholder(run, file, number, content);
+            if bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+            {
+                return fail("A privacy preview marker collides with file content.");
+            }
+            preview.extend_from_slice(marker.as_bytes());
+            preview.extend_from_slice(&original[content.len()..]);
+        } else {
+            preview.extend_from_slice(original);
+        }
+    }
+    Ok(preview)
 }
 
 fn pin_input_allowances(
@@ -2759,91 +2946,141 @@ impl Run {
         let mut summary = patch.summary.clone();
         let mut unverified = patch.unverified.clone();
         for n in 1..=self.args.rounds.saturating_add(1) {
-            let checks = self.checked(n)?;
-            if let Some(integration) = checks.get("integration") {
+            let mut privacy_cycle = 0;
+            let (checks, verification, receipt, reviewed) = loop {
+                let checks = self.checked(n, privacy_cycle)?;
+                if let Some(integration) = checks.get("integration") {
+                    self.out
+                        .insert("integrationVerification".into(), integration.clone());
+                }
+                let evidence: Vec<Value> =
+                    checks["evidence"].as_array().cloned().unwrap_or_default();
+                if checks["ok"] != json!(true) {
+                    if let (Some(project), Some(tree)) = (&self.project, checks["tree"].as_str()) {
+                        let pin = candidate::pin(
+                            project,
+                            &self.git,
+                            &self.id,
+                            n,
+                            &self.base,
+                            tree,
+                            &self.args.label,
+                        );
+                        let retained = self.infra("pin candidate", pin)?;
+                        self.out.insert("candidate".into(), retained);
+                    }
+                    let first = evidence
+                        .iter()
+                        .find(|e| e["exitCode"] != json!(0))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let verification = json!({ "verifiedBy": "none", "evidence": evidence, "note": format!("not verified by running: the checks of round {n} failed"), "stamp": "Verified: none" });
+                    self.push_round(json!({ "n": n, "checks": checks }));
+                    self.out.insert("verifiedBy".into(), json!("none"));
+                    self.out.insert("verification".into(), verification);
+                    let failed = format!(
+                        "{} exit {}",
+                        first["source"].as_str().unwrap_or("?"),
+                        if first["exitCode"].is_null() {
+                            "none".to_string()
+                        } else {
+                            first["exitCode"].to_string()
+                        }
+                    );
+                    self.out.insert(
+                        "stoppedAt".into(),
+                        json!(if checks["noProgress"] == true {
+                            format!("checks (same failure on unchanged candidate: {failed})")
+                        } else {
+                            format!("checks ({failed})")
+                        }),
+                    );
+                    let repository = self.project.as_ref().unwrap_or(&self.git);
+                    let recovery = if let Some(reference) = self
+                        .out
+                        .get("candidate")
+                        .and_then(|candidate| candidate["ref"].as_str())
+                    {
+                        format!("It is retained at ref {reference}.")
+                    } else {
+                        "This tree is unreferenced; recover it promptly with git commit-tree before garbage collection.".to_string()
+                    };
+                    self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed. The last checked candidate is tree {} in the object store of repository {}. {recovery} Or decide that the check is flaky (args.allowCheckChanges).", failed, checks["tree"].as_str().unwrap_or("unknown"), repository.root.display())));
+                    return Err(Halt);
+                }
+                let verification = verification(&checks, &self.verify_plan, self.args.wave);
                 self.out
-                    .insert("integrationVerification".into(), integration.clone());
-            }
-            let evidence: Vec<Value> = checks["evidence"].as_array().cloned().unwrap_or_default();
-            if checks["ok"] != json!(true) {
-                if let (Some(project), Some(tree)) = (&self.project, checks["tree"].as_str()) {
+                    .insert("verifiedBy".into(), verification["verifiedBy"].clone());
+                self.out.insert("verification".into(), verification.clone());
+                let mut receipt = self.commit(
+                    n,
+                    privacy_cycle,
+                    &checks,
+                    verification["stamp"].as_str().unwrap_or("Verified: none"),
+                )?;
+                let reviewed = if let Some(project) = &self.project {
+                    let tree = checks["tree"].as_str().expect("checked tree");
+                    let pin_id = if privacy_cycle == 0 {
+                        self.id.clone()
+                    } else {
+                        format!("{}/privacy-{n}-{privacy_cycle}", self.id)
+                    };
                     let pin = candidate::pin(
                         project,
                         &self.git,
-                        &self.id,
+                        &pin_id,
                         n,
                         &self.base,
                         tree,
                         &self.args.label,
                     );
-                    let retained = self.infra("pin candidate", pin)?;
-                    self.out.insert("candidate".into(), retained);
-                }
-                let first = evidence
-                    .iter()
-                    .find(|e| e["exitCode"] != json!(0))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let verification = json!({ "verifiedBy": "none", "evidence": evidence, "note": format!("not verified by running: the checks of round {n} failed"), "stamp": "Verified: none" });
-                self.push_round(json!({ "n": n, "checks": checks }));
-                self.out.insert("verifiedBy".into(), json!("none"));
-                self.out.insert("verification".into(), verification);
-                let failed = format!(
-                    "{} exit {}",
-                    first["source"].as_str().unwrap_or("?"),
-                    if first["exitCode"].is_null() {
-                        "none".to_string()
-                    } else {
-                        first["exitCode"].to_string()
-                    }
-                );
-                self.out.insert(
-                    "stoppedAt".into(),
-                    json!(if checks["noProgress"] == true {
-                        format!("checks (same failure on unchanged candidate: {failed})")
-                    } else {
-                        format!("checks ({failed})")
-                    }),
-                );
-                let repository = self.project.as_ref().unwrap_or(&self.git);
-                let recovery = if let Some(reference) = self.out.get("candidate").and_then(|candidate| candidate["ref"].as_str()) {
-                    format!("It is retained at ref {reference}.")
+                    let pinned = self.infra("pin candidate", pin)?;
+                    let commit = pinned["commit"]
+                        .as_str()
+                        .expect("pinned commit")
+                        .to_string();
+                    receipt = json!({ "commit": commit, "tree": tree, "parent": self.base, "staging": receipt });
+                    self.out.insert("candidate".into(), pinned);
+                    commit
                 } else {
-                    "This tree is unreferenced; recover it promptly with git commit-tree before garbage collection.".to_string()
+                    self.head.clone()
                 };
-                self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed. The last checked candidate is tree {} in the object store of repository {}. {recovery} Or decide that the check is flaky (args.allowCheckChanges).", failed, checks["tree"].as_str().unwrap_or("unknown"), repository.root.display())));
-                return Err(Halt);
-            }
-            let verification = verification(&checks, &self.verify_plan, self.args.wave);
-            self.out
-                .insert("verifiedBy".into(), verification["verifiedBy"].clone());
-            self.out.insert("verification".into(), verification.clone());
-            let mut receipt = self.commit(
-                n,
-                &checks,
-                verification["stamp"].as_str().unwrap_or("Verified: none"),
-            )?;
-            let reviewed = if let Some(project) = &self.project {
                 let tree = checks["tree"].as_str().expect("checked tree");
-                let pin = candidate::pin(
-                    project,
-                    &self.git,
-                    &self.id,
-                    n,
-                    &self.base,
-                    tree,
-                    &self.args.label,
-                );
-                let pinned = self.infra("pin candidate", pin)?;
-                let commit = pinned["commit"]
-                    .as_str()
-                    .expect("pinned commit")
-                    .to_string();
-                receipt = json!({ "commit": commit, "tree": tree, "parent": self.base, "staging": receipt });
-                self.out.insert("candidate".into(), pinned);
-                commit
-            } else {
-                self.head.clone()
+                match self.privacy_choice(n, privacy_cycle, &reviewed, tree)? {
+                    None => break (checks, verification, receipt, reviewed),
+                    Some(lines) => {
+                        let step = format!("privacy revise {n}.{privacy_cycle}");
+                        let locations = lines
+                            .iter()
+                            .map(|line| {
+                                format!(
+                                    "{}:{}",
+                                    line["file"].as_str().unwrap_or(""),
+                                    line["line"].as_u64().unwrap_or(0)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let instruction = format!("The owner requested a correction at these candidate locations. Remove or replace the withheld lines; do not ask to see them. Preserve all other withheld lines.\n{locations}");
+                        let mut fix = self.writer_turn(
+                            &step,
+                            n,
+                            PRIVACY_REVISION,
+                            vec![("failures", instruction)],
+                            vec![],
+                            Some(tree),
+                        )?;
+                        if fix.status != "done" {
+                            return self.stop_blocked(&step, n, &fix);
+                        }
+                        let restored =
+                            self.restore_privacy_placeholders(&reviewed, &lines, &mut fix);
+                        self.infra(&step, restored)?;
+                        self.apply_step(&format!("apply {step}"), n, &fix)?;
+                        self.set_changed();
+                        privacy_cycle = privacy_cycle.saturating_add(1);
+                    }
+                }
             };
             let RoundVerdict {
                 review,
@@ -2999,7 +3236,8 @@ impl Run {
                 let scrubber = Scrubber::new(&self.cfg);
                 let scrubber = self.infra(&step, scrubber)?;
                 let material = self.review_material(&reviewed, &scrubber, &self.private_places());
-                let (diff, _, omissions) = self.infra(&step, material)?;
+                let (diff, _, mut omissions, choices) = self.infra(&step, material)?;
+                omissions.extend(choices.iter().map(privacy_line_description));
                 if !omissions.is_empty() {
                     return self.stop_screening(
                         &step,
@@ -3526,6 +3764,134 @@ impl Run {
         Err(Halt)
     }
 
+    /// Resolve only additions made after this package's seed. Base and other
+    /// screening failures retain their existing stop behavior.
+    fn privacy_choice(
+        &mut self,
+        n: u32,
+        cycle: u32,
+        candidate: &str,
+        tree: &str,
+    ) -> Step<Option<Vec<Value>>> {
+        let step = format!("privacy {n}.{cycle}");
+        self.step = step.clone();
+        let scrubber = Scrubber::new(&self.cfg);
+        let scrubber = self.infra(&step, scrubber)?;
+        let material = self.review_material(candidate, &scrubber, &self.private_places());
+        let (_, _, locations, choices) = self.infra(&step, material)?;
+        if !locations.is_empty() {
+            // Leave the existing review stop and its base-input policy unchanged.
+            return Ok(None);
+        }
+        if choices.is_empty()
+            && !self.journal.events().iter().any(|event| {
+                event["answerType"] == PRIVACY_GATE
+                    && event["candidate"] == candidate
+                    && event["tree"] == tree
+            })
+        {
+            return Ok(None);
+        }
+        let revise = self
+            .journal
+            .events()
+            .iter()
+            .find(|event| {
+                event["kind"] == "rerun"
+                    && event["answerType"] == PRIVACY_GATE
+                    && event["step"] == step
+                    && event["candidate"] == candidate
+                    && event["tree"] == tree
+                    && event["ownerAnswer"] == "revise"
+            })
+            .cloned();
+        let apply_step = format!("apply privacy revise {n}.{cycle}");
+        let apply_started = self.done(&apply_step).is_some()
+            || self
+                .journal
+                .last("intent", &apply_step, self.attempt(&apply_step))
+                .is_some();
+        // Once review has started, this resolved gate belongs to an earlier
+        // candidate. Later fixes may legitimately have changed the work tree.
+        let review_step = format!("review {}", self.review_number + 1);
+        let review_started = self.journal.events().iter().any(|event| {
+            event["step"] == review_step
+                && event["round"] == n
+                && (event["kind"] == "intent" || event["kind"] == "done")
+        });
+        if !apply_started && !(review_started && choices.is_empty() && revise.is_none()) {
+            let tip = self.git.rev(&self.branch);
+            let tip = self.infra(&step, tip)?;
+            let current = self.git.candidate_tree(
+                &self.head,
+                &self.claimed,
+                &self.exec,
+                &self.journal.file("tmp"),
+            );
+            let current = self.infra(&step, current)?;
+            if tip != self.head || current != tree {
+                self.halt_infra(&step, format!("candidate changed at {step}"), "The checked candidate or work tree changed after screening; restore it before resuming.".into());
+                return Err(Halt);
+            }
+        }
+        if let Some(answer) = revise {
+            let selected = answer["lines"].as_array().cloned().unwrap_or_default();
+            let question = self
+                .journal
+                .events()
+                .iter()
+                .find(|event| event["seq"] == answer["questionSeq"]);
+            if selected.is_empty()
+                || !question.is_some_and(|event| {
+                    event["kind"] == "waiting"
+                        && event["reason"] == PRIVACY_GATE
+                        && event["candidate"] == candidate
+                        && event["tree"] == tree
+                        && event["lines"].as_array().is_some_and(|offered| {
+                            selected.iter().all(|line| offered.contains(line))
+                        })
+                })
+                || selected.iter().any(|line| !choices.contains(line))
+            {
+                return self.infra(
+                    &step,
+                    fail("The saved privacy revision does not match the checked candidate."),
+                );
+            }
+            return Ok(Some(selected));
+        }
+        if choices.is_empty() {
+            return Ok(None);
+        }
+        let question = format!("The checked candidate for round {n} contains withheld writer lines:\n{}\nChoose allow or revise for one or more listed lines. Unnamed lines remain withheld; repeat for the rest.", choices.iter().map(privacy_line_description).collect::<Vec<_>>().join("\n"));
+        self.out.insert("status".into(), json!("waiting"));
+        self.out.insert(
+            "stoppedAt".into(),
+            json!(format!("privacy screening at {step}")),
+        );
+        self.out.insert("question".into(), json!(question));
+        self.out.insert("next".into(), json!(format!("Use zodchi flow reply {} --file <answer.txt>, then resume; path approval is separate.", self.id)));
+        self.keep_claim = true;
+        let already_waiting =
+            journal::last_state_event(self.journal.events()).is_some_and(|event| {
+                event["kind"] == "waiting"
+                    && event["reason"] == PRIVACY_GATE
+                    && event["step"] == step
+                    && event["candidate"] == candidate
+                    && event["tree"] == tree
+                    && event["lines"] == json!(choices)
+            });
+        if !already_waiting {
+            let saved = self
+                .journal
+                .append(json!({"kind": "waiting", "step": step, "round": n,
+                "reason": PRIVACY_GATE, "candidate": candidate, "tree": tree,
+                "question": question, "lines": choices, "questionCount": 1}));
+            self.infra(&step, saved)?;
+        }
+        Err(Halt)
+    }
+
     // --------------------------------------------------------------------------------------------- model calls
 
     fn attach_remarks(
@@ -3617,9 +3983,13 @@ impl Run {
                             omissions.extend(input_locations(p, "", withheld));
                             continue;
                         }
-                        let preview =
-                            Scrubber::redact_lines(&String::from_utf8_lossy(&bytes), &withheld);
-                        (preview.into_bytes(), " (screened preview. Use only visible text in exact old fragments. \
+                        let preview = if self.step.starts_with("privacy revise ") {
+                            privacy_preview(&self.id, p, &bytes, &withheld)?
+                        } else {
+                            Scrubber::redact_lines(&String::from_utf8_lossy(&bytes), &withheld)
+                                .into_bytes()
+                        };
+                        (preview, " (screened preview. Use only visible text in exact old fragments. \
                             Give complete replacement content to remove or replace withheld lines.)")
                     };
                     lines.push(writer_file_line(p, Some(&blob), note));
@@ -3660,7 +4030,7 @@ impl Run {
                 self.history.to_string().into_bytes(),
             ));
         }
-        if self.args.agent {
+        if self.args.agent && !step.starts_with("privacy revise ") {
             return self.agent_turn(step, round, vars, extra);
         }
         // A recorded answer or request is replayed or polled before anything is read from the live work tree.
@@ -4093,10 +4463,15 @@ impl Run {
         continuation: bool,
     ) -> Step<u64> {
         let attempt = self.attempt(turn);
-        let kind = if self.journal.last("done", turn, attempt).is_some_and(|done| {
-            done["result"]["status"] == "done"
-                && done["result"]["questions"].as_array().is_some_and(Vec::is_empty)
-        }) {
+        let kind = if self
+            .journal
+            .last("done", turn, attempt)
+            .is_some_and(|done| {
+                done["result"]["status"] == "done"
+                    && done["result"]["questions"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+            }) {
             "writer turn ended"
         } else {
             "writer progress"
@@ -4214,15 +4589,23 @@ impl Run {
                     // Attempts already recorded for this continuation will be counted by
                     // the limit check below when this turn finishes or is replayed.
                     let previous_attempts = if n > 0 {
-                        self.journal.events().iter().filter(|event| {
-                            event["kind"] == "writer progress" && event["step"] == turn
-                                && self.journal.events().iter().any(|done| {
-                                    done["kind"] == "done" && done["step"] == turn
-                                        && done["attempt"] == event["attempt"]
-                                        && done["result"]["status"] == "more"
-                                        && done["result"]["questions"].as_array().is_some_and(Vec::is_empty)
-                                })
-                        }).count() as u32
+                        self.journal
+                            .events()
+                            .iter()
+                            .filter(|event| {
+                                event["kind"] == "writer progress"
+                                    && event["step"] == turn
+                                    && self.journal.events().iter().any(|done| {
+                                        done["kind"] == "done"
+                                            && done["step"] == turn
+                                            && done["attempt"] == event["attempt"]
+                                            && done["result"]["status"] == "more"
+                                            && done["result"]["questions"]
+                                                .as_array()
+                                                .is_some_and(Vec::is_empty)
+                                    })
+                            })
+                            .count() as u32
                     } else {
                         0
                     };
@@ -4253,10 +4636,11 @@ impl Run {
                     let prior = self.infra(&turn, prior.ok_or_else(|| GatewayError(
                         "The preceding writer answer is unavailable; cannot continue its conversation.".into(),
                     )))?;
-                    if !same_turn && (prior["result"]["status"] != "more"
-                        || prior["result"]["questions"]
-                            .as_array()
-                            .is_none_or(|q| !q.is_empty()))
+                    if !same_turn
+                        && (prior["result"]["status"] != "more"
+                            || prior["result"]["questions"]
+                                .as_array()
+                                .is_none_or(|q| !q.is_empty()))
                     {
                         return self.infra(
                             &turn,
@@ -4269,7 +4653,8 @@ impl Run {
                         .iter()
                         .rev()
                         .find(|event| {
-                            (event["kind"] == "writer progress" || event["kind"] == "writer turn ended")
+                            (event["kind"] == "writer progress"
+                                || event["kind"] == "writer turn ended")
                                 && event["step"] == previous
                                 && event["round"] == round
                                 && event["attempt"] == prior["attempt"]
@@ -4314,7 +4699,9 @@ impl Run {
                             .filter(|path| self.scope_allows(&approval, path)),
                     );
                     if !(same_turn && prior["result"]["status"] == "done") {
-                        match Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &scope)) {
+                        match Git::with_preview(|| {
+                            agent::changes(&root, &self.git, &snapshot, &scope)
+                        }) {
                             Ok(agent::Changes::Scoped(_)) => {}
                             Ok(agent::Changes::Outside(paths)) => {
                                 return self.scope_decision(&apply_step, &turn, round, &paths);
@@ -4337,7 +4724,11 @@ impl Run {
                     let job = self.infra(&turn, zodchi_core::job::job(&job_cfg, &key))?;
                     let job_status = job["status"].as_str().unwrap_or("");
                     if !matches!(job_status, "succeeded" | "suspect") {
-                        if self.journal.last("writer conversation restarted", &turn, attempt).is_none() {
+                        if self
+                            .journal
+                            .last("writer conversation restarted", &turn, attempt)
+                            .is_none()
+                        {
                             let recorded = self.journal.append(json!({
                                 "kind": "writer conversation restarted", "step": turn, "writerStep": step,
                                 "round": round, "attempt": attempt, "jobKey": key, "reason": format!("preceding job status: {job_status}"),
@@ -4360,7 +4751,8 @@ impl Run {
                         }
                         let scrubber = Scrubber::new(&self.cfg);
                         let scrubber = self.infra(&turn, scrubber)?;
-                        let summary = prior["result"]["summary"].as_str()
+                        let summary = prior["result"]["summary"]
+                            .as_str()
                             .or(previous_summary.as_deref())
                             .unwrap_or("");
                         let prompt = format!(
@@ -4476,7 +4868,9 @@ impl Run {
                             });
                             let Some(done) = done else { continue };
                             if done["result"]["status"] != "more"
-                                || done["result"]["questions"].as_array().is_none_or(|questions| !questions.is_empty())
+                                || done["result"]["questions"]
+                                    .as_array()
+                                    .is_none_or(|questions| !questions.is_empty())
                             {
                                 break;
                             }
@@ -4528,12 +4922,16 @@ impl Run {
                         .events()
                         .iter()
                         .filter(|event| {
-                            event["kind"] == "writer progress" && event["step"] == turn
+                            event["kind"] == "writer progress"
+                                && event["step"] == turn
                                 && self.journal.events().iter().any(|done| {
-                                    done["kind"] == "done" && done["step"] == turn
+                                    done["kind"] == "done"
+                                        && done["step"] == turn
                                         && done["attempt"] == event["attempt"]
                                         && done["result"]["status"] == "more"
-                                        && done["result"]["questions"].as_array().is_some_and(Vec::is_empty)
+                                        && done["result"]["questions"]
+                                            .as_array()
+                                            .is_some_and(Vec::is_empty)
                                 })
                         })
                         .count()
@@ -4652,8 +5050,12 @@ impl Run {
                 self.out.insert("questions".into(), json!(self.questions));
             }
             let done = status == "done" && questions.is_empty();
-            let accepted =
-                accept_writer_jobs(&self.cfg, &self.journal, self.journal.events(), Some((step, round)));
+            let accepted = accept_writer_jobs(
+                &self.cfg,
+                &self.journal,
+                self.journal.events(),
+                Some((step, round)),
+            );
             self.infra(&turn, accepted)?;
             return Ok(Patch {
                 status: if done { "done" } else { "blocked" }.into(),
@@ -4700,15 +5102,27 @@ impl Run {
             .filter_map(|key| self.browser[key].as_str().filter(|path| !path.is_empty()))
             .map(|path| (path.to_string(), "<browser>"))
             .collect();
-        let result = gateway::ask_budgeted(
-            &mut self.journal,
-            &self.cfg,
-            call,
-            self.args.budget(),
-            browser,
-            &owner_private_places,
-            validate,
-        );
+        let result = if role == WRITER_GATEWAY_ROLE || role == agent::ROLE {
+            gateway::ask_budgeted_writer(
+                &mut self.journal,
+                &self.cfg,
+                call,
+                self.args.budget(),
+                browser,
+                &owner_private_places,
+                validate,
+            )
+        } else {
+            gateway::ask_budgeted(
+                &mut self.journal,
+                &self.cfg,
+                call,
+                self.args.budget(),
+                browser,
+                &owner_private_places,
+                validate,
+            )
+        };
         self.call_result(step, round, result)
     }
 
@@ -5044,13 +5458,31 @@ impl Run {
     // --------------------------------------------------------------------------------------------- checks
 
     /// The checks of round n, with the configured fixes and any additional owner grants.
-    fn checked(&mut self, n: u32) -> Step<Value> {
-        let mut res = self.run_checks(&format!("checks {n}"), n, None)?;
-        let grants: Vec<Value> = self.journal.events().iter()
-            .filter(|event| event["kind"] == "writer grant" && event["grantType"] == "check fixes" && event["round"] == n)
-            .cloned().collect();
-        let limit = grants.iter().filter_map(|event| event["turns"].as_u64())
-            .fold(self.args.fixes, |total, turns| total.saturating_add(turns as u32));
+    fn checked(&mut self, n: u32, privacy_cycle: u32) -> Step<Value> {
+        let checks_step = if privacy_cycle == 0 {
+            format!("checks {n}")
+        } else {
+            format!("privacy {n}.{privacy_cycle} checks")
+        };
+        let mut res = self.run_checks(&checks_step, n, None)?;
+        let grants: Vec<Value> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "writer grant"
+                    && event["grantType"] == "check fixes"
+                    && event["round"] == n
+                    && event["privacyCycle"].as_u64().unwrap_or(0) == u64::from(privacy_cycle)
+            })
+            .cloned()
+            .collect();
+        let limit = grants
+            .iter()
+            .filter_map(|event| event["turns"].as_u64())
+            .fold(self.args.fixes, |total, turns| {
+                total.saturating_add(turns as u32)
+            });
         for f in 1..=limit {
             if res["ok"] == json!(true) {
                 break;
@@ -5087,8 +5519,14 @@ impl Run {
                     )
                 })
                 .collect();
-            let step = format!("fix {n}.{f}");
-            let direction = grants.iter().find(|event| event["fixesUsed"].as_u64() == Some(u64::from(f - 1)))
+            let step = if privacy_cycle == 0 {
+                format!("fix {n}.{f}")
+            } else {
+                format!("privacy {n}.{privacy_cycle} fix {f}")
+            };
+            let direction = grants
+                .iter()
+                .find(|event| event["fixesUsed"].as_u64() == Some(u64::from(f - 1)))
                 .and_then(|event| event["fixDirection"].as_str())
                 .map(|text| format!("Owner direction: {text}"));
             let mut failure_text = failures.join("\n\n");
@@ -5109,7 +5547,7 @@ impl Run {
             }
             self.apply_step(&format!("apply {step}"), n, &fix)?;
             self.set_changed();
-            let next = self.run_checks(&format!("checks {n}.{f}"), n, None)?;
+            let next = self.run_checks(&format!("{checks_step}.{f}"), n, None)?;
             let failure_shape = |result: &Value| -> Vec<_> {
                 let mut places = places.clone();
                 if let Some(export) = result["checkout"].as_str() {
@@ -5148,27 +5586,61 @@ impl Run {
             if let (Some(project), Some(tree)) = (&self.project, res["tree"].as_str()) {
                 // A grant can change this tree in the same round; keep each
                 // waiting snapshot separate from the final round ref.
-                let waiting_id = format!("{}/check-fixes/{n}", self.id);
-                let pin = candidate::pin(project, &self.git, &waiting_id, limit, &self.base, tree, &self.args.label);
+                let waiting_id = if privacy_cycle == 0 {
+                    format!("{}/check-fixes/{n}", self.id)
+                } else {
+                    format!("{}/privacy-{n}-{privacy_cycle}/check-fixes/{n}", self.id)
+                };
+                let pin = candidate::pin(
+                    project,
+                    &self.git,
+                    &waiting_id,
+                    limit,
+                    &self.base,
+                    tree,
+                    &self.args.label,
+                );
                 let mut retained = self.infra("pin candidate", pin)?;
                 retained["round"] = json!(n);
                 self.out.insert("candidate".into(), retained);
             }
             let evidence = res["evidence"].as_array().cloned().unwrap_or_default();
-            let failures: Vec<String> = evidence.iter().enumerate()
+            let failures: Vec<String> = evidence
+                .iter()
+                .enumerate()
                 .filter(|(_, e)| e["exitCode"] != 0)
-                .map(|(i, e)| format!("{} exit {}", checks::name(&evidence, i),
-                    if e["exitCode"].is_null() { "none".to_string() } else { e["exitCode"].to_string() }))
+                .map(|(i, e)| {
+                    format!(
+                        "{} exit {}",
+                        checks::name(&evidence, i),
+                        if e["exitCode"].is_null() {
+                            "none".to_string()
+                        } else {
+                            e["exitCode"].to_string()
+                        }
+                    )
+                })
                 .collect();
-            let step = if limit == 0 { format!("checks {n}") } else { format!("checks {n}.{limit}") };
+            let step = if limit == 0 {
+                checks_step
+            } else {
+                format!("{checks_step}.{limit}")
+            };
             let fix_word = if limit == 1 { "fix" } else { "fixes" };
             let question = format!("Checks are still failing after {limit} {fix_word}: {}. Reply fix 1 to fix 5 for additional fixes, optionally followed by direction: <one sentence>, or close the run.", failures.join("; "));
             self.out.insert("status".into(), json!("waiting"));
-            self.out.insert("stoppedAt".into(), json!(format!("{CHECK_FIX_LIMIT} at {step}")));
+            self.out.insert(
+                "stoppedAt".into(),
+                json!(format!("{CHECK_FIX_LIMIT} at {step}")),
+            );
             self.out.insert("question".into(), json!(question));
             self.keep_claim = true;
-            if !self.journal.last_event().is_some_and(|event| event["kind"] == "waiting" && event["reason"] == CHECK_FIX_LIMIT && event["step"] == step) {
-                let recorded = self.journal.append(json!({ "kind": "waiting", "step": step, "round": n, "reason": CHECK_FIX_LIMIT, "fixesUsed": limit, "question": question }));
+            if !self.journal.last_event().is_some_and(|event| {
+                event["kind"] == "waiting"
+                    && event["reason"] == CHECK_FIX_LIMIT
+                    && event["step"] == step
+            }) {
+                let recorded = self.journal.append(json!({ "kind": "waiting", "step": step, "round": n, "reason": CHECK_FIX_LIMIT, "fixesUsed": limit, "privacyCycle": privacy_cycle, "question": question }));
                 self.infra(&step, recorded)?;
             }
             return Err(Halt);
@@ -5404,8 +5876,12 @@ impl Run {
 
     /// Commits the checked tree on the branch, path-limited by construction (the parent's tree with the claimed
     /// paths only), after rechecking the branch, the claim and the work tree. Never pushes.
-    fn commit(&mut self, n: u32, checks: &Value, stamp: &str) -> Step<Value> {
-        let step = format!("commit {n}");
+    fn commit(&mut self, n: u32, privacy_cycle: u32, checks: &Value, stamp: &str) -> Step<Value> {
+        let step = if privacy_cycle == 0 {
+            format!("commit {n}")
+        } else {
+            format!("privacy {n}.{privacy_cycle} commit")
+        };
         self.step = step.clone();
         if let Some(done) = self.done(&step) {
             if let Some(c) = done["commit"].as_str() {
@@ -6319,16 +6795,80 @@ impl Run {
         })
     }
 
+    /// Put untouched hidden lines back after the writer edits a screened preview.
+    /// A missing or duplicated unselected marker refuses the whole correction.
+    fn restore_privacy_placeholders(
+        &self,
+        candidate: &str,
+        selected: &[Value],
+        patch: &mut Patch,
+    ) -> Result<()> {
+        let scrubber = Scrubber::new(&self.cfg)?;
+        for change in &mut patch.changes {
+            let file = change.from.as_deref().unwrap_or(&change.path);
+            let Some(original) = self.git.show(candidate, file)? else {
+                continue;
+            };
+            if original.contains(&0) {
+                continue;
+            }
+            let withheld = withheld_input_lines(&scrubber, &original, &self.allowed_input_digests);
+            if withheld.is_empty() {
+                continue;
+            }
+            let is_selected = |number: usize| {
+                selected.iter().any(|line| {
+                    line["file"] == file && line["line"].as_u64() == Some(number as u64)
+                })
+            };
+            if change.op == "delete" && withheld.iter().all(|(line, _)| is_selected(*line)) {
+                continue;
+            }
+            if change.op != "modify" || change.edits.is_some() {
+                return fail(
+                    "A privacy correction must use full replacement content for a screened file.",
+                );
+            }
+            let content = change.content.as_mut().ok_or_else(|| {
+                GatewayError("A privacy correction is missing replacement content.".into())
+            })?;
+            let text = String::from_utf8_lossy(&original);
+            for (number, bytes, reason) in input_lines_with_bytes(&scrubber, &text, &original) {
+                if !withheld.iter().any(|(line, _)| *line == number) {
+                    continue;
+                }
+                let marker = privacy_placeholder(&self.id, file, number, bytes);
+                let positions: Vec<_> = content
+                    .windows(marker.len())
+                    .enumerate()
+                    .filter_map(|(index, window)| (window == marker.as_bytes()).then_some(index))
+                    .collect();
+                if positions.len() > 1 || (positions.is_empty() && !is_selected(number)) {
+                    return fail(
+                        "A privacy correction changed or duplicated an unselected screened line.",
+                    );
+                }
+                if let Some(position) = positions.first() {
+                    content.splice(*position..*position + marker.len(), bytes.iter().copied());
+                }
+                let _ = reason;
+            }
+        }
+        Ok(())
+    }
+
     fn review_files(
         &self,
         candidate: &str,
         changed: &[review_source::File<'_>],
+        added: &HashSet<(String, usize)>,
         scrubber: &Scrubber,
         places: &[(String, &str)],
-    ) -> Result<(Attachments, Vec<&str>, Vec<String>)> {
+    ) -> Result<(Attachments, Vec<&str>, Vec<String>, Vec<Value>)> {
         let mut attachments = Vec::new();
         let mut binary = Vec::new();
         let mut omissions = Vec::new();
+        let mut choices = Vec::new();
         for (index, file) in self.claimed.iter().enumerate() {
             if let Some((_, reason)) = scrubber.input_withholdings(file).next() {
                 omissions.push(format!(
@@ -6355,9 +6895,35 @@ impl Run {
                 if bytes.contains(&0) {
                     binary.push(file.as_str());
                 } else {
-                    let withheld =
-                        withheld_input_lines(scrubber, &bytes, &self.allowed_input_digests);
-                    omissions.extend(input_locations(file, "", withheld));
+                    let text = String::from_utf8_lossy(&bytes);
+                    for (line, content, reason) in input_lines_with_bytes(scrubber, &text, &bytes) {
+                        if reason.allows_input_exception()
+                            && self.allowed_input_digests.contains(&sha256_hex(content))
+                        {
+                            continue;
+                        }
+                        let digest = privacy_line_digest(&self.id, candidate, content);
+                        let allowed = self.journal.events().iter().any(|event| {
+                            event["answerType"] == PRIVACY_GATE
+                                && event["ownerAnswer"] == "allow"
+                                && event["candidate"] == candidate
+                                && event["lines"].as_array().is_some_and(|lines| {
+                                    lines.iter().any(|entry| {
+                                        entry["file"] == *file
+                                            && entry["line"].as_u64() == Some(line as u64)
+                                            && entry["digest"] == digest
+                                    })
+                                })
+                        });
+                        if allowed && added.contains(&(file.clone(), line)) {
+                            continue;
+                        }
+                        if added.contains(&(file.clone(), line)) {
+                            choices.push(json!({"file": file, "line": line, "reason": reason.reason(), "digest": digest}));
+                        } else {
+                            omissions.push(format!("{file}:{line} ({})", reason.reason()));
+                        }
+                    }
                     if patch::claimed_as(&self.args.review_context, file).is_none() {
                         attachments.push((
                             file.clone(),
@@ -6367,7 +6933,42 @@ impl Run {
                 }
             }
         }
-        Ok((attachments, binary, omissions))
+        Ok((attachments, binary, omissions, choices))
+    }
+
+    fn candidate_added_lines(&self, candidate: &str) -> Result<HashSet<(String, usize)>> {
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            &self.seed,
+            candidate,
+            "--",
+        ];
+        args.extend(self.claimed.iter().map(String::as_str));
+        let diff = self.git.run(&args)?;
+        // Do not add --unified here: it implies --patch, including when --raw
+        // is also present, so the NUL-delimited records would contain patch text.
+        args.splice(1..1, ["--raw", "-z"]);
+        let raw = self.git.run(&args)?;
+        let mut fields = raw.split_terminator('\0');
+        let files: Vec<_> = std::iter::from_fn(|| {
+            let mut header = fields.next()?.split_ascii_whitespace();
+            let path = fields.next()?;
+            let regular = matches!(header.next(), Some(":000000" | ":100644" | ":100755"))
+                && matches!(header.next(), Some("000000" | "100644" | "100755"));
+            Some(review_source::File { path, regular })
+        })
+        .collect();
+        let added = review_source::added_candidate_lines(&diff, &files).ok_or_else(|| {
+            GatewayError("The candidate diff cannot be aligned for privacy screening.".into())
+        })?;
+        Ok(added
+            .into_iter()
+            .map(|(file, line)| (file.to_string(), line))
+            .collect())
     }
 
     fn review_material(
@@ -6375,7 +6976,7 @@ impl Run {
         candidate: &str,
         scrubber: &Scrubber,
         places: &[(String, &str)],
-    ) -> Result<(String, Attachments, Vec<String>)> {
+    ) -> Result<(String, Attachments, Vec<String>, Vec<Value>)> {
         let mut args = vec![
             "diff",
             "--no-color",
@@ -6400,10 +7001,11 @@ impl Run {
             Some(review_source::File { path, regular })
         })
         .collect();
-        let (attachments, binary, mut locations) =
-            self.review_files(candidate, &files, scrubber, places)?;
-        if !locations.is_empty() {
-            return Ok((String::new(), attachments, locations));
+        let added = self.candidate_added_lines(candidate)?;
+        let (attachments, binary, mut locations, choices) =
+            self.review_files(candidate, &files, &added, scrubber, places)?;
+        if !locations.is_empty() || !choices.is_empty() {
+            return Ok((String::new(), attachments, locations, choices));
         }
         // Keep the outbound rule for any diff payload that did not come from a screened text blob.
         let needs_screening = |path| {
@@ -6450,7 +7052,7 @@ impl Run {
             );
         }
         let diff = checks::screen_paths(diff.split('\n'), places);
-        Ok((diff, attachments, locations))
+        Ok((diff, attachments, locations, choices))
     }
 
     fn review_prompt(
@@ -6474,7 +7076,9 @@ impl Run {
         if !omissions.is_empty() {
             return Ok(ScreenedPrompt::Withheld(omissions));
         }
-        let (diff, files, omissions) = self.review_material(candidate, &scrubber, &places)?;
+        let (diff, files, mut omissions, choices) =
+            self.review_material(candidate, &scrubber, &places)?;
+        omissions.extend(choices.iter().map(privacy_line_description));
         if !omissions.is_empty() {
             return Ok(ScreenedPrompt::Withheld(omissions));
         }

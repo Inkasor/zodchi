@@ -7,7 +7,10 @@ use crate::{
     patch,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 const LITERAL: &str = "[literal withheld]";
 
@@ -72,6 +75,50 @@ fn hunk_line((base, candidate): &mut (usize, usize), line: &str) -> Option<FileL
         }
         _ => None,
     }
+}
+
+/// Candidate coordinates of added lines in an aligned, no-renames Git diff.
+/// Unparseable or unaligned metadata must not grant eligibility.
+pub fn added_candidate_lines<'a>(
+    diff: &str,
+    files: &[File<'a>],
+) -> Option<HashSet<(&'a str, usize)>> {
+    if diff
+        .lines()
+        .filter(|line| line.starts_with("diff --git "))
+        .count()
+        != files.len()
+    {
+        return None;
+    }
+    let mut entries = files.iter();
+    let mut file = None;
+    let mut position = None;
+    let mut added = HashSet::new();
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            file = Some(entries.next()?);
+            position = None;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            position = Some(hunk_start(line)?);
+            continue;
+        }
+        if let Some(position) = position.as_mut() {
+            let location = hunk_line(position, line);
+            if line.starts_with('+') {
+                let entry = file?;
+                let Some(FileLine::Candidate(number)) = location else {
+                    return None;
+                };
+                if entry.regular {
+                    added.insert((entry.path, number));
+                }
+            }
+        }
+    }
+    Some(added)
 }
 
 fn source_file(file: &File<'_>) -> bool {
@@ -356,6 +403,26 @@ fn source_line(code: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn added_coordinates_exclude_base_and_context_lines() {
+        let diff = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1,2 +1,3 @@\n unchanged\n-old\n+new\n+another\n";
+        let files = [File {
+            path: "file.txt",
+            regular: true,
+        }];
+        let added = added_candidate_lines(diff, &files).unwrap();
+        assert_eq!(added, HashSet::from([("file.txt", 2), ("file.txt", 3)]));
+        assert!(added_candidate_lines(diff, &[]).is_none());
+        assert!(added_candidate_lines("diff --git a/a b/a\n@@ malformed\n", &files).is_none());
+        let non_regular = [File {
+            path: "file.txt",
+            regular: false,
+        }];
+        assert!(added_candidate_lines(diff, &non_regular)
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn only_preserves_values_in_recognized_name_positions() {

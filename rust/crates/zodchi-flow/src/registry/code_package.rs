@@ -106,6 +106,7 @@ mod tests {
             json!({"reason": "scope", "question": "scope", "scope": ["extra.txt"]}),
             json!({"reason": "protected change", "question": "protected", "scope": ["tests/x"]}),
             json!({"reason": "writer question", "question": "question"}),
+            json!({"reason": "candidate privacy choice", "question": "privacy"}),
         ] {
             let mut event = waiting;
             event["kind"] = json!("waiting");
@@ -124,5 +125,27 @@ mod tests {
                 "{form}"
             );
         }
+    }
+
+    #[test]
+    fn privacy_form_separates_file_contents_from_command_arguments() {
+        let run = json!({"workflow": "code-package", "inputs": {"args": {"isolated": true}}});
+        let event =
+            json!({"kind": "waiting", "reason": "candidate privacy choice", "question": "privacy"});
+        let mut status = json!({"runId": "run", "status": "waiting"});
+        (ENTRY.status.details.unwrap())(&run, &[event], &mut status);
+        let form = &status["answerForm"];
+        assert_eq!(form["options"], json!(["allow", "revise"]));
+        assert_eq!(form["flags"], json!([]));
+        assert_eq!(form["command"], "zodchi flow reply run --file <answer.txt>");
+        assert_eq!(
+            form["closeCommand"],
+            json!(["zodchi", "flow", "close", "run", "--reason", "<text>"])
+        );
+        let template = form["template"].as_str().unwrap();
+        assert!(template.contains("line: <file:line:digest> (required, repeatable)"));
+        assert!(template.contains("line: <file:line> (required, repeatable)"));
+        assert!(template.contains(&input::MAX_TEXT_CHARS.to_string()));
+        assert!(template.contains(&input::MAX_INPUT_BYTES.to_string()));
     }
 }
