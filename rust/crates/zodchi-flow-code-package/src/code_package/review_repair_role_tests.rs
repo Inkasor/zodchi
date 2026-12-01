@@ -37,13 +37,13 @@ fn role_table(value: Value) -> Map<String, Value> {
 }
 
 #[test]
-fn shipped_confirmer_uses_the_shipped_writer_model_at_high() {
+fn shipped_confirmer_uses_the_shipped_writer_model_at_xhigh() {
     let shipped: Value = serde_json::from_str(include_str!("../../../../../models.json")).unwrap();
     let roles = &shipped["roles"];
     let writer = &roles["writer"]["candidates"][0];
     assert_eq!(
         roles[ROLE]["candidates"],
-        json!([{ "provider": "codex", "model": "gpt-6.1-terra", "effort": "high" }])
+        json!([{ "provider": "codex", "model": "gpt-6.1-terra", "effort": "xhigh" }])
     );
     assert_eq!(roles[ROLE]["candidates"][0]["provider"], writer["provider"]);
     assert_eq!(roles[ROLE]["candidates"][0]["model"], writer["model"]);

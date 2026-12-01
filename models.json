@@ -28,7 +28,7 @@
     },
     "repairConfirmer": {
       "use": "Scoped non-agent repair confirmation",
-      "candidates": [{ "provider": "codex", "model": "gpt-6.1-terra", "effort": "high" }]
+      "candidates": [{ "provider": "codex", "model": "gpt-6.1-terra", "effort": "xhigh" }]
     },
     "architect": {
       "use": "Review of a plan or of a change that moves boundaries, contracts, storage or authority",
