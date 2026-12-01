@@ -129,8 +129,8 @@ fn expert_round_is_journaled_and_approves_once() {
     // The budget of Git process starts for this whole scenario. Lower it with every reduction; never raise it.
     let starts = f.git_starts();
     assert!(
-        starts <= 278,
-        "the engine started Git {starts} times; the budget is 278"
+        starts <= 270,
+        "the engine started Git {starts} times; the budget is 270"
     );
 }
 
