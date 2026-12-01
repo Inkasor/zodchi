@@ -12,7 +12,7 @@
     "rust/crates/zodchi-flow-branch-review/src/branch_review.rs": 71568,
     "rust/crates/zodchi-flow-code-package/src/wave/run.rs": 182271,
     "rust/crates/zodchi-flow-design-brief/src/design_brief.rs": 90835,
-    "rust/crates/zodchi-flow-engine/src/checks.rs": 179472,
+    "rust/crates/zodchi-flow-engine/src/checks.rs": 85502,
     "rust/crates/zodchi-flow-engine/src/cleanup.rs": 145493,
     "rust/crates/zodchi-flow-engine/src/gateway.rs": 62988,
     "rust/crates/zodchi-flow-engine/src/git.rs": 132491,

@@ -2,7 +2,7 @@
 // Splits a large Rust module into child modules by moving whole functions, byte for byte.
 //
 //   node split-module.mjs <parent.rs> <map.json>            report only
-//   node split-module.mjs <parent.rs> <map.json> --write    perform the move
+//   node split-module.mjs <parent.rs> <map.json> --write [--tests-only=a,b]    perform the move
 //   node split-module.mjs <parent.rs> --verify <git-rev>    compare every function with its text at <git-rev>
 //
 // The map is an array of {"item": "Type::method" | "function", "module": "name", "line"?: n}. A moved private
@@ -166,6 +166,8 @@ function main() {
   const [parent, second, ...rest] = process.argv.slice(2);
   if (second === "--verify") return verify(parent, rest[0]);
   const write = rest.includes("--write");
+  // --tests-only=a,b: the compiler found the glob of these children unused outside the parent's tests
+  const testsOnly = (rest.find((a) => a.startsWith("--tests-only=")) ?? "=").split("=")[1].split(",").filter(Boolean);
   const map = JSON.parse(fs.readFileSync(second, "utf8"));
   const text = fs.readFileSync(parent, "utf8").replace(/\r\n/g, "\n");
   const { src, top, fns } = functions(text);
@@ -220,15 +222,32 @@ function main() {
   const first = top.find((t) => !lines[t.head].trim().startsWith("#!["));
   const anchor = lines.slice(0, first ? first.start : 0).join("\n");
   // a child module is private: what was `pub` or `pub(crate)` keeps its path through an explicit re-export
+  // (a conditional function keeps its condition on the re-export)
   const reexports = [];
+  const condition = (f) => lines.slice(f.start, f.head).map((l) => l.trim()).filter((l) => l.startsWith("#[cfg(") || l.startsWith("#[doc(hidden)")).join("\n");
   for (const [module, list] of [...byModule.entries()].sort()) {
     for (const vis of ["pub", "pub(crate)"]) {
-      const names = list.filter((f) => !f.impl && f.vis.trim() === vis).map((f) => f.name).sort();
-      if (names.length) reexports.push(`${vis} use self::${module}::{${names.join(", ")}};`);
+      const groups = new Map();
+      for (const f of list.filter((f) => !f.impl && f.vis.trim() === vis)) groups.set(condition(f), [...(groups.get(condition(f)) ?? []), f.name]);
+      for (const [attrs, names] of [...groups.entries()].sort()) reexports.push(`${attrs ? attrs + "\n" : ""}${vis} use self::${module}::{${names.sort().join(", ")}};`);
     }
   }
-  const globs = withFree.filter((m) => byModule.get(m).some((f) => !f.impl && !f.vis)).sort();
-  const decl = [...byModule.keys()].sort().map((m) => `mod ${m};`).join("\n") + "\n\n" + [...globs.map((m) => `use self::${m}::*;`), ...reexports].join("\n") + "\n\n";
+  // a glob for the private free functions of a child: plain when the parent or a sibling names one of them, for
+  // tests only when just the parent's test module does, none when nobody outside the child does
+  const testAt = result.search(/^#\[cfg\(test\)\]\nmod tests\b/m);
+  const production = testAt < 0 ? result : result.slice(0, testAt);
+  const testCode = testAt < 0 ? "" : result.slice(testAt);
+  const bodies = new Map([...byModule.entries()].map(([m, list]) => [m, list.map((f) => lines.slice(f.start, f.end + 1).join("\n")).join("\n")]));
+  const globs = [];
+  for (const m of withFree.sort()) {
+    const names = byModule.get(m).filter((f) => !f.impl && !f.vis).map((f) => f.name);
+    if (!names.length) continue;
+    const named = (text) => names.some((n) => new RegExp(`\\b${n}\\b`).test(text));
+    const elsewhere = production + [...bodies.entries()].filter(([other]) => other !== m).map(([, text]) => text).join("\n");
+    if (named(elsewhere) && !testsOnly.includes(m)) globs.push(`use self::${m}::*;`);
+    else if (named(testCode)) globs.push(`#[cfg(test)]\nuse self::${m}::*;`);
+  }
+  const decl = [...byModule.keys()].sort().map((m) => `mod ${m};`).join("\n") + "\n\n" + [...globs, ...reexports].join("\n") + "\n\n";
   result = result.slice(0, anchor.length ? anchor.length + 1 : 0) + decl + result.slice(anchor.length ? anchor.length + 1 : 0);
   if (write) fs.writeFileSync(parent, result);
   const kb = (n) => (n / 1024).toFixed(0).padStart(4) + " KB";
