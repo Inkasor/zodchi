@@ -224,6 +224,32 @@
         ]
       }
     },
+    "preReview": {
+      "always": [
+        { "id": "rust.fmt", "cmd": "cargo fmt --manifest-path rust/Cargo.toml --all --check", "timeoutSec": 60 },
+        { "id": "rust.clippy", "cmd": "cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings", "timeoutSec": 600 }
+      ],
+      "areas": {
+        "rust/crates/zodchi-core/": [
+          { "id": "core.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-core --lib", "timeoutSec": 600 }
+        ],
+        "rust/crates/zodchi-flow/": [
+          { "id": "flow.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib", "timeoutSec": 600 }
+        ],
+        "rust/crates/zodchi-flow-branch-review/": [
+          { "id": "branch-review.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-branch-review --lib", "timeoutSec": 600 }
+        ],
+        "rust/crates/zodchi-flow-code-package/": [
+          { "id": "code-package.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-code-package --lib", "timeoutSec": 600 }
+        ],
+        "rust/crates/zodchi-flow-design-brief/": [
+          { "id": "design-brief.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-design-brief --lib", "timeoutSec": 600 }
+        ],
+        "rust/crates/zodchi-flow-engine/": [
+          { "id": "engine.unit-and-slots", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib --test check_slots", "timeoutSec": 600 }
+        ]
+      }
+    },
     "release": {
       "run": "ci",
       "github": {
