@@ -12,6 +12,8 @@ mod launch;
 mod owner_io;
 mod preview;
 mod privacy;
+#[cfg(test)]
+mod review_repair_plan_tests;
 mod review_request;
 mod review_rounds;
 mod run_loop;
