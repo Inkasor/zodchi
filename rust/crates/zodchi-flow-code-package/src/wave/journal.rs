@@ -4,7 +4,7 @@ use super::plan::{Node, Plan};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 use zodchi_core::util::{sha256_hex, GatewayError, Result};
-use zodchi_flow_engine::{args, git::Git, journal::Journal};
+use zodchi_flow_engine::{git::Git, journal::Journal};
 
 // Keep the validated graph alongside the original bytes. Reconciliation must not
 // re-read an edited plan or args file to decide which nodes may be launched.
@@ -128,7 +128,7 @@ pub(crate) fn freeze_fix(path: &Path, repo: &str, expert: bool) -> Result<Value>
     if expert {
         object.insert("kind".into(), json!("analysis"));
     }
-    let parsed = args::parse(&value).map_err(GatewayError)?;
+    let parsed = super::plan::parse_args(&value).map_err(GatewayError)?;
     let expected = fs::canonicalize(repo)?;
     if fs::canonicalize(&parsed.repo)? != expected {
         return Err(GatewayError(
@@ -197,6 +197,7 @@ pub fn freeze(path: &Path, plan: &Plan) -> Result<Value> {
     }
     let git = Git::new(Path::new(&plan.repo));
     let base = git.run(&["rev-parse", "--verify", "HEAD"])?;
+    super::plan::validate_inputs(plan, base.trim()).map_err(GatewayError)?;
     let branch = git.run(&["symbolic-ref", "--short", "HEAD"])?;
     let mut packages = Vec::new();
     for node in &plan.packages {
@@ -214,7 +215,7 @@ pub fn freeze(path: &Path, plan: &Plan) -> Result<Value> {
                 node.args.display()
             )));
         }
-        let parsed = args::parse(&node.isolated_args).map_err(GatewayError)?;
+        let parsed = super::plan::parse_args(&node.isolated_args).map_err(GatewayError)?;
         let brief = read(Path::new(&parsed.brief))?;
         packages.push(json!({
             "id": node.id, "argsPath": node.args, "argsText": raw,
@@ -467,6 +468,30 @@ pub fn launch_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowances_survive_freeze_restore_launch_and_fix_capture() {
+        let (dir, path, _) = super::super::plan::tests::input_fixture();
+        let expected = json!(["claimed.txt:2"]);
+        super::super::plan::tests::set_allowance(&dir, expected.clone());
+        let plan = super::super::plan::load(&path).unwrap();
+        let frozen = freeze(&path, &plan).unwrap();
+        assert_eq!(restore(&frozen).unwrap().packages[0].isolated_args["allowInputLines"], expected);
+        let fix = freeze_fix(&dir.join("args.json"), dir.to_str().unwrap(), false).unwrap();
+        assert_eq!(fix["args"]["allowInputLines"], expected);
+        let amended = with_fixes(&frozen, &[json!({"kind":"wave-amend", "node":"amend-1",
+            "after":["one"], "fix":fix})]).unwrap();
+        assert_eq!(restore(&amended).unwrap().packages[1].isolated_args["allowInputLines"], expected);
+        let home = dir.join("home");
+        let journal = Journal::create(&home, "wave-inputs", &json!({"workflow":"wave"})).unwrap();
+        for (attempt, rework) in [(1, None), (2, Some("Please correct the failure."))] {
+            let args = launch_args(&journal, &frozen, "one", "label", "base", attempt, rework).unwrap();
+            assert_eq!(args["allowInputLines"], expected);
+            let args = launch_args(&journal, &amended, "amend-1", "label", "base", attempt, rework).unwrap();
+            assert_eq!(args["allowInputLines"], expected);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn amendments_restore_frozen_graph_and_reject_tampered_brief() {

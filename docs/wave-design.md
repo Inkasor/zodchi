@@ -94,6 +94,8 @@ What we take: from Orca the separation of the graph from attempts, compare-and-s
 
 `zodchi flow wave validate <plan>`, `wave run <plan> [--detach]`, `wave resume <id> [--detach]`, `wave status <id> [--json]`, `wave wait <id> [--timeout-min <minutes>]`, `wave retry <id> <node> --reason <text>`, `wave retry <id> --final`, `wave amend <id> --args <file>`, `wave amend <id> --args <file.json> --expert`, `wave accept <id> --reason <text>`, `wave skip <id> <node> --reason <text>`, and `wave land <id>`.
 
+Wave validation and run startup check claimed files against the package input gate at the wave base, reporting refused locations without their contents; reviewed exceptions may be listed in `allowInputLines`. A line introduced by an earlier package cannot be known at validation and is checked when the later package launches.
+
 ## Build order in 1.0.8
 
 1. Done in wave 1: review ledger and not-converging stop (H1), `flow attention` (A1), integration ref with `integrate`/`land` (I1), `zodchi expert` (E1).

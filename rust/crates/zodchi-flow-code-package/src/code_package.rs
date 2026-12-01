@@ -1613,7 +1613,7 @@ fn privacy_preview(
     Ok(preview)
 }
 
-fn pin_input_allowances(
+pub(crate) fn pin_input_allowances(
     git: &Git,
     base: &str,
     repo: &str,
@@ -1624,52 +1624,93 @@ fn pin_input_allowances(
         GatewayError("args.allowInputLines must be an array of path:line strings.".into())
     })?;
     let mut receipts = Vec::with_capacity(entries.len());
+    let mut errors = Vec::new();
+    let mut named_files = Vec::new();
+    let mut passed_line = false;
     for (index, entry) in entries.iter().enumerate() {
-        let at = format!("args.allowInputLines entry {}", index + 1);
-        let invalid = || {
-            GatewayError(format!(
-                "{at} must name a repository file and positive line number as path:line."
-            ))
-        };
-        let (path, line) = entry
-            .as_str()
-            .and_then(|s| s.rsplit_once(':'))
-            .ok_or_else(invalid)?;
-        let path = args::rel(repo, path).map_err(|_| invalid())?;
-        let line = line
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(invalid)?;
-        if scrubber.input_withholdings(&path).next().is_some() {
-            return fail(format!("{at} names a file whose path would be withheld."));
+        if let Some(raw) = entry.as_str() {
+            let candidate = raw.rsplit_once(':').map_or(raw, |(path, _)| path);
+            if let Ok(path) = args::rel(repo, candidate) {
+                if scrubber.input_withholdings(&path).next().is_none()
+                    && !named_files.contains(&path)
+                {
+                    named_files.push(path);
+                }
+            }
         }
-        let bytes = git
-            .show(base, &path)?
-            .filter(|bytes| !bytes.contains(&0))
-            .ok_or_else(|| {
+        let result = (|| -> Result<Value> {
+            let at = format!("args.allowInputLines entry {}", index + 1);
+            let invalid = || {
                 GatewayError(format!(
-                    "{at} does not name a regular text file in the base commit."
+                    "{at} must name a repository file and positive line number as path:line."
                 ))
-            })?;
-        let text = String::from_utf8_lossy(&bytes);
-        if text.lines().nth(line - 1).is_none() {
-            return fail(format!("{at} is outside the file in the base commit."));
+            };
+            let (path, line) = entry
+                .as_str()
+                .and_then(|s| s.rsplit_once(':'))
+                .ok_or_else(invalid)?;
+            let path = args::rel(repo, path).map_err(|_| invalid())?;
+            let path_withheld = scrubber.input_withholdings(&path).next().is_some();
+            let line = line
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid)?;
+            if path_withheld {
+                return fail(format!("{at} names a file whose path would be withheld."));
+            }
+            let bytes = git
+                .show(base, &path)?
+                .filter(|bytes| !bytes.contains(&0))
+                .ok_or_else(|| {
+                    GatewayError(format!(
+                        "{at} does not name a regular text file in the base commit."
+                    ))
+                })?;
+            let text = String::from_utf8_lossy(&bytes);
+            if text.lines().nth(line - 1).is_none() {
+                return fail(format!("{at} is outside the file in the base commit."));
+            }
+            let Some((_, content, reason)) = input_lines_with_bytes(scrubber, &text, &bytes)
+                .find(|(number, _, _)| *number == line)
+            else {
+                passed_line = true;
+                return fail(format!("{at} names a line the input gate would pass."));
+            };
+            if !reason.allows_input_exception() {
+                return fail(format!(
+                    "{at} names a private word or private-key block. These lines cannot be allowed."
+                ));
+            }
+            Ok(json!({ "path": path, "line": line, "sha256": sha256_hex(content) }))
+        })();
+        match result {
+            Ok(receipt) => receipts.push(receipt),
+            Err(error) => errors.push(error.0),
         }
-        let (_, content, reason) = input_lines_with_bytes(scrubber, &text, &bytes)
-            .find(|(number, _, _)| *number == line)
-            .ok_or_else(|| GatewayError(format!("{at} names a line the input gate would pass.")))?;
-        if !reason.allows_input_exception() {
-            return fail(format!(
-                "{at} names a private word or private-key block. These lines cannot be allowed."
-            ));
+    }
+    if !errors.is_empty() {
+        if passed_line {
+            let mut locations = Vec::new();
+            for path in named_files {
+                if let Some(bytes) = git.show(base, &path)?.filter(|bytes| !bytes.contains(&0)) {
+                    locations.extend(input_locations(
+                        &path, "", withheld_input_lines(scrubber, &bytes, &HashSet::new()),
+                    ));
+                }
+            }
+            if !locations.is_empty() {
+                errors.push(format!(
+                    "Lines the input gate would refuse now: {}.", locations.join(", ")
+                ));
+            }
         }
-        receipts.push(json!({ "path": path, "line": line, "sha256": sha256_hex(content) }));
+        return fail(errors.join(" "));
     }
     Ok(receipts)
 }
 
-fn input_allowance_digests(receipts: &[Value]) -> Result<HashSet<String>> {
+pub(crate) fn input_allowance_digests(receipts: &[Value]) -> Result<HashSet<String>> {
     receipts
         .iter()
         .map(|receipt| {
@@ -1686,7 +1727,7 @@ fn input_allowance_digests(receipts: &[Value]) -> Result<HashSet<String>> {
         .collect()
 }
 
-fn input_omissions(
+pub(crate) fn input_omissions(
     git: &Git,
     base: &str,
     files: &[String],
@@ -1719,6 +1760,13 @@ fn input_omissions(
         }
     }
     Ok(omissions)
+}
+
+pub(crate) fn input_refusal(omissions: &[String]) -> String {
+    format!(
+        "Package inputs contain lines that would be withheld: {}. Rewrite the brief, remove the marked files from the claim, or list the lines in allowInputLines after checking they are not secrets.",
+        omissions.join(", "),
+    )
 }
 
 /// Screen read-only material outside the package inputs with the outbound rules.
@@ -2209,10 +2257,7 @@ pub(crate) fn start_run(
         Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
     };
     if !omissions.is_empty() {
-        return Ok(refused(&label, Some(args.mode()), format!(
-            "Package inputs contain lines that would be withheld: {}. Rewrite the brief, remove the marked files from the claim, or list the lines in allowInputLines after checking they are not secrets.",
-            omissions.join(", "),
-        )));
+        return Ok(refused(&label, Some(args.mode()), input_refusal(&omissions)));
     }
     let (seed, history, prior_writers) = match args.source_run.as_deref() {
         Some(source_id) => {

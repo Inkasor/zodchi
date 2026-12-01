@@ -2039,6 +2039,21 @@ pub fn retry_final(id: &str) -> Result<Exit> {
     })
 }
 
+fn validate_fix_allowances(
+    fix: &Value,
+    repo: &str,
+    base: &str,
+    scrubber: &zodchi_flow_engine::input_common::Scrubber,
+) -> Result<()> {
+    if let Some(value) = fix["args"].get("allowInputLines") {
+        let parsed = super::plan::parse_args(&fix["args"]).map_err(GatewayError)?;
+        crate::code_package::pin_input_allowances(
+            &Git::new(Path::new(repo)), base, &parsed.repo_norm, value, scrubber,
+        )?;
+    }
+    Ok(())
+}
+
 /// Add frozen fix inputs after a settled final-stage failure.
 pub fn amend(id: &str, args_path: &str) -> Result<Exit> {
     amend_with_mode(id, args_path, false)
@@ -2081,6 +2096,7 @@ fn amend_with_mode(id: &str, args_path: &str, expert: bool) -> Result<Exit> {
     }
     let fix = super::journal::freeze_fix(Path::new(args_path), &plan.repo, expert)?;
     let scrubber = zodchi_flow_engine::input_common::Scrubber::new(&config)?;
+    validate_fix_allowances(&fix, &plan.repo, &p.tip, &scrubber)?;
     let places = zodchi_flow_engine::input_common::places(&config, &[json!({"root": plan.repo})]);
     let mut number = 1;
     let node = loop {
@@ -2497,6 +2513,38 @@ fn has_open_intent(events: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_and_amendment_validate_allowances_before_launch() {
+        fn launch(_: &Journal, _: &str) -> Result<Exit> { panic!("unexpected launch") }
+        fn start_package(_: &Value) -> Result<Exit> { panic!("unexpected package") }
+        fn resume_package(_: &str) -> Result<Exit> { panic!("unexpected resume") }
+        let hooks = Hooks { start_package, resume_package, review: start_package };
+        let (dir, path, line) = super::super::plan::tests::input_fixture();
+        let refusal = start(path.to_str().unwrap(), true, launch, hooks).err().unwrap().0;
+        assert!(refusal.contains("package one:") && refusal.contains("claimed.txt:2 (credential)"));
+        assert!(!refusal.contains(&line));
+        assert!(super::super::validate_wave(path.to_str().unwrap()).is_err());
+
+        super::super::plan::tests::set_allowance(&dir, json!(["claimed.txt:2"]));
+        assert!(super::super::validate_wave(path.to_str().unwrap()).is_ok());
+        let repo = dir.to_str().unwrap();
+        let git = Git::new(&dir);
+        let base = git.rev("HEAD^{commit}").unwrap();
+        let config = Config::new(Some(&dir)).unwrap();
+        let scrubber = zodchi_flow_engine::input_common::Scrubber::new(&config).unwrap();
+        let fix = super::super::journal::freeze_fix(&dir.join("args.json"), repo, false).unwrap();
+        assert!(validate_fix_allowances(&fix, repo, &base, &scrubber).is_ok());
+        let mut malformed = fix.clone();
+        malformed["args"]["allowInputLines"] = json!(["claimed.txt:1", false]);
+        let error = validate_fix_allowances(&malformed, repo, &base, &scrubber).unwrap_err().0;
+        assert!(error.contains("entry 1 names a line the input gate would pass."));
+        assert!(error.contains("entry 2 must name a repository file"));
+        assert!(error.contains("claimed.txt:2 (credential)"));
+        assert!(!error.contains(&line));
+        drop(git);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn green_integration(commit: &str, tree: &str) -> Value {
         json!({"kind":"wave-integrate-done", "outcome":"green", "commit":commit,

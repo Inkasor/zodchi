@@ -94,7 +94,7 @@ The engine validates arguments before claiming files.
 | `models` | role table entries for this run (`expertWriter` in expert mode, `writer` in agent mode, `reviewer` in either) |
 | `extendClaim` | `true`: legacy preauthorization in expert mode. The default waits for an explicit scope decision before application |
 | `checkTimeoutMin` | time limit in minutes of one setup or check command, default 60 |
-| `allowInputLines` | `["path:line", …]` lines at the base commit that the input check refuses but the owner has checked are not secrets (a test fixture, for example). The engine keeps their content digests, allows the same content at every gate of the run, and journals path, line and digest, never the text. Private words and key blocks cannot be allowed |
+| `allowInputLines` | `["path:line", …]` lines at the base commit that the input check refuses but the owner has checked are not secrets (a test fixture, for example). The engine keeps their content digests, allows the same content at every gate of the run, and journals path, line and digest, never the text. Invalid entries are reported together; if an entry names a passing line, the report also lists currently refused locations in the named files. Private words and key blocks cannot be allowed |
 | `wave` | `true` for a package in a parallel wave. Flow runs the cheap checks and leaves end-to-end verification to wave integration. The reviewer sees that policy and the result says `verifiedBy: "wave-integration"`. |
 | `kind` | `"code"` (default) or `"analysis"`; analysis tasks take the `hardWriter` pick of the role table |
 | `tmp`, `commit: true` | accepted for compatibility; the journal replaces `tmp` |

@@ -5,6 +5,42 @@ use std::{
     path::{Path, PathBuf},
 };
 use zodchi_flow_engine::{args, claims};
+use zodchi_core::config::Config;
+use zodchi_flow_engine::{git::Git, input_common::Scrubber};
+
+pub(crate) fn parse_args(value: &Value) -> Result<args::Args, String> {
+    let mut ordinary = value.clone();
+    if let Some(object) = ordinary.as_object_mut() {
+        object.remove("allowInputLines");
+    }
+    args::parse(&ordinary)
+}
+
+pub(crate) fn validate_inputs(plan: &Plan, base: &str) -> Result<(), String> {
+    let repo = Path::new(&plan.repo);
+    let git = Git::new(repo);
+    let cfg = Config::new(Some(repo)).map_err(|e| e.0)?;
+    let scrubber = Scrubber::new(&cfg).map_err(|e| e.0)?;
+    let mut errors = Vec::new();
+    for node in &plan.packages {
+        let result = (|| -> zodchi_core::util::Result<()> {
+            let parsed = parse_args(&node.isolated_args).map_err(zodchi_core::util::GatewayError)?;
+            let receipts = node.isolated_args.get("allowInputLines")
+                .map(|value| crate::code_package::pin_input_allowances(&git, base, &parsed.repo_norm, value, &scrubber))
+                .transpose()?;
+            let allowed = crate::code_package::input_allowance_digests(receipts.as_deref().unwrap_or_default())?;
+            let omissions = crate::code_package::input_omissions(&git, base, &parsed.files, "", &scrubber, &allowed)?;
+            if !omissions.is_empty() {
+                return Err(zodchi_core::util::GatewayError(crate::code_package::input_refusal(&omissions)));
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            errors.push(format!("package {}: {}", node.id, error.0));
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+}
 
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -151,7 +187,7 @@ pub fn load(path: &Path) -> Result<Plan, String> {
             .as_object_mut()
             .ok_or_else(|| format!("package {id} args must be an object"))?;
         object.insert("isolated".into(), Value::Bool(true));
-        let parsed = args::parse(&value).map_err(|e| format!("package {id}: {e}"))?;
+        let parsed = parse_args(&value).map_err(|e| format!("package {id}: {e}"))?;
         let same = match (fs::canonicalize(&repo_abs), fs::canonicalize(&parsed.repo)) {
             (Ok(a), Ok(b)) => a == b,
             _ => {
@@ -233,7 +269,7 @@ pub fn load(path: &Path) -> Result<Plan, String> {
         }
         layers.push(layer);
     }
-    Ok(Plan {
+    let plan = Plan {
         label,
         repo,
         max_parallel,
@@ -241,17 +277,114 @@ pub fn load(path: &Path) -> Result<Plan, String> {
         derived,
         packages,
         layers,
-    })
+    };
+    let git = Git::new(&repo_abs);
+    match git.rev("HEAD^{commit}") {
+        Ok(base) => validate_inputs(&plan, &base)?,
+        Err(_) if plan.packages.iter().any(|node| node.isolated_args.get("allowInputLines").is_some()) => {
+            validate_inputs(&plan, "HEAD")?;
+        }
+        Err(_) => {}
+    }
+    Ok(plan)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
     use std::{
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    pub(crate) fn input_fixture() -> (PathBuf, PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "wave-inputs-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q", "--template="]).unwrap();
+        let value = ["sk-", "abcdefghijklmnop1234567890"].concat();
+        let line = format!("{}{}{}\"", "api_", "key = \"", value);
+        fs::write(dir.join("claimed.txt"), format!("ordinary\n{line}\nother\n")).unwrap();
+        fs::write(dir.join("brief.md"), "Brief for the package.\n").unwrap();
+        git.run(&["add", "claimed.txt"]).unwrap();
+        git.run(&["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=disabled-hooks",
+            "commit", "--no-verify", "-q", "-m", "base"]).unwrap();
+        let args_path = dir.join("args.json");
+        fs::write(&args_path, json!({"label":"pkg", "brief":dir.join("brief.md"),
+            "repo":dir, "files":["claimed.txt"]}).to_string()).unwrap();
+        let plan_path = dir.join("wave.json");
+        fs::write(&plan_path, json!({"label":"wave", "repo":dir,
+            "packages":[{"id":"one", "args":"args.json"}]}).to_string()).unwrap();
+        (dir, plan_path, line)
+    }
+
+    pub(crate) fn set_allowance(dir: &Path, value: Value) {
+        let path = dir.join("args.json");
+        let mut args: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        args["allowInputLines"] = value;
+        fs::write(path, args.to_string()).unwrap();
+    }
+
+    #[test]
+    fn input_gate_validates_all_entries_and_reports_safe_locations() {
+        let (dir, path, line) = input_fixture();
+        let refusal = load(&path).unwrap_err();
+        assert!(refusal.contains("package one:") && refusal.contains("claimed.txt:2 (credential)"));
+        assert!(!refusal.contains(&line));
+        fs::write(dir.join("claimed.txt"), "working tree changed\n").unwrap();
+        assert!(load(&path).unwrap_err().contains("claimed.txt:2 (credential)"));
+
+        set_allowance(&dir, json!(["claimed.txt:2"]));
+        let plan = load(&path).unwrap();
+        assert_eq!(plan.packages[0].isolated_args["allowInputLines"], json!(["claimed.txt:2"]));
+
+        set_allowance(&dir, json!("wrong type"));
+        assert!(load(&path).unwrap_err().contains("args.allowInputLines must be an array of path:line strings."));
+
+        set_allowance(&dir, json!(["claimed.txt:1", "claimed.txt:3", "malformed"]));
+        let refusal = load(&path).unwrap_err();
+        let first = refusal.find("entry 1 names a line the input gate would pass.").unwrap();
+        let second = refusal.find("entry 2 names a line the input gate would pass.").unwrap();
+        let third = refusal.find("entry 3 must name a repository file").unwrap();
+        assert!(first < second && second < third);
+        assert!(refusal.contains("claimed.txt:2 (credential)"));
+        assert!(!refusal.contains(&line));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn input_check_uses_the_requested_commit_and_reports_each_package() {
+        let (dir, path, line) = input_fixture();
+        let mut wave: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        wave["packages"].as_array_mut().unwrap().push(json!({"id":"two", "args":"args.json", "after":["one"]}));
+        fs::write(&path, wave.to_string()).unwrap();
+        let refusal = load(&path).unwrap_err();
+        assert!(refusal.contains("package one:") && refusal.contains("package two:"));
+        assert!(!refusal.contains(&line));
+        set_allowance(&dir, json!(["claimed.txt:2"]));
+        let plan = load(&path).unwrap();
+        let git = Git::new(&dir);
+        let base = git.rev("HEAD^{commit}").unwrap();
+        let value = ["rk-", "zyxwvutsrqponmlk1234567890"].concat();
+        let later = format!("{}{}{}\"", "api_", "key = \"", value);
+        fs::write(dir.join("claimed.txt"), format!("ordinary\n{line}\nother\n{later}\n")).unwrap();
+        git.run(&["add", "claimed.txt"]).unwrap();
+        git.run(&["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=disabled-hooks",
+            "commit", "--no-verify", "-q", "-m", "later"]).unwrap();
+        assert!(validate_inputs(&plan, &base).is_ok());
+        drop(git);
+        let tip = Git::new(&dir).rev("HEAD^{commit}").unwrap();
+        let refusal = validate_inputs(&plan, &tip).unwrap_err();
+        assert!(refusal.contains("claimed.txt:4 (credential)"));
+        assert!(!refusal.contains(&later));
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn windows_filename_ids() {
         for id in ["CON", "nul.txt", "Lpt9.log", "com1", "name.", ".", ".."] {
