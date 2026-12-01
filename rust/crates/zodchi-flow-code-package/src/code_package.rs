@@ -1819,7 +1819,7 @@ fn check_rules(args: &Args, plan: &verify::Plan) -> String {
                 } else {
                     format!(
                         ", except {}, which the lead allowed",
-                        list(&args.allow_check_changes)
+                        list(&args.allow_check_changes_display)
                     )
                 },
             ),
@@ -2516,7 +2516,7 @@ pub(crate) fn start_run(
             code: 0,
             result: json!({
                 "dryRun": true, "label": args.label, "repo": args.repo, "branch": branch, "base": base,
-                "files": args.files, "protected": args.protected_paths(), "allowCheckChanges": args.allow_check_changes,
+                "files": args.files, "protected": args.protected_paths(), "allowCheckChanges": args.allow_check_changes_display,
                 "models": {
                     (args.writer_role()): preview_pick(&writer, preview_origin.as_deref()),
                     "reviewer": preview_pick(&reviewer, preview_origin.as_deref()),
@@ -7563,6 +7563,19 @@ mod tests {
     };
     use serde_json::{json, Value};
     use zodchi_core::claude::conforms;
+
+    #[test]
+    fn check_rules_display_allowed_path_spelling() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let args = super::args::parse(&json!({
+            "label": "paths", "brief": "brief.md", "repo": repo, "files": ["Cargo.toml"],
+            "allowCheckChanges": ["test/MixedCase.test.mjs", "TEST/mixedcase.test.mjs"]
+        }))
+        .unwrap();
+        let rules = super::check_rules(&args, &super::verify::Plan::legacy(&args));
+        assert!(rules.contains("\"test/MixedCase.test.mjs\""));
+        assert!(!rules.contains("test/mixedcase.test.mjs"));
+    }
 
     #[test]
     fn writer_effort_distinguishes_measured_and_selected() {
