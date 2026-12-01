@@ -1951,7 +1951,7 @@ fn remove_run_item(
     guard_bytes_freed: &mut Option<u64>,
 ) -> Result<()> {
     let id = item.run.as_deref().expect("run-owned item");
-    let (journal, record) = open_run(home, id)?;
+    let (mut journal, record) = open_run(home, id)?;
     if workers(&journal.dir, None, false)?.active {
         return fail(LIVE);
     }
@@ -1982,6 +1982,10 @@ fn remove_run_item(
         journals,
     ) {
         return fail(reason);
+    }
+    if run.finished && matches!(item.kind, Kind::Writer | Kind::Journal) {
+        journal.load_for_shutdown()?;
+        crate::gateway::finish_writer_threads(&mut journal);
     }
     if item.kind == Kind::WriterGuard {
         return remove_writer_guard(item, &journal, &run, guard_bytes_freed);
@@ -2303,6 +2307,7 @@ fn clean_finished(home: &Path, temp: &Path, id: &str) -> Result<()> {
         if !run.finished || run.workers.active || run.unobserved_gateway {
             return Ok(());
         }
+        crate::gateway::finish_writer_threads(&mut journal);
         clean_scratch(home, temp, id, &journal, &run, &mut report);
     }
     if !report.items.is_empty() || !report.errors.is_empty() {

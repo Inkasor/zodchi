@@ -34,6 +34,8 @@ pub struct Args {
     pub verify: Vec<String>,
     pub protect: Vec<String>,
     pub allow_check_changes: Vec<String>,
+    /// The allowed paths in their first supplied spelling, for display.
+    pub allow_check_changes_display: Vec<String>,
     owner_check_changes: HashSet<String>,
     pub models: Map<String, Value>,
     pub extend_claim: bool,
@@ -315,10 +317,16 @@ pub fn parse(a: &Value) -> Result<Args, String> {
         }
         other => strings(other, "allowCheckChanges")?,
     };
-    let allow_check_changes = allow_raw
+    let allowed_paths = allow_raw
         .iter()
-        .map(|p| rel(&repo_norm, p).map(|r| r.to_lowercase()))
+        .map(|p| rel(&repo_norm, p))
         .collect::<Result<Vec<_>, _>>()?;
+    let allow_check_changes: Vec<String> = allowed_paths.iter().map(|p| p.to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    let allow_check_changes_display = allowed_paths
+        .into_iter()
+        .filter(|p| seen.insert(p.to_lowercase()))
+        .collect();
     let models = match o.get("models") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(m)) => m.clone(),
@@ -400,6 +408,7 @@ pub fn parse(a: &Value) -> Result<Args, String> {
         verify: commands(o.get("verify"), "verify")?,
         protect,
         allow_check_changes,
+        allow_check_changes_display,
         owner_check_changes: HashSet::new(),
         models,
         extend_claim: o.get("extendClaim") == Some(&json!(true)),
@@ -493,6 +502,39 @@ pub fn is_project_configuration(path: &str) -> bool {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn allowed_check_paths_preserve_first_spelling_for_display() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let raw = json!({
+            "label": "paths", "brief": "brief.md", "repo": repo, "files": ["Cargo.toml"],
+            "allowCheckChanges": ["test\\MixedCase.test.mjs", "TEST/mixedcase.test.mjs", "tests/Other.rs"]
+        });
+        let args = parse(&raw).unwrap();
+        assert_eq!(
+            args.allow_check_changes,
+            [
+                "test/mixedcase.test.mjs",
+                "test/mixedcase.test.mjs",
+                "tests/other.rs"
+            ]
+        );
+        assert_eq!(
+            args.allow_check_changes_display,
+            ["test/MixedCase.test.mjs", "tests/Other.rs"]
+        );
+    }
+
+    #[test]
+    fn allowed_check_paths_display_lowercase_when_only_that_spelling_is_available() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let raw = json!({
+            "label": "paths", "brief": "brief.md", "repo": repo, "files": ["Cargo.toml"],
+            "allowCheckChanges": ["test/mixedcase.test.mjs"]
+        });
+        let args = parse(&raw).unwrap();
+        assert_eq!(args.allow_check_changes_display, args.allow_check_changes);
+    }
 
     #[test]
     fn parses_browser_variable_names() {

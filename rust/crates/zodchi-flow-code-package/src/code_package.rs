@@ -10,6 +10,7 @@
 use crate::{automatic_branch, candidate};
 use engine::{
     agent,
+    answer_form::{AnswerForm, Choice, Field, FieldType},
     args::{self, is_protected, Args},
     boundary::{cut, Launch},
     catalog::ProjectGate,
@@ -44,6 +45,7 @@ const AGENT_RULES: &str = include_str!("../flows/code-package/v1/agent-rules.md"
 const CHECK_RULES: &str = include_str!("../flows/code-package/v1/check-rules.md");
 const WRITE: &str = include_str!("../flows/code-package/v1/write.md");
 const FIX: &str = include_str!("../flows/code-package/v1/fix.md");
+const PRIVACY_REVISION: &str = "Step: {{step}} (code-package v1, run {{run}})\n\n{{failures}}\n\nFiles you may change, with blob IDs. The attachments contain placeholders for withheld lines. Use full replacement content for any file containing placeholders; preserve each unselected placeholder exactly once.\n{{files}}\n\n{{rules}}";
 const CLOSE: &str = include_str!("../flows/code-package/v1/close.md");
 const REVIEW: &str = include_str!("../flows/code-package/v1/review.md");
 const PATCH_SCHEMA_V1: &str = include_str!("../flows/code-package/v1/patch.schema.json");
@@ -53,8 +55,12 @@ const WAVE_INTEGRATION: &str = "wave-integration";
 const WAVE_WRITER_RULE: &str =
     "The lead builds and runs end-to-end verification after wave integration.";
 const WRITER_NO_PROGRESS: &str = "writer no progress";
+const WRITER_LIMIT: &str = "writer continuation limit";
+const CHECK_FIX_LIMIT: &str = "check fix limit";
+const PRIVACY_GATE: &str = "candidate privacy choice";
 const WRITER_PROGRESS_REPLIES: [&str; 2] = ["continue", "rerun"];
 const MAX_STALLED_TURNS: u64 = 2;
+const SCOPE_MAX_BYTES: usize = 32_768;
 
 fn exit_of(result: Value) -> Exit {
     let code = if result["approved"] == json!(true) {
@@ -65,9 +71,159 @@ fn exit_of(result: Value) -> Exit {
     Exit { result, code }
 }
 
-pub fn credits(run: &Value, events: &[Value], result: &mut Value) {
+// Include clean tracked files as well as dirty and claimed paths. A recreated
+// workspace can have a different Git baseline even when its dirty list is empty.
+fn continuation_snapshot(root: &Path, allowed: &[String]) -> Result<Value> {
+    let tracked = Git::new(root).run(&["ls-files", "-z"])?;
+    let mut paths = allowed.to_vec();
+    paths.extend(
+        tracked
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from),
+    );
+    agent::workspace_snapshot(root, &paths)
+}
+
+// A newly included path that still does not exist is not a filesystem change.
+fn continuation_snapshot_changes(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+) -> Vec<String> {
+    let missing = Value::String("missing".into());
+    let mut changed: Vec<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| {
+            before.get(*path).unwrap_or(&missing) != after.get(*path).unwrap_or(&missing)
+        })
+        .cloned()
+        .collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
+fn writer_effort_label(actual: Option<&str>, selected: Option<&str>) -> String {
+    match (actual, selected) {
+        (Some(actual), _) => format!("actual {actual}"),
+        (None, Some(selected)) => format!("{selected} (selected, not verified actual)"),
+        (None, None) => "unavailable".into(),
+    }
+}
+
+/// Accept only jobs belonging to prepared writer workspaces, after every job is terminal.
+fn accept_writer_jobs(
+    cfg: &Config,
+    journal: &Journal,
+    events: &[Value],
+    filter: Option<(&str, u32)>,
+) -> Result<()> {
+    let mut jobs: Vec<(Config, String)> = Vec::new();
+    for prepared in events
+        .iter()
+        .filter(|event| event["kind"] == "writer prepared")
+    {
+        let Some(step) = prepared["step"].as_str() else {
+            continue;
+        };
+        let Some(round) = prepared["round"].as_u64() else {
+            continue;
+        };
+        if filter.is_some_and(|(wanted, n)| wanted != step || u64::from(n) != round) {
+            continue;
+        }
+        let Some(root) = prepared["snapshot"]["workspace"].as_str() else {
+            return fail("The writer workspace location is missing; acceptance cannot be settled.");
+        };
+        let mut local = cfg.clone();
+        local.root = Some(PathBuf::from(root));
+        local.jobs_dir = Some(Path::new(root).join(".agent-tmp/gateway"));
+        for start in events.iter().filter(|event| {
+            event["kind"] == "writer turn started"
+                && event["writerStep"] == step
+                && event["round"].as_u64() == Some(round)
+        }) {
+            for intent in events.iter().filter(|event| {
+                event["kind"] == "intent"
+                    && event["step"] == start["step"]
+                    && event["attempt"] == start["attempt"]
+                    && event["round"].as_u64() == Some(round)
+                    && event["role"] == agent::ROLE
+            }) {
+                let key = intent["key"]
+                    .as_str()
+                    .ok_or_else(|| GatewayError("Writer intent has no job key.".into()))?;
+                let dir = zodchi_core::job::job_dir(&local, key)?;
+                let receipt = format!("writer-acceptance-{key}.json");
+                if journal.file(&receipt).try_exists()? {
+                    if journal
+                        .read_value(&receipt)
+                        .is_some_and(|value| value["jobKey"] == key && value["accepted"] == true)
+                    {
+                        continue;
+                    }
+                    return fail(format!("Writer acceptance record for {key} is invalid."));
+                }
+                // A rejected submission can leave an intent but no job to accept.
+                // A recorded submission without a surviving job remains unknown.
+                if !dir.join("job.json").exists()
+                    && !dir.join("final.json").exists()
+                    && !events
+                        .iter()
+                        .any(|event| event["kind"] == "submitted" && event["key"] == key)
+                {
+                    continue;
+                }
+                let job = zodchi_core::job::job(&local, key)?;
+                if !zodchi_core::job::is_terminal(job["status"].as_str().unwrap_or("")) {
+                    return fail(format!(
+                        "Writer job {key} is still active; acceptance must wait."
+                    ));
+                }
+                if !jobs.iter().any(|(_, existing)| existing == key) {
+                    jobs.push((local.clone(), key.to_string()));
+                }
+            }
+        }
+    }
+    for (local, key) in jobs {
+        zodchi_core::job::accept(&local, &key)?;
+        // A separate durable journal receipt does not change the run's state or the sequence
+        // of a control command holding its own Journal instance while closing the claim.
+        journal.write_value(
+            &format!("writer-acceptance-{key}.json"),
+            &json!({ "jobKey": key, "accepted": true }),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn credits(
+    run: &Value,
+    events: &[Value],
+    result: &mut Value,
+    max_chars: usize,
+    max_bytes: usize,
+) {
     if let Some(credits) = gateway::credits_report(events, None) {
         result["credits"] = credits;
+    }
+    let receipts: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn receipt")
+        .cloned()
+        .collect();
+    if !receipts.is_empty() {
+        result["writerTurns"] = json!(receipts);
+    }
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn warning")
+        .cloned()
+        .collect();
+    if !warnings.is_empty() {
+        result["writerTurnWarnings"] = json!(warnings);
     }
     if events
         .iter()
@@ -78,7 +234,7 @@ pub fn credits(run: &Value, events: &[Value], result: &mut Value) {
     if result["status"] == "waiting" {
         if let Some(waiting) = journal::last_state_event(events) {
             let id = result["runId"].as_str().expect("status has a run ID");
-            if let Some(form) = answer_form(id, run, waiting) {
+            if let Some(form) = answer_form(id, run, waiting, max_chars, max_bytes) {
                 result["answerForm"] = form;
             }
         }
@@ -125,6 +281,9 @@ impl<'a> PinnedClaim<'a> {
     }
 
     pub fn close(&self, id: &str) -> Result<()> {
+        let cfg = Config::new(None)?;
+        let (journal, _) = Journal::open(&cfg.home, id)?;
+        accept_writer_jobs(&cfg, &journal, &journal.snapshot()?, None)?;
         if self.dir.try_exists()? {
             claims::close(&self.dir, self.label, id, "closed")?;
         }
@@ -187,8 +346,10 @@ fn findings_ledger(events: &[Value]) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-// A zero-context Git diff reports the new-side range of each hunk. A deletion-only
-// hunk has length zero and therefore introduces no changed line in the candidate.
+// Include nearby locations because the first affected line can sit just outside the fix.
+const FINDING_HUNK_DISTANCE: u64 = 3;
+
+// A zero-context Git diff reports new-side ranges; a deletion-only hunk is at its start.
 fn changed_line_in_diff(diff: &str, line: u64) -> bool {
     diff.lines()
         .filter_map(|text| {
@@ -200,16 +361,26 @@ fn changed_line_in_diff(diff: &str, line: u64) -> bool {
             };
             Some((start, count))
         })
-        .any(|(start, count)| line >= start && line - start < count)
+        .any(|(start, count)| {
+            let end = start.saturating_add(count.saturating_sub(1));
+            line >= start.saturating_sub(FINDING_HUNK_DISTANCE)
+                && line <= end.saturating_add(FINDING_HUNK_DISTANCE)
+        })
 }
 
-fn finding_location(location: &str) -> Option<(&str, u64)> {
-    let (path, line) = location.rsplit_once(':')?;
-    let line = line.parse::<u64>().ok()?;
-    if path.is_empty() || line == 0 {
-        return None;
-    }
-    Some((path, line))
+fn finding_location(location: &str) -> Option<(&str, Option<u64>)> {
+    let location = location.trim();
+    let (path, line) = match location.split_once(':') {
+        Some((path, suffix)) => {
+            let digits = suffix
+                .split(|ch: char| !ch.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            (path, digits.parse::<u64>().ok().filter(|line| *line > 0))
+        }
+        None => (location, None),
+    };
+    (!path.is_empty()).then_some((path, line))
 }
 
 // `changed` identifies a location in the latest fix, not the cumulative package diff. A finding
@@ -256,6 +427,44 @@ fn advance_findings_ledger(
 
 const REVIEW_GAPS: &str = "review gaps";
 const NOT_CONVERGING: &str = "not-converging";
+const REVIEW_ROUND_LIMIT: &str = "review round limit";
+
+// Resolve the expert against the reviewer already pinned for this run. This is
+// the same candidate gate used at launch, including provider preflight.
+fn expert_pick(
+    cfg: &Config,
+    run: &Value,
+    requested: Option<&str>,
+) -> std::result::Result<Pick, String> {
+    let args = args::parse(&run["inputs"]["args"])?;
+    let mut table = models::table(cfg, Path::new(&args.repo), &args.models)?;
+    let reviewer = &run["pair"][models::REVIEWER_ROLE];
+    table.insert(
+        models::REVIEWER_ROLE.into(),
+        json!({ "candidates": [reviewer] }),
+    );
+    if let Some(requested) = requested {
+        let parts: Vec<_> = requested.split_whitespace().collect();
+        if parts.len() != 3 {
+            return Err("model needs <provider> <model> <effort>".into());
+        }
+        if reviewer["provider"] == parts[0] && reviewer["model"] == parts[1] {
+            return Err("the expert model is the same model as the reviewer".into());
+        }
+        table.insert(
+            "hardWriter".into(),
+            json!({ "candidates": [{
+            "provider": parts[0], "model": parts[1], "effort": parts[2]
+        }] }),
+        );
+    }
+    let codex = if executor::flow_server(cfg).is_some() {
+        Ok(())
+    } else {
+        models::local_codex_usable(cfg)
+    };
+    models::resolve(&table, &codex, "hardWriter", args.agent, &[]).map(|(writer, _, _)| writer)
+}
 
 fn open_important(ledger: &[Value]) -> Vec<Value> {
     ledger
@@ -369,11 +578,138 @@ fn resume_command(id: &str) -> String {
     format!("zodchi flow {WORKFLOW} --resume {id} --detach")
 }
 
-fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
+fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+    if waiting["reason"] == PRIVACY_GATE {
+        return Some(AnswerForm {
+            choices: ["allow", "revise"]
+                .into_iter()
+                .map(|name| Choice {
+                    name: name.into(),
+                    description: if name == "allow" {
+                        "Allow the named exact lines for this candidate and run".into()
+                    } else {
+                        "Ask the writer to revise the named locations".into()
+                    },
+                    argument: None,
+                    fields: vec![Field {
+                        name: "line".into(),
+                        description: if name == "allow" {
+                            "file:line:digest"
+                        } else {
+                            "file:line"
+                        }
+                        .into(),
+                        kind: FieldType::Text,
+                        required: true,
+                        repeated: true,
+                    }],
+                })
+                .collect(),
+            command: vec![
+                "zodchi".into(),
+                "flow".into(),
+                "reply".into(),
+                id.into(),
+                "--file".into(),
+                "<answer.txt>".into(),
+            ],
+            flags: vec![],
+            close_command: Some(vec![
+                "zodchi".into(),
+                "flow".into(),
+                "close".into(),
+                id.into(),
+                "--reason".into(),
+                "<text>".into(),
+            ]),
+        });
+    }
+    let options: Vec<&str> = if waiting["reason"] == WRITER_LIMIT {
+        vec!["continue"]
+    } else if waiting["reason"] == CHECK_FIX_LIMIT {
+        vec!["fix"]
+    } else {
+        word_reply_options(run, waiting)?.to_vec()
+    };
+    let direction = matches!(
+        waiting["reason"].as_str(),
+        Some(WRITER_LIMIT | WRITER_NO_PROGRESS | CHECK_FIX_LIMIT)
+    );
+    Some(AnswerForm {
+        choices: options
+            .into_iter()
+            .map(|name| Choice {
+                name: name.into(),
+                description: format!("Choose {name}"),
+                argument: if waiting["reason"] == WRITER_LIMIT {
+                    Some((1, 32))
+                } else if waiting["reason"] == CHECK_FIX_LIMIT {
+                    Some((1, 5))
+                } else {
+                    None
+                },
+                fields: if waiting["reason"] == REVIEW_ROUND_LIMIT && name == "expert" {
+                    vec![
+                        Field {
+                            name: "model".into(),
+                            description: "provider model effort".into(),
+                            kind: FieldType::Text,
+                            required: false,
+                            repeated: false,
+                        },
+                        Field {
+                            name: "direction".into(),
+                            description: "one sentence".into(),
+                            kind: FieldType::Text,
+                            required: false,
+                            repeated: false,
+                        },
+                    ]
+                } else if direction {
+                    vec![Field {
+                        name: "direction".into(),
+                        description: "one sentence".into(),
+                        kind: FieldType::Text,
+                        required: false,
+                        repeated: false,
+                    }]
+                } else {
+                    vec![]
+                },
+            })
+            .collect(),
+        command: vec![
+            "zodchi".into(),
+            "flow".into(),
+            "reply".into(),
+            id.into(),
+            "--file".into(),
+            "<answer.txt>".into(),
+        ],
+        flags: vec!["--allow-files <file.json> (optional scope approval)".into()],
+        close_command: Some(vec![
+            "zodchi".into(),
+            "flow".into(),
+            "close".into(),
+            id.into(),
+            "--reason".into(),
+            "<text>".into(),
+        ]),
+    })
+}
+
+fn answer_form(
+    id: &str,
+    run: &Value,
+    waiting: &Value,
+    max_chars: usize,
+    max_bytes: usize,
+) -> Option<Value> {
     if is_apply_refusal(waiting) {
         return Some(json!({
             "kind": "resolve-and-resume", "command": resume_command(id),
             "instruction": waiting["next"].as_str().unwrap_or("Resolve the patch refusal before resuming, or close the run."),
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
         }));
     }
     let text_command = format!("zodchi flow reply {id} --file <answer.txt>");
@@ -382,7 +718,10 @@ fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
         return Some(json!({
             "kind": "review-gaps", "command": text_command,
             "gapIds": gap_ids(gaps).collect::<Vec<_>>(), "options": GapOption::ALL.map(GapOption::label),
-            "template": gap_template(gaps),
+            "template": format!("For every gap, write <gap id>: <option>, followed by optional explanation lines. Options: {}.\n{}\nAnswer file: at most {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings.", GapOption::ALL.map(GapOption::label).join(", "), gap_template(gaps)),
+            "flags": ["--allow-files <file.json> (optional scope approval)"],
+            "maxChars": max_chars, "maxBytes": max_bytes,
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
         }));
     }
     if waiting["scope"].is_array() {
@@ -390,16 +729,38 @@ fn answer_form(id: &str, run: &Value, waiting: &Value) -> Option<Value> {
             "kind": "allow-files", "command": format!("zodchi flow reply {id} --allow-files <file.json>"),
             "options": ["--allow-files", "--file"], "paths": waiting["scope"],
             "template": scope_template(&waiting["scope"]), "textCommand": text_command,
+            "instruction": format!("The --allow-files argument names a JSON file containing exactly the listed distinct relative paths (at most {SCOPE_MAX_BYTES} bytes). An answer supplied with --file does not approve those paths. The answer file is limited to {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."),
+            "maxChars": max_chars, "maxBytes": max_bytes,
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"],
         });
         if waiting["reason"] == "protected change" {
             form["textTemplate"] = json!("drop");
+            form["instruction"] = json!(format!("Choose either --allow-files with a JSON file containing exactly the listed distinct relative paths (at most {SCOPE_MAX_BYTES} bytes), or --file with the single word drop to discard the protected changes. The answer file is limited to {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."));
         }
         return Some(form);
     }
-    let options = word_reply_options(run, waiting)?;
-    Some(
-        json!({ "kind": "choice", "command": text_command, "options": options, "template": "continue" }),
-    )
+    if let Some(form) = choice_form(id, run, waiting) {
+        let options: Vec<_> = form
+            .choices
+            .iter()
+            .map(|choice| choice.name.clone())
+            .collect();
+        let mut rendered = form.render(max_chars, max_bytes);
+        rendered["options"] = json!(options);
+        return Some(rendered);
+    }
+    if waiting["reason"] == "budget" {
+        return Some(
+            json!({ "kind": "budget", "command": format!("zodchi flow budget {id} --add-calls <n> or --add-minutes <n>"),
+            "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"] }),
+        );
+    }
+    waiting["question"].as_str()?;
+    Some(json!({ "kind": "text", "command": text_command,
+        "template": format!("Write the owner's answer in the file. At most {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."),
+        "flags": ["--allow-files <file.json> (optional scope approval)"],
+        "maxChars": max_chars, "maxBytes": max_bytes,
+        "closeCommand": ["zodchi", "flow", "close", id, "--reason", "<text>"] }))
 }
 
 fn word_reply_options(run: &Value, waiting: &Value) -> Option<&'static [&'static str]> {
@@ -408,6 +769,16 @@ fn word_reply_options(run: &Value, waiting: &Value) -> Option<&'static [&'static
             Some(&["accept", "continue", "close"])
         }
         NOT_CONVERGING => Some(&["continue", "close"]),
+        REVIEW_ROUND_LIMIT
+            if waiting["expertUsed"] == true && run["inputs"]["args"]["isolated"] == true =>
+        {
+            Some(&["accept"])
+        }
+        REVIEW_ROUND_LIMIT if waiting["expertUsed"] == true => Some(&[]),
+        REVIEW_ROUND_LIMIT if run["inputs"]["args"]["isolated"] == true => {
+            Some(&["expert", "accept"])
+        }
+        REVIEW_ROUND_LIMIT => Some(&["expert"]),
         WRITER_NO_PROGRESS => Some(&WRITER_PROGRESS_REPLIES),
         _ => None,
     }
@@ -537,6 +908,8 @@ pub struct ReplyHooks {
     pub read_input: fn(&str, bool) -> Result<String>,
     pub private_places: fn(&Config, &Value) -> [(String, &'static str); 2],
     pub record_answer: fn(&mut Journal, &str, Value, Option<Value>) -> Result<Exit>,
+    pub max_chars: usize,
+    pub max_bytes: usize,
 }
 
 pub fn handle_reply(
@@ -565,6 +938,61 @@ pub fn handle_reply(
             "Reply needs an owner question. Resolve the {reason}, then run {} or close the run.",
             resume_command(id)
         ));
+    }
+    if let Some(waiting) = wait.filter(|event| event["reason"] == PRIVACY_GATE) {
+        if reply.allow_files.is_some() || reply.answered.is_some() || reply.no_new_decisions {
+            return fail("Privacy choices use only --file; path approval is a separate decision.");
+        }
+        let file = reply
+            .file
+            .ok_or_else(|| GatewayError("Reply needs --file <answer.txt>.".into()))?;
+        let raw = (input.read_input)(file, false)?;
+        let form = choice_form(id, run, waiting).expect("privacy choice form");
+        let parsed = form
+            .parse(raw.as_bytes(), input.max_chars, input.max_bytes)
+            .map_err(|error| {
+                GatewayError(format!("Reply needs a valid privacy choice. {}", error.0))
+            })?;
+        let offered = waiting["lines"]
+            .as_array()
+            .ok_or_else(|| GatewayError("The privacy question has no line receipts.".into()))?;
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for value in &parsed.fields["line"] {
+            let value = value
+                .as_str()
+                .ok_or_else(|| GatewayError("Invalid line entry.".into()))?;
+            let entry = offered
+                .iter()
+                .find(|entry| {
+                    let location = format!(
+                        "{}:{}",
+                        entry["file"].as_str().unwrap_or(""),
+                        entry["line"].as_u64().unwrap_or(0)
+                    );
+                    let expected = if parsed.choice == "allow" {
+                        format!("{location}:{}", entry["digest"].as_str().unwrap_or(""))
+                    } else {
+                        location
+                    };
+                    value == expected
+                })
+                .ok_or_else(|| GatewayError("Reply names an unknown line or digest.".into()))?;
+            if !seen.insert(value.to_string()) {
+                return fail("Reply repeats a line.");
+            }
+            selected.push(entry.clone());
+        }
+        let event = json!({
+            "kind": "rerun", "step": waiting["step"], "ownerAnswer": parsed.choice,
+            "answerType": PRIVACY_GATE, "questionSeq": waiting["seq"],
+            "candidate": waiting["candidate"], "tree": waiting["tree"],
+            "round": waiting["round"], "lines": selected,
+        });
+        journal.load()?;
+        let mut result = (input.record_answer)(journal, id, event, None)?;
+        result.result["answeredQuestions"] = json!([1]);
+        return Ok(result);
     }
     let scope = reply
         .allow_files
@@ -618,18 +1046,89 @@ pub fn handle_reply(
             code: 0,
         });
     }
-    if let (Some(waiting), Some(options)) = (wait, word_options) {
+    if let Some(waiting) = wait.filter(|waiting| choice_form(id, run, waiting).is_some()) {
         if reply.answered.is_some() || reply.no_new_decisions {
             return fail("--answered and --no-new-decisions apply only to design-brief.");
         }
-        let answer = reply_word(&(input.read_input)(file, false)?);
-        if !options.contains(&answer.as_str()) {
-            return fail(format!(
-                "Reply needs one of {}.\n\nAnswer file template:\ncontinue",
-                options.join(", ")
-            ));
+        let raw = (input.read_input)(file, false)?;
+        let form = choice_form(id, run, waiting).expect("choice form");
+        // Old word-only replies accepted surrounding whitespace. Keep that form
+        // while validating the complete file limits before trimming it.
+        let legacy_word = form.choices.iter().any(|choice| {
+            choice.argument.is_none() && choice.name.eq_ignore_ascii_case(raw.trim())
+        });
+        if raw.len() > input.max_bytes
+            || raw.chars().count() > input.max_chars
+            || raw.contains('\0')
+        {
+            return fail("Reply needs an answer within the input limits and without NUL.");
         }
-        let mut event = json!({ "kind": "rerun", "step": waiting["step"], "ownerAnswer": answer });
+        let parsed = form
+            .parse(
+                if legacy_word { raw.trim() } else { &raw }.as_bytes(),
+                input.max_chars,
+                input.max_bytes,
+            )
+            .map_err(|error| {
+                if waiting["reason"] == CHECK_FIX_LIMIT || waiting["reason"] == REVIEW_ROUND_LIMIT {
+                    let rendered = form.render(input.max_chars, input.max_bytes);
+                    GatewayError(format!(
+                        "Reply needs a valid answer. {}\n\n{}",
+                        error.0,
+                        rendered["template"].as_str().unwrap_or("")
+                    ))
+                } else {
+                    GatewayError(format!("Reply needs a valid answer. {}", error.0))
+                }
+            })?;
+        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT || waiting["reason"] == CHECK_FIX_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
+        if waiting["reason"] == REVIEW_ROUND_LIMIT {
+            event["answerType"] = json!(REVIEW_ROUND_LIMIT);
+            event["round"] = waiting["round"].clone();
+            if parsed.choice == "expert" {
+                let requested = parsed
+                    .fields
+                    .get("model")
+                    .and_then(|v| v.first())
+                    .and_then(Value::as_str);
+                let pick = if requested.is_none() && waiting["expertModel"].is_object() {
+                    Ok(Pick::from_json(&waiting["expertModel"]))
+                } else {
+                    expert_pick(config, run, requested)
+                }
+                .map_err(|why| {
+                    GatewayError(format!(
+                        "Reply needs an available expert model: {why}\n\n{}",
+                        form.render(input.max_chars, input.max_bytes)["template"]
+                            .as_str()
+                            .unwrap_or("")
+                    ))
+                })?;
+                event["expertModel"] = pick.to_json();
+            }
+        }
+        if waiting["reason"] == CHECK_FIX_LIMIT {
+            event["grantType"] = json!("check fixes");
+            event["round"] = waiting["round"].clone();
+            event["fixesUsed"] = waiting["fixesUsed"].clone();
+            event["privacyCycle"] = waiting["privacyCycle"].clone();
+        }
+        if let Some(direction) = parsed
+            .fields
+            .get("direction")
+            .and_then(|values| values.first())
+            .and_then(Value::as_str)
+        {
+            let scrubber = Scrubber::new(config)?;
+            let field = if waiting["reason"] == CHECK_FIX_LIMIT {
+                "fixDirection"
+            } else if waiting["reason"] == REVIEW_ROUND_LIMIT {
+                "expertDirection"
+            } else {
+                "writerDirection"
+            };
+            event[field] = json!(scrubber.text(direction, &(input.private_places)(config, run)));
+        }
         if waiting["reason"] == NOT_CONVERGING {
             event["attempt"] = waiting["attempt"].clone();
         }
@@ -676,12 +1175,12 @@ pub fn handle_reply(
 fn scope_paths(run: &Value, wait: &Value, file: &str) -> Result<Value> {
     let mut raw = String::new();
     std::fs::File::open(file)?
-        .take(32769)
+        .take(SCOPE_MAX_BYTES as u64 + 1)
         .read_to_string(&mut raw)?;
     let mut keys = HashSet::new();
     let fold = |path: &str| claims::fold(run["repo"].as_str().unwrap_or(""), path);
     let names: Vec<String> = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .ok().filter(|names: &Vec<String>| raw.len() <= 32768 && !names.is_empty()
+        .ok().filter(|names: &Vec<String>| raw.len() <= SCOPE_MAX_BYTES && !names.is_empty()
             && names.iter().all(|path| patch::plain(path) && keys.insert(fold(path))))
         .ok_or_else(|| GatewayError("Reply needs a scope decision file containing a JSON array of distinct relative file paths.".into()))?;
     if let Some(pending) = wait["scope"].as_array() {
@@ -719,9 +1218,41 @@ pub fn unknown_shutdown_files<'a>(journal: &'a Journal, run: &Value) -> Option<(
 
 pub fn shutdown_candidate(run: &Value, id: &str) -> Option<Value> {
     let repo = run["repo"].as_str()?;
-    candidate::latest(&Git::new(Path::new(repo)), id)
-        .ok()
-        .flatten()
+    let project = Git::new(Path::new(repo));
+    let normal = candidate::latest(&project, id).ok().flatten();
+    // Waiting snapshots have their own refs so a later fix can still pin the
+    // reviewed tree under the ordinary round ref. Prefer that ordinary ref
+    // once it exists for the same round.
+    let prefix = format!("refs/zodchi/candidates/{id}/check-fixes/");
+    let Ok(refs) = project.run(&["for-each-ref", "--format=%(refname)", &prefix]) else {
+        return normal;
+    };
+    let waiting = refs
+        .lines()
+        .filter_map(|reference| {
+            let (round, fixes) = reference.strip_prefix(&prefix)?.split_once('/')?;
+            Some((
+                round.parse::<u32>().ok()?,
+                fixes.parse::<u32>().ok()?,
+                reference,
+            ))
+        })
+        .max_by_key(|(round, fixes, _)| (*round, *fixes));
+    if let Some((round, _, reference)) = waiting {
+        if normal
+            .as_ref()
+            .and_then(|value| value["round"].as_u64())
+            .unwrap_or(0)
+            < u64::from(round)
+        {
+            let commit = project.rev(reference).ok()?;
+            let tree = project.rev(&format!("{commit}^{{tree}}")).ok()?;
+            return Some(
+                json!({ "commit": commit, "tree": tree, "ref": reference, "round": round }),
+            );
+        }
+    }
+    normal
 }
 
 /// A saved result provides the verdict after the claim can be closed. Keep it for a later resume if closure fails.
@@ -773,13 +1304,23 @@ fn finish_result(journal: &mut Journal, args: &Args, id: &str, mut result: Value
     if !finished {
         journal.append(json!({ "kind": "finished", "verdict": result["verdict"], "stoppedAt": result["stoppedAt"] }))?;
     }
+    gateway::finish_writer_threads(journal);
     Ok(exit_of(result))
 }
 
-fn refused(label: &str, why: String) -> Exit {
-    exit_of(
-        json!({ "label": label, "mode": "expert", "workflow": WORKFLOW, "version": VERSION, "rounds": [], "openFindings": [], "verifiedBy": "none", "refused": why }),
-    )
+fn add_refusal(result: &mut Map<String, Value>, mode: Option<&str>, why: String) {
+    if let Some(mode) = mode {
+        result.insert("mode".into(), json!(mode));
+    } else {
+        result.remove("mode");
+    }
+    result.insert("refused".into(), json!(why));
+}
+
+fn refused(label: &str, mode: Option<&str>, why: String) -> Exit {
+    let mut result = json!({ "label": label, "workflow": WORKFLOW, "version": VERSION, "rounds": [], "openFindings": [], "verifiedBy": "none" });
+    add_refusal(result.as_object_mut().expect("refusal object"), mode, why);
+    exit_of(result)
 }
 
 fn claim_keys(files: &[String]) -> Vec<String> {
@@ -1037,7 +1578,65 @@ fn input_locations<'a>(
         .map(move |(line, reason)| format!("{name}:{line}{suffix} ({})", reason.reason()))
 }
 
-fn pin_input_allowances(
+fn privacy_line_digest(run: &str, candidate: &str, bytes: &[u8]) -> String {
+    sha256_hex(
+        json!([
+            "code-package privacy line v1",
+            run,
+            candidate,
+            sha256_hex(bytes)
+        ])
+        .to_string(),
+    )
+}
+
+// Keep the displayed reason in one place so a future rule identifier can replace it.
+fn privacy_line_description(line: &Value) -> String {
+    format!(
+        "{}:{} ({}) digest {}",
+        line["file"].as_str().unwrap_or(""),
+        line["line"].as_u64().unwrap_or(0),
+        line["reason"].as_str().unwrap_or(""),
+        line["digest"].as_str().unwrap_or("")
+    )
+}
+
+fn privacy_placeholder(run: &str, file: &str, line: usize, bytes: &[u8]) -> String {
+    let key = sha256_hex(json!([run, file, line, sha256_hex(bytes)]).to_string());
+    format!("[withheld line {line} {key}]")
+}
+
+fn privacy_preview(
+    run: &str,
+    file: &str,
+    bytes: &[u8],
+    withheld: &[(usize, Withholding)],
+) -> Result<Vec<u8>> {
+    let mut preview = Vec::new();
+    for (index, original) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        let number = index + 1;
+        if withheld.iter().any(|(line, _)| *line == number) {
+            let content = original
+                .strip_suffix(b"\r\n")
+                .or_else(|| original.strip_suffix(b"\n"))
+                .unwrap_or(original);
+            let marker = privacy_placeholder(run, file, number, content);
+            if bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+            {
+                return fail("A privacy preview marker collides with file content.");
+            }
+            preview.extend_from_slice(marker.as_bytes());
+            preview.extend_from_slice(&original[content.len()..]);
+        } else {
+            preview.extend_from_slice(original);
+        }
+    }
+    Ok(preview)
+}
+
+pub(crate) fn pin_input_allowances(
     git: &Git,
     base: &str,
     repo: &str,
@@ -1048,52 +1647,96 @@ fn pin_input_allowances(
         GatewayError("args.allowInputLines must be an array of path:line strings.".into())
     })?;
     let mut receipts = Vec::with_capacity(entries.len());
+    let mut errors = Vec::new();
+    let mut named_files = Vec::new();
+    let mut passed_line = false;
     for (index, entry) in entries.iter().enumerate() {
-        let at = format!("args.allowInputLines entry {}", index + 1);
-        let invalid = || {
-            GatewayError(format!(
-                "{at} must name a repository file and positive line number as path:line."
-            ))
-        };
-        let (path, line) = entry
-            .as_str()
-            .and_then(|s| s.rsplit_once(':'))
-            .ok_or_else(invalid)?;
-        let path = args::rel(repo, path).map_err(|_| invalid())?;
-        let line = line
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(invalid)?;
-        if scrubber.input_withholdings(&path).next().is_some() {
-            return fail(format!("{at} names a file whose path would be withheld."));
+        if let Some(raw) = entry.as_str() {
+            let candidate = raw.rsplit_once(':').map_or(raw, |(path, _)| path);
+            if let Ok(path) = args::rel(repo, candidate) {
+                if scrubber.input_withholdings(&path).next().is_none()
+                    && !named_files.contains(&path)
+                {
+                    named_files.push(path);
+                }
+            }
         }
-        let bytes = git
-            .show(base, &path)?
-            .filter(|bytes| !bytes.contains(&0))
-            .ok_or_else(|| {
+        let result = (|| -> Result<Value> {
+            let at = format!("args.allowInputLines entry {}", index + 1);
+            let invalid = || {
                 GatewayError(format!(
-                    "{at} does not name a regular text file in the base commit."
+                    "{at} must name a repository file and positive line number as path:line."
                 ))
-            })?;
-        let text = String::from_utf8_lossy(&bytes);
-        if text.lines().nth(line - 1).is_none() {
-            return fail(format!("{at} is outside the file in the base commit."));
+            };
+            let (path, line) = entry
+                .as_str()
+                .and_then(|s| s.rsplit_once(':'))
+                .ok_or_else(invalid)?;
+            let path = args::rel(repo, path).map_err(|_| invalid())?;
+            let path_withheld = scrubber.input_withholdings(&path).next().is_some();
+            let line = line
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid)?;
+            if path_withheld {
+                return fail(format!("{at} names a file whose path would be withheld."));
+            }
+            let bytes = git
+                .show(base, &path)?
+                .filter(|bytes| !bytes.contains(&0))
+                .ok_or_else(|| {
+                    GatewayError(format!(
+                        "{at} does not name a regular text file in the base commit."
+                    ))
+                })?;
+            let text = String::from_utf8_lossy(&bytes);
+            if text.lines().nth(line - 1).is_none() {
+                return fail(format!("{at} is outside the file in the base commit."));
+            }
+            let Some((_, content, reason)) = input_lines_with_bytes(scrubber, &text, &bytes)
+                .find(|(number, _, _)| *number == line)
+            else {
+                passed_line = true;
+                return fail(format!("{at} names a line the input gate would pass."));
+            };
+            if !reason.allows_input_exception() {
+                return fail(format!(
+                    "{at} names a private word or private-key block. These lines cannot be allowed."
+                ));
+            }
+            Ok(json!({ "path": path, "line": line, "sha256": sha256_hex(content) }))
+        })();
+        match result {
+            Ok(receipt) => receipts.push(receipt),
+            Err(error) => errors.push(error.0),
         }
-        let (_, content, reason) = input_lines_with_bytes(scrubber, &text, &bytes)
-            .find(|(number, _, _)| *number == line)
-            .ok_or_else(|| GatewayError(format!("{at} names a line the input gate would pass.")))?;
-        if !reason.allows_input_exception() {
-            return fail(format!(
-                "{at} names a private word or private-key block. These lines cannot be allowed."
-            ));
+    }
+    if !errors.is_empty() {
+        if passed_line {
+            let mut locations = Vec::new();
+            for path in named_files {
+                if let Some(bytes) = git.show(base, &path)?.filter(|bytes| !bytes.contains(&0)) {
+                    locations.extend(input_locations(
+                        &path,
+                        "",
+                        withheld_input_lines(scrubber, &bytes, &HashSet::new()),
+                    ));
+                }
+            }
+            if !locations.is_empty() {
+                errors.push(format!(
+                    "Lines the input gate would refuse now: {}.",
+                    locations.join(", ")
+                ));
+            }
         }
-        receipts.push(json!({ "path": path, "line": line, "sha256": sha256_hex(content) }));
+        return fail(errors.join(" "));
     }
     Ok(receipts)
 }
 
-fn input_allowance_digests(receipts: &[Value]) -> Result<HashSet<String>> {
+pub(crate) fn input_allowance_digests(receipts: &[Value]) -> Result<HashSet<String>> {
     receipts
         .iter()
         .map(|receipt| {
@@ -1110,7 +1753,7 @@ fn input_allowance_digests(receipts: &[Value]) -> Result<HashSet<String>> {
         .collect()
 }
 
-fn input_omissions(
+pub(crate) fn input_omissions(
     git: &Git,
     base: &str,
     files: &[String],
@@ -1143,6 +1786,13 @@ fn input_omissions(
         }
     }
     Ok(omissions)
+}
+
+pub(crate) fn input_refusal(omissions: &[String]) -> String {
+    format!(
+        "Package inputs contain lines that would be withheld: {}. Rewrite the brief, remove the marked files from the claim, or list the lines in allowInputLines after checking they are not secrets.",
+        omissions.join(", "),
+    )
 }
 
 /// Screen read-only material outside the package inputs with the outbound rules.
@@ -1195,7 +1845,7 @@ fn check_rules(args: &Args, plan: &verify::Plan) -> String {
                 } else {
                     format!(
                         ", except {}, which the lead allowed",
-                        list(&args.allow_check_changes)
+                        list(&args.allow_check_changes_display)
                     )
                 },
             ),
@@ -1257,6 +1907,18 @@ fn agent_boundary(files: &[String]) -> String {
         .map(|p| format!("- {p}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn writer_turn_budget(pinned: bool, remaining: u32) -> String {
+    if pinned {
+        "This step has a pinned budget and no continuation turn limit.".to_string()
+    } else {
+        match remaining {
+            0 => "This is the last allowed turn; no continuation turn follows.".to_string(),
+            1 => "1 continuation turn remains after this one.".to_string(),
+            count => format!("{count} continuation turns remain after this one."),
+        }
+    }
 }
 
 fn agent_preamble(
@@ -1365,7 +2027,12 @@ fn preview_writer_prompt(
     let checks = check_rules(args, plan);
     let (preamble, files, rules) = if args.agent {
         let files = agent_boundary(&args.files);
-        let text = agent_preamble("write", id, &files, "", browser, args, plan);
+        let mut text = agent_preamble("write", id, &files, "", browser, args, plan);
+        text.push_str("\n\n");
+        text.push_str(&writer_turn_budget(
+            args.budget().is_some(),
+            args.continuations,
+        ));
         (text, files.len(), agent_rules(args.wave).len())
     } else {
         let files = expert_file_sizes(git, seed, args, &mut attachments)?;
@@ -1529,13 +2196,14 @@ pub(crate) fn start_run(
         .and_then(|args| args.remove("allowInputLines"));
     let mut args = match args::parse(&package_args) {
         Ok(a) => a,
-        Err(why) => return Ok(refused(&label, why)),
+        Err(why) => return Ok(refused(&label, None, why)),
     };
     let repo = PathBuf::from(&args.repo);
     let git = Git::new(&repo);
     let Ok(brief) = std::fs::read_to_string(&args.brief) else {
         return Ok(refused(
             &label,
+            Some(args.mode()),
             format!("Cannot read the brief {}", args.brief),
         ));
     };
@@ -1556,7 +2224,7 @@ pub(crate) fn start_run(
         && top.as_deref().map(|t| claims::fold(&args.repo_norm, t))
             != Some(claims::fold(&args.repo_norm, &args.repo_norm))
     {
-        return Ok(refused(&label, format!("{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.", args.repo)));
+        return Ok(refused(&label, Some(args.mode()), format!("{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.", args.repo)));
     }
     let base = match &args.base {
         Some(base) => match git.rev(&format!("{base}^{{commit}}")) {
@@ -1564,6 +2232,7 @@ pub(crate) fn start_run(
             Err(_) => {
                 return Ok(refused(
                     &label,
+                    Some(args.mode()),
                     format!("args.base {base} is not a commit of {}.", args.repo),
                 ))
             }
@@ -1573,6 +2242,7 @@ pub(crate) fn start_run(
             Err(_) => {
                 return Ok(refused(
                     &label,
+                    Some(args.mode()),
                     format!(
                         "{} has no commit yet: commit the current state first.",
                         args.repo
@@ -1582,18 +2252,19 @@ pub(crate) fn start_run(
         },
     };
     if let Err(error) = require_workflow(&git, &base, WORKFLOW) {
-        return Ok(refused(&label, error.0));
+        return Ok(refused(&label, Some(args.mode()), error.0));
     }
     let Some(branch) = git.branch()? else {
         return Ok(refused(
             &label,
+            Some(args.mode()),
             "HEAD is detached: check out the branch the package commits on.".into(),
         ));
     };
     let cfg = Config::new(Some(&repo))?;
     let scrubber = match Scrubber::new(&cfg) {
         Ok(scrubber) => scrubber,
-        Err(error) => return Ok(refused(&label, error.0)),
+        Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
     };
     let allowances = allowances
         .as_ref()
@@ -1609,13 +2280,14 @@ pub(crate) fn start_run(
         &allowed_input_digests,
     ) {
         Ok(omissions) => omissions,
-        Err(error) => return Ok(refused(&label, error.0)),
+        Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
     };
     if !omissions.is_empty() {
-        return Ok(refused(&label, format!(
-            "Package inputs contain lines that would be withheld: {}. Rewrite the brief, remove the marked files from the claim, or list the lines in allowInputLines after checking they are not secrets.",
-            omissions.join(", "),
-        )));
+        return Ok(refused(
+            &label,
+            Some(args.mode()),
+            input_refusal(&omissions),
+        ));
     }
     let (seed, history, prior_writers) = match args.source_run.as_deref() {
         Some(source_id) => {
@@ -1635,19 +2307,19 @@ pub(crate) fn start_run(
             };
             match load() {
                 Ok(source) => source,
-                Err(error) => return Ok(refused(&label, error.0)),
+                Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
             }
         }
         None => (base.clone(), Value::Null, vec![]),
     };
     if let Err(error) = review_context(&git, &seed, &args.review_context) {
-        return Ok(refused(&label, error.0));
+        return Ok(refused(&label, Some(args.mode()), error.0));
     }
     // check-ignore takes path names, and refuses the literal pathspec mode the engine's other calls run in.
     match git.output(&["check-ignore", "-q", "--", ".agent-tmp/gateway/"], &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?.status.code() {
         Some(0) => {}
-        Some(1) => return Ok(refused(&label, format!("{} does not ignore .agent-tmp/, so the gateway would refuse this package's calls. Add \".agent-tmp/\" to its .gitignore and commit it first.", args.repo))),
-        _ => return Ok(refused(&label, "Git could not check the ignore rules of the repository.".into())),
+        Some(1) => return Ok(refused(&label, Some(args.mode()), format!("{} does not ignore .agent-tmp/, so the gateway would refuse this package's calls. Add \".agent-tmp/\" to its .gitignore and commit it first.", args.repo))),
+        _ => return Ok(refused(&label, Some(args.mode()), "Git could not check the ignore rules of the repository.".into())),
     }
     let dirty = git.dirty()?;
     let overlap: Vec<String> = dirty
@@ -1662,6 +2334,7 @@ pub(crate) fn start_run(
     if !overlap.is_empty() {
         return Ok(refused(
             &label,
+            Some(args.mode()),
             format!(
                 "Uncommitted changes in package files: {}. Commit or stash them first.",
                 overlap.join(", ")
@@ -1675,7 +2348,7 @@ pub(crate) fn start_run(
                 .entry_at(&base, f)?
                 .is_some_and(|(_, kind, _)| kind == "tree");
         if folder {
-            return Ok(refused(&label, format!("args.files names files only; {f} is a folder. List the files of the package one by one.")));
+            return Ok(refused(&label, Some(args.mode()), format!("args.files names files only; {f} is a folder. List the files of the package one by one.")));
         }
     }
     let review_md = git
@@ -1685,11 +2358,11 @@ pub(crate) fn start_run(
     // the server's roles and sign-in are asked below, before the claim.
     let server = executor::flow_server(&cfg);
     if args.agent && server.is_some() {
-        return Ok(refused(&label, "Agent mode needs the local Codex gateway for its writable workspace. This installation has a Flow server configured.".into()));
+        return Ok(refused(&label, Some(args.mode()), "Agent mode needs the local Codex gateway for its writable workspace. This installation has a Flow server configured.".into()));
     }
     let table = match models::table(&cfg, &repo, &args.models) {
         Ok(t) => t,
-        Err(why) => return Ok(refused(&label, why)),
+        Err(why) => return Ok(refused(&label, Some(args.mode()), why)),
     };
     let codex = match &server {
         None => models::local_codex_usable(&cfg),
@@ -1704,11 +2377,13 @@ pub(crate) fn start_run(
         dry_run,
     ) {
         Ok(p) => p,
-        Err(models::ResolveError::Unavailable(why)) => return Ok(refused(&label, why)),
+        Err(models::ResolveError::Unavailable(why)) => {
+            return Ok(refused(&label, Some(args.mode()), why))
+        }
         Err(models::ResolveError::PreflightRequired(why)) => {
             return Ok(Exit {
                 code: 1,
-                ..refused(&label, why)
+                ..refused(&label, Some(args.mode()), why)
             })
         }
     };
@@ -1730,6 +2405,7 @@ pub(crate) fn start_run(
             if let Err(e) = role {
                 return Ok(refused(
                     &label,
+                    Some(args.mode()),
                     format!("The gateway role {name} is unavailable for this package: {e}"),
                 ));
             }
@@ -1742,7 +2418,7 @@ pub(crate) fn start_run(
     {
         let url = if dry_run {
             let Some((endpoint, origin)) = preview_server(url) else {
-                return Ok(refused(&label, "The flow server named in flow.json (\"server\") needs an HTTP or HTTPS origin.".into()));
+                return Ok(refused(&label, Some(args.mode()), "The flow server named in flow.json (\"server\") needs an HTTP or HTTPS origin.".into()));
             };
             preview_origin = Some(origin);
             endpoint
@@ -1755,7 +2431,7 @@ pub(crate) fn start_run(
                 Some(origin) => error.0.replace(url.trim_end_matches('/'), origin),
                 None => error.0,
             };
-            return Ok(refused(&label, why));
+            return Ok(refused(&label, Some(args.mode()), why));
         }
     }
     let executors = if server.is_some() {
@@ -1770,7 +2446,7 @@ pub(crate) fn start_run(
     let browser = match &args.browser {
         Some((variable, path)) => match gateway::pin_browser(variable, Path::new(path)) {
             Ok(pin) => pin,
-            Err(why) => return Ok(refused(&label, why)),
+            Err(why) => return Ok(refused(&label, Some(args.mode()), why)),
         },
         None => Value::Null,
     };
@@ -1819,7 +2495,7 @@ pub(crate) fn start_run(
             },
         ) {
             Ok(plan) => plan,
-            Err(error) => return Ok(refused(&label, error.0)),
+            Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
         };
     if grouped {
         verify_plan.setup.clear();
@@ -1835,19 +2511,18 @@ pub(crate) fn start_run(
         || !verify_plan.full_local.is_empty()
     {
         if let Err(error) = checks::preflight() {
-            return Ok(refused(&label, error.0));
+            return Ok(refused(&label, Some(args.mode()), error.0));
         }
     }
     if let Err(error) = checks::preflight_tools(&verify_plan.project().tools) {
-        return Ok(refused(&label, error.0));
+        return Ok(refused(&label, Some(args.mode()), error.0));
     }
     // A preview leaves the shared gate before creating the journal, launching a worker, or claiming the files.
     if dry_run {
         let dir = claims::claims_dir(&args.repo_norm);
         let conflicts = claims::preview_conflicts(&dir, &label, &id, &claim_keys(&args.files));
         if !conflicts.is_empty() {
-            let mut exit = refused(&label, claim_refusal(&dir, &conflicts));
-            exit.result["mode"] = json!(args.mode());
+            let mut exit = refused(&label, Some(args.mode()), claim_refusal(&dir, &conflicts));
             exit.result["conflicts"] = json!(conflicts);
             return Ok(exit);
         }
@@ -1873,7 +2548,7 @@ pub(crate) fn start_run(
             code: 0,
             result: json!({
                 "dryRun": true, "label": args.label, "repo": args.repo, "branch": branch, "base": base,
-                "files": args.files, "protected": args.protected_paths(), "allowCheckChanges": args.allow_check_changes,
+                "files": args.files, "protected": args.protected_paths(), "allowCheckChanges": args.allow_check_changes_display,
                 "models": {
                     (args.writer_role()): preview_pick(&writer, preview_origin.as_deref()),
                     "reviewer": preview_pick(&reviewer, preview_origin.as_deref()),
@@ -2198,9 +2873,10 @@ impl Run {
         };
         if !conflicts.is_empty() {
             self.out.insert("conflicts".into(), json!(conflicts));
-            self.out.insert(
-                "refused".into(),
-                json!(claim_refusal(&self.claims_dir, &conflicts)),
+            add_refusal(
+                &mut self.out,
+                Some(self.args.mode()),
+                claim_refusal(&self.claims_dir, &conflicts),
             );
             return self.finish(false);
         }
@@ -2230,6 +2906,30 @@ impl Run {
     /// close are in the journal before the claim changes, so a resume after a cut there returns the result and closes
     /// the claim, instead of reading its own closed claim as a conflict.
     fn finish(mut self, close: bool) -> Result<Exit> {
+        if !self.keep_claim {
+            accept_writer_jobs(&self.cfg, &self.journal, self.journal.events(), None)?;
+        }
+        let receipts: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer turn receipt")
+            .cloned()
+            .collect();
+        if !receipts.is_empty() {
+            self.out.insert("writerTurns".into(), json!(receipts));
+        }
+        let warnings: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer turn warning")
+            .cloned()
+            .collect();
+        if !warnings.is_empty() {
+            self.out
+                .insert("writerTurnWarnings".into(), json!(warnings));
+        }
         if let Some(budget) = self.args.budget() {
             self.out
                 .insert("budget".into(), budget.report(self.journal.events()));
@@ -2346,86 +3046,142 @@ impl Run {
         self.set_changed();
         let mut summary = patch.summary.clone();
         let mut unverified = patch.unverified.clone();
-        for n in 1..=self.args.rounds {
-            let checks = self.checked(n)?;
-            if let Some(integration) = checks.get("integration") {
+        for n in 1..=self.args.rounds.saturating_add(1) {
+            let mut privacy_cycle = 0;
+            let (checks, verification, receipt, reviewed) = loop {
+                let checks = self.checked(n, privacy_cycle)?;
+                if let Some(integration) = checks.get("integration") {
+                    self.out
+                        .insert("integrationVerification".into(), integration.clone());
+                }
+                let evidence: Vec<Value> =
+                    checks["evidence"].as_array().cloned().unwrap_or_default();
+                if checks["ok"] != json!(true) {
+                    if let (Some(project), Some(tree)) = (&self.project, checks["tree"].as_str()) {
+                        let pin = candidate::pin(
+                            project,
+                            &self.git,
+                            &self.id,
+                            n,
+                            &self.base,
+                            tree,
+                            &self.args.label,
+                        );
+                        let retained = self.infra("pin candidate", pin)?;
+                        self.out.insert("candidate".into(), retained);
+                    }
+                    let first = evidence
+                        .iter()
+                        .find(|e| e["exitCode"] != json!(0))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let verification = json!({ "verifiedBy": "none", "evidence": evidence, "note": format!("not verified by running: the checks of round {n} failed"), "stamp": "Verified: none" });
+                    self.push_round(json!({ "n": n, "checks": checks }));
+                    self.out.insert("verifiedBy".into(), json!("none"));
+                    self.out.insert("verification".into(), verification);
+                    let failed = format!(
+                        "{} exit {}",
+                        first["source"].as_str().unwrap_or("?"),
+                        if first["exitCode"].is_null() {
+                            "none".to_string()
+                        } else {
+                            first["exitCode"].to_string()
+                        }
+                    );
+                    self.out.insert(
+                        "stoppedAt".into(),
+                        json!(if checks["noProgress"] == true {
+                            format!("checks (same failure on unchanged candidate: {failed})")
+                        } else {
+                            format!("checks ({failed})")
+                        }),
+                    );
+                    let repository = self.project.as_ref().unwrap_or(&self.git);
+                    let recovery = if let Some(reference) = self
+                        .out
+                        .get("candidate")
+                        .and_then(|candidate| candidate["ref"].as_str())
+                    {
+                        format!("It is retained at ref {reference}.")
+                    } else {
+                        "This tree is unreferenced; recover it promptly with git commit-tree before garbage collection.".to_string()
+                    };
+                    self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed. The last checked candidate is tree {} in the object store of repository {}. {recovery} Or decide that the check is flaky (args.allowCheckChanges).", failed, checks["tree"].as_str().unwrap_or("unknown"), repository.root.display())));
+                    return Err(Halt);
+                }
+                let verification = verification(&checks, &self.verify_plan, self.args.wave);
                 self.out
-                    .insert("integrationVerification".into(), integration.clone());
-            }
-            let evidence: Vec<Value> = checks["evidence"].as_array().cloned().unwrap_or_default();
-            if checks["ok"] != json!(true) {
-                if let (Some(project), Some(tree)) = (&self.project, checks["tree"].as_str()) {
+                    .insert("verifiedBy".into(), verification["verifiedBy"].clone());
+                self.out.insert("verification".into(), verification.clone());
+                let mut receipt = self.commit(
+                    n,
+                    privacy_cycle,
+                    &checks,
+                    verification["stamp"].as_str().unwrap_or("Verified: none"),
+                )?;
+                let reviewed = if let Some(project) = &self.project {
+                    let tree = checks["tree"].as_str().expect("checked tree");
+                    let pin_id = if privacy_cycle == 0 {
+                        self.id.clone()
+                    } else {
+                        format!("{}/privacy-{n}-{privacy_cycle}", self.id)
+                    };
                     let pin = candidate::pin(
                         project,
                         &self.git,
-                        &self.id,
+                        &pin_id,
                         n,
                         &self.base,
                         tree,
                         &self.args.label,
                     );
-                    let retained = self.infra("pin candidate", pin)?;
-                    self.out.insert("candidate".into(), retained);
-                }
-                let first = evidence
-                    .iter()
-                    .find(|e| e["exitCode"] != json!(0))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let verification = json!({ "verifiedBy": "none", "evidence": evidence, "note": format!("not verified by running: the checks of round {n} failed"), "stamp": "Verified: none" });
-                self.push_round(json!({ "n": n, "checks": checks }));
-                self.out.insert("verifiedBy".into(), json!("none"));
-                self.out.insert("verification".into(), verification);
-                let failed = format!(
-                    "{} exit {}",
-                    first["source"].as_str().unwrap_or("?"),
-                    if first["exitCode"].is_null() {
-                        "none".to_string()
-                    } else {
-                        first["exitCode"].to_string()
-                    }
-                );
-                self.out.insert(
-                    "stoppedAt".into(),
-                    json!(if checks["noProgress"] == true {
-                        format!("checks (same failure on unchanged candidate: {failed})")
-                    } else {
-                        format!("checks ({failed})")
-                    }),
-                );
-                self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed; the work stays in the work tree. Fix it, or decide that the check is flaky (args.allowCheckChanges).", failed)));
-                return Err(Halt);
-            }
-            let verification = verification(&checks, &self.verify_plan, self.args.wave);
-            self.out
-                .insert("verifiedBy".into(), verification["verifiedBy"].clone());
-            self.out.insert("verification".into(), verification.clone());
-            let mut receipt = self.commit(
-                n,
-                &checks,
-                verification["stamp"].as_str().unwrap_or("Verified: none"),
-            )?;
-            let reviewed = if let Some(project) = &self.project {
+                    let pinned = self.infra("pin candidate", pin)?;
+                    let commit = pinned["commit"]
+                        .as_str()
+                        .expect("pinned commit")
+                        .to_string();
+                    receipt = json!({ "commit": commit, "tree": tree, "parent": self.base, "staging": receipt });
+                    self.out.insert("candidate".into(), pinned);
+                    commit
+                } else {
+                    self.head.clone()
+                };
                 let tree = checks["tree"].as_str().expect("checked tree");
-                let pin = candidate::pin(
-                    project,
-                    &self.git,
-                    &self.id,
-                    n,
-                    &self.base,
-                    tree,
-                    &self.args.label,
-                );
-                let pinned = self.infra("pin candidate", pin)?;
-                let commit = pinned["commit"]
-                    .as_str()
-                    .expect("pinned commit")
-                    .to_string();
-                receipt = json!({ "commit": commit, "tree": tree, "parent": self.base, "staging": receipt });
-                self.out.insert("candidate".into(), pinned);
-                commit
-            } else {
-                self.head.clone()
+                match self.privacy_choice(n, privacy_cycle, &reviewed, tree)? {
+                    None => break (checks, verification, receipt, reviewed),
+                    Some(lines) => {
+                        let step = format!("privacy revise {n}.{privacy_cycle}");
+                        let locations = lines
+                            .iter()
+                            .map(|line| {
+                                format!(
+                                    "{}:{}",
+                                    line["file"].as_str().unwrap_or(""),
+                                    line["line"].as_u64().unwrap_or(0)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let instruction = format!("The owner requested a correction at these candidate locations. Remove or replace the withheld lines; do not ask to see them. Preserve all other withheld lines.\n{locations}");
+                        let mut fix = self.writer_turn(
+                            &step,
+                            n,
+                            PRIVACY_REVISION,
+                            vec![("failures", instruction)],
+                            vec![],
+                            Some(tree),
+                        )?;
+                        if fix.status != "done" {
+                            return self.stop_blocked(&step, n, &fix);
+                        }
+                        let restored =
+                            self.restore_privacy_placeholders(&reviewed, &lines, &mut fix);
+                        self.infra(&step, restored)?;
+                        self.apply_step(&format!("apply {step}"), n, &fix)?;
+                        self.set_changed();
+                        privacy_cycle = privacy_cycle.saturating_add(1);
+                    }
+                }
             };
             let RoundVerdict {
                 review,
@@ -2442,6 +3198,33 @@ impl Run {
                 commit: &receipt,
             })?;
             let word = review["verdict"].as_str().unwrap_or("");
+            // The extra pass succeeds only on an approving review. Ordinary
+            // rounds retain their existing treatment of deferred findings.
+            if n > self.args.rounds && word == "changes_requested" && verdict == "approved" {
+                verdict = "changes_requested";
+                self.out
+                    .insert("verdict".into(), json!("changes_requested"));
+                if let Some(round) = self
+                    .out
+                    .get_mut("rounds")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|rounds| rounds.last_mut())
+                {
+                    round["verdict"] = json!("changes_requested");
+                }
+            }
+            if n > self.args.rounds && word == "blocked" && verdict == "approved" {
+                verdict = "blocked";
+                self.out.insert("verdict".into(), json!("blocked"));
+                if let Some(round) = self
+                    .out
+                    .get_mut("rounds")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|rounds| rounds.last_mut())
+                {
+                    round["verdict"] = json!("blocked");
+                }
+            }
             let mut accepted_open = false;
             if self.gaps.iter().all(|gap| gap.state != GapState::Open)
                 && (word != "blocked" || self.gaps.iter().all(|gap| gap.state != GapState::Finding))
@@ -2465,6 +3248,24 @@ impl Run {
                     _ => {}
                 }
             }
+            let mut expert_answer = None;
+            if n >= self.args.rounds
+                && (verdict == "changes_requested" || (n > self.args.rounds && word == "blocked"))
+            {
+                let answer = self.round_limit_reply(n, &review)?;
+                if answer["ownerAnswer"] == "accept" {
+                    verdict = "approved";
+                    accepted_open = true;
+                    self.out.insert("verdict".into(), json!("approved"));
+                    self.out.insert("ownerDecision".into(), json!("accept"));
+                    self.out.insert(
+                        "acceptedFindings".into(),
+                        json!(open_important(&findings_ledger(self.journal.events()))),
+                    );
+                } else {
+                    expert_answer = Some(answer);
+                }
+            }
             if verdict == "approved" {
                 if self.verify_plan.full_in_ci {
                     self.out
@@ -2484,10 +3285,41 @@ impl Run {
                 }
                 self.out.insert("approved".into(), json!(true));
                 self.claim_status = "done";
+                let mut deferred: Vec<Value> = findings_ledger(self.journal.events())
+                    .iter()
+                    .filter(|entry| {
+                        entry["deferred"] == true
+                            && entry["history"].as_array().and_then(|h| h.last())
+                                .is_some_and(|h| h["state"] != "closed")
+                    })
+                    .map(|entry| json!({
+                        "id": entry["id"], "severity": entry["severity"], "firstRound": entry["firstRound"],
+                        "finding": finding_text(&entry["finding"], severity(entry["severity"].as_str().unwrap_or(""))),
+                    }))
+                    .collect();
+                if !deferred.is_empty() {
+                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = self.infra("review findings", scrubber)?;
+                    let places = self.private_places();
+                    for entry in &mut deferred {
+                        scrubber.value(entry, &places);
+                    }
+                    self.out.insert("deferredFindings".into(), json!(deferred));
+                }
                 if accepted_open {
                     self.out.insert("next".into(), json!("The owner accepted the isolated candidate with its open important findings."));
                 } else if !findings.is_empty() {
                     self.out.insert("next".into(), json!(format!("Approved with {} open finding(s) in openFindings (none is important): read them and decide, or close them in a new package.", findings.len())));
+                }
+                if self.out.contains_key("deferredFindings") {
+                    let follow_up = "Deferred findings were not fixed by this run; start a new package for them or obtain the owner's acceptance.";
+                    let next = self
+                        .out
+                        .get("next")
+                        .and_then(Value::as_str)
+                        .map(|next| format!("{next} {follow_up}"))
+                        .unwrap_or_else(|| follow_up.to_string());
+                    self.out.insert("next".into(), json!(next));
                 }
                 if self.args.isolated
                     && self
@@ -2509,20 +3341,13 @@ impl Run {
                 self.out.insert("question".into(), json!(format!("The reviewer could not approve or name what to change ({word}): {} See {}.", review["summary"].as_str().unwrap_or(""), review["reviewFile"].as_str().unwrap_or(""))));
                 return Err(Halt);
             }
-            if n == self.args.rounds {
-                self.out.insert(
-                    "stoppedAt".into(),
-                    json!(format!(
-                        "stop rule: {} review rounds without approval",
-                        self.args.rounds
-                    )),
-                );
-                self.out.insert("question".into(), json!(format!("The package has important findings after {} rounds: {}. Decide: accept as is, change the brief, or start again with another writer.", self.args.rounds, important.join(" | "))));
-                return Err(Halt);
-            }
-            let step = format!("close {n}");
+            let step = if expert_answer.is_some() {
+                "expert round".to_string()
+            } else {
+                format!("close {n}")
+            };
             let review_number = self.review_number;
-            let vars = vec![
+            let mut vars = vec![
                 ("round", review_number.to_string()),
                 (
                     "findings",
@@ -2535,14 +3360,58 @@ impl Run {
             ];
             let review_file =
                 std::fs::read(review["reviewFile"].as_str().unwrap_or("")).unwrap_or_default();
-            let fix = self.writer_turn(
-                &step,
-                n,
-                CLOSE,
-                vars,
-                vec![(format!("review-{review_number}.json"), review_file)],
-                None,
-            )?;
+            let mut attachments = vec![(format!("review-{review_number}.json"), review_file)];
+            let original_writer = self.writer.clone();
+            if let Some(answer) = &expert_answer {
+                let pick = Pick::from_json(&answer["expertModel"]);
+                self.out.insert(
+                    "expertRound".into(),
+                    json!({ "used": true, "role": "hardWriter", "model": pick.to_json() }),
+                );
+                self.writer = pick;
+                let open = open_important(&findings_ledger(self.journal.events()));
+                let mut context =
+                    format!("Open important findings and their history: {}", json!(open));
+                if let Some(direction) = answer["expertDirection"].as_str() {
+                    context.push_str(&format!("\nOwner direction: {direction}"));
+                }
+                if let Some((_, findings)) = vars.iter_mut().find(|(key, _)| *key == "findings") {
+                    findings.push_str("\n\n");
+                    findings.push_str(&context);
+                }
+                let scrubber = Scrubber::new(&self.cfg);
+                let scrubber = self.infra(&step, scrubber)?;
+                let material = self.review_material(&reviewed, &scrubber, &self.private_places());
+                let (diff, _, mut omissions, choices) = self.infra(&step, material)?;
+                omissions.extend(choices.iter().map(privacy_line_description));
+                if !omissions.is_empty() {
+                    return self.stop_screening(
+                        &step,
+                        "The candidate diff contains material that would be withheld",
+                        &omissions,
+                    );
+                }
+                attachments.push(("change.diff".into(), diff.into_bytes()));
+            }
+            let fix_result = self.writer_turn(&step, n, CLOSE, vars, attachments, None);
+            self.writer = original_writer;
+            let fix = fix_result?;
+            if expert_answer.is_some() {
+                let mut writers = vec![self.out["expertRound"]["model"].clone()];
+                for resumed in self.journal.events().iter().filter(|event| {
+                    event["kind"] == "writer resumed" && event["writerStep"] == step
+                }) {
+                    if !writers.contains(&resumed["writer"]) {
+                        writers.push(resumed["writer"].clone());
+                    }
+                }
+                if writers.len() > 1 {
+                    self.out.get_mut("expertRound").expect("expert round")["model"] =
+                        writers.last().expect("expert writer").clone();
+                    self.out.get_mut("expertRound").expect("expert round")["models"] =
+                        json!(writers);
+                }
+            }
             if fix.status != "done" {
                 return self.stop_blocked(&step, n, &fix);
             }
@@ -2558,6 +3427,92 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    fn round_limit_reply(&mut self, round: u32, review: &Value) -> Step<Value> {
+        let step = format!(
+            "stop rule: {} review rounds without approval",
+            self.args.rounds
+        );
+        if let Some(answer) = self
+            .journal
+            .events()
+            .iter()
+            .rev()
+            .find(|event| {
+                event["kind"] == "rerun"
+                    && event["answerType"] == REVIEW_ROUND_LIMIT
+                    && event["round"] == round
+            })
+            .cloned()
+        {
+            return Ok(answer);
+        }
+        let used = round > self.args.rounds;
+        let open = open_important(&findings_ledger(self.journal.events()));
+        let prior = self
+            .journal
+            .events()
+            .iter()
+            .rev()
+            .find(|event| {
+                event["kind"] == "waiting"
+                    && event["reason"] == REVIEW_ROUND_LIMIT
+                    && event["round"] == round
+            })
+            .cloned();
+        let (model, model_note) = if used {
+            (Value::Null, "The expert round was used.".to_string())
+        } else if let Some(waiting) = &prior {
+            (
+                waiting["expertModel"].clone(),
+                waiting["modelNote"].as_str().unwrap_or("").to_string(),
+            )
+        } else {
+            let run = self.journal.read_value("run.json").unwrap_or(Value::Null);
+            match expert_pick(&self.cfg, &run, None) {
+                Ok(pick) => (pick.to_json(), format!("Proposed expert: hardWriter {} {} {}.", pick.provider, pick.model, pick.effort)),
+                Err(why) => (Value::Null, format!("No proposed hardWriter model is available: {why}. Specify model in the answer.")),
+            }
+        };
+        let choices = if self.args.isolated {
+            "accept or the close command"
+        } else {
+            "the close command"
+        };
+        let question = if used {
+            let raw = self
+                .journal
+                .read_value(&format!("reviews/review-{}.json", self.review_number))
+                .unwrap_or(Value::Null);
+            format!("After {} ordinary rounds, {model_note} Expert review verdict: {}. Summary: {}. Not verified: {}. Open important findings and history: {}. Choose {choices}.", self.args.rounds, review["verdict"].as_str().unwrap_or(""), review["summary"].as_str().unwrap_or(""), raw["notVerified"], json!(open))
+        } else {
+            format!("After {} review rounds, open important findings and history: {}. {model_note} Choose expert, {choices}.", self.args.rounds, json!(open))
+        };
+        if !self.journal.last_event().is_some_and(|event| {
+            event["kind"] == "waiting"
+                && event["reason"] == REVIEW_ROUND_LIMIT
+                && event["round"] == round
+        }) {
+            let attempt = self.attempt(&step);
+            let record = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round,
+                "attempt": attempt, "reason": REVIEW_ROUND_LIMIT, "question": question,
+                "findings": open, "expertUsed": used, "expertModel": model, "modelNote": model_note }));
+            self.infra(&step, record)?;
+        }
+        self.out.insert("status".into(), json!("waiting"));
+        self.out
+            .insert("stoppedAt".into(), json!(REVIEW_ROUND_LIMIT));
+        self.out.insert("question".into(), json!(question));
+        self.out.insert(
+            "next".into(),
+            json!(format!(
+                "Use zodchi flow reply {} --file <text>, then resume, or close the run.",
+                self.id
+            )),
+        );
+        self.keep_claim = true;
+        Err(Halt)
     }
 
     fn convergence_reply(&mut self, round: u32) -> Step<String> {
@@ -2959,9 +3914,143 @@ impl Run {
         Err(Halt)
     }
 
+    /// Resolve only additions made after this package's seed. Base and other
+    /// screening failures retain their existing stop behavior.
+    fn privacy_choice(
+        &mut self,
+        n: u32,
+        cycle: u32,
+        candidate: &str,
+        tree: &str,
+    ) -> Step<Option<Vec<Value>>> {
+        let step = format!("privacy {n}.{cycle}");
+        self.step = step.clone();
+        let scrubber = Scrubber::new(&self.cfg);
+        let scrubber = self.infra(&step, scrubber)?;
+        let material = self.review_material(candidate, &scrubber, &self.private_places());
+        let (_, _, locations, choices) = self.infra(&step, material)?;
+        if !locations.is_empty() {
+            // Leave the existing review stop and its base-input policy unchanged.
+            return Ok(None);
+        }
+        if choices.is_empty()
+            && !self.journal.events().iter().any(|event| {
+                event["answerType"] == PRIVACY_GATE
+                    && event["candidate"] == candidate
+                    && event["tree"] == tree
+            })
+        {
+            return Ok(None);
+        }
+        let revise = self
+            .journal
+            .events()
+            .iter()
+            .find(|event| {
+                event["kind"] == "rerun"
+                    && event["answerType"] == PRIVACY_GATE
+                    && event["step"] == step
+                    && event["candidate"] == candidate
+                    && event["tree"] == tree
+                    && event["ownerAnswer"] == "revise"
+            })
+            .cloned();
+        let apply_step = format!("apply privacy revise {n}.{cycle}");
+        let apply_started = self.done(&apply_step).is_some()
+            || self
+                .journal
+                .last("intent", &apply_step, self.attempt(&apply_step))
+                .is_some();
+        // Once review has started, this resolved gate belongs to an earlier
+        // candidate. Later fixes may legitimately have changed the work tree.
+        let review_step = format!("review {}", self.review_number + 1);
+        let review_started = self.journal.events().iter().any(|event| {
+            event["step"] == review_step
+                && event["round"] == n
+                && (event["kind"] == "intent" || event["kind"] == "done")
+        });
+        if !apply_started && !(review_started && choices.is_empty() && revise.is_none()) {
+            let tip = self.git.rev(&self.branch);
+            let tip = self.infra(&step, tip)?;
+            let current = self.git.candidate_tree(
+                &self.head,
+                &self.claimed,
+                &self.exec,
+                &self.journal.file("tmp"),
+            );
+            let current = self.infra(&step, current)?;
+            if tip != self.head || current != tree {
+                self.halt_infra(&step, format!("candidate changed at {step}"), "The checked candidate or work tree changed after screening; restore it before resuming.".into());
+                return Err(Halt);
+            }
+        }
+        if let Some(answer) = revise {
+            let selected = answer["lines"].as_array().cloned().unwrap_or_default();
+            let question = self
+                .journal
+                .events()
+                .iter()
+                .find(|event| event["seq"] == answer["questionSeq"]);
+            if selected.is_empty()
+                || !question.is_some_and(|event| {
+                    event["kind"] == "waiting"
+                        && event["reason"] == PRIVACY_GATE
+                        && event["candidate"] == candidate
+                        && event["tree"] == tree
+                        && event["lines"].as_array().is_some_and(|offered| {
+                            selected.iter().all(|line| offered.contains(line))
+                        })
+                })
+                || selected.iter().any(|line| !choices.contains(line))
+            {
+                return self.infra(
+                    &step,
+                    fail("The saved privacy revision does not match the checked candidate."),
+                );
+            }
+            return Ok(Some(selected));
+        }
+        if choices.is_empty() {
+            return Ok(None);
+        }
+        let question = format!("The checked candidate for round {n} contains withheld writer lines:\n{}\nChoose allow or revise for one or more listed lines. Unnamed lines remain withheld; repeat for the rest.", choices.iter().map(privacy_line_description).collect::<Vec<_>>().join("\n"));
+        self.out.insert("status".into(), json!("waiting"));
+        self.out.insert(
+            "stoppedAt".into(),
+            json!(format!("privacy screening at {step}")),
+        );
+        self.out.insert("question".into(), json!(question));
+        self.out.insert("next".into(), json!(format!("Use zodchi flow reply {} --file <answer.txt>, then resume; path approval is separate.", self.id)));
+        self.keep_claim = true;
+        let already_waiting =
+            journal::last_state_event(self.journal.events()).is_some_and(|event| {
+                event["kind"] == "waiting"
+                    && event["reason"] == PRIVACY_GATE
+                    && event["step"] == step
+                    && event["candidate"] == candidate
+                    && event["tree"] == tree
+                    && event["lines"] == json!(choices)
+            });
+        if !already_waiting {
+            let saved = self
+                .journal
+                .append(json!({"kind": "waiting", "step": step, "round": n,
+                "reason": PRIVACY_GATE, "candidate": candidate, "tree": tree,
+                "question": question, "lines": choices, "questionCount": 1}));
+            self.infra(&step, saved)?;
+        }
+        Err(Halt)
+    }
+
     // --------------------------------------------------------------------------------------------- model calls
 
-    fn attach_remarks(&mut self, step: &str, round: u32, prompt: &mut String) -> Result<()> {
+    fn attach_remarks(
+        &mut self,
+        step: &str,
+        round: u32,
+        role: &str,
+        prompt: &mut String,
+    ) -> Result<()> {
         let attempt = self.attempt(step);
         if ["intent", "done", "safety blocked"]
             .iter()
@@ -2969,7 +4058,9 @@ impl Run {
         {
             return Ok(());
         }
-        let pending = self.journal.pending_remarks(self.journal.events())?;
+        let pending = self
+            .journal
+            .pending_remarks_for_role(self.journal.events(), Some(role))?;
         if pending.is_empty() {
             return Ok(());
         }
@@ -3042,9 +4133,13 @@ impl Run {
                             omissions.extend(input_locations(p, "", withheld));
                             continue;
                         }
-                        let preview =
-                            Scrubber::redact_lines(&String::from_utf8_lossy(&bytes), &withheld);
-                        (preview.into_bytes(), " (screened preview. Use only visible text in exact old fragments. \
+                        let preview = if self.step.starts_with("privacy revise ") {
+                            privacy_preview(&self.id, p, &bytes, &withheld)?
+                        } else {
+                            Scrubber::redact_lines(&String::from_utf8_lossy(&bytes), &withheld)
+                                .into_bytes()
+                        };
+                        (preview, " (screened preview. Use only visible text in exact old fragments. \
                             Give complete replacement content to remove or replace withheld lines.)")
                     };
                     lines.push(writer_file_line(p, Some(&blob), note));
@@ -3079,13 +4174,13 @@ impl Run {
         failed_tree: Option<&str>,
     ) -> Step<Patch> {
         self.step = step.to_string();
-        if step == "write" && self.history.is_object() {
+        if matches!(step, "write" | "expert round") && self.history.is_object() {
             extra.push((
                 "previous-package.json".into(),
                 self.history.to_string().into_bytes(),
             ));
         }
-        if self.args.agent {
+        if self.args.agent && !step.starts_with("privacy revise ") {
             return self.agent_turn(step, round, vars, extra);
         }
         // A recorded answer or request is replayed or polled before anything is read from the live work tree.
@@ -3418,7 +4513,7 @@ impl Run {
         let choice = match answer.as_deref() {
             Some("continue") => "continue",
             Some("rerun") => {
-                match self.replacement_writer(writer) {
+                match self.replacement_writer(step, writer) {
                     Ok(next) => *writer = next,
                     Err(why) => return self.wait_for_writer_progress(turn, round, Some(&why)),
                 }
@@ -3444,9 +4539,14 @@ impl Run {
         self.infra(turn, recorded)
     }
 
-    fn replacement_writer(&self, current: &Pick) -> std::result::Result<Pick, String> {
+    fn replacement_writer(&self, step: &str, current: &Pick) -> std::result::Result<Pick, String> {
         let table = models::table(&self.cfg, Path::new(&self.args.repo), &self.args.models)?;
-        models::candidates(&table, self.args.writer_role())?
+        let role = if step == "expert round" {
+            "hardWriter"
+        } else {
+            self.args.writer_role()
+        };
+        models::candidates(&table, role)?
             .into_iter()
             .find(|pick| {
                 pick.provider == "codex"
@@ -3502,6 +4602,7 @@ impl Run {
             .rfind(|event| event["kind"] == "done" && event["step"] == turn)
     }
 
+    /// `writer progress` carries the end-of-turn snapshots for open answers; `writer turn ended` carries them for a completed proposal.
     fn writer_progress(
         &mut self,
         step: &str,
@@ -3512,7 +4613,20 @@ impl Run {
         continuation: bool,
     ) -> Step<u64> {
         let attempt = self.attempt(turn);
-        if let Some(event) = self.journal.last("writer progress", turn, attempt) {
+        let kind = if self
+            .journal
+            .last("done", turn, attempt)
+            .is_some_and(|done| {
+                done["result"]["status"] == "done"
+                    && done["result"]["questions"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+            }) {
+            "writer turn ended"
+        } else {
+            "writer progress"
+        };
+        if let Some(event) = self.journal.last(kind, turn, attempt) {
             return Ok(event["noProgress"].as_u64().unwrap_or(0));
         }
         // An earlier engine may have submitted a turn without its starting snapshot. Its work is still replayable.
@@ -3525,6 +4639,10 @@ impl Run {
         }
         let captured = agent::workspace_snapshot(root, allowed);
         let snapshot = self.infra(turn, captured)?;
+        let captured_ready = continuation_snapshot(root, allowed);
+        let ready_snapshot = self.infra(turn, captured_ready)?;
+        let captured_source = continuation_snapshot(&self.git.root, allowed);
+        let source_snapshot = self.infra(turn, captured_source)?;
         let prior: Vec<_> = self
             .journal
             .events()
@@ -3546,8 +4664,8 @@ impl Run {
                 .unwrap_or(0)
         };
         let recorded = self.journal.append(json!({
-            "kind": "writer progress", "step": turn, "writerStep": step, "round": round, "attempt": attempt,
-            "snapshot": snapshot, "noProgress": no_progress, "changed": changed,
+            "kind": kind, "step": turn, "writerStep": step, "round": round, "attempt": attempt,
+            "snapshot": snapshot, "readySnapshot": ready_snapshot, "sourceSnapshot": source_snapshot, "noProgress": no_progress, "changed": changed,
         }));
         self.infra(turn, recorded)?;
         Ok(no_progress)
@@ -3585,10 +4703,17 @@ impl Run {
             .collect::<Vec<_>>()
             .join("\n\n");
         let mut previous_summary: Option<String> = None;
+        let grants = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer grant" && event["writerStep"] == step)
+            .filter_map(|event| event["turns"].as_u64())
+            .fold(0u32, |total, turns| total.saturating_add(turns as u32));
         let continuations = if self.args.budget().is_some() {
             u32::MAX
         } else {
-            self.args.continuations
+            self.args.continuations.saturating_add(grants)
         };
         let mut n = 0u32;
         let mut used = 0u32;
@@ -3607,48 +4732,238 @@ impl Run {
             {
                 String::new()
             } else {
-                if attempt > 1 {
-                    if let Some(summary) = self
-                        .last_writer_answer(&turn)
-                        .and_then(|done| done["result"]["summary"].as_str())
+                let same_turn = attempt > 1 && self.last_writer_answer(&turn).is_some();
+                let turn_budget = if self.args.budget().is_some() {
+                    writer_turn_budget(true, 0)
+                } else {
+                    // Attempts already recorded for this continuation will be counted by
+                    // the limit check below when this turn finishes or is replayed.
+                    let previous_attempts = if n > 0 {
+                        self.journal
+                            .events()
+                            .iter()
+                            .filter(|event| {
+                                event["kind"] == "writer progress"
+                                    && event["step"] == turn
+                                    && self.journal.events().iter().any(|done| {
+                                        done["kind"] == "done"
+                                            && done["step"] == turn
+                                            && done["attempt"] == event["attempt"]
+                                            && done["result"]["status"] == "more"
+                                            && done["result"]["questions"]
+                                                .as_array()
+                                                .is_some_and(Vec::is_empty)
+                                    })
+                            })
+                            .count() as u32
+                    } else {
+                        0
+                    };
+                    let consumed = used
+                        .saturating_add(previous_attempts)
+                        .saturating_add(if n > 0 { 1 } else { 0 });
+                    writer_turn_budget(false, continuations.saturating_sub(consumed))
+                };
+                let continuation_prompt = if n > 0 || same_turn {
+                    let previous = if same_turn {
+                        turn.clone()
+                    } else if n == 1 {
+                        step.to_string()
+                    } else {
+                        format!("{step} continue {}", n - 1)
+                    };
+                    let prior = self
+                        .journal
+                        .events()
+                        .iter()
+                        .rev()
+                        .find(|event| {
+                            event["kind"] == "done"
+                                && event["step"] == previous
+                                && event["round"] == round
+                        })
+                        .cloned();
+                    let prior = self.infra(&turn, prior.ok_or_else(|| GatewayError(
+                        "The preceding writer answer is unavailable; cannot continue its conversation.".into(),
+                    )))?;
+                    if !same_turn
+                        && (prior["result"]["status"] != "more"
+                            || prior["result"]["questions"]
+                                .as_array()
+                                .is_none_or(|q| !q.is_empty()))
                     {
-                        previous_summary = Some(summary.to_string());
+                        return self.infra(
+                            &turn,
+                            fail("The preceding writer answer is not eligible for continuation."),
+                        );
                     }
-                }
-                let mut preamble = agent_preamble(
-                    &turn,
-                    &self.id,
-                    &boundary,
-                    &notes,
-                    &self.browser,
-                    &self.args,
-                    &self.verify_plan,
-                );
-                if n > 0 || attempt > 1 {
-                    preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
-                }
-                let scrubber = Scrubber::new(&self.cfg);
-                let scrubber = self.infra(&turn, scrubber)?;
-                let places = self.private_places();
-                if let Some(summary) = &previous_summary {
-                    preamble.push_str("\n\nPrevious writer summary (work status):\n");
-                    preamble.push_str(&scrubber.text(summary, &places));
-                }
-                let omissions = self.withheld_brief(&scrubber);
-                if !omissions.is_empty() {
-                    return self.stop_screening(
+                    let progress = self
+                        .journal
+                        .events()
+                        .iter()
+                        .rev()
+                        .find(|event| {
+                            (event["kind"] == "writer progress"
+                                || event["kind"] == "writer turn ended")
+                                && event["step"] == previous
+                                && event["round"] == round
+                                && event["attempt"] == prior["attempt"]
+                        })
+                        .cloned();
+                    let progress = self.infra(&turn, progress.ok_or_else(|| GatewayError(
+                        format!("The recorded end-of-turn workspace snapshot for {previous} is unavailable; cannot continue.")
+                    )))?;
+                    let captured = continuation_snapshot(&root, &allowed);
+                    let current = self.infra(&turn, captured)?;
+                    if progress["readySnapshot"].is_null() {
+                        return self.infra(&turn, fail(format!("The recorded end-of-turn workspace snapshot for {previous} is unavailable; cannot continue.")));
+                    }
+                    let ready_matches =
+                        match (current.as_object(), progress["readySnapshot"].as_object()) {
+                            (Some(current), Some(ready)) => {
+                                continuation_snapshot_changes(current, ready).is_empty()
+                            }
+                            _ => current == progress["readySnapshot"],
+                        };
+                    if !ready_matches {
+                        return self.infra(&turn, fail("The writer workspace no longer matches the recorded end of the preceding turn; cannot continue."));
+                    }
+                    let source = continuation_snapshot(&self.git.root, &allowed);
+                    let source = self.infra(&turn, source)?;
+                    let before_source = self.infra(&turn, progress["sourceSnapshot"].as_object().cloned().ok_or_else(|| GatewayError(
+                        "The preceding source snapshot is unavailable; cannot describe outside changes.".into(),
+                    )))?;
+                    let after_source = self.infra(
                         &turn,
-                        "The brief contains material that would be withheld",
-                        &omissions,
+                        source.as_object().cloned().ok_or_else(|| {
+                            GatewayError("The current source snapshot is unavailable.".into())
+                        }),
+                    )?;
+                    let outside = continuation_snapshot_changes(&before_source, &after_source);
+                    let approval = self.approved_paths(round);
+                    let mut scope = self.claimed.clone();
+                    let dirty = self.infra(&turn, Git::new(&root).dirty())?;
+                    scope.extend(
+                        dirty
+                            .into_iter()
+                            .filter(|path| self.scope_allows(&approval, path)),
                     );
+                    if !(same_turn && prior["result"]["status"] == "done") {
+                        match Git::with_preview(|| {
+                            agent::changes(&root, &self.git, &snapshot, &scope)
+                        }) {
+                            Ok(agent::Changes::Scoped(_)) => {}
+                            Ok(agent::Changes::Outside(paths)) => {
+                                return self.scope_decision(&apply_step, &turn, round, &paths);
+                            }
+                            Err(error) => return self.infra(&turn, Err(error)),
+                        }
+                    }
+                    let key = self.infra(
+                        &turn,
+                        prior["key"].as_str().map(str::to_owned).ok_or_else(|| {
+                            GatewayError(
+                                "The preceding writer job key is unavailable; cannot continue."
+                                    .into(),
+                            )
+                        }),
+                    )?;
+                    let mut job_cfg = self.cfg.clone();
+                    job_cfg.root = Some(root.clone());
+                    job_cfg.jobs_dir = Some(root.join(".agent-tmp/gateway"));
+                    let job = self.infra(&turn, zodchi_core::job::job(&job_cfg, &key))?;
+                    let job_status = job["status"].as_str().unwrap_or("");
+                    if !matches!(job_status, "succeeded" | "suspect") {
+                        if self
+                            .journal
+                            .last("writer conversation restarted", &turn, attempt)
+                            .is_none()
+                        {
+                            let recorded = self.journal.append(json!({
+                                "kind": "writer conversation restarted", "step": turn, "writerStep": step,
+                                "round": round, "attempt": attempt, "jobKey": key, "reason": format!("preceding job status: {job_status}"),
+                            }));
+                            self.infra(&turn, recorded)?;
+                        }
+                        previous_summary = prior["result"]["summary"].as_str().map(str::to_owned);
+                        None
+                    } else {
+                        if self
+                            .journal
+                            .last("writer continuation", &turn, attempt)
+                            .is_none()
+                        {
+                            let recorded = self.journal.append(json!({
+                                "kind": "writer continuation", "step": turn, "writerStep": step,
+                                "round": round, "attempt": attempt, "jobKey": key,
+                            }));
+                            self.infra(&turn, recorded)?;
+                        }
+                        let scrubber = Scrubber::new(&self.cfg);
+                        let scrubber = self.infra(&turn, scrubber)?;
+                        let summary = prior["result"]["summary"]
+                            .as_str()
+                            .or(previous_summary.as_deref())
+                            .unwrap_or("");
+                        let prompt = format!(
+                            "Step: {turn} (code-package v1, run {})\n\nContinue the assigned writer task in the same conversation. Workspace root: {}. Files changed outside the writer since the last turn: {}. Preserve completed work and report the remaining work.\n\n{turn_budget}\n\nPrevious summary: {}",
+                            self.id, root.display(), scrubber.text(&if outside.is_empty() { "none".into() } else { outside.join(", ") }, &self.private_places()),
+                            scrubber.text(summary, &self.private_places())
+                        );
+                        self.record_writer_start(step, &turn, round, &root, &allowed)?;
+                        Some(prompt)
+                    }
+                } else {
+                    None
+                };
+                if let Some(prompt) = continuation_prompt {
+                    prompt
+                } else {
+                    if attempt > 1 {
+                        if let Some(summary) = self
+                            .last_writer_answer(&turn)
+                            .and_then(|done| done["result"]["summary"].as_str())
+                        {
+                            previous_summary = Some(summary.to_string());
+                        }
+                    }
+                    let mut preamble = agent_preamble(
+                        &turn,
+                        &self.id,
+                        &boundary,
+                        &notes,
+                        &self.browser,
+                        &self.args,
+                        &self.verify_plan,
+                    );
+                    preamble.push_str("\n\n");
+                    preamble.push_str(&turn_budget);
+                    if n > 0 || attempt > 1 {
+                        preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
+                    }
+                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = self.infra(&turn, scrubber)?;
+                    let places = self.private_places();
+                    if let Some(summary) = &previous_summary {
+                        preamble.push_str("\n\nPrevious writer summary (work status):\n");
+                        preamble.push_str(&scrubber.text(summary, &places));
+                    }
+                    let omissions = self.withheld_brief(&scrubber);
+                    if !omissions.is_empty() {
+                        return self.stop_screening(
+                            &turn,
+                            "The brief contains material that would be withheld",
+                            &omissions,
+                        );
+                    }
+                    let brief = input_attachment(&self.brief, &places);
+                    let mut attachments = vec![("brief".into(), brief)];
+                    attachments.extend(extra.iter().cloned());
+                    let prompt = compose_prompt(&preamble, &attachments);
+                    let prompt = self.infra(&turn, prompt)?;
+                    self.record_writer_start(step, &turn, round, &root, &allowed)?;
+                    prompt
                 }
-                let brief = input_attachment(&self.brief, &places);
-                let mut attachments = vec![("brief".into(), brief)];
-                attachments.extend(extra.iter().cloned());
-                let prompt = compose_prompt(&preamble, &attachments);
-                let prompt = self.infra(&turn, prompt)?;
-                self.record_writer_start(step, &turn, round, &root, &allowed)?;
-                prompt
             };
             let data = self.ask(
                 &turn,
@@ -3660,7 +4975,7 @@ impl Run {
                 Some(&root),
                 agent::validate,
             )?;
-            let mut questions: Vec<String> = data["questions"]
+            let questions: Vec<String> = data["questions"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -3676,19 +4991,70 @@ impl Run {
                 .collect();
             let summary = data["summary"].as_str().unwrap_or("").to_string();
             let status = data["status"].as_str().unwrap_or("");
+            if !planned && (status != "more" || !questions.is_empty()) {
+                self.writer_progress(step, &turn, round, &root, &allowed, false)?;
+            }
             if status == "more" && questions.is_empty() {
                 if !planned {
                     let stalled =
                         self.writer_progress(step, &turn, round, &root, &allowed, n > 0)?;
-                    if n > 0 && stalled == 0 {
+                    if self.args.budget().is_some() && n > 0 && stalled == 0 {
                         used = used.saturating_add(1);
                     }
                     if stalled >= MAX_STALLED_TURNS {
-                        return self.wait_for_writer_progress(&turn, round, Some(&summary));
+                        let mut efforts = Vec::new();
+                        for progress in self.journal.events().iter().rev().filter(|event| {
+                            event["kind"] == "writer progress"
+                                && event["writerStep"] == step
+                                && event["round"] == round
+                        }) {
+                            if progress["changed"] != false {
+                                break;
+                            }
+                            let done = self.journal.events().iter().rev().find(|event| {
+                                event["kind"] == "done"
+                                    && event["step"] == progress["step"]
+                                    && event["attempt"] == progress["attempt"]
+                            });
+                            let Some(done) = done else { continue };
+                            if done["result"]["status"] != "more"
+                                || done["result"]["questions"]
+                                    .as_array()
+                                    .is_none_or(|questions| !questions.is_empty())
+                            {
+                                break;
+                            }
+                            let key = &done["key"];
+                            let actual = self
+                                .journal
+                                .events()
+                                .iter()
+                                .find(|event| {
+                                    event["kind"] == "writer turn receipt"
+                                        && event["jobKey"] == *key
+                                })
+                                .and_then(|event| event["turn"]["actualEffort"].as_str());
+                            let selected = self
+                                .journal
+                                .events()
+                                .iter()
+                                .find(|event| event["kind"] == "intent" && event["key"] == *key)
+                                .and_then(|event| event["effort"].as_str());
+                            let effort = writer_effort_label(actual, selected);
+                            efforts.push(format!(
+                                "{}: {effort}",
+                                key.as_str().unwrap_or("unknown job")
+                            ));
+                        }
+                        efforts.reverse();
+                        let note = format!(
+                            "{summary} Effort by unchanged turn: {}.",
+                            efforts.join(", ")
+                        );
+                        return self.wait_for_writer_progress(&turn, round, Some(&note));
                     }
-                } else if n > 0 {
-                    // Replay the same budget decisions after the patch has already been applied.
-                    // The workspace may have been removed, so use the recorded progress receipt.
+                } else if self.args.budget().is_some() && n > 0 {
+                    // Preserve the original budgeted replay accounting.
                     let progress = self.journal.last("writer progress", &turn, attempt);
                     if progress.is_none_or(|event| {
                         event["changed"]
@@ -3697,6 +5063,30 @@ impl Run {
                     }) {
                         used = used.saturating_add(1);
                     }
+                }
+                if self.args.budget().is_none() && n > 0 {
+                    // Each recorded attempt consumes a turn, even when it made no progress.
+                    // Count receipts on replay so a rerun cannot restore spent turns.
+                    let attempts = self
+                        .journal
+                        .events()
+                        .iter()
+                        .filter(|event| {
+                            event["kind"] == "writer progress"
+                                && event["step"] == turn
+                                && self.journal.events().iter().any(|done| {
+                                    done["kind"] == "done"
+                                        && done["step"] == turn
+                                        && done["attempt"] == event["attempt"]
+                                        && done["result"]["status"] == "more"
+                                        && done["result"]["questions"]
+                                            .as_array()
+                                            .is_some_and(Vec::is_empty)
+                                })
+                        })
+                        .count()
+                        .max(1);
+                    used = used.saturating_add(attempts as u32);
                 }
                 if used < continuations {
                     previous_summary = Some(summary);
@@ -3783,7 +5173,23 @@ impl Run {
                 }
             }
             if status == "more" && questions.is_empty() {
-                questions.push("The writer reached its continuation limit. Decide whether to give it another turn.".into());
+                let question = "The writer reached its continuation limit. Grant 1 to 32 additional turns or close the run.";
+                self.out.insert("status".into(), json!("waiting"));
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(format!("{WRITER_LIMIT} at {turn}")),
+                );
+                self.out.insert("question".into(), json!(question));
+                self.keep_claim = true;
+                if !self.journal.last_event().is_some_and(|event| {
+                    event["kind"] == "waiting"
+                        && event["reason"] == WRITER_LIMIT
+                        && event["step"] == turn
+                }) {
+                    let recorded = self.journal.append(json!({ "kind": "waiting", "step": turn, "writerStep": step, "round": round, "attempt": attempt, "reason": WRITER_LIMIT, "question": question }));
+                    self.infra(&turn, recorded)?;
+                }
+                return Err(Halt);
             }
             for question in &questions {
                 if !self.questions.contains(question) {
@@ -3794,6 +5200,16 @@ impl Run {
                 self.out.insert("questions".into(), json!(self.questions));
             }
             let done = status == "done" && questions.is_empty();
+            let accepted = accept_writer_jobs(
+                &self.cfg,
+                &self.journal,
+                self.journal.events(),
+                Some((step, round)),
+            );
+            self.infra(&turn, accepted)?;
+            if done {
+                gateway::delete_writer_threads(&mut self.journal, Some((step, round)));
+            }
             return Ok(Patch {
                 status: if done { "done" } else { "blocked" }.into(),
                 summary,
@@ -3817,7 +5233,7 @@ impl Run {
         validate: impl Fn(&Value) -> std::result::Result<(), String>,
     ) -> Step<Value> {
         self.step = step.to_string();
-        let attached = self.attach_remarks(step, round, &mut prompt);
+        let attached = self.attach_remarks(step, round, role, &mut prompt);
         self.infra(step, attached)?;
         let call = gateway::Call {
             id: &self.id,
@@ -3839,15 +5255,27 @@ impl Run {
             .filter_map(|key| self.browser[key].as_str().filter(|path| !path.is_empty()))
             .map(|path| (path.to_string(), "<browser>"))
             .collect();
-        let result = gateway::ask_budgeted(
-            &mut self.journal,
-            &self.cfg,
-            call,
-            self.args.budget(),
-            browser,
-            &owner_private_places,
-            validate,
-        );
+        let result = if role == WRITER_GATEWAY_ROLE || role == agent::ROLE {
+            gateway::ask_budgeted_writer(
+                &mut self.journal,
+                &self.cfg,
+                call,
+                self.args.budget(),
+                browser,
+                &owner_private_places,
+                validate,
+            )
+        } else {
+            gateway::ask_budgeted(
+                &mut self.journal,
+                &self.cfg,
+                call,
+                self.args.budget(),
+                browser,
+                &owner_private_places,
+                validate,
+            )
+        };
         self.call_result(step, round, result)
     }
 
@@ -4182,10 +5610,33 @@ impl Run {
 
     // --------------------------------------------------------------------------------------------- checks
 
-    /// The checks of round n, and up to args.fixes fixes by the writer when they fail.
-    fn checked(&mut self, n: u32) -> Step<Value> {
-        let mut res = self.run_checks(&format!("checks {n}"), n, None)?;
-        for f in 1..=self.args.fixes {
+    /// The checks of round n, with the configured fixes and any additional owner grants.
+    fn checked(&mut self, n: u32, privacy_cycle: u32) -> Step<Value> {
+        let checks_step = if privacy_cycle == 0 {
+            format!("checks {n}")
+        } else {
+            format!("privacy {n}.{privacy_cycle} checks")
+        };
+        let mut res = self.run_checks(&checks_step, n, None)?;
+        let grants: Vec<Value> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "writer grant"
+                    && event["grantType"] == "check fixes"
+                    && event["round"] == n
+                    && event["privacyCycle"].as_u64().unwrap_or(0) == u64::from(privacy_cycle)
+            })
+            .cloned()
+            .collect();
+        let limit = grants
+            .iter()
+            .filter_map(|event| event["turns"].as_u64())
+            .fold(self.args.fixes, |total, turns| {
+                total.saturating_add(turns as u32)
+            });
+        for f in 1..=limit {
             if res["ok"] == json!(true) {
                 break;
             }
@@ -4221,12 +5672,26 @@ impl Run {
                     )
                 })
                 .collect();
-            let step = format!("fix {n}.{f}");
+            let step = if privacy_cycle == 0 {
+                format!("fix {n}.{f}")
+            } else {
+                format!("privacy {n}.{privacy_cycle} fix {f}")
+            };
+            let direction = grants
+                .iter()
+                .find(|event| event["fixesUsed"].as_u64() == Some(u64::from(f - 1)))
+                .and_then(|event| event["fixDirection"].as_str())
+                .map(|text| format!("Owner direction: {text}"));
+            let mut failure_text = failures.join("\n\n");
+            if let Some(direction) = direction {
+                failure_text.push_str("\n\n");
+                failure_text.push_str(&direction);
+            }
             let fix = self.writer_turn(
                 &step,
                 n,
                 FIX,
-                vec![("failures", failures.join("\n\n"))],
+                vec![("failures", failure_text)],
                 vec![],
                 res["tree"].as_str(),
             )?;
@@ -4235,7 +5700,7 @@ impl Run {
             }
             self.apply_step(&format!("apply {step}"), n, &fix)?;
             self.set_changed();
-            let next = self.run_checks(&format!("checks {n}.{f}"), n, None)?;
+            let next = self.run_checks(&format!("{checks_step}.{f}"), n, None)?;
             let failure_shape = |result: &Value| -> Vec<_> {
                 let mut places = places.clone();
                 if let Some(export) = result["checkout"].as_str() {
@@ -4269,6 +5734,69 @@ impl Run {
                 break;
             }
             res = next;
+        }
+        if res["ok"] != true && res["noProgress"] != true && !self.args.wave {
+            if let (Some(project), Some(tree)) = (&self.project, res["tree"].as_str()) {
+                // A grant can change this tree in the same round; keep each
+                // waiting snapshot separate from the final round ref.
+                let waiting_id = if privacy_cycle == 0 {
+                    format!("{}/check-fixes/{n}", self.id)
+                } else {
+                    format!("{}/privacy-{n}-{privacy_cycle}/check-fixes/{n}", self.id)
+                };
+                let pin = candidate::pin(
+                    project,
+                    &self.git,
+                    &waiting_id,
+                    limit,
+                    &self.base,
+                    tree,
+                    &self.args.label,
+                );
+                let mut retained = self.infra("pin candidate", pin)?;
+                retained["round"] = json!(n);
+                self.out.insert("candidate".into(), retained);
+            }
+            let evidence = res["evidence"].as_array().cloned().unwrap_or_default();
+            let failures: Vec<String> = evidence
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e["exitCode"] != 0)
+                .map(|(i, e)| {
+                    format!(
+                        "{} exit {}",
+                        checks::name(&evidence, i),
+                        if e["exitCode"].is_null() {
+                            "none".to_string()
+                        } else {
+                            e["exitCode"].to_string()
+                        }
+                    )
+                })
+                .collect();
+            let step = if limit == 0 {
+                checks_step
+            } else {
+                format!("{checks_step}.{limit}")
+            };
+            let fix_word = if limit == 1 { "fix" } else { "fixes" };
+            let question = format!("Checks are still failing after {limit} {fix_word}: {}. Reply fix 1 to fix 5 for additional fixes, optionally followed by direction: <one sentence>, or close the run.", failures.join("; "));
+            self.out.insert("status".into(), json!("waiting"));
+            self.out.insert(
+                "stoppedAt".into(),
+                json!(format!("{CHECK_FIX_LIMIT} at {step}")),
+            );
+            self.out.insert("question".into(), json!(question));
+            self.keep_claim = true;
+            if !self.journal.last_event().is_some_and(|event| {
+                event["kind"] == "waiting"
+                    && event["reason"] == CHECK_FIX_LIMIT
+                    && event["step"] == step
+            }) {
+                let recorded = self.journal.append(json!({ "kind": "waiting", "step": step, "round": n, "reason": CHECK_FIX_LIMIT, "fixesUsed": limit, "privacyCycle": privacy_cycle, "question": question }));
+                self.infra(&step, recorded)?;
+            }
+            return Err(Halt);
         }
         Ok(res)
     }
@@ -4501,8 +6029,12 @@ impl Run {
 
     /// Commits the checked tree on the branch, path-limited by construction (the parent's tree with the claimed
     /// paths only), after rechecking the branch, the claim and the work tree. Never pushes.
-    fn commit(&mut self, n: u32, checks: &Value, stamp: &str) -> Step<Value> {
-        let step = format!("commit {n}");
+    fn commit(&mut self, n: u32, privacy_cycle: u32, checks: &Value, stamp: &str) -> Step<Value> {
+        let step = if privacy_cycle == 0 {
+            format!("commit {n}")
+        } else {
+            format!("privacy {n}.{privacy_cycle} commit")
+        };
         self.step = step.clone();
         if let Some(done) = self.done(&step) {
             if let Some(c) = done["commit"].as_str() {
@@ -4830,7 +6362,7 @@ impl Run {
                             path,
                         ]);
                         let diff = self.infra(&step, diff)?;
-                        if changed_line_in_diff(&diff, line) {
+                        if line.map_or(!diff.is_empty(), |line| changed_line_in_diff(&diff, line)) {
                             changed.insert(finding["location"].as_str().unwrap_or("").to_string());
                         }
                     }
@@ -5121,6 +6653,7 @@ impl Run {
         pick: &Pick,
         mut prompt: String,
         reply_seq: u64,
+        validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
     ) -> std::result::Result<Value, gateway::CallError> {
         let attempt = self.attempt(step);
         let schema = package_review_schema(pick);
@@ -5183,7 +6716,7 @@ impl Run {
                     None
                 }
             } else {
-                self.attach_remarks(step, round, &mut prompt)
+                self.attach_remarks(step, round, REVIEWER_GATEWAY_ROLE, &mut prompt)
                     .map_err(infra)?;
                 prompt.push_str(
                     &gateway::owner_suffix(&self.journal, &self.cfg, &self.private_places())
@@ -5233,7 +6766,44 @@ impl Run {
             prompt: String::new(),
             writer_workspace: None,
         };
-        gateway::ask_without_resubmission(&mut self.journal, &self.cfg, call, check_package_review)
+        gateway::ask_without_resubmission_normalizing(&mut self.journal, &self.cfg, call, validate)
+    }
+
+    fn allowed_review_lines(&self, candidate: &str) -> Result<Vec<String>> {
+        let mut approved = Vec::new();
+        for event in self.journal.events().iter().filter(|event| {
+            event["answerType"] == PRIVACY_GATE
+                && event["ownerAnswer"] == "allow"
+                && event["candidate"] == candidate
+        }) {
+            for entry in event["lines"].as_array().into_iter().flatten() {
+                let file = entry["file"]
+                    .as_str()
+                    .ok_or_else(|| GatewayError("Invalid privacy receipt.".into()))?;
+                let number = entry["line"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| GatewayError("Invalid privacy receipt.".into()))?;
+                let bytes = self
+                    .git
+                    .show(candidate, file)?
+                    .ok_or_else(|| GatewayError("The allowed candidate line is missing.".into()))?;
+                let original = bytes
+                    .split_inclusive(|byte| *byte == b'\n')
+                    .nth(number - 1)
+                    .ok_or_else(|| GatewayError("The allowed candidate line is missing.".into()))?;
+                let content = original
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| original.strip_suffix(b"\n"))
+                    .unwrap_or(original);
+                if entry["digest"] != privacy_line_digest(&self.id, candidate, content) {
+                    return fail("The allowed candidate line does not match its privacy receipt.");
+                }
+                approved.push(String::from_utf8_lossy(content).into_owned());
+            }
+        }
+        Ok(approved)
     }
 
     fn review(
@@ -5282,21 +6852,75 @@ impl Run {
             }
         };
         let reviewer = self.reviewer.clone();
-        let data = if let Some(reply) = reply {
-            let call = self.call_gap_review(step, round.n, &reviewer, prompt, reply.seq);
-            self.call_result(step, round.n, call)?
+        // A completed answer is already normalized in the journal and replays as-is.
+        let approved = if self.done(step).is_some() {
+            Vec::new()
         } else {
-            self.ask(
-                step,
-                round.n,
-                REVIEWER_GATEWAY_ROLE,
-                &reviewer,
-                &package_review_schema(&reviewer),
-                prompt,
-                None,
-                check_package_review,
-            )?
+            let approved = self.allowed_review_lines(round.candidate);
+            self.infra(step, approved)?
         };
+        let scrubber = if approved.is_empty() {
+            None
+        } else {
+            let scrubber = Scrubber::new(&self.cfg);
+            Some(self.infra(step, scrubber)?)
+        };
+        let places = self.private_places();
+        let normalize = |data: &mut Value| {
+            if let Some(scrubber) = &scrubber {
+                review_source::scrub_review(data, scrubber, &places, &approved);
+            }
+            check_package_review(data)
+        };
+        let call_result = if let Some(reply) = reply {
+            self.call_gap_review(step, round.n, &reviewer, prompt, reply.seq, normalize)
+        } else {
+            let mut prompt = prompt;
+            let attached = self.attach_remarks(step, round.n, REVIEWER_GATEWAY_ROLE, &mut prompt);
+            self.infra(step, attached)?;
+            let schema = package_review_schema(&reviewer);
+            let call = gateway::Call {
+                id: &self.id,
+                step,
+                round: round.n,
+                role: REVIEWER_GATEWAY_ROLE,
+                pick: &reviewer,
+                schema: &schema,
+                prompt,
+                writer_workspace: None,
+            };
+            let owner_private_places: Vec<_> = ["configuredPath", "path"]
+                .into_iter()
+                .filter_map(|key| self.browser[key].as_str().filter(|path| !path.is_empty()))
+                .map(|path| (path.to_string(), "<browser>"))
+                .collect();
+            gateway::ask_budgeted_normalizing(
+                &mut self.journal,
+                &self.cfg,
+                call,
+                self.args.budget(),
+                None,
+                &owner_private_places,
+                normalize,
+            )
+        };
+        let call_result = call_result.map_err(|error| match error {
+            gateway::CallError::Stop { at, reason } if scrubber.is_some() => {
+                let mut reason = json!(reason);
+                review_source::scrub_review(
+                    &mut reason,
+                    scrubber.as_ref().unwrap(),
+                    &places,
+                    &approved,
+                );
+                gateway::CallError::Stop {
+                    at,
+                    reason: reason.as_str().unwrap_or("Review failed.").to_string(),
+                }
+            }
+            other => other,
+        });
+        let data = self.call_result(step, round.n, call_result)?;
         let w = self.journal.write_value(&reviews, &data);
         self.infra(step, w)?;
         let gaps = self.infra(step, review_gap_evidence(&data).map_err(GatewayError))?;
@@ -5416,16 +7040,81 @@ impl Run {
         })
     }
 
+    /// Put untouched hidden lines back after the writer edits a screened preview.
+    /// A missing or duplicated unselected marker refuses the whole correction.
+    fn restore_privacy_placeholders(
+        &self,
+        candidate: &str,
+        selected: &[Value],
+        patch: &mut Patch,
+    ) -> Result<()> {
+        let scrubber = Scrubber::new(&self.cfg)?;
+        for change in &mut patch.changes {
+            let file = change.from.as_deref().unwrap_or(&change.path);
+            let Some(original) = self.git.show(candidate, file)? else {
+                continue;
+            };
+            if original.contains(&0) {
+                continue;
+            }
+            let withheld = withheld_input_lines(&scrubber, &original, &self.allowed_input_digests);
+            if withheld.is_empty() {
+                continue;
+            }
+            let is_selected = |number: usize| {
+                selected.iter().any(|line| {
+                    line["file"] == file && line["line"].as_u64() == Some(number as u64)
+                })
+            };
+            if change.op == "delete" && withheld.iter().all(|(line, _)| is_selected(*line)) {
+                continue;
+            }
+            if change.op != "modify" || change.edits.is_some() {
+                return fail(
+                    "A privacy correction must use full replacement content for a screened file.",
+                );
+            }
+            let content = change.content.as_mut().ok_or_else(|| {
+                GatewayError("A privacy correction is missing replacement content.".into())
+            })?;
+            let text = String::from_utf8_lossy(&original);
+            for (number, bytes, reason) in input_lines_with_bytes(&scrubber, &text, &original) {
+                if !withheld.iter().any(|(line, _)| *line == number) {
+                    continue;
+                }
+                let marker = privacy_placeholder(&self.id, file, number, bytes);
+                let positions: Vec<_> = content
+                    .windows(marker.len())
+                    .enumerate()
+                    .filter_map(|(index, window)| (window == marker.as_bytes()).then_some(index))
+                    .collect();
+                if positions.len() > 1 || (positions.is_empty() && !is_selected(number)) {
+                    return fail(
+                        "A privacy correction changed or duplicated an unselected screened line.",
+                    );
+                }
+                if let Some(position) = positions.first() {
+                    content.splice(*position..*position + marker.len(), bytes.iter().copied());
+                }
+                let _ = reason;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
     fn review_files(
         &self,
         candidate: &str,
         changed: &[review_source::File<'_>],
+        added: &HashSet<(String, usize)>,
         scrubber: &Scrubber,
         places: &[(String, &str)],
-    ) -> Result<(Attachments, Vec<&str>, Vec<String>)> {
+    ) -> Result<(Attachments, Vec<&str>, Vec<String>, Vec<Value>)> {
         let mut attachments = Vec::new();
         let mut binary = Vec::new();
         let mut omissions = Vec::new();
+        let mut choices = Vec::new();
         for (index, file) in self.claimed.iter().enumerate() {
             if let Some((_, reason)) = scrubber.input_withholdings(file).next() {
                 omissions.push(format!(
@@ -5452,9 +7141,35 @@ impl Run {
                 if bytes.contains(&0) {
                     binary.push(file.as_str());
                 } else {
-                    let withheld =
-                        withheld_input_lines(scrubber, &bytes, &self.allowed_input_digests);
-                    omissions.extend(input_locations(file, "", withheld));
+                    let text = String::from_utf8_lossy(&bytes);
+                    for (line, content, reason) in input_lines_with_bytes(scrubber, &text, &bytes) {
+                        if reason.allows_input_exception()
+                            && self.allowed_input_digests.contains(&sha256_hex(content))
+                        {
+                            continue;
+                        }
+                        let digest = privacy_line_digest(&self.id, candidate, content);
+                        let allowed = self.journal.events().iter().any(|event| {
+                            event["answerType"] == PRIVACY_GATE
+                                && event["ownerAnswer"] == "allow"
+                                && event["candidate"] == candidate
+                                && event["lines"].as_array().is_some_and(|lines| {
+                                    lines.iter().any(|entry| {
+                                        entry["file"] == *file
+                                            && entry["line"].as_u64() == Some(line as u64)
+                                            && entry["digest"] == digest
+                                    })
+                                })
+                        });
+                        if allowed && added.contains(&(file.clone(), line)) {
+                            continue;
+                        }
+                        if added.contains(&(file.clone(), line)) {
+                            choices.push(json!({"file": file, "line": line, "reason": reason.reason(), "digest": digest}));
+                        } else {
+                            omissions.push(format!("{file}:{line} ({})", reason.reason()));
+                        }
+                    }
                     if patch::claimed_as(&self.args.review_context, file).is_none() {
                         attachments.push((
                             file.clone(),
@@ -5464,7 +7179,35 @@ impl Run {
                 }
             }
         }
-        Ok((attachments, binary, omissions))
+        Ok((attachments, binary, omissions, choices))
+    }
+
+    fn candidate_added_lines(&self, candidate: &str) -> Result<HashSet<(String, usize)>> {
+        let alignment_error = "The candidate diff cannot be aligned for privacy screening.";
+        let (diff, raw, stats) = review_source::read_review_diff(
+            &self.git,
+            &self.seed,
+            candidate,
+            &["--no-renames"],
+            &self.claimed,
+            &[],
+            alignment_error,
+        )?;
+        let mut fields = raw.split_terminator('\0');
+        let files: Vec<_> = std::iter::from_fn(|| {
+            let mut header = fields.next()?.split_ascii_whitespace();
+            let path = fields.next()?;
+            let regular = matches!(header.next(), Some(":000000" | ":100644" | ":100755"))
+                && matches!(header.next(), Some("000000" | "100644" | "100755"));
+            Some(review_source::File { path, regular })
+        })
+        .collect();
+        let added = review_source::added_candidate_lines(&diff, &files, &raw, &stats)
+            .ok_or_else(|| GatewayError(alignment_error.into()))?;
+        Ok(added
+            .into_iter()
+            .map(|(file, line)| (file.to_string(), line))
+            .collect())
     }
 
     fn review_material(
@@ -5472,17 +7215,9 @@ impl Run {
         candidate: &str,
         scrubber: &Scrubber,
         places: &[(String, &str)],
-    ) -> Result<(String, Attachments, Vec<String>)> {
-        let mut args = vec![
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            &self.base,
-            candidate,
-            "--",
-        ];
+    ) -> Result<(String, Attachments, Vec<String>, Vec<Value>)> {
+        let mut args = review_source::DIFF_ARGS.to_vec();
+        args.extend(["--no-renames", &self.base, candidate, "--"]);
         args.extend(self.claimed.iter().map(String::as_str));
         let diff = self.git.run(&args)?;
         args.splice(1..1, ["--raw", "-z"]);
@@ -5497,10 +7232,11 @@ impl Run {
             Some(review_source::File { path, regular })
         })
         .collect();
-        let (attachments, binary, mut locations) =
-            self.review_files(candidate, &files, scrubber, places)?;
-        if !locations.is_empty() {
-            return Ok((String::new(), attachments, locations));
+        let added = self.candidate_added_lines(candidate)?;
+        let (attachments, binary, mut locations, choices) =
+            self.review_files(candidate, &files, &added, scrubber, places)?;
+        if !locations.is_empty() || !choices.is_empty() {
+            return Ok((String::new(), attachments, locations, choices));
         }
         // Keep the outbound rule for any diff payload that did not come from a screened text blob.
         let needs_screening = |path| {
@@ -5547,7 +7283,7 @@ impl Run {
             );
         }
         let diff = checks::screen_paths(diff.split('\n'), places);
-        Ok((diff, attachments, locations))
+        Ok((diff, attachments, locations, choices))
     }
 
     fn review_prompt(
@@ -5571,7 +7307,9 @@ impl Run {
         if !omissions.is_empty() {
             return Ok(ScreenedPrompt::Withheld(omissions));
         }
-        let (diff, files, omissions) = self.review_material(candidate, &scrubber, &places)?;
+        let (diff, files, mut omissions, choices) =
+            self.review_material(candidate, &scrubber, &places)?;
+        omissions.extend(choices.iter().map(privacy_line_description));
         if !omissions.is_empty() {
             return Ok(ScreenedPrompt::Withheld(omissions));
         }
@@ -5870,11 +7608,74 @@ fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        advance_findings_ledger, changed_line_in_diff, finding_location, findings_ledger,
-        not_converging, open_important, package_review_schema, preview_server, Pick,
+        advance_findings_ledger, changed_line_in_diff, continuation_snapshot_changes,
+        finding_location, findings_ledger, not_converging, open_important, package_review_schema,
+        preview_server, writer_effort_label, Pick,
     };
     use serde_json::{json, Value};
     use zodchi_core::claude::conforms;
+
+    #[test]
+    fn continuation_snapshots_only_ignore_absent_missing_paths() {
+        let absent = json!({"same": "content"});
+        let missing = json!({"same": "content", "new": "missing"});
+        let first = json!({"same": "content", "new": "first"});
+        let second = json!({"same": "content", "new": "second"});
+        let also_first = json!({"same": "content", "new": "first"});
+        let null = json!({"same": "content", "new": null});
+        for (left, right, expected) in [
+            (&absent, &missing, false),
+            (&missing, &absent, false),
+            (&first, &missing, true),
+            (&missing, &first, true),
+            (&first, &absent, true),
+            (&absent, &first, true),
+            (&first, &second, true),
+            (&second, &first, true),
+            (&first, &also_first, false),
+            (&missing, &missing, false),
+            (&null, &absent, true),
+        ] {
+            let changes = continuation_snapshot_changes(
+                left.as_object().unwrap(),
+                right.as_object().unwrap(),
+            );
+            assert_eq!(
+                changes,
+                if expected {
+                    vec!["new".to_owned()]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn check_rules_display_allowed_path_spelling() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let args = super::args::parse(&json!({
+            "label": "paths", "brief": "brief.md", "repo": repo, "files": ["Cargo.toml"],
+            "allowCheckChanges": ["test/MixedCase.test.mjs", "TEST/mixedcase.test.mjs"]
+        }))
+        .unwrap();
+        let rules = super::check_rules(&args, &super::verify::Plan::legacy(&args));
+        assert!(rules.contains("\"test/MixedCase.test.mjs\""));
+        assert!(!rules.contains("test/mixedcase.test.mjs"));
+    }
+
+    #[test]
+    fn writer_effort_distinguishes_measured_and_selected() {
+        assert_eq!(
+            writer_effort_label(Some("high"), Some("medium")),
+            "actual high"
+        );
+        assert_eq!(
+            writer_effort_label(None, Some("medium")),
+            "medium (selected, not verified actual)"
+        );
+        assert_eq!(writer_effort_label(None, None), "unavailable");
+    }
 
     #[test]
     fn ledger_tracks_open_closed_and_deferred_findings() {
@@ -5907,16 +7708,65 @@ mod tests {
 
     #[test]
     fn latest_fix_changed_lines_use_new_hunk_ranges() {
-        let diff = "@@ -1,2 +1,3 @@\n@@ -8 +9 @@\n@@ -12,2 +12,0 @@\n";
-        for line in [1, 2, 3, 9] {
-            assert!(changed_line_in_diff(diff, line));
+        let diff = "@@ -10,2 +10,3 @@\n@@ -30,2 +31,0 @@\n";
+        for line in [7, 10, 12, 13, 14, 15, 28, 31, 34] {
+            assert!(changed_line_in_diff(diff, line), "{line}");
         }
-        for line in [4, 8, 10, 12] {
-            assert!(!changed_line_in_diff(diff, line));
+        for line in [6, 16, 27, 35] {
+            assert!(!changed_line_in_diff(diff, line), "{line}");
         }
-        assert_eq!(finding_location("src/a.rs:9"), Some(("src/a.rs", 9)));
-        assert_eq!(finding_location("a_symbol"), None);
-        assert_eq!(finding_location("src/a.rs:0"), None);
+        assert_eq!(finding_location("src/a.rs:9"), Some(("src/a.rs", Some(9))));
+        assert_eq!(
+            finding_location("src/a.rs:9:2"),
+            Some(("src/a.rs", Some(9)))
+        );
+        assert_eq!(
+            finding_location("src/a.rs:13-14"),
+            Some(("src/a.rs", Some(13)))
+        );
+        assert_eq!(
+            finding_location("src/a.rs:20,"),
+            Some(("src/a.rs", Some(20)))
+        );
+        assert_eq!(finding_location("src/a.rs:0"), Some(("src/a.rs", None)));
+        assert_eq!(
+            finding_location("src/a.rs:some_symbol"),
+            Some(("src/a.rs", None))
+        );
+        assert_eq!(finding_location("src/a.rs"), Some(("src/a.rs", None)));
+        assert_eq!(finding_location(""), None);
+
+        let findings: Vec<_> = [
+            "src/a.rs:13",
+            "src/a.rs:14",
+            "src/a.rs:15",
+            "src/a.rs:16",
+            "src/a.rs",
+            "src/b.rs",
+            "src/a.rs:13-14",
+            "src/a.rs:20-25",
+            "src/a.rs:20,",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, location)| {
+            json!({
+                "id": format!("F{n}"), "severity": "important", "location": location,
+            })
+        })
+        .collect();
+        let ledger = advance_findings_ledger(&[], 2, &findings, |location| {
+            finding_location(location).is_some_and(|(path, line)| {
+                path == "src/a.rs" && line.is_none_or(|line| changed_line_in_diff(diff, line))
+            })
+        });
+        for (entry, deferred) in ledger
+            .iter()
+            .zip([false, false, false, true, false, true, false, true, true])
+        {
+            assert_eq!(entry["deferred"], deferred);
+        }
+        assert_eq!(super::open_important(&ledger).len(), 5);
     }
 
     #[test]

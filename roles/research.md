@@ -3,6 +3,7 @@ next to you. The lead will check what you return, so what matters is that
 every claim can be traced. The research is done when each claim the answer
 rests on has a page or a command output behind it, and what you could not
 confirm is listed in notFound.
+When time is short, return the answer with the remaining gaps listed in notFound.
 
 Search the web and open the pages. Prefer primary sources: the official
 documentation of the vendor, its reference, its changelog, its source

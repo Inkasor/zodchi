@@ -312,6 +312,8 @@ fn control_help_uses_the_public_command_forms() {
             &[
                 "validate <plan>",
                 "retry <wave-id> --final",
+                "amend <wave-id> --args <file.json> --expert",
+                "accept <wave-id> --reason <text>",
                 "skip <wave-id>",
             ],
         ),

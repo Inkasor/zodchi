@@ -121,7 +121,7 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow release-sequence --args <file.json> --dry-run
        zodchi flow verify <commit-or-ref> [--repo <dir>] [--args <file.json>] [--only checks|verify] [--detach]
        zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]
-       zodchi flow <workflow> --resume <run-id> [--args <file.json>] [--rerun <step>] [--detach]
+       zodchi flow <workflow> --resume <run-id> [--args <file.json>] [--resume-approval <file.json>] [--rerun <step>] [--detach]
        zodchi flow status <run-id>
        zodchi flow status <run-id> --handoff
        zodchi flow runs [--active]
@@ -147,6 +147,8 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow wave retry <wave-id> <node> --reason <text>
        zodchi flow wave retry <wave-id> --final
        zodchi flow wave amend <wave-id> --args <file.json>
+       zodchi flow wave amend <wave-id> --args <file.json> --expert
+       zodchi flow wave accept <wave-id> --reason <text>
        zodchi flow wave skip <wave-id> <node> --reason <text>
        zodchi flow wave land <wave-id>
        zodchi flow cleanup [--apply] [--journals] [--retention-days <n>] [--claims]
@@ -170,6 +172,7 @@ In agent mode, exit 3 means sign-in required. For flow wait, exit 3 also covers 
 const RUN_FLAGS: &[(&str, &str)] = &[
     ("--args", "json-file"),
     ("--resume", "run-id"),
+    ("--resume-approval", "json-file"),
     ("--rerun", "step"),
     ("--detach", "boolean"),
     ("--dry-run", "boolean"),
@@ -291,6 +294,7 @@ pub fn usage() -> Value {
 struct RunOptions<'a> {
     file: Option<&'a str>,
     resume: Option<&'a str>,
+    resume_approval: Option<&'a str>,
     rerun: Option<&'a str>,
     detach: bool,
     dry_run: bool,
@@ -307,7 +311,10 @@ fn run_options(tail: &[String]) -> Result<RunOptions<'_>> {
         match (value_kind, flag) {
             (Some("boolean"), "--detach") if !parsed.detach => parsed.detach = true,
             (Some("boolean"), "--dry-run") if !parsed.dry_run => parsed.dry_run = true,
-            (Some("json-file"), _) => {
+            (Some("json-file"), "--resume-approval") if parsed.resume_approval.is_none() => {
+                parsed.resume_approval = Some(options.next().ok_or_else(|| unexpected(flag))?)
+            }
+            (Some("json-file"), "--args") if parsed.file.is_none() => {
                 parsed.file = Some(options.next().ok_or_else(|| unexpected(flag))?)
             }
             (Some("run-id"), _) => {
@@ -321,6 +328,12 @@ fn run_options(tail: &[String]) -> Result<RunOptions<'_>> {
     }
     if parsed.dry_run && (parsed.resume.is_some() || parsed.detach) {
         return fail("--dry-run cannot be used with --resume or --detach.");
+    }
+    if parsed.resume_approval.is_some() && parsed.resume.is_none() {
+        return fail("--resume-approval goes with --resume <run-id>.");
+    }
+    if parsed.resume_approval.is_some() && parsed.rerun.is_some() {
+        return fail("--resume-approval cannot be combined with --rerun.");
     }
     Ok(parsed)
 }
@@ -374,8 +387,8 @@ pub fn requests_dry_run(args: &[String]) -> bool {
     while let Some(arg) = options.next() {
         match arg.as_str() {
             "--dry-run" => return true,
-            "--args" | "--resume" | "--rerun" | "--file" | "--allow-files" | "--profile"
-            | "--repo" | "--reason" | "--only" => {
+            "--args" | "--resume" | "--resume-approval" | "--rerun" | "--file"
+            | "--allow-files" | "--profile" | "--repo" | "--reason" | "--only" => {
                 options.next();
             }
             _ => {}
@@ -439,6 +452,8 @@ fn wave(args: &[String]) -> Result<Exit> {
         ["retry", id, node, "--reason", reason] => wave::retry(id, node, reason),
         ["retry", id, "--final"] => wave::retry_final(id),
         ["amend", id, "--args", path] => wave::amend(id, path),
+        ["amend", id, "--args", path, "--expert"] => wave::amend_expert(id, path),
+        ["accept", id, "--reason", reason] => wave::accept(id, reason),
         ["skip", id, node, "--reason", reason] => wave::skip(id, node, reason),
         ["land", id] => wave::land(id),
         _ => fail(USAGE),
@@ -570,13 +585,22 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
     let RunOptions {
         file,
         resume,
+        resume_approval,
         rerun,
         detach,
         dry_run,
     } = run_options(&args[1..])?;
     let given = file.map(read_args).transpose()?;
+    let approval = resume_approval.map(read_args).transpose()?;
     match (resume, given) {
-        (Some(id), given) => control::resume(name, id, given.as_ref(), rerun, detach),
+        (Some(id), given) => control::resume_with_approval(
+            name,
+            id,
+            given.as_ref(),
+            approval.as_ref(),
+            rerun,
+            detach,
+        ),
         (None, Some(given)) => {
             if rerun.is_some() {
                 return fail("--rerun goes with --resume <run-id>");

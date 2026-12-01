@@ -94,7 +94,7 @@ The engine validates arguments before claiming files.
 | `models` | role table entries for this run (`expertWriter` in expert mode, `writer` in agent mode, `reviewer` in either) |
 | `extendClaim` | `true`: legacy preauthorization in expert mode. The default waits for an explicit scope decision before application |
 | `checkTimeoutMin` | time limit in minutes of one setup or check command, default 60 |
-| `allowInputLines` | `["path:line", …]` lines at the base commit that the input check refuses but the owner has checked are not secrets (a test fixture, for example). The engine keeps their content digests, allows the same content at every gate of the run, and journals path, line and digest, never the text. Private words and key blocks cannot be allowed |
+| `allowInputLines` | `["path:line", …]` lines at the base commit that the input check refuses but the owner has checked are not secrets (a test fixture, for example). The engine keeps their content digests, allows the same content at every gate of the run, and journals path, line and digest, never the text. Invalid entries are reported together; if an entry names a passing line, the report also lists currently refused locations in the named files. Private words and key blocks cannot be allowed |
 | `wave` | `true` for a package in a parallel wave. Flow runs the cheap checks and leaves end-to-end verification to wave integration. The reviewer sees that policy and the result says `verifiedBy: "wave-integration"`. |
 | `kind` | `"code"` (default) or `"analysis"`; analysis tasks take the `hardWriter` pick of the role table |
 | `tmp`, `commit: true` | accepted for compatibility; the journal replaces `tmp` |
@@ -182,7 +182,8 @@ run ID for a foreground resume or for another terminal.
 The Windows CI E2E selector sets `ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS=1` for the Rust scenarios. This opts Flow
 into asynchronous workers launched without requesting breakaway. The host must provide a job that its children
 inherit and keep that job open until the scenarios finish. Closing a job configured to kill its processes also
-ends those workers.
+ends those workers. The local launcher does the same on Windows when run as a Flow check command, because the
+check's job object hosts the scenario for its whole duration.
 
 Use `zodchi flow remark <run-id> --file <text>` to record input for the next newly prepared model step. Flow
 filters configured private words and recognizable credential patterns before writing the remark. A blocked
@@ -190,11 +191,54 @@ writer can leave a question and an open claim. Record the owner's answer with `z
 and then resume. A plain resume while waiting reuses the recorded writer result.
 
 Text replies and remarks must contain nonblank UTF-8 text without NUL characters. The file can contain up to
-2,000 Unicode characters and 8,192 bytes, including surrounding whitespace and line endings. If a design-brief
+8,000 Unicode characters and 32,768 bytes, including surrounding whitespace and line endings. If a design-brief
 reply exceeds either limit, shorten or summarize the answer and retry `zodchi flow reply <run-id> --file <text>`
 with the revised file.
 Video and YouTube media replies use a JSON decision file with an 8,192-byte limit for the entire file.
 The `ownerWords` field must contain nonblank text without NUL characters and can contain up to 2,000 characters.
+
+`zodchi flow status <run-id>` shows the current question and its answer form, including the applicable limits,
+command flags and close command. Put only the selected form in the UTF-8 file; pass flags to the command, not in
+the file. Structured forms reject malformed, extra, empty or improperly repeated fields, invalid UTF-8, NUL and files over
+either limit before recording the answer. Direction fields are optional single-line text: give one sentence.
+Use `zodchi flow close <run-id> --reason <text>` to close a run instead of answering, when offered.
+
+For an agent writer's continuation limit, the file contains `continue <N>`, with N from 1 to 32. An optional
+second line is `direction: <one sentence>`. Each grant adds turns to that step; a separately pinned budget still
+limits submissions. At a no-progress stop, use `continue` to reset the counter or `rerun` to select another
+writer from the role table, with the same optional direction line. Submit either form with
+`zodchi flow reply <run-id> --file <answer.txt>` and resume the same run. Completed journaled steps are reused.
+
+At the code-package check fix limit, the answer is `fix <N>`, with N from 1 to 5, optionally followed on the next
+line by `direction: <one sentence>`. At the review round limit, `expert` requests the one additional expert round;
+optional following lines are `model: <provider> <model> <effort>` and `direction: <one sentence>`. If no model is
+specified, Flow uses the proposed available hardWriter model. The expert must differ from the reviewer. An isolated
+package may instead answer `accept`; after the expert round it may accept or close, while a non-isolated package
+can close. The question and status show the choices available at that point.
+
+At design-brief review clarifications, answer `accept` (the earlier `Accept with clarifications` is also accepted),
+`stop`, or `revise` followed by `answer: <owner instruction>` on the next line. Revise supplies the instruction to
+one extra fix and review pair in the same run. If offered, `--answered <numbers|all>` and `--no-new-decisions` are
+reply command flags, not answer-file fields.
+
+### Withheld review lines
+
+Code-package can stop at candidate privacy choice before review when a checked candidate contains withheld lines
+written by the package. The question names each location, reason and opaque digest without showing its contents.
+To approve selected entries, put `allow` on the first line and repeat `line: <file>:<line>:<digest>` for the exact
+displayed entries. To ask the writer to correct selected entries in the same run, put `revise` first and repeat
+`line: <file>:<line>`. Use the reply command above and resume; Flow checks and screens the corrected candidate
+again before review. Answer in bounded batches if needed: unnamed lines remain withheld and the question recurs.
+The allowance is tied to the run, candidate and exact line bytes. It is separate from path approval with
+`--allow-files <file.json>`; approving a path does not approve a withheld line. Existing base material and other
+screening failures retain their own stop behavior.
+
+Branch-review's review privacy choice covers added lines in the reviewed commits relative to the pinned base.
+The question gives the location, reason and digest, not the withheld text. Its answer file accepts `allow` with
+one or more `line: <file>:<line>:<digest>` entries, or the single word `stop`. Copy displayed entries exactly;
+unnamed lines remain unresolved, so approvals can be submitted in batches. Approval applies to this run and pinned
+head and exact line bytes. Submit with `zodchi flow reply <run-id> --file <answer.txt>` and resume the review, or
+use the close command. The original branch is not changed by this decision.
 
 Each new model job in Codex opens an ephemeral thread. In agent mode the writer works in a private export of
 the candidate and uses local tools to read and edit the claimed files. The writer stays on its current step while
@@ -265,7 +309,11 @@ On Unix, all launches for a user share `/tmp/zodchi-<uid>/` with mode `0700`, wh
 `XDG_RUNTIME_DIR`.
 `ZODCHI_CHECK_SLOT_DIR` is a test and advanced override for the shared slot directory. Use the same override
 for runs and cleanup that share a slot.
-Flow also acquires the original lock in `<home>/locks/` and mirrors the holder receipt there so a run
+Check batches pass a private descendant slot directory and a marker to their setup, check and verify commands, so
+nested runs share that directory with each other without waiting for their ancestor's slot. Each nested
+holder provides a fresh descendant directory to its own commands, even when its own slot was selected by an override;
+agent-mode writer setup does not receive this descendant slot.
+For runs outside another check, Flow also acquires the original lock in `<home>/locks/` and mirrors the holder receipt there so a run
 resuming with an older pinned engine still shares the slot with new runs in that home.
 `zodchi flow status <run-id>` shows `waiting for the check slot` in `event` and the holder's run ID in
 `step`. The wait event also records the holder's home. Each command's time limit starts after the wait.
@@ -501,6 +549,11 @@ For contributors, use the [source build](install-from-source.md). `zodchi releas
 9. **Close** the important findings with the same writer, then checks, commit and review again, until approval, a
    blocked review or `rounds` rounds.
 
+A new finding after the first round is deferred when it has no blocker reason and is outside the latest fix: a line
+within three lines of a new-side hunk, or a file without a usable line that the fix changed, counts as part of the fix.
+Deferred findings remain deferred; if any are still open on approval, `deferredFindings` lists their ID, severity,
+first round and finding text, and the status and next action call out their follow-up.
+
 ## The journal
 
 `~/.zodchi/flows/<run-id>/` (or `$ZODCHI_HOME/flows/`), outside the repository and every folder a model or a check
@@ -564,6 +617,13 @@ must name the step the run stopped at. It can spend again. Use `zodchi flow stat
 step and the gateway lookup diagnostic, then use `zodchi flow code-package --resume <run-id> --rerun "<step>"`
 if you choose a new attempt. A finished run resumed returns its result and runs nothing. `--args` with
 `--resume` must be the args the run started with.
+
+Gateway work jobs are ephemeral by default; use `--keep-thread` on the first job to retain its conversation. A kept
+conversation is hidden in Codex between turns. Flow writer conversations are deleted when their step ends and at the
+latest when the run ends. For a gateway work job with a retained thread, `zodchi run --resume <prior-key> --key <new-key> --prompt <file>`
+re-asks on that thread under a new job key. This is a new model submission and can spend again; it is distinct from
+resuming a Flow run. To explicitly accept a terminal gateway job after inspection, use `zodchi accept <key>`.
+Acceptance does not call a model or change the job's status.
 
 The local gateway sweeps terminal jobs after seven days on new submissions to the same job store. If the matching
 Flow intent is still awaiting a durable disposition, the sweep keeps the original response. The next sweep can

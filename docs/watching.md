@@ -64,6 +64,15 @@ slot holder when recorded. A waiting run includes its question and reply instruc
 command evidence and the log path. A finish names the outcome and shows whether the candidate was applied.
 `--short --json` returns a versioned snapshot with these details and commands as argument arrays.
 
+A provider wait reports `providerWait` with its target, absolute deadline, latest normalized evidence and stop reason.
+Progress changes appear as stage events without restarting the stage clock. A live worker can wait quietly between
+observations. Expiry stops the run with partial evidence; it does not finish it. To extend that checkpoint, provide a
+separate trusted operator approval file to `zodchi flow <workflow> --resume <run-id> --resume-approval <file.json>
+[--detach]`. The file contains `waitExtension` with `runId`, `waitKey`, `previousDeadline` and `newDeadline`.
+The new absolute RFC 3339 deadline must be later, unexpired and within the enclosing limit. Replaying the same approval
+does not add time. Resuming without an extension does not restart an expired wait or change other workflow budgets.
+The local `flow wait` timeout only ends the client wait (exit 3); it leaves the worker running.
+
 `--handoff --text` also lists selected models and the models that answered, recorded commit hashes, application
 and verification state, and the location of each open finding. Plain `status` and `status --handoff` return JSON.
 

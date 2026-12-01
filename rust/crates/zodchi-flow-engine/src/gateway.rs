@@ -21,6 +21,196 @@ use zodchi_core::{
     util::{is_key, sha256_hex, GatewayError, Result},
 };
 
+/// Pin the identity before the private writer workspace can be reclaimed.
+#[allow(clippy::too_many_arguments)]
+fn remember_writer_thread(
+    journal: &mut Journal,
+    cfg: &Config,
+    step: &str,
+    round: u32,
+    attempt: u32,
+    key: &str,
+    job: &Value,
+    dir: &Path,
+) -> Result<()> {
+    let Some(thread_id) = job["threadId"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    if job["keepThread"] != true
+        || journal
+            .events()
+            .iter()
+            .any(|event| event["kind"] == "writer thread" && event["jobKey"] == key)
+    {
+        return Ok(());
+    }
+    let writer_step = journal
+        .events()
+        .iter()
+        .rev()
+        .find(|event| {
+            event["kind"] == "writer turn started"
+                && event["step"] == step
+                && event["attempt"] == attempt
+                && event["round"] == round
+        })
+        .and_then(|event| event["writerStep"].as_str())
+        .unwrap_or(step)
+        .to_owned();
+    journal.append(json!({
+        "kind": "writer thread", "step": step, "writerStep": writer_step,
+        "round": round, "attempt": attempt, "jobKey": key, "threadId": thread_id,
+        "account": job["account"], "codexHome": job["threadCodexHome"],
+        "codexBin": cfg.codex_bin, "jobDir": dir,
+    }))
+}
+
+/// Recover identities from interrupted jobs before their workspace is removed.
+pub fn recover_writer_threads(journal: &mut Journal, cfg: &Config) -> Result<()> {
+    let events = journal.events().to_vec();
+    for intent in events.iter().filter(|event| {
+        event["kind"] == "intent"
+            && event["role"] == agent::ROLE
+            && event["executor"] == "local-gateway"
+    }) {
+        let (Some(step), Some(round), Some(attempt), Some(key)) = (
+            intent["step"].as_str(),
+            intent["round"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            intent["attempt"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+            intent["key"].as_str(),
+        ) else {
+            continue;
+        };
+        let start = events.iter().rev().find(|event| {
+            event["kind"] == "writer turn started"
+                && event["step"] == step
+                && event["round"] == round
+                && event["attempt"] == attempt
+        });
+        let Some(writer_step) = start.and_then(|event| event["writerStep"].as_str()) else {
+            continue;
+        };
+        let root = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event["kind"] == "writer prepared"
+                    && event["step"] == writer_step
+                    && event["round"] == round
+            })
+            .and_then(|event| event["snapshot"]["workspace"].as_str());
+        let Some(root) = root else { continue };
+        if !is_key(key) {
+            continue;
+        }
+        let dir = Path::new(root).join(".agent-tmp/gateway").join(key);
+        if let Some(job) = zodchi_core::job::read_job(&dir) {
+            if job["key"] == key {
+                remember_writer_thread(journal, cfg, step, round, attempt, key, &job, &dir)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn finish_writer_threads(journal: &mut Journal) {
+    match Config::new(None) {
+        Ok(cfg) => {
+            if let Err(error) = recover_writer_threads(journal, &cfg) {
+                eprintln!("Cannot recover writer threads: {}", error.0);
+            }
+        }
+        Err(error) => eprintln!("Cannot load writer thread settings: {}", error.0),
+    }
+    delete_writer_threads(journal, None);
+}
+
+/// Best-effort deletion is never allowed to change the result of a workflow.
+/// A successful outcome is idempotent across continuations and cleanup passes.
+pub fn delete_writer_threads(journal: &mut Journal, filter: Option<(&str, u32)>) {
+    delete_writer_threads_with(journal, filter, zodchi_core::appserver::delete_thread);
+}
+
+fn delete_writer_threads_with(
+    journal: &mut Journal,
+    filter: Option<(&str, u32)>,
+    mut delete: impl FnMut(&Path, &Path, &str) -> zodchi_core::appserver::TurnResult<()>,
+) {
+    let phase = if filter.is_some() { "step" } else { "finish" };
+    let threads: Vec<Value> = journal
+        .events()
+        .iter()
+        .filter(|event| event["kind"] == "writer thread")
+        .filter(|event| {
+            filter
+                .is_none_or(|(step, round)| event["writerStep"] == step && event["round"] == round)
+        })
+        .cloned()
+        .collect();
+    let mut attempted = std::collections::HashSet::new();
+    for thread in threads {
+        let Some(id) = thread["threadId"].as_str() else {
+            continue;
+        };
+        let matching = |event: &Value| {
+            event["threadId"] == id
+                && event["codexHome"] == thread["codexHome"]
+                && event["account"] == thread["account"]
+        };
+        // A newer start after a deletion can legitimately reuse a fixture's thread id.
+        if journal.events().iter().any(|event| {
+            event["kind"] == "writer thread deletion"
+                && matching(event)
+                && (event["deleted"] == true || event["phase"] == phase)
+                && event["seq"].as_u64() > thread["seq"].as_u64()
+        }) {
+            continue;
+        }
+        if !attempted.insert((
+            id.to_string(),
+            thread["codexHome"].to_string(),
+            thread["account"].to_string(),
+        )) {
+            continue;
+        }
+        let outcome = match (thread["codexBin"].as_str(), thread["codexHome"].as_str()) {
+            (Some(bin), Some(home)) if Path::new(home).is_absolute() => {
+                delete(Path::new(bin), Path::new(home), id).map_err(|error| {
+                    match error.rpc.as_ref().and_then(|rpc| rpc["code"].as_i64()) {
+                        Some(code) => format!("Codex rejected thread deletion (RPC {code})."),
+                        None if error.code == "timeout" => "Thread deletion timed out.".to_string(),
+                        None => "Codex thread deletion failed.".to_string(),
+                    }
+                })
+            }
+            _ => Err("The original Codex home is unavailable.".to_string()),
+        };
+        let deleted = outcome.is_ok();
+        let reason = outcome.err().unwrap_or_default();
+        for related in journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer thread" && matching(event))
+        {
+            if let Some(dir) = related["jobDir"].as_str() {
+                let _ =
+                    zodchi_core::job::record_thread_deletion(Path::new(dir), id, deleted, &reason);
+            }
+        }
+        let event = json!({"kind": "writer thread deletion", "step": thread["step"],
+            "writerStep": thread["writerStep"], "round": thread["round"], "attempt": thread["attempt"],
+            "threadId": id, "codexHome": thread["codexHome"], "deleted": deleted,
+            "account": thread["account"],
+            "phase": phase,
+            "reason": if deleted { Value::Null } else { json!(reason) }});
+        if let Err(error) = journal.append(event) {
+            eprintln!("Cannot record writer thread deletion: {}", error.0);
+        }
+    }
+}
+
 pub fn pin_browser(variable: &str, path: &Path) -> std::result::Result<Value, String> {
     if !checks::valid_browser_variable(variable) || !path.is_absolute() {
         return Err("Invalid pinned browser variable or path".into());
@@ -393,6 +583,24 @@ pub fn ask_without_resubmission(
     )
 }
 
+pub fn ask_without_resubmission_normalizing(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Value, CallError> {
+    ask_with(
+        journal,
+        cfg,
+        call,
+        CallOptions {
+            no_resubmission: true,
+            ..Default::default()
+        },
+        validate,
+    )
+}
+
 pub fn ask_normalizing(
     journal: &mut Journal,
     cfg: &Config,
@@ -425,6 +633,90 @@ pub fn ask_budgeted(
     )
 }
 
+pub fn ask_budgeted_normalizing(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    budget: Option<Budget>,
+    browser: Option<&Value>,
+    owner_private_places: &[(String, &str)],
+    validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Value, CallError> {
+    ask_with(
+        journal,
+        cfg,
+        call,
+        CallOptions {
+            budget,
+            browser,
+            owner_private_places,
+            ..Default::default()
+        },
+        validate,
+    )
+}
+
+/// Code-package writers can produce screened source in their answer. Keep the
+/// complete result in a separately pinned receipt, rather than in events.jsonl.
+pub fn ask_budgeted_writer(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    budget: Option<Budget>,
+    browser: Option<&Value>,
+    owner_private_places: &[(String, &str)],
+    validate: impl Fn(&Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Value, CallError> {
+    ask_with(
+        journal,
+        cfg,
+        call,
+        CallOptions {
+            budget,
+            browser,
+            owner_private_places,
+            private_writer_result: true,
+            ..Default::default()
+        },
+        |data| validate(data),
+    )
+}
+
+fn writer_result_is_private(value: &Value, scrubber: &input_common::Scrubber) -> bool {
+    match value {
+        Value::String(text) => scrubber.input_withholdings(text).next().is_some(),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| writer_result_is_private(value, scrubber)),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            scrubber.input_withholdings(key).next().is_some()
+                || writer_result_is_private(value, scrubber)
+        }),
+        _ => false,
+    }
+}
+
+fn screen_writer_metadata(
+    value: &mut Value,
+    scrubber: &input_common::Scrubber,
+    owner_private_places: &[(String, &str)],
+) {
+    match value {
+        Value::String(text) => {
+            let withheld: Vec<_> = scrubber.input_withholdings(text).collect();
+            let screened = input_common::Scrubber::redact_lines(text, &withheld);
+            *text = scrubber.text(&screened, owner_private_places);
+        }
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| screen_writer_metadata(value, scrubber, owner_private_places)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| screen_writer_metadata(value, scrubber, owner_private_places)),
+        _ => {}
+    }
+}
+
 pub fn ask_decision(
     journal: &mut Journal,
     cfg: &Config,
@@ -453,6 +745,7 @@ struct CallOptions<'a> {
     local: Option<LocalMode<'a>>,
     scrub: Option<&'a dyn Fn(&str) -> String>,
     no_resubmission: bool,
+    private_writer_result: bool,
 }
 
 fn ask_with(
@@ -577,6 +870,7 @@ fn run_call(
         local,
         scrub,
         no_resubmission,
+        private_writer_result,
     } = options;
     let Call {
         id,
@@ -590,7 +884,22 @@ fn run_call(
     } = call;
     let attempt = journal.attempt(step);
     if let Some(done) = journal.last("done", step, attempt) {
-        return Ok(Step::Done(done["result"].clone()));
+        let result = &done["result"];
+        if private_writer_result && result["writerReceipt"].is_object() {
+            let receipt = &result["writerReceipt"];
+            let restored = receipt["file"]
+                .as_str()
+                .filter(|file| file.starts_with("writer-results/") && !file.contains(".."))
+                .and_then(|file| journal.read_value(file))
+                .filter(|value| receipt["sha256"] == sha256_hex(value.to_string()))
+                .ok_or_else(|| CallError::Stop {
+                    at: format!("unknown outcome at {step}"),
+                    reason: "The saved writer result is missing or does not match its receipt."
+                        .into(),
+                })?;
+            return Ok(Step::Done(restored));
+        }
+        return Ok(Step::Done(result.clone()));
     }
     let stop = |at: &str, reason| CallError::Stop {
         at: format!("{at} at {step}"),
@@ -737,7 +1046,24 @@ fn run_call(
             json!({ "role": request_role, "prompt": prompt })
         };
         if stored["role"]["mode"] == "work" {
-            stored["keepThread"] = json!(false);
+            stored["keepThread"] = json!(agent_writer);
+        }
+        if agent_writer {
+            if let Some(continuation) = journal.last("writer continuation", step, attempt) {
+                if continuation["round"] != round {
+                    return Err(stop(
+                        "writer continuation",
+                        "The preceding writer job belongs to a different round.".into(),
+                    ));
+                }
+                let predecessor = continuation["jobKey"].as_str().ok_or_else(|| {
+                    stop(
+                        "writer continuation",
+                        "The preceding writer job is missing.".into(),
+                    )
+                })?;
+                stored["resume"] = json!(predecessor);
+            }
         }
         allow_credits(exec.as_ref(), cfg, &mut stored);
         let guard = if let Some(writer) = writer
@@ -852,6 +1178,45 @@ fn run_call(
                 exec.name()
             )));
         }
+        if agent_writer {
+            let dir = writer_workspace
+                .expect("agent writer workspace")
+                .join(".agent-tmp/gateway")
+                .join(&key);
+            remember_writer_thread(journal, cfg, step, round, attempt, &key, &fin, &dir)
+                .map_err(infra)?;
+            let turns = fin["turns"]
+                .as_array()
+                .or_else(|| fin["result"]["turns"].as_array());
+            for turn in turns.into_iter().flatten() {
+                if !journal.events().iter().any(|event| {
+                    event["kind"] == "writer turn receipt"
+                        && event["jobKey"] == key
+                        && event["turn"]["turnId"] == turn["turnId"]
+                }) {
+                    journal
+                        .append(json!({
+                            "kind": "writer turn receipt", "step": step, "round": round,
+                            "attempt": attempt, "jobKey": key, "turn": turn, "threadId": fin["threadId"],
+                        }))
+                        .map_err(infra)?;
+                }
+            }
+            if let Some(reason) = fin["compactionRecovery"].as_str() {
+                if !journal
+                    .events()
+                    .iter()
+                    .any(|event| event["kind"] == "writer turn warning" && event["jobKey"] == key)
+                {
+                    journal
+                        .append(json!({
+                            "kind": "writer turn warning", "step": step, "round": round,
+                            "attempt": attempt, "jobKey": key, "compactionRecovery": reason,
+                        }))
+                        .map_err(infra)?;
+                }
+            }
+        }
         if guard["mode"] == "native" {
             crate::boundary::cut(&format!("writer guard completed {step}"));
             writer_guard::collect(journal).map_err(guard_error)?;
@@ -888,6 +1253,16 @@ fn run_call(
             record_safety_block(journal, step, attempt, &key, &pick.provider).map_err(infra)?;
             return Err(stop("provider safety", SAFETY_MESSAGE.into()));
         }
+        if status == "suspect" {
+            return Err(stop(
+                "gateway suspect",
+                format!(
+                    "job {key} returned a suspect answer: {}. Reason: {}",
+                    fin["result"]["text"].as_str().unwrap_or("<unavailable>"),
+                    fin["suspectReason"]
+                ),
+            ));
+        }
         if status == "limited" {
             let executor = exec.name();
             let detail = fin["error"]
@@ -900,7 +1275,7 @@ fn run_call(
                 pick.name(), pick.effort,
             )));
         }
-        let data = if status == "succeeded" {
+        let mut data = if status == "succeeded" {
             let mut data = fin["result"]["data"].clone();
             if decision.is_some() && data.is_object() {
                 data["inputTokens"] = fin["tokens"]["inputTokens"].clone();
@@ -958,7 +1333,36 @@ fn run_call(
                 format!("job {key}: {}", fin["error"].as_str().unwrap_or(status)),
             ));
         };
-        let mut done = json!({ "kind": "done", "step": step, "round": round, "attempt": attempt, "key": key, "result": data });
+        let writer_scrubber = if private_writer_result {
+            Some(input_common::Scrubber::new(cfg).map_err(infra)?)
+        } else {
+            None
+        };
+        let result = if writer_scrubber
+            .as_ref()
+            .is_some_and(|scrubber| writer_result_is_private(&data, scrubber))
+        {
+            let mut saved = data.clone();
+            let scrubber = writer_scrubber.as_ref().expect("private writer scrubber");
+            for field in ["summary", "questions", "unverified"] {
+                if let Some(value) = saved.get_mut(field) {
+                    screen_writer_metadata(value, scrubber, owner_private_places);
+                }
+            }
+            let file = format!("writer-results/{}.json", slug(&base));
+            journal.write_value(&file, &saved).map_err(infra)?;
+            let visible = json!({
+                "status": saved["status"], "summary": saved["summary"],
+                "questions": saved["questions"],
+                "writerReceipt": { "file": file, "sha256": sha256_hex(saved.to_string()) },
+            });
+            // Return the same screened metadata on the first call and replay.
+            data = saved;
+            visible
+        } else {
+            data.clone()
+        };
+        let mut done = json!({ "kind": "done", "step": step, "round": round, "attempt": attempt, "key": key, "result": result });
         if let Some(credits) = credits {
             done["credits"] = credits;
         }
@@ -970,6 +1374,193 @@ fn run_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_identities_survive_missing_workspaces_and_limit_step_deletion() {
+        let root = checks::temp_dir("test", "writer-delete-journal").unwrap();
+        let mut journal =
+            Journal::create(&root, "deletion-scope", &json!({"workflow":"fixture"})).unwrap();
+        for (step, key, thread) in [
+            ("write", "one", "thread-one"),
+            ("write", "two", "thread-one"),
+            ("close", "three", "thread-two"),
+        ] {
+            journal.append(json!({"kind":"writer thread", "step":step, "writerStep":step,
+                "attempt":1, "round":0, "jobKey":key, "threadId":thread, "account":"fixture",
+                "codexHome":root, "codexBin":root.join("unused"), "jobDir":root.join("gone").join(key)})).unwrap();
+        }
+        let mut deleted = Vec::new();
+        delete_writer_threads_with(&mut journal, Some(("write", 0)), |_, home, id| {
+            assert_eq!(home, root.as_path());
+            deleted.push(id.to_string());
+            Ok(())
+        });
+        assert_eq!(deleted, vec!["thread-one".to_string()]);
+        delete_writer_threads_with(&mut journal, None, |_, home, id| {
+            assert_eq!(home, root.as_path());
+            deleted.push(id.to_string());
+            Ok(())
+        });
+        assert_eq!(
+            deleted,
+            vec!["thread-one".to_string(), "thread-two".to_string()]
+        );
+        assert_eq!(
+            journal
+                .events()
+                .iter()
+                .filter(|event| event["kind"] == "writer thread deletion")
+                .count(),
+            2
+        );
+        checks::remove(&root);
+    }
+
+    #[test]
+    fn deletion_failures_are_recorded_on_the_job_and_journal() {
+        let root = checks::temp_dir("test", "writer-delete-failures").unwrap();
+        for (index, kind) in ["failed", "timeout", "unknown-method"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut journal = Journal::create(
+                &root,
+                &format!("deletion-{index}"),
+                &json!({"workflow":"fixture"}),
+            )
+            .unwrap();
+            let dir = root.join(format!("job-{index}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("final.json"),
+                json!({"key":"job", "keepThread":true,
+                "threadId":"thread", "status":"succeeded"})
+                .to_string(),
+            )
+            .unwrap();
+            journal
+                .append(
+                    json!({"kind":"writer thread", "step":"write", "writerStep":"write",
+                "attempt":1, "round":0, "jobKey":"job", "threadId":"thread", "codexHome":root,
+                "codexBin":root.join("unused"), "jobDir":dir}),
+                )
+                .unwrap();
+            delete_writer_threads_with(&mut journal, Some(("write", 0)), |_, _, _| {
+                let mut error = zodchi_core::appserver::TurnFailed::new(
+                    if kind == "timeout" {
+                        "timeout"
+                    } else {
+                        "failed"
+                    },
+                    "fixture failure",
+                );
+                if kind == "unknown-method" {
+                    error.rpc = Some(json!({"code": -32601, "message": "unknown method"}));
+                }
+                Err(error)
+            });
+            let event = journal.events().last().unwrap();
+            assert_eq!(event["kind"], "writer thread deletion");
+            assert_eq!(event["deleted"], false);
+            let reason = event["reason"].as_str().unwrap();
+            assert!(!reason.is_empty());
+            if kind == "unknown-method" {
+                assert!(reason.contains("-32601"));
+            }
+            if kind == "timeout" {
+                assert!(reason.contains("timed out"));
+            }
+            let job = zodchi_core::job::read_job(&dir).unwrap();
+            assert_eq!(job["threadDeleted"], false);
+            assert_eq!(job["threadDeleteReason"], reason);
+            delete_writer_threads_with(&mut journal, Some(("write", 0)), |_, _, _| {
+                panic!("duplicate deletion")
+            });
+        }
+        checks::remove(&root);
+    }
+
+    #[test]
+    fn ordinary_gateway_replays_done_events_without_interpreting_writer_receipts() {
+        let root = checks::temp_dir("test", "gateway-default-replay").unwrap();
+        let cfg = Config {
+            root: Some(root.clone()),
+            jobs_dir: Some(root.join("jobs")),
+            home: root.clone(),
+            roles_dir: root.join("roles"),
+            codex_bin: root.join("unused"),
+            accounts: Vec::new(),
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let mut journal =
+            Journal::create(&root, "ordinary-replay", &json!({"workflow":"research"})).unwrap();
+        let data =
+            json!({"answer":"ordinary result", "writerReceipt":{"file":"not-a-private-receipt"}});
+        journal
+            .append(json!({"kind":"done", "step":"write", "attempt":1, "round":0, "result":data}))
+            .unwrap();
+        let pick = Pick {
+            provider: "codex".into(),
+            model: "fixture".into(),
+            effort: "low".into(),
+            account: String::new(),
+        };
+        let schema = Value::Null;
+        let call = || Call {
+            id: "ordinary-replay",
+            step: "write",
+            round: 0,
+            role: WRITER_GATEWAY_ROLE,
+            pick: &pick,
+            schema: &schema,
+            prompt: String::new(),
+            writer_workspace: None,
+        };
+        let before = journal.events().to_vec();
+        let replay = match ask_budgeted(&mut journal, &cfg, call(), None, None, &[], |_| Ok(())) {
+            Ok(value) => value,
+            Err(_) => panic!("default gateway did not replay its existing result"),
+        };
+        assert_eq!(replay, data);
+        assert_eq!(journal.events(), before.as_slice());
+
+        let legacy = json!({"status":"done", "summary":"legacy writer result", "changes":[]});
+        let mut old =
+            Journal::create(&root, "legacy-writer", &json!({"workflow":"code-package"})).unwrap();
+        old.append(json!({"kind":"done", "step":"write", "attempt":1, "round":0, "result":legacy}))
+            .unwrap();
+        let legacy_call = Call {
+            id: "legacy-writer",
+            ..call()
+        };
+        let replay =
+            match ask_budgeted_writer(&mut old, &cfg, legacy_call, None, None, &[], |_| Ok(())) {
+                Ok(value) => value,
+                Err(_) => panic!("writer gateway did not replay a legacy result"),
+            };
+        assert_eq!(replay, legacy);
+        checks::remove(&root);
+    }
+
+    #[test]
+    fn writer_metadata_keeps_question_structure_and_screens_whole_blocks() {
+        let scrubber = input_common::Scrubber::with_private_words("");
+        let begin = ["-----BEGIN ", "PRIVATE", " KEY-----"].concat();
+        let end = ["-----END ", "PRIVATE", " KEY-----"].concat();
+        let inner = "fixture material inside the block";
+        let mut questions = json!([{
+            "id": "choice", "text": format!("{begin}\n{inner}\n{end}"),
+            "options": ["first", "second"]
+        }]);
+        screen_writer_metadata(&mut questions, &scrubber, &[]);
+        assert_eq!(questions[0]["id"], "choice");
+        assert_eq!(questions[0]["options"], json!(["first", "second"]));
+        let text = questions[0]["text"].as_str().unwrap();
+        assert!(!text.contains(&begin));
+        assert!(!text.contains(inner));
+        assert!(!text.contains(&end));
+    }
 
     #[test]
     fn writer_config_merges_the_environment_and_appends_only_the_writer_cache() {

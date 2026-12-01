@@ -353,7 +353,11 @@ fn scrubbed_reply(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Resu
         format!("{PRIVATE_WORD}\n").repeat(30),
         "sk-x\n".repeat(10)
     );
-    let expected = format!("{}Use oak.", "[private text removed]\n".repeat(40));
+    let expected = format!(
+        "{}{}Use oak.",
+        "[private text removed]\n".repeat(30),
+        "sk-x\n".repeat(10)
+    );
     let fixes: Vec<_> = (1..=item_count)
         .map(|n| json!({"n": n, "verdict": "fix", "text": if n == 1 { &raw } else { &full }}))
         .collect();

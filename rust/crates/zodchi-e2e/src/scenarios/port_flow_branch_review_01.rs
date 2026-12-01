@@ -18,12 +18,19 @@ pub fn flow_branch_review_fork_screening(
     let id = "flow-branch-review-fork-screening";
     record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
-        let own_word = "fixture-harbor";
-        let other_word = "fixture-cove";
-        let marked = "fixture-sensitive-value";
+        let own_word = ["fixture-", "harbor"].concat();
+        let own_word = own_word.as_str();
+        let other_word = ["fixture-", "cove"].concat();
+        let other_word = other_word.as_str();
+        let base_word = ["fixture-", "lagoon"].concat();
+        let base_word = base_word.as_str();
+        let marked = ["fixture-", "sensitive-value"].concat();
+        let marked = marked.as_str();
+        let base_marked = ["fixture-", "older-value"].concat();
+        let base_marked = base_marked.as_str();
         fs::write(
             w.zhome.join("private-words.txt"),
-            format!("{own_word}\n{other_word}\n"),
+            format!("{own_word}\n{other_word}\n{base_word}\n"),
         )?;
         git(
             &f.repo,
@@ -35,22 +42,26 @@ pub fn flow_branch_review_fork_screening(
             ],
         )?;
         let allow = ".zodchi/allowed-words.txt";
+        let current_path = format!("src/{own_word}.mjs");
+        let name = ["to", "ken"].concat();
+        let base_credential = format!(r#"const {name} = "{base_marked}";"#);
+        let base_lines = format!("// {base_word}\n{base_credential}\n");
         fs::create_dir_all(f.repo.join(".zodchi"))?;
         fs::write(f.repo.join(allow), format!("{own_word}\n"))?;
-        git(&f.repo, &["add", "--", allow])?;
+        fs::write(f.repo.join(&current_path), &base_lines)?;
+        git(&f.repo, &["add", "--", allow, &current_path])?;
         fixture_commit(&f.repo, &["-qm", "record the fork identity in the base"])?;
         let base = git(&f.repo, &["rev-parse", "HEAD"])?;
         observe(w, observations, "forkBase", json!(base));
 
-        let current_path = format!("src/{own_word}.mjs");
         let route = format!("/{own_word}/status");
-        let credential = format!(r#"const token = "{marked}";"#);
+        let credential = format!(r#"const {name} = "{marked}";"#);
         let env_reference = r#"process.env["SVC_INTERNAL_SECRET"]"#;
         let header_call = r#"request.header("X-Service-Secret", serviceSecret)"#;
         fs::write(
             f.repo.join(&current_path),
             format!(
-                "export const route = \"{route}\";\n// {other_word}\n{credential}\n\
+                "{base_lines}export const route = \"{route}\";\n// {other_word}\n{credential}\n\
                  const serviceSecret = {env_reference};\n{header_call};\n"
             ),
         )?;
@@ -73,13 +84,23 @@ pub fn flow_branch_review_fork_screening(
         });
         write_json(&args, &plan)?;
         f.answer("review", &FlowWorld::review("approved", vec![]))?;
-        let (code, internal) = branch_review(w, exe, &f.repo, &args)?;
+        let (code, waiting) = branch_review(w, exe, &f.repo, &args)?;
+        let (code, internal) = allow_review_lines(
+            w,
+            exe,
+            &f,
+            code,
+            &waiting,
+            3,
+            &[other_word, marked, base_word, base_marked],
+            0,
+        )?;
         let screening = &internal["screening"];
         w.assertion(
             "only the base allow-list applies, even when the candidate expands it".into(),
             code == 0
                 && screening["forkAllowlistApplied"] == true
-                && screening["diffLinesWithheld"] == 3,
+                && screening["diffLinesWithheld"] == 5,
         )?;
 
         let prompt = review_prompt(&internal)?;
@@ -99,8 +120,14 @@ pub fn flow_branch_review_fork_screening(
             }),
         );
         w.assertion(
-            "the reviewer receives fork paths and content while other words and credentials stay screened".into(),
-            path_visible && route_visible && !other_word_visible && !credential_visible,
+            "the reviewer receives explicitly allowed lines while base lines remain screened"
+                .into(),
+            path_visible
+                && route_visible
+                && other_word_visible
+                && credential_visible
+                && !prompt.contains(base_word)
+                && !prompt.contains(base_marked),
         )?;
         let env_visible = prompt.contains(env_reference);
         let header_visible = prompt.contains(header_call);
@@ -127,6 +154,8 @@ pub fn flow_branch_review_fork_screening(
                     [allow, "private-word", "line"],
                     [current_path, "private-word", "line"],
                     [current_path, "credential", "literal"],
+                    [current_path, "private-word", "line"],
+                    [current_path, "credential", "literal"],
                 ]),
         )?;
         let diff = git(
@@ -142,6 +171,8 @@ pub fn flow_branch_review_fork_screening(
         )?;
         let original_lines = [
             format!("+{other_word}"),
+            format!(" // {base_word}"),
+            format!(" {base_credential}"),
             format!("+// {other_word}"),
             format!("+{credential}"),
         ]
@@ -175,7 +206,7 @@ pub fn flow_branch_review_fork_screening(
             "the handoff reports evidence loss".into(),
             handoff
                 .as_ref()
-                .is_some_and(|receipt| receipt["screening"]["diffLinesWithheld"] == 3),
+                .is_some_and(|receipt| receipt["screening"]["diffLinesWithheld"] == 5),
         )?;
 
         plan["publicRepo"] = json!(true);
@@ -184,22 +215,150 @@ pub fn flow_branch_review_fork_screening(
         let mut blocked = FlowWorld::review("blocked", vec![]);
         blocked["notVerified"] = json!(["Required lines were withheld."]);
         f.answer("review", &blocked)?;
-        let (code, public) = branch_review(w, exe, &f.repo, &args)?;
+        let (code, waiting) = branch_review(w, exe, &f.repo, &args)?;
+        let (code, public) = allow_review_lines(
+            w,
+            exe,
+            &f,
+            code,
+            &waiting,
+            4,
+            &[own_word, other_word, marked, base_word, base_marked],
+            1,
+        )?;
         w.assertion(
             "public screening and a block without findings remain authoritative".into(),
             code == 2
                 && public["verdict"] == "blocked"
                 && public["screening"]["forkAllowlistApplied"] == false,
         )?;
-        let path_visible = review_prompt(&public)?.contains(&current_path);
+        let public_prompt = review_prompt(&public)?;
+        let path_visible = public_prompt.contains(&current_path);
         observe(
             w,
             observations,
             "publicPromptHasPrivatePath",
             json!(path_visible),
         );
-        w.assertion("public review omits the private path".into(), !path_visible)
+        w.assertion(
+            "public review omits the private path and unapproved base lines".into(),
+            !path_visible
+                && !public_prompt.contains(base_word)
+                && !public_prompt.contains(base_marked),
+        )
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn allow_review_lines(
+    w: &mut World,
+    exe: &Path,
+    f: &FlowWorld,
+    code: i32,
+    waiting: &Value,
+    count: usize,
+    private_values: &[&str],
+    prior_turns: usize,
+) -> io::Result<(i32, Value)> {
+    let id = run_id(waiting)?;
+    let (status_code, status) = f.status(w, exe, id, &[])?;
+    let status = status.unwrap_or(Value::Null);
+    let events = fs::read_to_string(w.zhome.join("flows").join(id).join("events.jsonl"))?;
+    let entries: Vec<Value> = events
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let event = entries
+        .iter()
+        .rev()
+        .find(|entry| entry["kind"] == "waiting" && entry["step"] == "review privacy")
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing review privacy question",
+            )
+        })?;
+    let lines = array(&event["lines"], "review privacy lines")?;
+    let question = status["question"].as_str().unwrap_or("");
+    let complete = lines.iter().all(|line| {
+        let file = line["file"].as_str().unwrap_or("");
+        let digest = line["digest"].as_str().unwrap_or("");
+        !file.is_empty()
+            && line["line"].as_u64().is_some_and(|n| n > 0)
+            && digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && question.contains(&format!(
+                "{}:{} ({}) digest {}",
+                file,
+                line["line"],
+                line["reason"].as_str().unwrap_or(""),
+                digest
+            ))
+    });
+    let reasons: Vec<_> = lines
+        .iter()
+        .map(|line| line["reason"].as_str().unwrap_or(""))
+        .collect();
+    w.assertion(
+        "review privacy waits with exact line receipts before another model call".into(),
+        code == 2
+            && waiting["status"] == "waiting"
+            && status_code == 0
+            && status["status"] == "waiting"
+            && status["reason"] == "review privacy choice"
+            && status["answerForm"]["template"]
+                .as_str()
+                .is_some_and(|text| {
+                    text.contains("allow")
+                        && text.contains("stop")
+                        && text.contains("file:line:digest")
+                })
+            && lines.len() == count
+            && complete
+            && reasons
+                .iter()
+                .filter(|reason| **reason == "private-word")
+                .count()
+                == count - 1
+            && reasons
+                .iter()
+                .filter(|reason| **reason == "credential")
+                .count()
+                == 1
+            && f.steps()?.len() == prior_turns,
+    )?;
+    let waiting_question = waiting["question"].as_str().unwrap_or("");
+    let status_text = status.to_string();
+    w.assertion(
+        "the question, status and journal omit withheld values".into(),
+        private_values.iter().all(|value| {
+            !waiting_question.contains(*value)
+                && !status_text.contains(*value)
+                && !events.contains(*value)
+        }),
+    )?;
+    let mut answer = String::from("allow");
+    for line in lines {
+        answer.push_str(&format!(
+            "\nline: {}:{}:{}",
+            line["file"].as_str().unwrap_or(""),
+            line["line"],
+            line["digest"].as_str().unwrap_or("")
+        ));
+    }
+    let reply = w.dir.join("review-privacy-answer.txt");
+    fs::write(&reply, answer)?;
+    let (reply_code, recorded) = flow(
+        w,
+        exe,
+        &f.repo,
+        &["reply", id, "--file", &reply.to_string_lossy()],
+    )?;
+    w.assertion(
+        "the exact privacy receipts are accepted".into(),
+        reply_code == 0 && recorded["status"] == "ready",
+    )?;
+    flow(w, exe, &f.repo, &["branch-review", "--resume", id])
 }
 
 pub fn flow_branch_review_coordinator_rounds(

@@ -16,7 +16,15 @@ pub(crate) use package::start_child;
 pub(super) const ENTRY: Entry = Entry {
     dry_run: Some(|args| package::dry_run(args, require_workflow)),
     status: StatusHooks {
-        details: Some(package::credits),
+        details: Some(|run, events, result| {
+            package::credits(
+                run,
+                events,
+                result,
+                input::MAX_TEXT_CHARS,
+                input::MAX_INPUT_BYTES,
+            )
+        }),
         ..NO_STATUS
     },
     handle_reply: Some(handle_reply),
@@ -71,9 +79,73 @@ fn handle_reply(journal: &mut Journal, target: &ReplyRun<'_>, reply: &Reply<'_>)
             read_input: input::read_input,
             private_places: input::private_places,
             record_answer: input::record_answer,
+            max_chars: input::MAX_TEXT_CHARS,
+            max_bytes: input::MAX_INPUT_BYTES,
         },
         |journal, file, approval| {
             input::record_standard_reply(journal, target, file, reply, ReplyPolicy::TEXT, approval)
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn code_package_file_forms_use_reply_input_limits() {
+        let run = json!({"workflow": "code-package", "inputs": {"args": {"isolated": true}}});
+        for waiting in [
+            json!({"reason": "writer continuation limit", "question": "grant"}),
+            json!({"reason": "check fix limit", "question": "grant fixes"}),
+            json!({"reason": "writer no progress", "question": "progress"}),
+            json!({"reason": "not-converging", "question": "convergence"}),
+            json!({"reason": "review round limit", "question": "round limit"}),
+            json!({"reason": "review gaps", "question": "gaps", "gaps": [{"id": "g1-1"}]}),
+            json!({"reason": "scope", "question": "scope", "scope": ["extra.txt"]}),
+            json!({"reason": "protected change", "question": "protected", "scope": ["tests/x"]}),
+            json!({"reason": "writer question", "question": "question"}),
+            json!({"reason": "candidate privacy choice", "question": "privacy"}),
+        ] {
+            let mut event = waiting;
+            event["kind"] = json!("waiting");
+            let mut status = json!({"runId": "run", "status": "waiting"});
+            (ENTRY.status.details.unwrap())(&run, &[event], &mut status);
+            let form = &status["answerForm"];
+            assert_eq!(form["maxChars"], input::MAX_TEXT_CHARS, "{form}");
+            assert_eq!(form["maxBytes"], input::MAX_INPUT_BYTES, "{form}");
+            let rendered = form.to_string();
+            assert!(
+                rendered.contains(&input::MAX_TEXT_CHARS.to_string()),
+                "{form}"
+            );
+            assert!(
+                rendered.contains(&input::MAX_INPUT_BYTES.to_string()),
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn privacy_form_separates_file_contents_from_command_arguments() {
+        let run = json!({"workflow": "code-package", "inputs": {"args": {"isolated": true}}});
+        let event =
+            json!({"kind": "waiting", "reason": "candidate privacy choice", "question": "privacy"});
+        let mut status = json!({"runId": "run", "status": "waiting"});
+        (ENTRY.status.details.unwrap())(&run, &[event], &mut status);
+        let form = &status["answerForm"];
+        assert_eq!(form["options"], json!(["allow", "revise"]));
+        assert_eq!(form["flags"], json!([]));
+        assert_eq!(form["command"], "zodchi flow reply run --file <answer.txt>");
+        assert_eq!(
+            form["closeCommand"],
+            json!(["zodchi", "flow", "close", "run", "--reason", "<text>"])
+        );
+        let template = form["template"].as_str().unwrap();
+        assert!(template.contains("line: <file:line:digest> (required, repeatable)"));
+        assert!(template.contains("line: <file:line> (required, repeatable)"));
+        assert!(template.contains(&input::MAX_TEXT_CHARS.to_string()));
+        assert!(template.contains(&input::MAX_INPUT_BYTES.to_string()));
+    }
 }

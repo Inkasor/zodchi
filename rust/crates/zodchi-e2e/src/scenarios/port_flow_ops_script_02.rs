@@ -1219,6 +1219,49 @@ fn rejected_repair(
         &tools.overrides(),
     )?;
     w.assertion(
+        "a review at the round limit leaves the parent waiting for its child".into(),
+        code == 2
+            && handoff["status"] == "waiting-repair"
+            && field(&handoff, "childRunId").is_ok()
+            && contains(&handoff["next"], "Resolve or resume"),
+    )?;
+    let child_id = field(&handoff, "childRunId")?;
+    let (code, child_status) = f.status(w, exe, child_id, &[])?;
+    let child_status = child_status.unwrap_or(Value::Null);
+    w.assertion(
+        "the child asks the owner to resolve the review limit".into(),
+        code == 0
+            && child_status["status"] == "waiting"
+            && child_status["reason"] == "review round limit"
+            && contains(&child_status["question"], "After 1 review rounds")
+            && contains(&child_status["question"], "close command")
+            && contains(&child_status["answerForm"]["template"], "expert"),
+    )?;
+    let (code, closed) = f.command(
+        w,
+        exe,
+        &[
+            "close".into(),
+            child_id.into(),
+            "--reason".into(),
+            "Owner stopped the repair".into(),
+        ],
+        &tools.overrides(),
+    )?;
+    w.assertion(
+        "the owner closes the non-approved child".into(),
+        code == 0 && closed.unwrap_or(Value::Null)["status"] == "closed",
+    )?;
+    let parent_id = field(&handoff, "runId")?;
+    let (code, handoff) = ops(
+        w,
+        exe,
+        Some(&f.repo),
+        "--resume",
+        parent_id,
+        &tools.overrides(),
+    )?;
+    w.assertion(
         "a finished non-approved review hands control to the owner with its reason".into(),
         code == 2
             && handoff["status"] == "waiting"
@@ -1298,37 +1341,82 @@ fn child_check_failure(
     )?;
     let dir = flows(w);
     let child_id = field(&handoff, "childRunId")?;
-    let child = read_json(&dir.join(child_id).join("result.json"))?;
-    let rows = events(&dir.join(field(&handoff, "runId")?))?;
-    let waiting = rows.iter().find(|row| row["kind"] == "waiting");
+    let (status_code, child) = f.status(w, exe, child_id, &[])?;
+    let child = child.unwrap_or(Value::Null);
+    let child_rows = events(&dir.join(child_id))?;
+    let checks = event(&child_rows, "done", Some("checks 1"))?;
+    let evidence = checks["result"]["evidence"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing child check evidence"))?;
     observe(
         w,
         observations,
         "childCheckFailureHandoff",
         json!({
-            "childRunId": child_id, "childResult": child, "waiting": waiting
+            "childRunId": child_id, "childStatus": child, "checks": checks
         }),
     );
     w.assertion(
-        "terminal child check failure explains the logs and uncommitted work".into(),
+        "child check failure waits with evidence and uncommitted work".into(),
         code == 2
-            && handoff["status"] == "waiting"
-            && child["stoppedAt"]
+            && handoff["status"] == "waiting-repair"
+            && status_code == 0
+            && child["status"] == "waiting"
+            && child["reason"] == "check fix limit"
+            && contains(&child["question"], "project.checks #1 exit 7")
+            && contains(&child["answerForm"]["template"], "fix <1..5>")
+            && contains(
+                &child["answerForm"]["template"],
+                "direction: <one sentence>",
+            )
+            && evidence.len() == 1
+            && evidence[0]["source"] == "project.checks"
+            && evidence[0]["exitCode"] == 7
+            && evidence[0]["log"]
                 .as_str()
-                .is_some_and(|step| step.starts_with("checks"))
-            && contains(&child["next"], "verification.evidence")
-            && contains(&child["next"], "work tree"),
+                .is_some_and(|path| Path::new(path).is_file())
+            && fs::read_to_string(f.repo.join(SCRIPT))? == FIXED
+            && !git(&f.repo, &["status", "--porcelain"])?.is_empty(),
+    )?;
+    let (code, closed) = f.command(
+        w,
+        exe,
+        &[
+            "close".into(),
+            child_id.into(),
+            "--reason".into(),
+            "Owner stopped the failed check".into(),
+        ],
+        &[],
+    )?;
+    w.assertion(
+        "the owner closes the child with failed checks".into(),
+        code == 0 && closed.unwrap_or(Value::Null)["status"] == "closed",
+    )?;
+    let parent_id = field(&handoff, "runId")?;
+    let (code, handoff) = ops(
+        w,
+        exe,
+        Some(&f.repo),
+        "--resume",
+        parent_id,
+        &[("ZODCHI_BASH", "")],
+    )?;
+    let rows = events(&dir.join(parent_id))?;
+    w.assertion(
+        "the parent hands the closed child back to the owner".into(),
+        code == 2 && handoff["status"] == "waiting" && handoff["childRunId"] == child_id,
     )?;
     equal(
         w,
-        "response preserves child check recovery instructions",
+        "response preserves the owner's child-close reason",
         handoff["reason"].clone(),
-        child["next"].clone(),
+        json!("Owner stopped the failed check"),
     )?;
     equal(
         w,
-        "journal preserves child check recovery instructions",
+        "journal preserves the owner's child-close reason",
         event(&rows, "waiting", None)?["reason"].clone(),
-        child["next"].clone(),
+        json!("Owner stopped the failed check"),
     )
 }

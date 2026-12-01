@@ -20,7 +20,8 @@ use zodchi_flow_engine::{
     journal::{self, Journal},
     models::{self, Pick},
     package_source::Source,
-    patch, review_contract, review_source,
+    patch, review_contract,
+    review_source::{self, DIFF_ARGS},
     verify::{self, ProjectSettings},
     Exit,
 };
@@ -28,8 +29,8 @@ use zodchi_flow_engine::{
 pub const NAME: &str = "branch-review";
 const VERSION: &str = "2";
 const VERSION_ONE_DIGEST: &str = "637c33df2680a4cc321421dd523d45430dc8a5a01246ee25fea9451553f395a1";
-const DIFF_ARGS: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
 const VERIFY_STEP: &str = "verify";
+const PRIVACY_STEP: &str = "review privacy";
 const MAX_ROUNDS: u64 = 3;
 const PROMPT_RESERVE: usize = 1024;
 const START_COMMAND: &str = "zodchi flow branch-review --args <file.json>";
@@ -95,6 +96,103 @@ fn review_models(
     Ok(pair)
 }
 
+// Preview the same ordered candidates without asking either provider for availability.
+fn preview_models(
+    table: &Map<String, Value>,
+    authors: &[String],
+    architecture: bool,
+    cfg: &Config,
+) -> Result<Map<String, Value>> {
+    let mut pair = Map::new();
+    let mut earlier: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut unconfirmed: Vec<String> = Vec::new();
+    for review in review_steps(architecture) {
+        let role = review.model_role;
+        let candidates = models::candidates(table, role).map_err(|reason| {
+            GatewayError(
+                format!("{reason} {}", unconfirmed.join(" "))
+                    .trim_end()
+                    .to_string(),
+            )
+        })?;
+        let source = table["@sources"][role]
+            .as_str()
+            .unwrap_or("the provided role table");
+        if candidates.is_empty() {
+            return fail(format!("No candidate for {role}. {source} supplies an empty candidates list. Configure args.models.{role}.candidates. {}", unconfirmed.join(" ")).trim_end());
+        }
+        let first = skipped.len();
+        let mut chosen = None;
+        let mut possible = Vec::new();
+        for pick in candidates {
+            let reason = if !matches!(pick.provider.as_str(), "codex" | "claude") {
+                Some(
+                    "not a Codex or Claude candidate: provider must be codex or claude".to_string(),
+                )
+            } else if pick.model.is_empty() {
+                Some("candidate is missing a model name".to_string())
+            } else if authors.contains(&pick.name())
+                || earlier
+                    .iter()
+                    .any(|(_, names)| names.iter().all(|name| name == &pick.name()))
+            {
+                Some("requires a model distinct from the authors and earlier reviewers".to_string())
+            } else if let Err(error) = load_role(cfg, review.gateway_role, &Overrides::default()) {
+                Some(error.0)
+            } else if pick.provider == "claude" && table[models::CLAUDE_ENTRY]["enabled"] != true {
+                Some("Claude is not an executor of this run: not enabled (\"claude\": true in flow.json in the Zodchi home)".to_string())
+            } else if pick.provider == "claude"
+                && !(pick.model.len() <= 64
+                    && pick.model.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && pick
+                        .model
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)))
+            {
+                Some(
+                    "a Claude candidate needs a plain model name (letters, digits, . - _)"
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                if chosen.is_none() {
+                    skipped.push(format!(
+                        "{role} {}: {reason} (role source: {source})",
+                        pick.name()
+                    ));
+                }
+            } else {
+                let name = pick.name();
+                let conditional = earlier
+                    .iter()
+                    .find(|(_, names)| names.contains(&name))
+                    .map(|(earlier_role, _)| format!("{role} is conditional: {name} conflicts with the unconfirmed {earlier_role} candidate {name}; the live launch decides."));
+                possible.push(name);
+                if chosen.is_none() {
+                    chosen = Some((pick, conditional));
+                }
+            }
+        }
+        let (pick, conditional) = chosen.ok_or_else(|| GatewayError(format!("No available candidate for {role}. {}. For a different candidate, configure args.models.{role}.candidates. {}", skipped[first..].join("; "), unconfirmed.join(" ")).trim_end().to_string()))?;
+        let mut value = pick.to_json();
+        // Both providers require an availability check at launch, including the local Codex
+        // account check. Preview deliberately makes no provider request.
+        let note = format!("{role} is unconfirmed; the live launch confirms it.");
+        value["confirmation"] = json!(note);
+        if let Some(conditional) = conditional {
+            value["conditional"] = json!(conditional);
+        }
+        unconfirmed.push(note);
+        pair.insert(role.into(), value);
+        earlier.push((role, possible));
+    }
+    pair.insert("skipped".into(), json!(skipped));
+    Ok(pair)
+}
+
 fn refused(why: String) -> Exit {
     Exit {
         code: 2,
@@ -116,30 +214,6 @@ fn text_list(value: &Value, name: &str) -> Result<Vec<String>> {
             })
         })
         .collect()
-}
-
-fn review_diff(
-    git: &Git,
-    base: &str,
-    head: &str,
-    excluded: &[String],
-    raw: bool,
-) -> Result<String> {
-    let mut args = DIFF_ARGS.to_vec();
-    if raw {
-        args.extend(["--raw", "-z"]);
-    }
-    if excluded.is_empty() {
-        args.extend([base, head, "--"]);
-        return git.run(&args);
-    }
-    let pathspecs: Vec<_> = excluded
-        .iter()
-        .map(|path| format!(":(exclude,literal){path}"))
-        .collect();
-    args.extend(["--no-renames", base, head, "--"]);
-    args.extend(pathspecs.iter().map(String::as_str));
-    git.run_env(&args, &[("GIT_LITERAL_PATHSPECS", "0".into())], None)
 }
 
 fn diff_files(raw: &str) -> Vec<review_source::File<'_>> {
@@ -537,6 +611,7 @@ pub fn project_handoff(run: &Value, result: &Value, handoff: &mut Value) {
 
 pub fn start(raw: &Value, launch: Option<Launch>, require_workflow: ProjectGate) -> Result<Exit> {
     match prepare(raw, require_workflow, false) {
+        Ok(Prepared::Refused(exit)) => Ok(exit),
         Ok(Prepared::Run(id, journal)) => match launch {
             Some(launch) => launch(&journal, &id),
             None => resume(&id, None, None),
@@ -548,6 +623,7 @@ pub fn start(raw: &Value, launch: Option<Launch>, require_workflow: ProjectGate)
 
 pub fn dry_run(raw: &Value, require_workflow: ProjectGate) -> Result<Exit> {
     let mut exit = match Git::with_preview(|| prepare(raw, require_workflow, true)) {
+        Ok(Prepared::Refused(exit)) => exit,
         Ok(Prepared::Preview(exit)) => exit,
         Ok(Prepared::Run(_, _)) => unreachable!("dry-run requested a preview"),
         Err(error) => refused(error.0),
@@ -562,6 +638,7 @@ pub fn dry_run(raw: &Value, require_workflow: ProjectGate) -> Result<Exit> {
 enum Prepared {
     Run(String, Journal),
     Preview(Exit),
+    Refused(Exit),
 }
 
 fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<Prepared> {
@@ -776,8 +853,19 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
             "after": blob_receipt(&git, &head, file)?,
         }));
     }
-    let diff = review_diff(&git, &base, &head, &excluded, false)?;
-    let paths = review_diff(&git, &base, &head, &excluded, true)?;
+    let pathspecs = excluded
+        .iter()
+        .map(|path| format!(":(exclude,literal){path}"))
+        .collect::<Vec<_>>();
+    let (diff, paths, stats) = review_source::read_review_diff(
+        &git,
+        &base,
+        &head,
+        &["--no-renames"],
+        &pathspecs,
+        &[("GIT_LITERAL_PATHSPECS", "0".into())],
+        "Cannot align review diff for privacy screening.",
+    )?;
     let places = [
         (repo.to_string_lossy().into_owned(), "<repo>"),
         (cfg.home.to_string_lossy().into_owned(), "<zodchi-home>"),
@@ -791,6 +879,20 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
     };
     let (screened, omissions) =
         review_source::screen(&diff, &diff_files(&paths), &scrubber, &places);
+    let diff_entries = diff_files(&paths);
+    let added = review_source::added_candidate_lines(&diff, &diff_entries, &paths, &stats)
+        .ok_or_else(|| GatewayError("Cannot align review diff for privacy screening.".into()))?;
+    let (_, locations) =
+        review_source::screen_with_locations(&diff, &diff_entries, &scrubber, &places);
+    let privacy_gate = locations
+        .iter()
+        .any(|location| match (location.file, location.file_line) {
+            (Some(file), Some(review_source::FileLine::Candidate(line))) => {
+                added.contains(&(file, line))
+            }
+            _ => false,
+        });
+    let screened_diff = screened.clone();
     let withheld = omissions.len();
     let screening = json!({ "diffLines": diff.lines().count(), "diffLinesWithheld": withheld,
         "withheld": omissions, "forkAllowlistApplied": !allowed.is_empty() });
@@ -881,17 +983,24 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
     }
     let material = compose_prompt(&instruction, &attachments)?;
     let needed = material.len() + PROMPT_RESERVE;
+    let mut split = None;
     let over_limit = if needed > LIMIT_PROMPT {
         let mut sizes: Vec<_> = attachments
             .iter()
             .skip(1)
             .map(|(name, bytes)| (name.as_str(), bytes.len()))
             .collect();
+        let mut file_diffs = std::collections::HashMap::new();
+        let mut file_paths = std::collections::HashMap::new();
         for file in files.iter().filter(|file| !excluded.contains(file)) {
             let mut args = DIFF_ARGS.to_vec();
             args.extend(["--no-renames", &base, &head, "--", file]);
             let diff = git.run(&args)?;
             sizes.push((file, clean(diff.as_bytes()).len()));
+            file_diffs.insert(file.clone(), diff);
+            let mut raw_args = DIFF_ARGS.to_vec();
+            raw_args.extend(["--raw", "-z", "--no-renames", &base, &head, "--", file]);
+            file_paths.insert(file.clone(), git.run(&raw_args)?);
         }
         sizes.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
         let largest = sizes
@@ -900,14 +1009,197 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
             .map(|(name, bytes)| format!("{} ({bytes} bytes)", scrubber.text(name, &places)))
             .collect::<Vec<_>>()
             .join(", ");
-        Some(format!("Review material needs {needed} bytes with its reserve (gateway limit {LIMIT_PROMPT} bytes). Largest contributions are {largest}. Use a smaller committed range or remove optional context. Use args.exclude only for paths you explicitly want covered by blob receipts and separate verification evidence."))
+        // Reuse the per-file diffs above when measuring successive parts. The complement is
+        // represented by the same blob receipts used by a subsequent args.exclude run.
+        let mut included: Vec<_> = files
+            .iter()
+            .filter(|file| !excluded.contains(file))
+            .cloned()
+            .collect();
+        included.sort();
+        let n = included.len();
+        let mut all_receipts = Vec::new();
+        let mut unsupported = Vec::new();
+        for (change, file) in &changed {
+            let receipts = blob_receipt(&git, &base, file)
+                .and_then(|before| blob_receipt(&git, &head, file).map(|after| (before, after)));
+            match receipts {
+                Ok((before, after)) if patch::plain(file) => all_receipts
+                    .push(json!({"path": file, "change": change,
+                    "before": before, "after": after})),
+                _ => unsupported.push(scrubber.text(file, &places)),
+            }
+        }
+        all_receipts.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        for file in &included {
+            if n > 1 && context.contains(file) {
+                unsupported.push(scrubber.text(file, &places));
+            }
+        }
+        if !unsupported.is_empty() {
+            split = Some(json!([]));
+            Some(format!("Review material needs {needed} bytes with its reserve (gateway limit {LIMIT_PROMPT} bytes). Largest contributions are {largest}. No split can use args.exclude for these paths: {}. Use a smaller committed range or remove optional context.", unsupported.join(", ")))
+        } else {
+            // A longer part can shrink by replacing receipts with diffs. Bound that
+            // possible saving by the serialized, scrubbed receipts still to its right
+            // (including a comma per receipt), and stop only when it cannot fit even
+            // after all of them disappear. The whole original diff is already known to
+            // exceed the limit, including the special no-exclusions/rename case.
+            // There are at most n*(n+1)/2 exact measurements and O(n) retained
+            // choices. Each measurement still screens/composes its material and scans
+            // O(n) paths and receipts (expected hash-set cost), so the worst case is
+            // O(n^2 * (material + n)), plus the one-time receipt sort. If receipts
+            // dominate, pruning may not reduce the quadratic measurement count.
+            let receipt_bytes: std::collections::HashMap<_, _> = all_receipts
+                .iter()
+                .map(|receipt| {
+                    let path = receipt["path"].as_str().unwrap();
+                    let mut visible = receipt.clone();
+                    scrubber.value(&mut visible, &places);
+                    (path, visible.to_string().len() + 1)
+                })
+                .collect();
+            let mut remaining_receipts = vec![0usize; n + 1];
+            for index in (0..n).rev() {
+                remaining_receipts[index] = remaining_receipts[index + 1]
+                    .saturating_add(receipt_bytes[included[index].as_str()]);
+            }
+            let mut best: Vec<Option<(usize, usize, usize, usize)>> = vec![None; n + 1];
+            best[n] = Some((0, 0, n, 0));
+            for start in (0..n).rev() {
+                for end in start + 1..=n {
+                    let part_files: std::collections::HashSet<_> =
+                        included[start..end].iter().collect();
+                    let omit: Vec<_> = files
+                        .iter()
+                        .filter(|file| !part_files.contains(file))
+                        .cloned()
+                        .collect();
+                    let part_diff: String = if omit.is_empty() {
+                        diff.clone()
+                    } else {
+                        included[start..end]
+                            .iter()
+                            .map(|file| file_diffs[file].as_str())
+                            .collect()
+                    };
+                    let part_raw: String = if omit.is_empty() {
+                        paths.clone()
+                    } else {
+                        included[start..end]
+                            .iter()
+                            .map(|file| file_paths[file].as_str())
+                            .collect()
+                    };
+                    let part_paths = diff_files(&part_raw);
+                    let (part_screened, part_omissions) =
+                        review_source::screen(&part_diff, &part_paths, &scrubber, &places);
+                    let mut part_instruction = instruction.clone();
+                    if withheld > 0 {
+                        let old = format!(" Screening omitted material from {withheld} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.");
+                        let new = if part_omissions.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Screening omitted material from {} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.", part_omissions.len())
+                        };
+                        part_instruction = part_instruction.replace(&old, &new);
+                    } else if !part_omissions.is_empty() {
+                        part_instruction.push_str(&format!(" Screening omitted material from {} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.", part_omissions.len()));
+                    }
+                    let mut part_attachments = Vec::with_capacity(attachments.len() + 1);
+                    part_attachments.push((attachments[0].0.clone(), part_screened.into_bytes()));
+                    part_attachments.extend_from_slice(&attachments[1..]);
+                    if !omit.is_empty() {
+                        let omitted: std::collections::HashSet<_> =
+                            omit.iter().map(String::as_str).collect();
+                        let receipts: Vec<_> = all_receipts
+                            .iter()
+                            .filter(|receipt| {
+                                receipt["path"]
+                                    .as_str()
+                                    .is_some_and(|path| omitted.contains(path))
+                            })
+                            .cloned()
+                            .collect();
+                        let mut visible = json!(receipts);
+                        scrubber.value(&mut visible, &places);
+                        let receipt = (
+                            "excluded-diff.json".to_string(),
+                            visible.to_string().into_bytes(),
+                        );
+                        if excluded_diff.is_empty() {
+                            part_attachments.insert(1, receipt);
+                            part_instruction.push_str(" Files in excluded-diff.json are part of this exact range. The before and after entries show whether each file exists and identify its Git blob and size. Use this manifest to verify presence and identity. Assess the omitted contents only to the extent covered by exact-tree verification evidence.");
+                        } else {
+                            part_attachments[1] = receipt;
+                        }
+                    }
+                    let size = compose_prompt(&part_instruction, &part_attachments)?.len()
+                        + PROMPT_RESERVE;
+                    // Oversized single files remain actionable when no all-fitting partition
+                    // exists. Prefer fewer such files, then fewer parts, then the longest
+                    // first part, matching the previous greedy choice on ties.
+                    if size <= LIMIT_PROMPT || end == start + 1 {
+                        let (oversized, count, _, _) = best[end].unwrap();
+                        let candidate = (
+                            oversized + if size > LIMIT_PROMPT { 1 } else { 0 },
+                            count + 1,
+                            end,
+                            size,
+                        );
+                        if best[start].is_none_or(|current| {
+                            (candidate.0, candidate.1, std::cmp::Reverse(candidate.2))
+                                < (current.0, current.1, std::cmp::Reverse(current.2))
+                        }) {
+                            best[start] = Some(candidate);
+                        }
+                    }
+                    if size.saturating_sub(remaining_receipts[end]) > LIMIT_PROMPT {
+                        break;
+                    }
+                }
+            }
+            let mut parts = Vec::new();
+            let mut oversized = Vec::new();
+            let mut start = 0;
+            while start < n {
+                let (_, _, end, chosen_size) = best[start].unwrap();
+                let paths: Vec<_> = included[start..end]
+                    .iter()
+                    .map(|path| scrubber.text(path, &places))
+                    .collect();
+                if chosen_size > LIMIT_PROMPT {
+                    oversized.extend(paths.iter().cloned());
+                }
+                parts.push(
+                    json!({"sizeBytes": chosen_size, "files": paths, "oversized": chosen_size > LIMIT_PROMPT}),
+                );
+                start = end;
+            }
+            let extra = if oversized.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " A single file exceeds the limit with its required material: {}.",
+                    oversized.join(", ")
+                )
+            };
+            let proposal = format!(
+                " Proposed split: {} part(s) in path order.{extra}",
+                parts.len()
+            );
+            split = Some(json!(parts));
+            Some(format!("Review material needs {needed} bytes with its reserve (gateway limit {LIMIT_PROMPT} bytes). Largest contributions are {largest}.{proposal} Use a smaller committed range or remove optional context. Use args.exclude only for paths you explicitly want covered by blob receipts and separate verification evidence."))
+        }
     } else {
         None
     };
     if dry_run {
-        if over_limit.is_none() {
-            models::table(&cfg, &repo, &overrides).map_err(GatewayError)?;
-        }
+        let model_result = models::table(&cfg, &repo, &overrides)
+            .map_err(GatewayError)
+            .and_then(|table| preview_models(&table, &authors, architecture, &cfg));
+        let model_error = model_result.as_ref().err().map(|error| error.0.clone());
+        let ready = over_limit.is_none() && model_error.is_none();
         let public_path = |path: &String| scrubber.text(path, &places);
         let included: Vec<_> = files
             .iter()
@@ -957,7 +1249,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
             })
             .collect();
         let mut result = json!({
-            "workflow": NAME, "ready": over_limit.is_none(), "base": base, "head": head, "tree": tree,
+            "workflow": NAME, "ready": ready, "base": base, "head": head, "tree": tree,
             "inputSource": if source.is_some() { "sourceRun" } else { "committed range" },
             "sourceRun": source.as_ref().map(|s| &s.id), "previousReview": history.previous,
             "reviewRound": history.round, "reviewLimit": history.limit,
@@ -969,11 +1261,18 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
                 "requiredBytesWithReserve": needed, "limitBytes": LIMIT_PROMPT, "pendingLocalVerification": local_verification.is_some() },
             "reviewScope": { "approvedFiles": approved_files, "candidateWrites": false, "publicRepo": public,
                 "roles": review_steps(architecture).iter().map(|step| step.gateway_role).collect::<Vec<_>>() },
-            "nextCommand": if over_limit.is_some() { PREVIEW_COMMAND } else { START_COMMAND },
+            "nextCommand": if ready { START_COMMAND } else { PREVIEW_COMMAND },
         });
-        let code = if let Some(reason) = over_limit {
+        if let Ok(pair) = model_result {
+            result["models"] = json!(pair);
+        }
+        if let Some(parts) = &split {
+            result["split"] = parts.clone();
+        }
+        let reasons: Vec<_> = over_limit.into_iter().chain(model_error).collect();
+        let code = if !reasons.is_empty() {
             result["approved"] = json!(false);
-            result["refused"] = json!(reason);
+            result["refused"] = json!(reasons.join(" "));
             2
         } else {
             0
@@ -981,7 +1280,9 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
         return Ok(Prepared::Preview(Exit { code, result }));
     }
     if let Some(reason) = over_limit {
-        return fail(reason);
+        let mut exit = refused(reason);
+        exit.result["split"] = split.unwrap_or(Value::Null);
+        return Ok(Prepared::Refused(exit));
     }
     let table = models::table(&cfg, &repo, &overrides).map_err(GatewayError)?;
     let mut claude = models::ClaudeGate::of(&table);
@@ -1006,6 +1307,15 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
         },
     )?;
     let id = journal::new_run_id();
+    let marker = "<attachment path=\"candidate.diff\">\n";
+    let diff_start = material
+        .find(marker)
+        .ok_or_else(|| GatewayError("Missing review diff attachment.".into()))?
+        + marker.len();
+    let diff_end = diff_start + screened_diff.trim_end().len();
+    if material.get(diff_start..diff_end) != Some(screened_diff.trim_end()) {
+        return fail("Cannot locate the screened review diff.");
+    }
     let run = json!({
         "runId": id, "workflow": NAME, "version": VERSION, "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
         "label": label, "repo": repo, "base": base, "head": head, "files": files, "architecture": architecture,
@@ -1018,6 +1328,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
         "previousReview": history.previous, "reviewRound": history.round, "reviewLimit": history.limit,
         "reviewHistory": history.reviews,
         "reviewPolicy": { "forkWords": allowed }, "screening": screening,
+        "privacyGate": privacy_gate, "materialDiffStart": diff_start, "materialDiffEnd": diff_end,
         "inputs": { "args": raw, "materialSha256": sha256_hex(&material) },
     });
     let journal = Journal::create(&cfg.home, &id, &run)?;
@@ -1042,10 +1353,18 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
         if retry.is_some() {
             return fail("This review has finished.");
         }
-        if !journal
-            .events()
-            .iter()
-            .any(|event| event["kind"] == "finished")
+        if result["stoppedAt"] == "privacy screening"
+            && !journal
+                .events()
+                .iter()
+                .any(|event| event["kind"] == "stop" && event["step"] == PRIVACY_STEP)
+        {
+            journal.append(json!({"kind": "stop", "step": PRIVACY_STEP, "stoppedAt": "privacy screening", "what": "Owner stopped the review."}))?;
+        } else if result["stoppedAt"] != "privacy screening"
+            && !journal
+                .events()
+                .iter()
+                .any(|event| event["kind"] == "finished")
         {
             journal.append(json!({ "kind": "finished", "step": "result" }))?;
         }
@@ -1084,6 +1403,109 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
     ] {
         if let Some(value) = run.get(name).filter(|v| !v.is_null()) {
             result[name] = value.clone();
+        }
+    }
+    let mut approved_lines = Vec::new();
+    if run["privacyGate"] == true {
+        let repo = run["repo"]
+            .as_str()
+            .map(Path::new)
+            .ok_or_else(|| GatewayError("Missing review repository.".into()))?;
+        let git = Git::new(repo);
+        let words: Vec<String> = run["reviewPolicy"]["forkWords"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        let scrubber = input_common::Scrubber::new(&cfg)?.allow_words(&words);
+        let places = [
+            (repo.to_string_lossy().into_owned(), "<repo>"),
+            (cfg.home.to_string_lossy().into_owned(), "<zodchi-home>"),
+        ];
+        let mut allowed = Vec::new();
+        let mut stop = false;
+        for event in journal
+            .events()
+            .iter()
+            .filter(|event| event["answerType"] == PRIVACY_STEP && event["head"] == run["head"])
+        {
+            if event["ownerAnswer"] == "stop" {
+                stop = true;
+            }
+            if event["ownerAnswer"] == "allow" {
+                allowed.extend(event["lines"].as_array().into_iter().flatten().cloned());
+            }
+        }
+        let (visible, receipts, lines) =
+            review_source::branch_privacy(&git, &run, id, &scrubber, &places, &allowed)?;
+        if allowed.iter().any(|entry| !receipts.contains(entry)) {
+            return fail("A saved privacy allowance no longer matches the reviewed head.");
+        }
+        let remaining: Vec<Value> = receipts
+            .iter()
+            .filter(|entry| !allowed.contains(entry))
+            .cloned()
+            .collect();
+        if stop {
+            result["privacyLocations"] = json!(receipts);
+            result["stoppedAt"] = json!("privacy screening");
+            result["approved"] = json!(false);
+            journal.write_value("result.json", &result)?;
+            journal.append(json!({"kind": "stop", "step": PRIVACY_STEP, "stoppedAt": "privacy screening", "what": "Owner stopped the review."}))?;
+            return Ok(exit(result));
+        }
+        if !remaining.is_empty() {
+            let descriptions: Vec<String> = remaining
+                .iter()
+                .map(|line| {
+                    format!(
+                        "{}:{} ({}) digest {}",
+                        line["file"].as_str().unwrap_or_default(),
+                        line["line"],
+                        line["reason"].as_str().unwrap_or_default(),
+                        line["digest"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect();
+            let question = format!("The reviewed commits add withheld lines:\n{}\nAllow one or more listed lines, or stop. Copy each displayed location and digest exactly; file paths may be screened. Unnamed lines remain unresolved.", descriptions.join("\n"));
+            if !journal.last_event().is_some_and(|event| {
+                event["kind"] == "waiting"
+                    && event["step"] == PRIVACY_STEP
+                    && event["lines"] == json!(remaining)
+            }) {
+                journal.append(json!({"kind": "waiting", "step": PRIVACY_STEP, "reason": "review privacy choice", "question": question, "lines": remaining}))?;
+            }
+            result["status"] = json!("waiting");
+            result["question"] = json!(question);
+            return Ok(Exit { code: 2, result });
+        }
+        approved_lines = lines;
+        let start = run["materialDiffStart"]
+            .as_u64()
+            .ok_or_else(|| GatewayError("Missing review diff offset.".into()))?
+            as usize;
+        let end = run["materialDiffEnd"]
+            .as_u64()
+            .ok_or_else(|| GatewayError("Missing review diff offset.".into()))?
+            as usize;
+        if material.get(start..end).is_none() {
+            return fail("Invalid review diff offsets.");
+        }
+        material.replace_range(start..end, visible.trim_end());
+        let withheld = run["screening"]["diffLinesWithheld"].as_u64().unwrap_or(0) as usize;
+        let old_notice = format!(" Screening omitted material from {withheld} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.");
+        let still_withheld = withheld.saturating_sub(allowed.len());
+        let new_notice = if still_withheld == 0 {
+            String::new()
+        } else {
+            format!(" Screening omitted material from {still_withheld} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.")
+        };
+        material = material.replacen(&old_notice, &new_notice, 1);
+        result["privacyAllowances"] = json!(allowed);
+        if material.len() + PROMPT_RESERVE > LIMIT_PROMPT {
+            return fail("The allowed review material exceeds the gateway limit.");
         }
     }
     if run["localVerification"].is_object() {
@@ -1141,7 +1563,19 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
             writer_workspace: None,
             prompt: review_prompt(review, version, id, &material),
         };
-        match gateway::ask(&mut journal, &cfg, call, review_contract::check_review) {
+        let output_scrubber = input_common::Scrubber::new(&cfg)?;
+        let output_places = [(cfg.home.to_string_lossy().into_owned(), "<zodchi-home>")];
+        match gateway::ask_normalizing(&mut journal, &cfg, call, |data| {
+            if run["privacyGate"] == true {
+                review_source::scrub_review(
+                    data,
+                    &output_scrubber,
+                    &output_places,
+                    &approved_lines,
+                );
+            }
+            review_contract::check_review(data)
+        }) {
             Ok(data) => {
                 reviews.insert(step.into(), data);
             }
@@ -1153,7 +1587,22 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
                         "The review material and owner remarks exceed the gateway limit.".into(),
                     ),
                 };
-                return stopped(&mut journal, result, step, &at, &reason);
+                let mut reason = json!(reason);
+                if run["privacyGate"] == true {
+                    review_source::scrub_review(
+                        &mut reason,
+                        &output_scrubber,
+                        &output_places,
+                        &approved_lines,
+                    );
+                }
+                return stopped(
+                    &mut journal,
+                    result,
+                    step,
+                    &at,
+                    reason.as_str().unwrap_or("Review failed."),
+                );
             }
         }
     }

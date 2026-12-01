@@ -133,7 +133,10 @@ async function main() {
   delete env.CI_E2E_BROWSER_SHARDS;
   console.log(`Traces: ${out}`);
   // The native CI adapter owns scratch retention and publishes the raw receipt to record when requested.
-  return runE2e(plan, out, { binDir, env, keep: Boolean(values.keep || record), record, scratchRoot });
+  return runE2e(plan, out, {
+    binDir, env, keep: Boolean(values.keep || record), record, scratchRoot,
+    hostOwnsFlowWorkers: process.platform === "win32" && Boolean(process.env.ZODCHI_VERIFY_REPOSITORY),
+  });
 }
 
 try {

@@ -1369,6 +1369,14 @@ mod reader_tests {
         );
         #[cfg(any(windows, target_os = "linux"))]
         assert!(matches!(*git.reader.lock().unwrap(), ReaderState::Failed));
+        assert_eq!(
+            git.rev("HEAD").unwrap(),
+            git.run(&["rev-parse", "HEAD"]).unwrap().trim()
+        );
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(git.batch("HEAD", false).is_none());
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(matches!(*git.reader.lock().unwrap(), ReaderState::Failed));
         drop(git);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1894,6 +1902,11 @@ impl Git {
         let ReaderState::Running(reader) = &mut *state else {
             return None;
         };
+        // An exited child must not be used even if inherited pipe handles remain open.
+        if !matches!(reader.child.try_wait(), Ok(None)) {
+            *state = ReaderState::Failed;
+            return None;
+        }
         let result = (|| -> std::io::Result<_> {
             writeln!(
                 reader.input,

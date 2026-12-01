@@ -22,7 +22,17 @@ use zodchi_core::{
 pub fn status(id: &str) -> Result<Exit> {
     let mut exit = journal::status(id, registry::status_hooks())?;
     crate::runs::discard_stale_receipt(id, &mut exit.result)?;
+    if exit.result["status"] == "waiting" {
+        let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+        let events = journal.snapshot()?;
+        if let Some(event) = journal::last_state_event(&events)
+            .filter(|event| event["kind"] == "waiting" && event["step"] == exit.result["step"])
+        {
+            add_workflow_form(id, &run, event, &mut exit.result);
+        }
+    }
     add_free_text_form(id, &mut exit.result);
+    add_form_limits(&mut exit.result);
     if exit.result["status"] == "stopped" || exit.result["result"]["stoppedAt"].is_string() {
         if let Ok(short) = crate::runs::short_status(id, false) {
             let row = &short.result["run"];
@@ -32,6 +42,48 @@ pub fn status(id: &str) -> Result<Exit> {
         }
     }
     Ok(exit)
+}
+
+fn add_workflow_form(id: &str, run: &Value, event: &Value, result: &mut Value) {
+    if let Some(form) = registry::for_run(run)
+        .and_then(|entry| entry.answer_form)
+        .and_then(|hook| hook(id, run, event))
+    {
+        result["answerForm"] = form.render(input::MAX_TEXT_CHARS, input::MAX_INPUT_BYTES);
+    }
+}
+
+fn add_form_limits(result: &mut Value) {
+    let policy = result["workflow"]
+        .as_str()
+        .and_then(registry::get)
+        .map(|entry| entry.reply_policy);
+    let id = result["runId"].as_str().unwrap_or_default().to_string();
+    let decision_flags =
+        policy.is_some_and(|policy| policy.decision_flags) && result["ownerDecisions"].is_array();
+    let Some(form) = result.get_mut("answerForm").filter(|form| form.is_object()) else {
+        return;
+    };
+    if form.get("closeCommand").is_none_or(Value::is_null) {
+        form["closeCommand"] = json!(["zodchi", "flow", "close", id, "--reason", "<text>"]);
+    }
+    if decision_flags
+        && form
+            .get("flags")
+            .is_none_or(|flags| flags.as_array().is_some_and(Vec::is_empty))
+    {
+        form["flags"] = json!(["--answered <numbers|all>", "--no-new-decisions"]);
+    }
+    if !policy.is_some_and(|policy| policy.media_decision.is_some() || policy.read_text.is_some())
+        && ["command", "textCommand"].iter().any(|key| {
+            form[*key]
+                .as_str()
+                .is_some_and(|command| command.contains("--file"))
+        })
+    {
+        form["maxChars"] = json!(input::MAX_TEXT_CHARS);
+        form["maxBytes"] = json!(input::MAX_INPUT_BYTES);
+    }
 }
 
 fn add_free_text_form(id: &str, result: &mut Value) {
@@ -55,7 +107,7 @@ fn command_args(command: &Value) -> Value {
 }
 
 fn questions(id: &str, workflow: &str, run: &Value, records: &[Value], event: &Value) -> Value {
-    let mut reported = json!({ "runId": id, "status": "waiting" });
+    let mut reported = json!({ "runId": id, "workflow": workflow, "status": "waiting" });
     if let Some(details) = registry::status_hooks().details {
         details(run, records, &mut reported);
     }
@@ -63,12 +115,22 @@ fn questions(id: &str, workflow: &str, run: &Value, records: &[Value], event: &V
     if let Some(reason) = event.get("reason") {
         reported["reason"] = reason.clone();
     }
+    if event["decisions"].is_array() {
+        reported["ownerDecisions"] = event["decisions"].clone();
+    }
+    add_workflow_form(id, run, event, &mut reported);
     add_free_text_form(id, &mut reported);
+    add_form_limits(&mut reported);
     let form = reported["answerForm"].as_object().map(|form| {
         let mut form = form.clone();
+        if let Some(args) = form.get("commandArgs").cloned() {
+            form.insert("command".into(), args);
+        }
         for key in ["command", "textCommand"] {
             if let Some(command) = form.get_mut(key) {
-                *command = command_args(command);
+                if command.is_string() {
+                    *command = command_args(command);
+                }
             }
         }
         form
@@ -493,6 +555,9 @@ pub(crate) fn describe_run(
     worker: Option<&Value>,
 ) {
     let event = journal::last_state_event(records).unwrap_or(&Value::Null);
+    if let Some(wait) = zodchi_flow_engine::external_wait::checkpoint(records) {
+        row["providerWait"] = wait;
+    }
     let receipt = result.or(worker).unwrap_or(&Value::Null);
     match row["state"].as_str() {
         Some("waiting") => {
@@ -516,6 +581,15 @@ pub(crate) fn describe_run(
                 "applied": applied,
                 "applicationStatus": application["status"],
             });
+            if verdict == Some("approved") {
+                if let Some(count) = receipt["deferredFindings"]
+                    .as_array()
+                    .map(Vec::len)
+                    .filter(|count| *count > 0)
+                {
+                    row["finish"]["deferredFindings"] = json!(count);
+                }
+            }
             if row["stoppedAt"].is_string() || receipt["stoppedAt"].is_string() {
                 row["stop"] = stopped_details(row, records, event, receipt);
             }
@@ -539,6 +613,14 @@ pub(crate) fn run_line(row: &Value) -> String {
     let mut state = row["state"].as_str().unwrap_or_default().to_owned();
     if let Some(outcome) = row["outcome"].as_str() {
         let _ = write!(state, " · {}", single_line(outcome));
+        if outcome == "approved" {
+            if let Some(count) = row["finish"]["deferredFindings"]
+                .as_u64()
+                .filter(|count| *count > 0)
+            {
+                let _ = write!(state, " · {count} deferred");
+            }
+        }
     }
     columns.push(state);
     if let Some(stage) = row["stage"].as_str() {
@@ -559,6 +641,12 @@ pub(crate) fn run_line(row: &Value) -> String {
     }
     if let Some(applied) = row["finish"]["applied"].as_bool() {
         columns.push(format!("applied: {}", if applied { "yes" } else { "no" }));
+    }
+    if row["providerWait"].is_object() {
+        columns.push(format!(
+            "provider wait: {}",
+            single_line(&row["providerWait"].to_string())
+        ));
     }
     columns.push(row["elapsedSec"].as_u64().map_or_else(
         || "time unknown".to_owned(),
@@ -595,9 +683,32 @@ fn render_questions(text: &mut String, row: &Value) {
                 block(text, label, template);
             }
         }
+        if let (Some(chars), Some(bytes)) = (form["maxChars"].as_u64(), form["maxBytes"].as_u64()) {
+            let _ = write!(text, "\n  answer file limit: {chars} Unicode characters and {bytes} bytes, including whitespace and line endings");
+        }
+        if let Some(options) = form["options"].as_array() {
+            let options = options.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            if !options.is_empty() {
+                let _ = write!(text, "\n  options: {}", options.join(", "));
+            }
+        }
+        if let Some(flags) = form["flags"].as_array() {
+            let flags = flags.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            if !flags.is_empty() {
+                let _ = write!(
+                    text,
+                    "\n  command flags (not file contents): {}",
+                    flags.join(", ")
+                );
+            }
+        }
+        if let Some(instruction) = form["instruction"].as_str() {
+            block(text, "instruction", instruction);
+        }
         for (command, label) in [
             (&form["command"], "reply"),
             (&form["textCommand"], "text reply"),
+            (&form["closeCommand"], "close"),
             (&detail["resumeCommand"], "resume"),
         ] {
             if let Some(args) = command.as_array() {
@@ -893,7 +1004,7 @@ pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&V
         .or_else(|| run["commit"].as_str());
     let (applied, application) = application(run, records, result);
     let (status, tree) = handoff_verification(records, result);
-    let findings: Vec<_> = if let Some(ledger) = records.iter().rev().find_map(|event| {
+    let findings: Vec<String> = if let Some(ledger) = records.iter().rev().find_map(|event| {
         (event["kind"] == "findings ledger")
             .then(|| event["findings"].as_array())
             .flatten()
@@ -906,7 +1017,14 @@ pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&V
                     .and_then(|history| history.last())
                     .is_some_and(|item| item["state"] != "closed")
             })
-            .map(|entry| &entry["finding"])
+            .filter_map(|entry| {
+                let place = finding_place(&entry["finding"])?;
+                Some(if entry["deferred"] == true {
+                    format!("{place} · deferred")
+                } else {
+                    place
+                })
+            })
             .collect()
     } else {
         result["openFindings"]
@@ -914,9 +1032,10 @@ pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&V
             .or_else(|| result["blocking"].as_array())
             .into_iter()
             .flatten()
+            .filter_map(finding_place)
             .collect()
     };
-    let mut findings: Vec<String> = findings.into_iter().filter_map(finding_place).collect();
+    let mut findings = findings;
     for entry in result["openFindings"]
         .as_array()
         .into_iter()
@@ -996,6 +1115,54 @@ pub(crate) fn render_handoff(result: &Value) -> String {
 #[cfg(test)]
 mod rendering_tests {
     use super::*;
+
+    #[test]
+    fn empty_form_flags_receive_default_decision_flags_in_json_and_text() {
+        let expected = json!(["--answered <numbers|all>", "--no-new-decisions"]);
+        let mut result = json!({ "workflow": "design-brief", "runId": "run",
+            "ownerDecisions": [{"question": "What next?"}],
+            "answerForm": {"kind": "choices", "flags": []} });
+        add_form_limits(&mut result);
+        assert_eq!(result["answerForm"]["flags"], expected);
+        let mut text = String::new();
+        render_questions(
+            &mut text,
+            &json!({ "questions": [{
+            "question": "What next?", "answerForm": result["answerForm"]
+        }] }),
+        );
+        assert!(text.contains("--answered <numbers|all>"));
+        assert!(text.contains("--no-new-decisions"));
+
+        result["answerForm"]["flags"] = json!(["--custom"]);
+        add_form_limits(&mut result);
+        assert_eq!(result["answerForm"]["flags"], json!(["--custom"]));
+    }
+
+    #[test]
+    fn answer_form_limits_and_commands_match_text_and_json() {
+        let run = json!({ "workflow": "design-brief" });
+        let event = json!({ "kind": "waiting", "step": "write", "question": "What next?",
+            "decisions": [{ "question": "What next?" }] });
+        let details = questions("run", "design-brief", &run, &[], &event);
+        let form = &details[0]["answerForm"];
+        assert_eq!(form["maxChars"], input::MAX_TEXT_CHARS);
+        assert_eq!(form["maxBytes"], input::MAX_INPUT_BYTES);
+        assert_eq!(
+            form["command"],
+            json!(["zodchi", "flow", "reply", "run", "--file", "<answer.txt>"])
+        );
+        let mut text = String::new();
+        render_questions(&mut text, &json!({ "questions": details }));
+        assert!(text.contains(&format!(
+            "{} Unicode characters and {} bytes",
+            input::MAX_TEXT_CHARS,
+            input::MAX_INPUT_BYTES
+        )));
+        assert!(text.contains("zodchi flow reply run --file <answer.txt>"));
+        assert!(text.contains("--answered <numbers|all>"));
+        assert!(text.contains("zodchi flow close run --reason <text>"));
+    }
 
     #[test]
     fn run_lines_name_the_state_stage_counters_queue_and_outcome() {
@@ -1620,6 +1787,7 @@ fn finish_shutdown(
     journal.write_value("result.json", &result)?;
     journal
         .append(json!({ "kind": "finished", "step": result["stoppedAt"], "verdict": "closed" }))?;
+    zodchi_flow_engine::gateway::finish_writer_threads(journal);
     Ok(result)
 }
 
@@ -1844,6 +2012,17 @@ pub fn resume(
     rerun: Option<&str>,
     detach: bool,
 ) -> Result<Exit> {
+    resume_with_approval(workflow, id, given, None, rerun, detach)
+}
+
+pub fn resume_with_approval(
+    workflow: &str,
+    id: &str,
+    given: Option<&Value>,
+    approval: Option<&Value>,
+    rerun: Option<&str>,
+    detach: bool,
+) -> Result<Exit> {
     let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
     if run["workflow"] != workflow {
         return zodchi_core::util::fail(format!("Run {id} belongs to {}.", run["workflow"]));
@@ -1857,6 +2036,29 @@ pub fn resume(
     }
     if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
         return Ok(exit);
+    }
+    if approval.is_some()
+        || zodchi_flow_engine::external_wait::checkpoint(&journal.snapshot()?)
+            .is_some_and(|wait| wait["stopReason"] == "timed_out")
+    {
+        let still_expired = {
+            let _lock = journal.lock()?;
+            journal.load()?;
+            if let Some(approval) = approval {
+                zodchi_flow_engine::external_wait::approve_extension(
+                    &mut journal,
+                    &run,
+                    id,
+                    approval,
+                    now_ms(),
+                )?;
+            }
+            zodchi_flow_engine::external_wait::checkpoint(journal.events())
+                .is_some_and(|wait| wait["stopReason"] == "timed_out")
+        };
+        if still_expired {
+            return status(id);
+        }
     }
     if let Some(exit) = refused_rerun(&journal, id, rerun)? {
         return Ok(exit);

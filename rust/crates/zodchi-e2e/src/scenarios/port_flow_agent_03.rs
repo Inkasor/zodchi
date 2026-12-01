@@ -491,6 +491,8 @@ pub fn flow_agent_continue(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
         |w, exe, observations| {
             let shaped_value = format!("ghp_{}", "fixturevalue".repeat(3));
             screening(w, exe, observations, &shaped_value)?;
+            *w = w.next_fixture("flow-agent-continue-privacy-revise")?;
+            privacy_revision(w, exe, observations)?;
             *w = w.next_fixture("flow-agent-continue-allowed-line")?;
             allowed_line(w, exe, observations)?;
             *w = w.next_fixture("flow-agent-continue-expert")?;
@@ -659,7 +661,12 @@ fn screening(
     )?;
 
     let inline_value = ["fixture-added", "9X3f7D2e"].join("-");
-    let contents = format!("{FIXED}\nconst token = {};\n", json!(inline_value));
+    let inline_line = format!(
+        "const {} = {};",
+        ["to", "ken"].concat(),
+        json!(inline_value)
+    );
+    let contents = format!("{FIXED}\n{inline_line}\n");
     f.answer("write", &report("done", json!({(MATH):contents})))?;
     approve(&f)?;
     let withheld = run_screened(w, &f, exe, &[MATH, base_binary], &[], None)?;
@@ -671,9 +678,9 @@ fn screening(
     );
     equal(
         w,
-        "a writer-created credential stops the package before calling the reviewer",
+        "a writer-created credential requests a privacy choice before calling the reviewer",
         json!([withheld.code, withheld.value["verdict"], steps]),
-        json!([2, "blocked", ["write"]]),
+        json!([2, null, ["write"]]),
     )?;
     check(
         w,
@@ -697,33 +704,67 @@ fn screening(
         .collect::<Vec<_>>();
     equal(
         w,
-        "the blocked round retains the receipt for the commit on the branch",
+        "the waiting round has not yet recorded a review receipt",
         json!(rounds),
-        json!([[1, commit]]),
-    )?;
-    check(
-        w,
-        "the owner question names the round, commit, and candidate line",
-        ["round 1", &commit, "src/math.mjs:3 (credential)"]
-            .iter()
-            .all(|part| contains(&withheld.value["question"], part)),
-    )?;
-    check(
-        w,
-        "the next step tells the owner which branch contains the commit",
-        [&commit, &branch]
-            .iter()
-            .all(|part| contains(&withheld.value["next"], part)),
+        json!([]),
     )?;
     let journal = Path::new(text(&withheld.value["journal"])?);
     let id = text(&withheld.value["runId"])?;
-    let events = fs::read_to_string(journal.join("events.jsonl"))?;
+    let events = FlowWorld::journal(&journal.join("events.jsonl"))?;
+    let privacy = found(&events, |event| {
+        event["reason"] == "candidate privacy choice"
+    })?;
+    let line = &privacy["lines"][0];
+    let digest = text(&line["digest"])?;
+    let description = format!("{MATH}:3 (credential) digest {digest}");
+    check(
+        w,
+        "the owner question names the round, candidate line, reason, and digest",
+        withheld.value["status"] == "waiting"
+            && withheld.value["stoppedAt"] == "privacy screening at privacy 1.0"
+            && privacy["candidate"] == commit
+            && privacy["lines"]
+                .as_array()
+                .is_some_and(|lines| lines.len() == 1)
+            && line["file"] == MATH
+            && line["line"] == 3
+            && !digest.is_empty()
+            && ["round 1", &description]
+                .iter()
+                .all(|part| contains(&withheld.value["question"], part)),
+    )?;
+    let reply_command = format!("zodchi flow reply {id} --file <answer.txt>");
+    check(
+        w,
+        "the next step gives the reply command and distinguishes path approval",
+        [&reply_command, &"path approval is separate".to_owned()]
+            .iter()
+            .all(|part| contains(&withheld.value["next"], part)),
+    )?;
+    let status = flow_status(w, &f, exe, id)?;
+    check(
+        w,
+        "status provides both privacy answers and their line formats",
+        status.code == 0
+            && status.value["answerForm"]["options"] == json!(["allow", "revise"])
+            && status.value["answerForm"]["command"] == reply_command
+            && ["line: <file:line:digest>", "line: <file:line>"]
+                .iter()
+                .all(|part| contains(&status.value["answerForm"]["template"], part)),
+    )?;
+    let events_text = fs::read_to_string(journal.join("events.jsonl"))?;
     let review_requested = journal
         .join(format!("requests/flow-{id}-review-1.json"))
         .try_exists()?;
-    let value_visible = [&withheld.stdout, &withheld.stderr, &events]
-        .iter()
-        .any(|text| text.contains(inline_value.as_str()));
+    let value_visible = [
+        &withheld.stdout,
+        &withheld.stderr,
+        &status.stdout,
+        &status.stderr,
+        &events_text,
+    ]
+    .iter()
+    .any(|text| text.contains(inline_value.as_str()));
     observe(
         w,
         observations,
@@ -734,6 +775,145 @@ fn screening(
         w,
         "the stop creates no review request and keeps the value out of diagnostics and events",
         !review_requested && !value_visible,
+    )?;
+    let answer = w.dir.join("privacy-allow.txt");
+    fs::write(&answer, format!("allow\nline: {MATH}:3:{digest}"))?;
+    let reply = call(
+        w,
+        exe,
+        &["flow", "reply", id, "--file", &answer.to_string_lossy()],
+        &f.repo,
+        &[],
+    )?;
+    check(
+        w,
+        "the owner allows the exact displayed candidate line",
+        reply.code == 0,
+    )?;
+    let result = resume(w, &f, exe, id)?;
+    equal(
+        w,
+        "the allowed candidate reaches review and is approved",
+        json!([result.code, result.value["approved"], f.steps()?]),
+        json!([0, true, ["write", "review 1"]]),
+    )?;
+    let review = request(journal, id, "review-1")?;
+    check(
+        w,
+        "the reviewer sees the explicitly allowed line",
+        prompt(&review)?.contains(&inline_line),
+    )?;
+    let events_text = fs::read_to_string(journal.join("events.jsonl"))?;
+    check(
+        w,
+        "the allowance keeps the value out of the result and journal",
+        [&result.stdout, &result.stderr, &events_text]
+            .iter()
+            .all(|body| !body.contains(&inline_value)),
+    )
+}
+
+fn privacy_revision(w: &mut World, exe: &Path, observations: &mut Observations) -> io::Result<()> {
+    let f = FlowWorld::create(w)?;
+    let value = ["fixture-revise", "4D7e9A2b"].join("-");
+    let line = format!("const {} = {};", ["to", "ken"].concat(), json!(value));
+    let proposed = format!("{FIXED}\n{line}\n");
+    f.answer("write", &report("done", json!({(MATH):proposed})))?;
+    approve(&f)?;
+    let waiting = run_screened(w, &f, exe, &[MATH], &[], None)?;
+    let id = text(&waiting.value["runId"])?;
+    let journal = Path::new(text(&waiting.value["journal"])?);
+    let status = flow_status(w, &f, exe, id)?;
+    let events = fs::read_to_string(journal.join("events.jsonl"))?;
+    equal(
+        w,
+        "the correction run waits at the privacy choice before review",
+        json!([
+            waiting.code,
+            waiting.value["status"],
+            waiting.value["stoppedAt"],
+            f.steps()?
+        ]),
+        json!([2, "waiting", "privacy screening at privacy 1.0", ["write"]]),
+    )?;
+    check(
+        w,
+        "the correction choice and status identify the line without its value",
+        contains(&waiting.value["question"], "src/math.mjs:3 (credential)")
+            && status.value["answerForm"]["options"] == json!(["allow", "revise"])
+            && contains(&status.value["answerForm"]["template"], "line: <file:line>")
+            && !journal
+                .join(format!("requests/flow-{id}-review-1.json"))
+                .try_exists()?
+            && [
+                &waiting.stdout,
+                &waiting.stderr,
+                &status.stdout,
+                &status.stderr,
+                &events,
+            ]
+            .iter()
+            .all(|body| !body.contains(&value)),
+    )?;
+    let answer = w.dir.join("privacy-revise.txt");
+    fs::write(&answer, format!("revise\nline: {MATH}:3"))?;
+    let reply = call(
+        w,
+        exe,
+        &["flow", "reply", id, "--file", &answer.to_string_lossy()],
+        &f.repo,
+        &[],
+    )?;
+    check(
+        w,
+        "the owner requests a correction at the displayed line",
+        reply.code == 0,
+    )?;
+    // Privacy revisions use the patch writer even when the package runs in agent mode.
+    answer_patch(
+        &f,
+        "privacy revise 1.0",
+        vec![f.modify_from(MATH, &proposed, FIXED)?],
+    )?;
+    let result = resume(w, &f, exe, id)?;
+    let steps = checkpoint(
+        w,
+        observations,
+        "stepsAfterPrivacyRevision",
+        json!(f.steps()?),
+    );
+    equal(
+        w,
+        "the correction is checked and reaches review in the same run",
+        json!([result.code, result.value["approved"], steps]),
+        json!([0, true, ["write", "privacy revise 1.0", "review 1"]]),
+    )?;
+    let revision = request(journal, id, "privacy-revise-1.0")?;
+    let review = request(journal, id, "review-1")?;
+    let events_file = journal.join("events.jsonl");
+    let events = fs::read_to_string(&events_file)?;
+    let receipts = FlowWorld::journal(&events_file)?;
+    check(
+        w,
+        "the corrected candidate is checked before review",
+        receipts
+            .iter()
+            .any(|event| event["kind"] == "done" && event["step"] == "privacy 1.1 checks")
+            && fs::read_to_string(f.repo.join(MATH))? == FIXED,
+    )?;
+    check(
+        w,
+        "the correction request identifies the line while prompts and journal hide its value",
+        prompt(&revision)?.contains("src/math.mjs:3")
+            && [
+                prompt(&revision)?,
+                prompt(&review)?,
+                &events,
+                &result.stdout,
+                &result.stderr,
+            ]
+            .iter()
+            .all(|body| !body.contains(&value)),
     )
 }
 
@@ -855,7 +1035,7 @@ fn allowed_line(w: &mut World, exe: &Path, observations: &mut Observations) -> i
         json!([changed.code, changed.value["stoppedAt"], steps]),
         json!([
             2,
-            "privacy screening at review 1",
+            "privacy screening at privacy 1.0",
             ["write", "review 1", "write"]
         ]),
     )?;
@@ -1332,9 +1512,36 @@ fn continuation(w: &mut World, exe: &Path, observations: &mut Observations) -> i
     let ephemeral = checkpoint(w, observations, "codexThreadModes", json!(ephemeral));
     equal(
         w,
-        "each writer and review turn starts an ephemeral Codex thread",
+        "writer continuations resume the kept thread and review starts an ephemeral thread",
         ephemeral,
-        json!(vec![json!([true, null]); 5]),
+        json!([
+            [false, null],
+            [null, "thread-1"],
+            [null, "thread-1"],
+            [null, "thread-1"],
+            [true, null]
+        ]),
+    )?;
+    let events = FlowWorld::journal(&journal.join("events.jsonl"))?;
+    let intents = events
+        .iter()
+        .filter(|event| event["kind"] == "intent" && event["role"] == "flow-work")
+        .collect::<Vec<_>>();
+    let receipts = events
+        .iter()
+        .filter(|event| event["kind"] == "writer turn receipt")
+        .collect::<Vec<_>>();
+    check(
+        w,
+        "each writer turn has its own matching receipt across the cut",
+        intents.len() == 4
+            && receipts.len() == 4
+            && intents.iter().zip(&receipts).all(|(intent, receipt)| {
+                intent["key"].is_string() && intent["key"] == receipt["jobKey"]
+            })
+            && intents
+                .windows(2)
+                .all(|pair| pair[0]["key"] != pair[1]["key"]),
     )?;
     check(
         w,
@@ -1581,6 +1788,17 @@ fn writer_progress(w: &mut World, exe: &Path, observations: &mut Observations) -
         inspected.value["question"].clone(),
         stopped.value["question"].clone(),
     )?;
+    check(
+        w,
+        "the no-progress stop exposes its reason and answer form",
+        inspected.value["reason"] == "writer no progress"
+            && inspected.value["answerForm"]["kind"] == "choices"
+            && inspected.value["answerForm"]["options"] == json!(["continue", "rerun"])
+            && inspected.value["answerForm"]["closeCommand"]
+                == json!(["zodchi", "flow", "close", id, "--reason", "<text>"])
+            && inspected.value["answerForm"]["command"]
+                == format!("zodchi flow reply {id} --file <answer.txt>"),
+    )?;
     equal(
         w,
         "flow status shows the credit report while awaiting an owner reply",
@@ -1642,9 +1860,33 @@ fn writer_progress(w: &mut World, exe: &Path, observations: &mut Observations) -
         count == 0,
     )?;
 
-    f.answer("write continue 6", &report("done", json!({(MATH):FIXED})))?;
+    let mut question = report("question", json!({}));
+    question["questions"] = json!([{
+        "id":"limits", "text":"Which limits should the replacement use?", "options":[]
+    }]);
+    f.answer("write continue 6", &question)?;
     approve(&f)?;
-    let completed = progress_reply(w, &f, exe, &id, &input, "rerun")?;
+    let waiting = progress_reply(w, &f, exe, &id, &input, "rerun")?;
+    check(
+        w,
+        "the replacement writer's continuation question waits for the owner",
+        waiting.code == 2
+            && waiting.value["status"] == "waiting"
+            && waiting.value["stoppedAt"] == "write"
+            && waiting.value["question"] == "Which limits should the replacement use?",
+    )?;
+    let question_status = flow_status(w, &f, exe, &id)?;
+    check(
+        w,
+        "the continuation question offers the owner's text answer form",
+        question_status.code == 0
+            && question_status.value["question"] == waiting.value["question"]
+            && question_status.value["answerForm"]["kind"] == "text"
+            && question_status.value["answerForm"]["command"]
+                == format!("zodchi flow reply {id} --file <answer.txt>"),
+    )?;
+    f.answer("write continue 6", &report("done", json!({(MATH):FIXED})))?;
+    let completed = progress_reply(w, &f, exe, &id, &input, "Use the limits from the brief.")?;
     let count = checkpoint(
         w,
         observations,
@@ -1668,7 +1910,23 @@ fn writer_progress(w: &mut World, exe: &Path, observations: &mut Observations) -
         w,
         "the rerun uses a different role-table writer and keeps the reviewer independent",
         models,
-        json!(["fake-writer", "second-writer"]),
+        json!(["fake-writer", "second-writer", "second-writer"]),
+    )?;
+    let question_turns = turns(&f)?;
+    let replacement_turns = question_turns
+        .iter()
+        .filter(|turn| turn["step"] == "write continue 6")
+        .collect::<Vec<_>>();
+    check(
+        w,
+        "the answer resumes the replacement writer's conversation once",
+        replacement_turns.len() == 3
+            && replacement_turns[1]["resumed"].is_string()
+            && replacement_turns[1]["resumed"] == replacement_turns[2]["resumed"]
+            && prompt(replacement_turns[2])?
+                .matches("Use the limits from the brief.")
+                .count()
+                == 1,
     )?;
     let run = read_json(&journal.join("run.json"))?;
     let prior = checkpoint(w, observations, "priorWriters", run["priorWriters"].clone());

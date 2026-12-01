@@ -25,12 +25,14 @@ pub fn flow_isolated_stops(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
                 PATCH_SUMMARY,
             ),
         )?;
-        let (code, _) = run_package(w, &f, exe, 1, json!({"isolated": true, "fixes": 0}))?;
+        let (code, failed) = run_package(w, &f, exe, 1, json!({"isolated": true, "fixes": 0}))?;
         let after_failure = checkout(w, &f, observations, "checkoutAfterFailedChecks")?;
         w.assertion(
             "failed checks never publish the candidate".into(),
             code == 2 && after_failure == before,
         )?;
+        assert_limit(w, &f, exe, &failed, "check fix limit", "fix <1..5>")?;
+        close_package(w, &f, exe, &failed)?;
 
         f.answer(
             "write",
@@ -48,6 +50,8 @@ pub fn flow_isolated_stops(bin: &Path, out: &Path, scratch: Option<&Path>) -> io
         )?;
         let (code, _) = apply_package(w, &f, exe, &rejected)?;
         w.assertion("application requires approval".into(), code == 2)?;
+        assert_limit(w, &f, exe, &rejected, "review round limit", "expert")?;
+        close_package(w, &f, exe, &rejected)?;
 
         f.answer("review 1", &FlowWorld::review("approved", vec![]))?;
         let (code, ready) = run_package(w, &f, exe, 3, json!({"isolated": true}))?;
@@ -114,7 +118,20 @@ pub fn flow_isolated_successor(bin: &Path, out: &Path, scratch: Option<&Path>) -
             "the original findings and candidate are retained".into(),
             first["verdict"] == "changes_requested",
         )?;
+        assert_limit(w, &f, exe, &first, "review round limit", "expert")?;
         let source_run = run_id(&first)?;
+        let closed = close_package(w, &f, exe, &first)?;
+        w.assertion(
+            "closing retains the candidate and the original finding".into(),
+            closed["candidate"] == first["candidate"]
+                && closed["openFindings"].as_array().is_some_and(|findings| {
+                    findings.iter().any(|finding| {
+                        finding
+                            .as_str()
+                            .is_some_and(|text| text.contains("F17 important"))
+                    })
+                }),
+        )?;
         let correction = format!("// clarify the clamping contract\n{FIXED}");
         f.answer(
             "write",
@@ -304,6 +321,64 @@ fn run_id(result: &Value) -> io::Result<&str> {
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| io::Error::other("missing flow run ID"))
+}
+
+fn assert_limit(
+    w: &mut World,
+    f: &FlowWorld,
+    exe: &Path,
+    result: &Value,
+    reason: &str,
+    answer: &str,
+) -> io::Result<()> {
+    let (code, status) = f.status(w, exe, run_id(result)?, &[])?;
+    let status = status.unwrap_or(Value::Null);
+    let question = status["question"].as_str().unwrap_or_default();
+    let form = status["answerForm"]["template"]
+        .as_str()
+        .unwrap_or_default();
+    w.assertion(
+        format!("{reason} waits for an owner decision"),
+        code == 0
+            && result["status"] == "waiting"
+            && status["status"] == "waiting"
+            && status["reason"] == reason
+            && question.contains("close")
+            && (if reason == "check fix limit" {
+                result["stoppedAt"] == "check fix limit at checks 1"
+                    && question.contains("fix 1")
+                    && question.contains("fix 5")
+            } else {
+                result["stoppedAt"] == "review round limit"
+                    && question.contains("After 1 review rounds")
+                    && question.contains("accept")
+            })
+            && form.contains(answer)
+            && form.contains("direction: <one sentence>")
+            && f.claim()?.is_some_and(|claim| claim["status"] == "open"),
+    )
+}
+
+fn close_package(w: &mut World, f: &FlowWorld, exe: &Path, result: &Value) -> io::Result<Value> {
+    let (code, closed) = f.command(
+        w,
+        exe,
+        &[
+            "close".into(),
+            run_id(result)?.into(),
+            "--reason".into(),
+            "Owner stopped this candidate".into(),
+        ],
+        &[],
+    )?;
+    let closed = closed.unwrap_or(Value::Null);
+    w.assertion(
+        "the owner closes the waiting candidate and releases its claim".into(),
+        code == 0
+            && closed["status"] == "closed"
+            && f.claim()?.is_some_and(|claim| claim["status"] == "closed"),
+    )?;
+    Ok(closed)
 }
 
 fn apply_package(

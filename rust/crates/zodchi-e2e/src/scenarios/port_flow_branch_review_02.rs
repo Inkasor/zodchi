@@ -394,13 +394,78 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
         )?;
         let args = w.dir.join("args-00000000-0000-4000-8000-000000000001.json");
         f.args(&args, &json!({"rounds": 1}))?;
-        let (_, original) = f.run(w, exe, &args, &[])?;
-        let original = original.unwrap_or(Value::Null);
-        equal(
+        let (code, waiting) = f.run(w, exe, &args, &[])?;
+        let waiting = waiting.unwrap_or(Value::Null);
+        let source_run = waiting["runId"]
+            .as_str()
+            .ok_or_else(|| invalid("missing source run ID"))?
+            .to_owned();
+        let (status_code, status) = f.status(w, exe, &source_run, &[])?;
+        let status = status.unwrap_or(Value::Null);
+        check(
             w,
-            "the original package finished without approval",
-            original["verdict"].clone(),
-            json!("changes_requested"),
+            "the source waits at the review limit with an expert answer form",
+            code == 2
+                && status_code == 0
+                && waiting["status"] == "waiting"
+                && waiting["stoppedAt"] == "review round limit"
+                && status["reason"] == "review round limit"
+                && contains(&status["question"], "F35")
+                && contains(
+                    &status["answerForm"]["template"],
+                    "model: <provider model effort>",
+                )
+                && contains(
+                    &status["answerForm"]["template"],
+                    "direction: <one sentence>",
+                ),
+        )?;
+        f.answer(
+            "expert round",
+            &FlowWorld::patch(
+                vec![f.modify_from(MATH, FIXED, &format!("// Reviewed.\n{FIXED}"))?],
+                "add a review comment",
+            ),
+        )?;
+        f.answer(
+            "review 2",
+            &FlowWorld::review("blocked", vec![FlowWorld::finding("F35")]),
+        )?;
+        let reply = w.dir.join("round-limit-answer.txt");
+        fs::write(
+            &reply,
+            "expert\nmodel: codex fake-expert high\ndirection: Review the finding.",
+        )?;
+        let (code, answer) = flow(
+            w,
+            exe,
+            &f.repo,
+            &["reply", &source_run, "--file", &reply.to_string_lossy()],
+            &[],
+        )?;
+        check(
+            w,
+            "the expert round answer is recorded",
+            code == 0 && answer["status"] == "ready",
+        )?;
+        let (code, original) = f.resume(w, exe, &source_run, &[])?;
+        let original = original.unwrap_or(Value::Null);
+        let (status_code, status) = f.status(w, exe, &source_run, &[])?;
+        let status = status.unwrap_or(Value::Null);
+        check(
+            w,
+            "the blocked expert review waits for the owner at the round limit",
+            code == 2
+                && original["verdict"] == "blocked"
+                && original["status"] == "waiting"
+                && original["stoppedAt"] == "review round limit"
+                && status_code == 0
+                && status["reason"] == "review round limit"
+                && contains(&status["question"], "blocked")
+                && contains(&status["question"], "expert round was used")
+                && contains(&status["question"], "F35")
+                && status["answerForm"]["options"] == json!([])
+                && status["answerForm"]["closeCommand"].is_array(),
         )?;
         equal(
             w,
@@ -408,9 +473,27 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
             original["screening"].clone(),
             json!({"brief": "screened", "files": "screened", "agentWorkspace": null}),
         )?;
-        let source_run = original["runId"]
-            .as_str()
-            .ok_or_else(|| invalid("missing source run ID"))?;
+        let (close_code, closed) = flow(
+            w,
+            exe,
+            &f.repo,
+            &[
+                "close",
+                &source_run,
+                "--reason",
+                "Owner stopped after review",
+            ],
+            &[],
+        )?;
+        check(
+            w,
+            "the owner closes the unapproved package before successor review",
+            close_code == 0
+                && closed["status"] == "closed"
+                && closed["verdict"] == "closed"
+                && closed["approved"] == false
+                && closed["stoppedAt"] == "stop rule: 1 review rounds without approval",
+        )?;
         let args = w.dir.join("rereview.json");
         let review_only = |w: &mut World, head: &str, verification_run: Option<&str>| {
             let mut input = json!({
@@ -430,11 +513,28 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
         fs::write(f.repo.join(OTHER), "// outside package\n")?;
         let unrelated = commit(w, &f, OTHER, "follow-up")?;
 
-        let (_, stale) = review_only(w, &corrected, Some(source_run))?;
+        let corrected_tree = git_probe(w, &f, &["rev-parse", &format!("{corrected}^{{tree}}")])?;
+        let last_checked_tree = original["rounds"]
+            .as_array()
+            .and_then(|rounds| rounds.last())
+            .and_then(|round| round["checks"]["tree"].as_str())
+            .ok_or_else(|| invalid("missing last source round checked tree"))?;
+        let (code, stale) = review_only(w, &corrected, Some(&source_run))?;
         check(
             w,
             "checks from a different tree are refused",
-            contains(&stale["refused"], "no passing checks for tree"),
+            original["rounds"].as_array().is_some_and(|rounds| {
+                rounds.len() == 2
+                    && rounds.iter().all(|round| {
+                        round["checks"]["ok"] == true
+                            && round["checks"]["tree"]
+                                .as_str()
+                                .is_some_and(|tree| tree != corrected_tree)
+                    })
+            }) && code == 2
+                && contains(&stale["refused"], "no passing checks for tree")
+                && contains(&stale["refused"], last_checked_tree)
+                && contains(&stale["refused"], &corrected_tree),
         )?;
         let (_, outside) = review_only(w, &unrelated, None)?;
         check(
@@ -475,7 +575,7 @@ pub fn flow_branch_review_source(bin: &Path, out: &Path, scratch: Option<&Path>)
             w,
             "the successor review starts no writer and rejected inputs spend no calls",
             steps,
-            json!(["write", "review 1", "review"]),
+            json!(["write", "review 1", "expert round", "review 2", "review"]),
         )
     })
 }

@@ -199,8 +199,8 @@ pub fn flow_agent_browser_input(bin: &Path, out: &Path, scratch: Option<&Path>) 
                 )?;
             }
             w.assertion(
-                "writer instructions name the available variable".into(),
-                names_variable,
+                format!("{step} names the browser variable only in the first writer turn"),
+                names_variable == (step == "write"),
             )?;
             w.assertion(format!("{step} runs only once"), count == 1)?;
         }

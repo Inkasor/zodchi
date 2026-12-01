@@ -1,6 +1,6 @@
 {
   "name": "zodchi-web-apps",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Use Zodchi Flow for independent review of committed changes and browser acceptance of local candidates and deployed web releases.",
   "license": "MIT",
   "repository": "https://github.com/Inkasor/zodchi"

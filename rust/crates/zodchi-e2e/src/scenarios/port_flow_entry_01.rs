@@ -803,6 +803,7 @@ fn check_cli_contract(
                 {"name":"--repo","valueKind":"directory"},
                 {"name":"--rerun","valueKind":"step"},
                 {"name":"--resume","valueKind":"run-id"},
+                {"name":"--resume-approval","valueKind":"json-file"},
             ])
     )?;
     for control in ["close", "cancel"] {

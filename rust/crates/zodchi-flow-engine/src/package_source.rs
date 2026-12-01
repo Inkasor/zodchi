@@ -12,6 +12,115 @@ pub struct Source {
     pub brief: Vec<u8>,
     pub args: args::Args,
     pub files: Vec<String>,
+    journal_review: Option<Value>,
+}
+
+// Recover the last current review and its corresponding commit receipt. Review
+// numbers can differ from package rounds when a candidate is reviewed again.
+fn journal_review(
+    events: &[Value],
+    isolated: bool,
+    mut pinned: impl FnMut(u64, Option<u64>, &str) -> Option<String>,
+) -> Option<Value> {
+    let (index, review) = events.iter().enumerate().rev().find(|(_, event)| {
+        let Some(step) = event["step"].as_str() else {
+            return false;
+        };
+        let Some(number) = step.strip_prefix("review ") else {
+            return false;
+        };
+        let attempt = 1 + events
+            .iter()
+            .filter(|e| e["kind"] == "rerun" && e["step"] == step)
+            .count() as u64;
+        number.parse::<u64>().is_ok_and(|n| n > 0)
+            && event["kind"] == "done"
+            && event["attempt"].as_u64() == Some(attempt)
+            && event["result"]["verdict"].is_string()
+            && event["round"].as_u64().is_some_and(|n| n > 0)
+    })?;
+    let round = review["round"].as_u64()?;
+    let receipt = events[..index].iter().rev().find(|event| {
+        let Some(step) = event["step"].as_str() else {
+            return false;
+        };
+        let ordinary = step == format!("commit {round}");
+        let privacy = step
+            .strip_prefix(&format!("privacy {round}."))
+            .and_then(|s| s.strip_suffix(" commit"))
+            .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0));
+        let attempt = 1 + events[..index]
+            .iter()
+            .filter(|e| e["kind"] == "rerun" && e["step"] == step)
+            .count() as u64;
+        event["kind"] == "done"
+            && (ordinary || privacy)
+            && event["round"].as_u64() == Some(round)
+            && event["attempt"].as_u64() == Some(attempt)
+    });
+    let commit = receipt.and_then(|receipt| {
+        if isolated {
+            let step = receipt["step"].as_str()?;
+            let cycle = step
+                .strip_prefix(&format!("privacy {round}."))
+                .and_then(|s| s.strip_suffix(" commit"))
+                .and_then(|s| s.parse::<u64>().ok());
+            pinned(round, cycle, receipt["result"]["tree"].as_str()?)
+        } else {
+            receipt["result"]["commit"]
+                .as_str()
+                .or_else(|| receipt["result"]["parent"].as_str())
+                .map(str::to_owned)
+        }
+    });
+    let mut recovered = json!({"n": round, "commit": {"commit": commit}, "review": {"verdict": review["result"]["verdict"]}});
+    // A close receipt may have captured a later, superseded review attempt.
+    // In that case use the ledger belonging to this review, never that receipt.
+    let later_review = events[index + 1..].iter().position(|event| {
+        event["kind"] == "done"
+            && event["step"].as_str().is_some_and(|step| {
+                step.strip_prefix("review ")
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+            })
+    });
+    if let Some(offset) = later_review {
+        let ledger = events[index + 1..index + 1 + offset]
+            .iter()
+            .rev()
+            .find(|event| event["kind"] == "findings ledger" && event["step"] == review["step"]);
+        let findings: Vec<String> = ledger
+            .into_iter()
+            .flat_map(|event| event["findings"].as_array().into_iter().flatten())
+            .filter(|entry| {
+                entry["deferred"] != true
+                    && entry["history"]
+                        .as_array()
+                        .and_then(|history| history.last())
+                        .is_some_and(|item| item["state"] != "closed")
+            })
+            .map(|entry| {
+                let severity = match entry["severity"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .as_str()
+                {
+                    "nit" | "should_fix" | "note" | "minor" => "nit",
+                    "pre-existing" => "pre-existing",
+                    _ => "important",
+                };
+                let finding = &entry["finding"];
+                format!(
+                    "{} {severity} {}: {}",
+                    finding["id"].as_str().unwrap_or("F?"),
+                    finding["location"].as_str().unwrap_or(""),
+                    finding["problem"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        recovered["safeFindings"] = json!(findings);
+    }
+    Some(recovered)
 }
 
 impl Source {
@@ -27,11 +136,8 @@ impl Source {
         if same_repo.as_deref() != Some(fs::canonicalize(repo)?.as_path()) {
             return fail(format!("Run {id} belongs to a different checkout."));
         }
-        if !journal
-            .snapshot()?
-            .iter()
-            .any(|event| event["kind"] == "finished")
-        {
+        let events = journal.snapshot()?;
+        if !events.iter().any(|event| event["kind"] == "finished") {
             return fail(format!(
                 "Run {id} has not finished. Resume it before using its result."
             ));
@@ -57,6 +163,20 @@ impl Source {
                 }
             }
         }
+        let journal_review = if result["verdict"] == "closed" {
+            let git = Git::new(repo);
+            journal_review(&events, args.isolated, |round, cycle, tree| {
+                let suffix = cycle
+                    .map(|n| format!("privacy-{round}-{n}/"))
+                    .unwrap_or_default();
+                let commit = git
+                    .rev(&format!("refs/zodchi/candidates/{id}/{suffix}{round}"))
+                    .ok()?;
+                (git.rev(&format!("{commit}^{{tree}}")).ok()?.trim() == tree).then_some(commit)
+            })
+        } else {
+            None
+        };
         Ok(Self {
             id: id.into(),
             run,
@@ -64,6 +184,7 @@ impl Source {
             brief,
             args,
             files,
+            journal_review,
         })
     }
 
@@ -163,11 +284,16 @@ impl Source {
     }
 
     pub fn review_context(&self) -> Value {
-        let last = self.result["rounds"]
+        let result_last = self.result["rounds"]
             .as_array()
             .and_then(|rounds| rounds.iter().rev().find(|r| r["review"].is_object()));
+        let last = result_last.or(self.journal_review.as_ref());
         let findings = if last.is_some() {
-            &self.result["openFindings"]
+            self.journal_review
+                .as_ref()
+                .filter(|_| result_last.is_none())
+                .and_then(|review| review.get("safeFindings"))
+                .unwrap_or(&self.result["openFindings"])
         } else {
             &self.run["history"]["openFindings"]
         };
@@ -201,5 +327,116 @@ impl Source {
             })
             .collect();
         Some(json!({ "tree": tree, "runId": self.id, "round": checked["n"], "commands": commands }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(result: Value, events: &[Value]) -> Source {
+        let repo = std::env::current_dir().unwrap();
+        let args = args::parse(&json!({
+            "label": "fixture", "repo": repo, "brief": "brief.md", "files": ["code.txt"],
+        }))
+        .unwrap();
+        Source {
+            id: "fixture-run".into(),
+            run: json!({"base": "base", "history": {"openFindings": ["older finding"]}}),
+            result,
+            brief: vec![],
+            args,
+            files: vec!["code.txt".into()],
+            journal_review: journal_review(events, true, |round, cycle, tree| {
+                assert_eq!((round, cycle, tree), (2, Some(1), "reviewed tree"));
+                Some("reviewed commit".into())
+            }),
+        }
+    }
+
+    #[test]
+    fn closed_context_uses_the_current_journal_review_and_result_findings() {
+        let events = vec![
+            json!({"kind":"done", "step":"commit 2", "round":2, "attempt":1,
+                "result":{"tree":"old tree"}}),
+            json!({"kind":"done", "step":"privacy 2.1 commit", "round":2, "attempt":1,
+                "result":{"tree":"reviewed tree"}}),
+            json!({"kind":"done", "step":"review 3", "round":2, "attempt":1,
+                "result":{"verdict":"approved"}}),
+            json!({"kind":"rerun", "step":"review 3"}),
+            json!({"kind":"done", "step":"review 3", "round":2, "attempt":2,
+                "result":{"verdict":"changes_requested"}}),
+            json!({"kind":"done", "step":"commit 3", "round":3, "attempt":1,
+                "result":{"tree":"later tree"}}),
+        ];
+        let source = source(
+            json!({"verdict":"closed", "openFindings":["current finding"],
+            "verification":{"evidence":[{"command":"check", "source":"checks", "exitCode":1}]}}),
+            &events,
+        );
+        let context = source.review_context();
+        assert_eq!(context["openFindings"], json!(["current finding"]));
+        assert_eq!(context["reviewedCommit"], "reviewed commit");
+        assert_eq!(context["round"], 2);
+        assert_eq!(context["reviewVerdict"], "changes_requested");
+        assert_eq!(
+            context["failedChecks"],
+            json!([{"command":"check", "source":"checks", "exitCode":1}])
+        );
+    }
+
+    #[test]
+    fn no_current_review_keeps_history_and_finished_results_keep_their_rounds() {
+        let events = vec![
+            json!({"kind":"done", "step":"review 1", "round":1, "attempt":1,
+                "result":{"verdict":"changes_requested"}}),
+            json!({"kind":"rerun", "step":"review 1"}),
+        ];
+        let closed = source(
+            json!({"verdict":"closed", "openFindings":["discarded"]}),
+            &events,
+        );
+        let context = closed.review_context();
+        assert_eq!(context["openFindings"], json!(["older finding"]));
+        assert!(context["reviewedCommit"].is_null() && context["round"].is_null());
+        let finished = source(
+            json!({"verdict":"changes_requested", "openFindings":["finished finding"],
+            "rounds":[{"n":1, "commit":{"commit":"finished commit"}, "review":{"verdict":"blocked"}}]}),
+            &[],
+        );
+        let context = finished.review_context();
+        assert_eq!(context["openFindings"], json!(["finished finding"]));
+        assert_eq!(context["reviewedCommit"], "finished commit");
+        assert_eq!(context["round"], 1);
+        assert_eq!(context["reviewVerdict"], "blocked");
+    }
+
+    #[test]
+    fn later_superseded_attempt_cannot_supply_open_findings() {
+        let events = vec![
+            json!({"kind":"done", "step":"privacy 2.1 commit", "round":2, "attempt":1,
+                "result":{"tree":"reviewed tree"}}),
+            json!({"kind":"done", "step":"review 2", "round":2, "attempt":1,
+                "result":{"verdict":"changes_requested"}}),
+            json!({"kind":"findings ledger", "step":"review 2", "findings":[
+                {"severity":"important", "finding":{"id":"F2", "location":"code.txt:1", "problem":"Still open"},
+                 "history":[{"state":"open"}]},
+                {"severity":"important", "finding":{"id":"F3"}, "history":[{"state":"closed"}]},
+                {"severity":"important", "deferred":true, "finding":{"id":"F4"}, "history":[{"state":"open"}]}
+            ]}),
+            json!({"kind":"done", "step":"review 3", "round":3, "attempt":1,
+                "result":{"verdict":"changes_requested"}}),
+            json!({"kind":"rerun", "step":"review 3"}),
+        ];
+        let source = source(
+            json!({"verdict":"closed", "openFindings":["superseded finding"]}),
+            &events,
+        );
+        let context = source.review_context();
+        assert_eq!(
+            context["openFindings"],
+            json!(["F2 important code.txt:1: Still open"])
+        );
+        assert_eq!(context["round"], 2);
     }
 }

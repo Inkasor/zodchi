@@ -484,17 +484,33 @@ pub fn flow_entry_failing_verify(bin: &Path, out: &Path, scratch: Option<&Path>)
         )?;
         let res = guide.start(w, exe, &file, &[])?;
         w.assertion(
-            "the run stops at the failed verification".into(),
+            "the run waits at the failed verification".into(),
             res.code == 2
-                && res.value["stoppedAt"] == "checks (args.verify exit 1)"
-                && res.value["verifiedBy"] == "none",
+                && res.value["status"] == "waiting"
+                && res.value["stoppedAt"] == "check fix limit at checks 1",
         )?;
-        let verification = &res.value["verification"];
         w.assertion(
-            "the stamp records that verification failed".into(),
-            verification["stamp"] == "Verified: none",
+            "the waiting result has no final verification stamp".into(),
+            res.value.get("verification").is_none() && res.value["verifiedBy"] == "none",
         )?;
         let run_id = required_str(&res.value["runId"], "runId")?;
+        let (code, status) = f.status(w, exe, run_id, &[])?;
+        let status = status.unwrap_or(Value::Null);
+        let form = status["answerForm"]["template"]
+            .as_str()
+            .unwrap_or_default();
+        w.assertion(
+            "the owner can grant fixes with optional direction or close the run".into(),
+            code == 0
+                && status["reason"] == "check fix limit"
+                && status["question"].as_str().is_some_and(|question| {
+                    question.contains("fix 1")
+                        && question.contains("fix 5")
+                        && question.contains("close")
+                })
+                && form.contains("fix <1..5>")
+                && form.contains("direction: <one sentence>"),
+        )?;
         let handoff = invoke(
             w,
             exe,
@@ -510,7 +526,12 @@ pub fn flow_entry_failing_verify(bin: &Path, out: &Path, scratch: Option<&Path>)
                     .lines()
                     .any(|line| line.trim() == "verification: failed"),
         )?;
-        let evidence = verification["evidence"]
+        let events = FlowWorld::journal(&w.zhome.join("flows").join(run_id).join("events.jsonl"))?;
+        let checks = events
+            .iter()
+            .find(|event| event["kind"] == "done" && event["step"] == "checks 1")
+            .ok_or_else(|| io::Error::other("missing checks 1 journal record"))?;
+        let evidence = checks["result"]["evidence"]
             .as_array()
             .ok_or_else(|| io::Error::other("missing verification evidence"))?;
         let exits: Vec<_> = evidence

@@ -8,31 +8,51 @@ use std::io::Read;
 use std::path::Path;
 use zodchi_core::config::Config;
 use zodchi_core::util::{fail, iso, GatewayError, Result};
+use zodchi_flow_engine::answer_form::AnswerForm;
 
 #[allow(unused_imports)]
 pub(crate) use crate::input_common::{args_digest, args_match, model_context, scrub, Scrubber};
 
-const MAX_INPUT_BYTES: usize = 8192;
-const MAX_TEXT_CHARS: usize = 2000;
+pub(crate) const MAX_INPUT_BYTES: usize = 32_768;
+pub(crate) const MAX_TEXT_CHARS: usize = 8_000;
+const MAX_MEDIA_INPUT_BYTES: usize = 8_192;
+
+pub(crate) fn trim_reply(raw: &str) -> &str {
+    raw.trim().trim_start_matches('\u{feff}').trim()
+}
+
+fn validate_form_input<'a>(raw: &'a str, form: &AnswerForm) -> Result<&'a str> {
+    let text = trim_reply(raw);
+    form.parse(text.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES)?;
+    Ok(text)
+}
 
 pub(crate) fn read_input(file: &str, media_reply: bool) -> Result<String> {
     read_input_from(fs::File::open(file)?, media_reply)
 }
 
-fn read_input_from(reader: impl Read, media_reply: bool) -> Result<String> {
+fn read_input_from(mut reader: impl Read, media_reply: bool) -> Result<String> {
+    let max_bytes = if media_reply {
+        MAX_MEDIA_INPUT_BYTES
+    } else {
+        MAX_INPUT_BYTES
+    };
     let mut bytes = Vec::new();
     reader
-        .take(MAX_INPUT_BYTES as u64 + 1)
+        .by_ref()
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)?;
     // The lookahead byte may be the start of a multibyte character.
-    if bytes.len() > MAX_INPUT_BYTES {
+    if bytes.len() > max_bytes {
         if media_reply {
             return fail(format!(
-                "Media reply JSON exceeds {MAX_INPUT_BYTES} bytes. Shorten the JSON and retry."
+                "Media reply JSON exceeds {MAX_MEDIA_INPUT_BYTES} bytes. Shorten the JSON and retry."
             ));
         }
+        let actual = bytes.len() as u64 + std::io::copy(&mut reader, &mut std::io::sink())?;
+        let excess = actual - MAX_INPUT_BYTES as u64;
         return fail(format!(
-            "Text input exceeds {MAX_INPUT_BYTES} bytes. Shorten or summarize it and retry."
+            "Text input exceeds {MAX_INPUT_BYTES} bytes: actual {actual}, over by {excess}. Shorten or summarize it and retry."
         ));
     }
     let raw = String::from_utf8(bytes).map_err(|_| {
@@ -46,10 +66,14 @@ fn read_input_from(reader: impl Read, media_reply: bool) -> Result<String> {
             "Workflow input is empty or whitespace-only. Provide a nonempty input file and retry.",
         );
     }
-    if !media_reply && raw.chars().count() > MAX_TEXT_CHARS {
-        return fail(format!(
-            "Text input exceeds {MAX_TEXT_CHARS} characters. Shorten or summarize it and retry."
-        ));
+    if !media_reply {
+        let actual = raw.chars().count();
+        if actual > MAX_TEXT_CHARS {
+            let excess = actual - MAX_TEXT_CHARS;
+            return fail(format!(
+                "Text input exceeds {MAX_TEXT_CHARS} characters: actual {actual}, over by {excess}. Shorten or summarize it and retry."
+            ));
+        }
     }
     Ok(raw)
 }
@@ -263,8 +287,20 @@ pub(crate) fn record_standard_reply(
             "Run {id} must be waiting or stopped to receive a reply."
         ));
     };
+    let form = registry::for_run(run)
+        .and_then(|entry| entry.answer_form)
+        .and_then(|hook| hook(id, run, waiting));
+    let raw = match &form {
+        Some(form) if policy.read_text.is_none() && policy.media_decision.is_none() => {
+            let raw = read_input(file, false)?;
+            Some(validate_form_input(&raw, form)?.to_owned())
+        }
+        _ => None,
+    };
     let text = if let Some(read_text) = policy.read_text {
         read_text(journal, config, run, Path::new(file))?
+    } else if let Some(raw) = &raw {
+        scrub(config, raw, &private_places(config, run))?
     } else {
         sanitized(config, run, file, policy.media_decision.is_some())?
     };
@@ -274,7 +310,13 @@ pub(crate) fn record_standard_reply(
     if let Some(validate) = policy.media_decision {
         validate(waiting, &text)?;
     }
+    let parsed = form
+        .map(|form| form.parse(text.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES))
+        .transpose()?;
     let mut event = json!({ "kind": "rerun", "step": step, "ownerAnswer": text });
+    if let Some(parsed) = parsed {
+        event["parsedOwnerAnswer"] = parsed.to_json();
+    }
     // A free-text answer to several displayed decisions does not explicitly mark any number answered.
     let mut answered = waiting["decisions"].is_array().then(Vec::new);
     let mut remaining = Vec::new();
@@ -366,17 +408,69 @@ pub(crate) fn record_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zodchi_flow_engine::answer_form::{Choice, Field, FieldType};
+
+    #[test]
+    fn structured_input_uses_the_same_trimmed_text_for_validation_and_storage() {
+        let form = AnswerForm {
+            choices: vec![Choice {
+                name: "revise".into(),
+                description: "Revise".into(),
+                argument: None,
+                fields: vec![Field {
+                    name: "answer".into(),
+                    description: "Instruction".into(),
+                    kind: FieldType::Text,
+                    required: true,
+                    repeated: false,
+                }],
+            }],
+            command: vec![],
+            flags: vec![],
+            close_command: None,
+        };
+        let expected = "revise\nanswer: Use ten.";
+        for raw in [
+            "revise\nanswer: Use ten.\n\n",
+            "\n\nrevise\nanswer: Use ten.",
+            "\u{feff}revise\nanswer: Use ten.\n",
+            "\n\u{feff}\nrevise\nanswer: Use ten.\n\n",
+        ] {
+            let raw = read_input_from(raw.as_bytes(), false).unwrap();
+            let stored = validate_form_input(&raw, &form).unwrap();
+            assert_eq!(stored, expected);
+            let parsed = form
+                .parse(stored.as_bytes(), MAX_TEXT_CHARS, MAX_INPUT_BYTES)
+                .unwrap();
+            assert_eq!(parsed.choice, "revise");
+            assert_eq!(parsed.fields["answer"][0], "Use ten.");
+        }
+        let oversized = format!("{}{}", " ".repeat(MAX_TEXT_CHARS), expected);
+        assert!(read_input_from(oversized.as_bytes(), false).is_err());
+    }
 
     #[test]
     fn reports_byte_limit_when_lookahead_splits_a_character() {
         let input = format!("{}\u{1f642}", "a".repeat(MAX_INPUT_BYTES));
         assert_eq!(
             read_input_from(input.as_bytes(), false).unwrap_err().0,
-            "Text input exceeds 8192 bytes. Shorten or summarize it and retry."
+            "Text input exceeds 32768 bytes: actual 32772, over by 4. Shorten or summarize it and retry."
         );
+        let input = format!("{}\u{1f642}", "a".repeat(MAX_MEDIA_INPUT_BYTES));
         assert_eq!(
             read_input_from(input.as_bytes(), true).unwrap_err().0,
             "Media reply JSON exceeds 8192 bytes. Shorten the JSON and retry."
+        );
+    }
+
+    #[test]
+    fn text_character_limit_accepts_8000_and_reports_excess() {
+        let mut input = "a".repeat(8_000);
+        assert_eq!(read_input_from(input.as_bytes(), false).unwrap(), input);
+        input.push('a');
+        assert_eq!(
+            read_input_from(input.as_bytes(), false).unwrap_err().0,
+            "Text input exceeds 8000 characters: actual 8001, over by 1. Shorten or summarize it and retry."
         );
     }
 
@@ -411,14 +505,14 @@ mod tests {
         input.push('\n');
         assert_eq!(
             read_input_from(input.as_bytes(), false).unwrap_err().0,
-            "Text input exceeds 2000 characters. Shorten or summarize it and retry."
+            "Text input exceeds 8000 characters: actual 8001, over by 1. Shorten or summarize it and retry."
         );
     }
 
     #[test]
     fn media_json_can_use_the_full_byte_limit() {
         let mut input = json!({ "decision": "reject", "ownerWords": "Fixture" }).to_string();
-        input.push_str(&" ".repeat(MAX_INPUT_BYTES - input.len()));
+        input.push_str(&" ".repeat(MAX_MEDIA_INPUT_BYTES - input.len()));
         assert_eq!(read_input_from(input.as_bytes(), true).unwrap(), input);
         input.push(' ');
         assert_eq!(

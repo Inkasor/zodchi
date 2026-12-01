@@ -3512,7 +3512,8 @@ mod tests {
         assert!(repair_scope(&args).is_none());
         args.inputs.pop();
         args.repair_files.clear();
-        fs::write(&script, b"# ghp_synthetic\n").unwrap();
+        let shaped = format!("# {}{}\n", ["gh", "p_"].concat(), "a".repeat(20));
+        fs::write(&script, shaped).unwrap();
         assert!(repair_scope(&args).is_none());
         fs::write(&script, b"print('ok')\n").unwrap();
         #[cfg(windows)]

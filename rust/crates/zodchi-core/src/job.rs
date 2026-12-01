@@ -24,8 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-pub const TERMINAL: [&str; 7] = [
+pub const TERMINAL: [&str; 8] = [
     "succeeded",
+    "suspect",
     "failed",
     "limited",
     "auth_required",
@@ -58,6 +59,491 @@ pub fn is_terminal(status: &str) -> bool {
     TERMINAL.contains(&status)
 }
 
+#[cfg(test)]
+mod suspect_tests {
+    use super::*;
+
+    #[test]
+    fn continuation_copies_the_original_recovery_input_across_jobs() {
+        let root = std::env::temp_dir().join(format!(
+            "recovery-input-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let jobs = root.join("jobs");
+        let first = jobs.join("first");
+        fs::create_dir_all(&first).unwrap();
+        let cfg = Config {
+            root: None,
+            jobs_dir: Some(jobs.clone()),
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let role = json!({ "name": "worker", "mode": "work", "kind": "text", "model": "model", "effort": "medium", "sandbox": "read-only" });
+        let completed = json!({ "status": "succeeded", "mode": "work", "keepThread": true,
+            "threadId": "thread", "account": "account", "executionSettings": { "role": role } });
+        fs::write(first.join("final.json"), pretty(&completed)).unwrap();
+        fs::write(first.join("request.json"), pretty(&json!({ "prompt": "original task\n<attachment>screened</attachment>", "images": [{ "index": 0, "ext": "png" }] }))).unwrap();
+        fs::write(first.join("in-0.png"), b"original image").unwrap();
+        let request = |key: &str, previous: &str| Request {
+            key: key.into(),
+            role: role.clone(),
+            prompt: "short follow-up".into(),
+            images: vec![],
+            credits: false,
+            paid: false,
+            resume: Some(previous.into()),
+            keep_thread: None,
+            fingerprint: None,
+        };
+        submit(&cfg, &request("second", "first"), false).unwrap();
+        fs::write(jobs.join("second/final.json"), pretty(&completed)).unwrap();
+        submit(&cfg, &request("third", "second"), false).unwrap();
+        let recovery = read_stored(&jobs.join("third/recovery.json")).unwrap();
+        assert_eq!(
+            recovery["prompt"],
+            "original task\n<attachment>screened</attachment>"
+        );
+        assert_eq!(
+            fs::read(jobs.join("third/recovery-0.png"))
+                .unwrap()
+                .as_slice(),
+            b"original image"
+        );
+        assert_eq!(
+            read_stored(&jobs.join("third/request.json")).unwrap()["prompt"],
+            "short follow-up"
+        );
+        fs::remove_file(jobs.join("second/recovery.json")).unwrap();
+        submit(&cfg, &request("legacy-continuation", "second"), false).unwrap();
+        let legacy = read_stored(&jobs.join("legacy-continuation/recovery.json")).unwrap();
+        assert_eq!(
+            legacy["prompt"],
+            "original task\n<attachment>screened</attachment>"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repository_job_index_is_local_first_and_cleans_up() {
+        let base = std::env::temp_dir().join(format!(
+            "gateway-index-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let home = base.join("home");
+        let config = |name: &str| {
+            let root = base.join(name);
+            fs::create_dir_all(&root).unwrap();
+            assert!(command_without_window("git")
+                .arg("init")
+                .arg("-q")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success());
+            fs::write(root.join(".gitignore"), ".agent-tmp/\n").unwrap();
+            Config {
+                jobs_dir: Some(root.join(".agent-tmp/gateway")),
+                root: Some(root),
+                home: home.clone(),
+                roles_dir: home.clone(),
+                codex_bin: base.join("unused"),
+                accounts: vec![],
+                max_parallel_jobs: 1,
+                standalone: false,
+            }
+        };
+        let first = config("first");
+        let second = config("second");
+        let request = |key: &str| Request {
+            key: key.into(),
+            role: json!({ "name": "expert", "mode": "expert", "kind": "text", "model": "model", "effort": "medium" }),
+            prompt: "hello".into(),
+            images: vec![],
+            credits: false,
+            paid: false,
+            resume: None,
+            keep_thread: None,
+            fingerprint: None,
+        };
+        let (created, is_new) = submit(&first, &request("shared"), false).unwrap();
+        assert!(is_new);
+        let index = index_file(&first, "shared").unwrap();
+        let record = read_stored(&index).unwrap();
+        assert_eq!(record["key"], "shared");
+        assert_eq!(record["createdAt"], created["createdAt"]);
+        let error = job(&second, "shared").unwrap_err().0;
+        assert!(error.contains(&first.root.as_ref().unwrap().display().to_string()));
+        assert!(error.contains("--root <dir>"));
+        assert!(job(&second, "missing")
+            .unwrap_err()
+            .0
+            .starts_with("No job missing in "));
+        submit(&second, &request("shared"), false).unwrap();
+        for cfg in [&first, &second] {
+            assert_eq!(
+                job(cfg, "shared").unwrap()["root"],
+                cfg.root.as_ref().unwrap().display().to_string()
+            );
+        }
+        fs::remove_dir_all(first.jobs_dir.as_ref().unwrap().join("shared")).unwrap();
+        assert!(job(&first, "shared")
+            .unwrap_err()
+            .0
+            .contains(&second.root.as_ref().unwrap().display().to_string()));
+        assert!(!index.exists());
+
+        let dir = second.jobs_dir.as_ref().unwrap().join("shared");
+        let mut old = read_stored(&dir.join("job.json")).unwrap();
+        old["status"] = json!("succeeded");
+        old["finishedAt"] = json!("2000-01-01T00:00:00.000Z");
+        write_job(&dir, &old).unwrap();
+        let second_index = index_file(&second, "shared").unwrap();
+        sweep_at(&second, now_ms());
+        assert!(!dir.exists());
+        assert!(!second_index.exists());
+
+        let blocked_home = base.join("not-a-directory");
+        fs::write(&blocked_home, "file").unwrap();
+        let mut unwritable = first.clone();
+        unwritable.home = blocked_home;
+        assert!(submit(&unwritable, &request("unindexed"), false).unwrap().1);
+        assert_eq!(job(&unwritable, "unindexed").unwrap()["key"], "unindexed");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn short_question_requires_work_and_twenty_commands() {
+        let role = json!({ "mode": "work" });
+        let text = "I followed the instructions. What task should I do?";
+        assert!(suspect_reason(&role, text, Some(20)).is_some());
+        assert!(suspect_reason(&role, text, Some(19)).is_none());
+        assert!(suspect_reason(&role, text, None).is_none());
+        assert!(suspect_reason(&json!({ "mode": "expert" }), text, Some(20)).is_none());
+        assert!(suspect_reason(&role, "Какую задачу выполнить？", Some(20)).is_some());
+        assert!(suspect_reason(&role, &format!("{}?", "a".repeat(239)), Some(20)).is_some());
+        assert!(suspect_reason(&role, &format!("{}?", "a".repeat(240)), Some(20)).is_none());
+        assert!(suspect_reason(&role, "The work is complete.", Some(20)).is_none());
+    }
+
+    #[test]
+    fn suspect_command_count_requires_an_audit_source() {
+        assert_eq!(recorded_commands(&json!({})), None);
+        assert_eq!(recorded_commands(&json!({ "actions": [] })), Some(0));
+        assert_eq!(
+            recorded_commands(&json!({ "actions": [
+                { "type": "command" }, { "type": "fileChange" }, { "type": "command" }
+            ] })),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn work_retention_honors_explicit_caller_and_role_settings() {
+        assert!(!retain_work_thread(true, false, None, &json!({})));
+        assert!(retain_work_thread(
+            true,
+            false,
+            None,
+            &json!({ "keepThread": true })
+        ));
+        assert!(!retain_work_thread(true, false, Some(false), &json!({})));
+        assert!(!retain_work_thread(
+            true,
+            false,
+            None,
+            &json!({ "keepThread": false })
+        ));
+        assert!(retain_work_thread(
+            true,
+            false,
+            Some(true),
+            &json!({ "keepThread": false })
+        ));
+        assert!(retain_work_thread(
+            true,
+            true,
+            None,
+            &json!({ "keepThread": false })
+        ));
+        assert!(!retain_work_thread(false, false, None, &json!({})));
+    }
+
+    #[test]
+    fn only_conforming_schema_output_is_exempt() {
+        let role = json!({ "mode": "work", "outputSchema": {
+            "type": "object", "required": ["answer"],
+            "properties": { "answer": { "type": "string" } }
+        }});
+        assert!(suspect_reason(&role, r#"{"answer":"What?"}"#, Some(20)).is_none());
+        assert!(suspect_reason(&role, r#"{"answer":3,"question":"What?"}"#, Some(20)).is_some());
+        assert!(suspect_reason(&role, "What task?", Some(20)).is_some());
+    }
+
+    #[test]
+    fn updating_a_receipt_preserves_other_turns_without_duplicates() {
+        let original = json!([{ "turnId": "one", "endReason": "completed" },
+            { "turnId": "two", "endReason": "unknown" }]);
+        let updated = json!({ "turnId": "two", "endReason": "failed" });
+        let turns = upsert_turn(&original, updated.clone());
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0], original[0]);
+        assert_eq!(turns[1], updated);
+        assert_eq!(upsert_turn(&json!(turns), updated).len(), 2);
+    }
+
+    #[test]
+    fn outer_timeout_marks_only_an_unfinished_accepted_turn() {
+        let turns = json!([
+            { "turnId": "first", "endReason": "completed" },
+            { "turnId": "second", "endReason": "unknown" }
+        ]);
+        let marked = mark_timed_out_turns(&turns);
+        assert_eq!(marked[0]["endReason"], "completed");
+        assert_eq!(marked[1]["endReason"], "timed_out");
+        assert!(mark_timed_out_turns(&json!([])).is_empty());
+        assert_eq!(mark_timed_out_turns(&json!(marked.clone())), marked);
+    }
+
+    #[test]
+    fn timeout_final_record_keeps_observed_usage_and_turn_receipt() {
+        let dir = std::env::temp_dir().join(format!(
+            "gateway-timeout-record-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let state = JobState {
+            dir: dir.clone(),
+            current: Arc::new(Mutex::new(json!({ "status": "running", "turns": [] }))),
+            decided: Arc::new(AtomicBool::new(false)),
+        };
+        state
+            .save(json!({ "tokens": { "inputTokens": 17, "outputTokens": 4 } }))
+            .unwrap();
+        state
+            .save_turn(
+                json!({ "turnId": "turn", "endReason": "unknown", "compactions": 2,
+            "toolRouterFailures": 3, "timeLimitWarning": true, "requestCount": 1,
+            "inputUnits": 17, "cachedInputUnits": 8, "outputUnits": 4, "reasoningUnits": null,
+            "usageSource": "thread/tokenUsage/updated", "unitKind": "tokens" }),
+            )
+            .unwrap();
+        let mut current = state.get();
+        let gaps = current["receiptEvidenceGaps"].as_array().unwrap();
+        for field in [
+            "requestCount",
+            "inputUnits",
+            "cachedInputUnits",
+            "outputUnits",
+            "usageSource",
+            "unitKind",
+        ] {
+            assert!(!gaps.contains(&json!(field)));
+        }
+        assert!(gaps.contains(&json!("reasoningUnits")));
+        current["turns"] = json!(mark_timed_out_turns(&current["turns"]));
+        let result = finish(&dir, &current, "timeout", &json!({ "error": "cut off" })).unwrap();
+        assert_eq!(result["tokens"]["inputTokens"], 17);
+        assert_eq!(result["turns"][0]["compactions"], 2);
+        assert_eq!(result["turns"][0]["toolRouterFailures"], 3);
+        assert_eq!(result["turns"][0]["timeLimitWarning"], true);
+        assert_eq!(result["turns"][0]["cachedInputUnits"], 8);
+        assert_eq!(result["turns"][0]["endReason"], "timed_out");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn acceptance_is_durable_idempotent_and_requires_a_terminal_job() {
+        let root = std::env::temp_dir().join(format!(
+            "gateway-accept-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let jobs = root.join("jobs");
+        let dir = jobs.join("done");
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            root: Some(root.clone()),
+            jobs_dir: Some(jobs.clone()),
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: false,
+        };
+        let original = json!({ "key": "done", "status": "suspect", "threadId": "thread-1",
+            "result": { "text": "What task?" }, "turns": [{ "turnId": "turn-1" }] });
+        fs::write(dir.join("final.json"), pretty(&original)).unwrap();
+        let first = accept(&cfg, "done").unwrap();
+        assert!(first["acceptedAt"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(first["result"], original["result"]);
+        assert_eq!(first["threadId"], original["threadId"]);
+        assert_eq!(first["turns"], original["turns"]);
+        let restarted = cfg.clone();
+        assert_eq!(accept(&restarted, "done").unwrap(), first);
+        assert_eq!(read_stored(&dir.join("final.json")).unwrap(), original);
+
+        let pending = jobs.join("pending");
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(
+            pending.join("job.json"),
+            pretty(&json!({ "key": "pending", "status": "queued", "createdAt": iso() })),
+        )
+        .unwrap();
+        assert!(accept(&cfg, "pending").is_err());
+        assert!(!pending.join("accepted.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn suspect_resume_retains_linkage_and_explicit_retention_is_honored() {
+        let root = std::env::temp_dir().join(format!(
+            "gateway-resume-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let jobs = root.join("jobs");
+        let predecessor = jobs.join("previous");
+        fs::create_dir_all(&predecessor).unwrap();
+        let cfg = Config {
+            root: None,
+            jobs_dir: Some(jobs.clone()),
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let role = json!({ "name": "worker", "mode": "work", "kind": "text",
+            "model": "model", "effort": "medium", "sandbox": "read-only" });
+        fs::write(
+            predecessor.join("final.json"),
+            pretty(&json!({
+                "key": "previous", "status": "suspect", "mode": "work", "keepThread": true,
+                "threadId": "thread-1", "account": "account-1", "result": { "text": "What?" },
+                "executionSettings": { "role": role, "credits": false, "paid": false, "keepThread": true }
+            })),
+        )
+        .unwrap();
+        fs::write(
+            predecessor.join("accepted.json"),
+            pretty(&json!({ "acceptedAt": iso() })),
+        )
+        .unwrap();
+        let request = |key: &str, resume: Option<&str>, keep_thread: Option<bool>| Request {
+            key: key.into(),
+            role: role.clone(),
+            prompt: "Continue the task".into(),
+            images: vec![],
+            credits: false,
+            paid: false,
+            resume: resume.map(String::from),
+            keep_thread,
+            fingerprint: None,
+        };
+        let (continued, created) =
+            submit(&cfg, &request("next", Some("previous"), None), false).unwrap();
+        assert!(created);
+        assert_eq!(continued["resumedFrom"], "previous");
+        assert_eq!(continued["keepThread"], true);
+        assert!(continued["acceptedAt"].is_null());
+        let stored = read_stored(&jobs.join("next").join("request.json")).unwrap();
+        assert_eq!(stored["resume"]["threadId"], "thread-1");
+        assert_eq!(stored["resume"]["account"], "account-1");
+        let mut inherited = request("inherited", Some("previous"), None);
+        inherited.role = json!({ "model": null, "effort": "high" });
+        let (continued, _) = submit(&cfg, &inherited, false).unwrap();
+        assert_eq!(continued["model"], "model");
+        assert_eq!(continued["effort"], "high");
+        assert_eq!(continued["role"], "worker");
+        let settings = job_settings(&cfg, "inherited").unwrap();
+        assert_eq!(settings["role"]["sandbox"], "read-only");
+        assert_eq!(settings["role"]["effort"], "high");
+        assert_eq!(settings["credits"], false);
+        assert_eq!(settings["keepThread"], true);
+        inherited.role = Value::Null;
+        inherited.key = "all-inherited".into();
+        let (all_inherited, _) = submit(&cfg, &inherited, false).unwrap();
+        assert_eq!(all_inherited["model"], "model");
+        assert_eq!(all_inherited["effort"], "medium");
+        let mut invalid = read_stored(&predecessor.join("final.json")).unwrap();
+        invalid["account"] = Value::Null;
+        fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
+        assert!(submit(
+            &cfg,
+            &request("missing-account", Some("previous"), None),
+            false
+        )
+        .is_err());
+        invalid["account"] = json!("account-1");
+        invalid["status"] = json!("timeout");
+        fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
+        let (continued, _) =
+            submit(&cfg, &request("timed-out", Some("previous"), None), false).unwrap();
+        assert_eq!(continued["resumedFrom"], "previous");
+        let resumed = read_stored(&jobs.join("timed-out/request.json")).unwrap();
+        assert_eq!(resumed["resume"]["account"], "account-1");
+        invalid["account"] = Value::Null;
+        fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
+        assert!(submit(
+            &cfg,
+            &request("timeout-no-account", Some("previous"), None),
+            false
+        )
+        .is_err());
+        invalid["account"] = json!("account-1");
+        for status in ["failed", "cancelled"] {
+            invalid["status"] = json!(status);
+            fs::write(predecessor.join("final.json"), pretty(&invalid)).unwrap();
+            let error = submit(&cfg, &request(status, Some("previous"), None), false).unwrap_err();
+            assert!(error.0.contains(status), "{}", error.0);
+        }
+        let (ephemeral, _) = submit(&cfg, &request("ephemeral", None, None), false).unwrap();
+        assert_eq!(ephemeral["keepThread"], false);
+        let mut finished_ephemeral = ephemeral.clone();
+        finished_ephemeral["status"] = json!("succeeded");
+        fs::write(
+            jobs.join("ephemeral/final.json"),
+            pretty(&finished_ephemeral),
+        )
+        .unwrap();
+        let refusal = submit(
+            &cfg,
+            &request("resume-ephemeral", Some("ephemeral"), None),
+            false,
+        )
+        .unwrap_err();
+        assert!(refusal
+            .0
+            .contains("Start the first job with --keep-thread to continue it later."));
+        let (kept, _) = submit(&cfg, &request("kept", None, Some(true)), false).unwrap();
+        assert_eq!(kept["keepThread"], true);
+        assert!(submit(&cfg, &request("bad", Some("previous"), Some(false)), false).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn work_prompt_uses_the_effective_limit_for_new_and_resumed_calls() {
+        assert_eq!(
+            work_prompt("task\n", true, 3_600_000),
+            "task\n\nThis call is cut off without an answer after 60 minutes."
+        );
+        assert_eq!(
+            work_prompt("follow-up", true, 1_500_000),
+            "follow-up\n\nThis call is cut off without an answer after 25 minutes."
+        );
+        assert_eq!(work_prompt("expert task", false, 3_600_000), "expert task");
+    }
+}
+
 fn status_of(job: &Value) -> &str {
     job.get("status").and_then(Value::as_str).unwrap_or("")
 }
@@ -76,6 +562,18 @@ pub fn compose_prompt(prompt: &str, attachments: &[(String, Vec<u8>)]) -> Result
         ));
     }
     Ok(parts.join("\n\n") + "\n")
+}
+
+fn work_prompt(prompt: &str, work: bool, timeout_ms: u64) -> String {
+    if work {
+        format!(
+            "{}\n\nThis call is cut off without an answer after {} minutes.",
+            prompt.trim_end(),
+            timeout_ms as f64 / 60_000.0
+        )
+    } else {
+        prompt.to_string()
+    }
 }
 
 pub fn job_dir(cfg: &Config, key: &str) -> Result<PathBuf> {
@@ -107,12 +605,135 @@ pub fn ensure_ignored(cfg: &Config) -> Result<()> {
 
 /// The job as it ended, once it has, and as its worker wrote it last until then.
 pub fn read_job(dir: &Path) -> Option<Value> {
-    read_stored(&dir.join("final.json")).or_else(|| read_stored(&dir.join("job.json")))
+    let mut job =
+        read_stored(&dir.join("final.json")).or_else(|| read_stored(&dir.join("job.json")))?;
+    job["acceptedAt"] = read_stored(&dir.join("accepted.json"))
+        .and_then(|record| record.get("acceptedAt").cloned())
+        .unwrap_or(Value::Null);
+    if let Some(outcome) = read_stored(&dir.join("thread-deletion.json")) {
+        if outcome["threadId"] == job["threadId"] && job["threadId"].is_string() {
+            job["threadDeleted"] = outcome["threadDeleted"].clone();
+            job["threadDeleteReason"] = outcome["threadDeleteReason"].clone();
+        }
+    }
+    Some(job)
+}
+
+/// Attach the housekeeping outcome without changing the terminal result or acceptance.
+pub fn record_thread_deletion(
+    dir: &Path,
+    thread_id: &str,
+    deleted: bool,
+    reason: &str,
+) -> Result<()> {
+    let found =
+        read_job(dir).ok_or_else(|| GatewayError("The writer job is unavailable.".into()))?;
+    if found["threadId"].as_str() != Some(thread_id) || found["keepThread"] != true {
+        return fail("The writer job does not own this retained thread.");
+    }
+    let outcome = json!({
+        "threadId": thread_id, "threadDeleted": deleted,
+        "threadDeleteReason": if deleted { Value::Null } else { json!(reason) }
+    });
+    write_json_atomic(&dir.join("thread-deletion.json"), &outcome)?;
+    // These are best-effort mirrors. The sidecar is authoritative if a worker is
+    // concurrently finishing or a job has already been reclaimed.
+    for name in ["final.json", "job.json"] {
+        let path = dir.join(name);
+        if let Some(mut stored) = read_stored(&path) {
+            if stored["threadId"].as_str() == Some(thread_id) && stored["keepThread"] == true {
+                stored["threadDeleted"] = outcome["threadDeleted"].clone();
+                stored["threadDeleteReason"] = outcome["threadDeleteReason"].clone();
+                let _ = write_json_atomic(&path, &stored);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_job(dir: &Path, job: &Value) -> Result<Value> {
     write_json_atomic(&dir.join("job.json"), job)?;
     Ok(job.clone())
+}
+
+// Repository jobs alone are indexed: standalone server tenants share the Zodchi home and must not
+// expose one another's jobs. The hashes make both the key and folder safe as file names.
+fn index_jobs_path(jobs: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(jobs).or_else(|_| std::path::absolute(jobs))
+}
+
+fn index_file(cfg: &Config, key: &str) -> Option<PathBuf> {
+    if cfg.standalone {
+        return None;
+    }
+    let jobs = index_jobs_path(cfg.jobs_dir.as_ref()?).ok()?;
+    Some(
+        cfg.home
+            .join("job-index")
+            .join(sha256_hex(key.as_bytes()))
+            .join(format!(
+                "{}.json",
+                sha256_hex(jobs.to_string_lossy().as_bytes())
+            )),
+    )
+}
+
+fn index_job(cfg: &Config, key: &str, created_at: &Value) {
+    let Some(file) = index_file(cfg, key) else {
+        return;
+    };
+    let (Some(root), Some(jobs), Some(parent)) = (&cfg.root, &cfg.jobs_dir, file.parent()) else {
+        return;
+    };
+    let (Ok(root), Ok(jobs)) = (std::path::absolute(root), index_jobs_path(jobs)) else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_ok() {
+        let _ = write_json_atomic(
+            &file,
+            &json!({ "key": key, "jobsDir": jobs, "root": root, "createdAt": created_at }),
+        );
+    }
+}
+
+fn other_job_root(cfg: &Config, key: &str) -> Option<PathBuf> {
+    if cfg.standalone {
+        return None;
+    }
+    let entries = fs::read_dir(cfg.home.join("job-index").join(sha256_hex(key.as_bytes()))).ok()?;
+    let current = cfg
+        .jobs_dir
+        .as_ref()
+        .and_then(|dir| index_jobs_path(dir).ok());
+    let mut found = None;
+    for entry in entries.flatten() {
+        let Some(record) = read_stored(&entry.path()) else {
+            continue;
+        };
+        if record["key"].as_str() != Some(key) {
+            continue;
+        }
+        let (Some(jobs), Some(root)) = (record["jobsDir"].as_str(), record["root"].as_str()) else {
+            continue;
+        };
+        let jobs = PathBuf::from(jobs);
+        if !jobs.is_absolute() || !Path::new(root).is_absolute() {
+            continue;
+        }
+        let dir = jobs.join(key);
+        let absent = ["final.json", "job.json"].iter().all(|name| {
+            fs::metadata(dir.join(name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        });
+        if absent {
+            let _ = fs::remove_file(entry.path());
+        } else if current.as_ref() != Some(&jobs)
+            && read_job(&dir).is_some_and(|job| job["key"].as_str() == Some(key))
+            && found.is_none()
+        {
+            found = Some(PathBuf::from(root));
+        }
+    }
+    found
 }
 
 /// A job ends once: the first final.json stands, and whoever comes later gets that one. job.json follows it, and
@@ -260,11 +881,48 @@ pub fn job(cfg: &Config, key: &str) -> Result<Value> {
     let dir = job_dir(cfg, key)?;
     match settle(&dir, read_job(&dir))? {
         Some(found) => Ok(found),
-        None => fail(format!(
-            "No job {key} in {}.",
-            cfg.jobs_dir.as_ref().unwrap().display()
-        )),
+        None => match other_job_root(cfg, key) {
+            Some(root) => fail(format!("No job {key} in this repository. Job {key} was submitted in {}; run the command there or with --root <dir>.", root.display())),
+            None => fail(format!(
+                "No job {key} in {}.",
+                cfg.jobs_dir.as_ref().unwrap().display()
+            )),
+        },
     }
+}
+
+/// Accept a terminal job: `accept(cfg: &Config, key: &str) -> Result<Value>`.
+/// Acceptance is durable and idempotent, and leaves the final result and conversation intact.
+pub fn accept(cfg: &Config, key: &str) -> Result<Value> {
+    let found = job(cfg, key)?;
+    if !is_terminal(status_of(&found)) {
+        return fail(format!("Job {key} is not terminal and cannot be accepted."));
+    }
+    let dir = job_dir(cfg, key)?;
+    publish(
+        &dir.join("accepted.json"),
+        &pretty(&json!({ "acceptedAt": iso() })),
+    )?;
+    job(cfg, key)
+}
+
+/// Return the settings stored for a job: `job_settings(cfg: &Config, key: &str) -> Result<Value>`.
+/// The object contains the resolved `role`, `credits`, `paid`, and `keepThread` values.
+pub fn job_settings(cfg: &Config, key: &str) -> Result<Value> {
+    let found = job(cfg, key)?;
+    if let Some(settings) = found.get("executionSettings").filter(|s| s.is_object()) {
+        return Ok(settings.clone());
+    }
+    let dir = job_dir(cfg, key)?;
+    let request = read_stored(&dir.join("request.json"))
+        .ok_or_else(|| GatewayError(format!("Job {key} has no stored execution settings.")))?;
+    if !request.get("role").is_some_and(Value::is_object) {
+        return fail(format!("Job {key} has no stored role."));
+    }
+    Ok(
+        json!({ "role": request["role"], "credits": request["credits"],
+        "paid": request["paid"], "keepThread": request["keepThread"] }),
+    )
 }
 
 fn all_job_dirs(cfg: &Config) -> Vec<PathBuf> {
@@ -447,8 +1105,8 @@ impl FlowRetention {
     }
 }
 
-/// Reclaim terminal jobs past the ordinary retention window. Flow's exact
-/// outstanding keys stay readable until the journal records their disposition.
+/// Reclaim terminal jobs past the ordinary retention window. Unaccepted retained work and Flow's exact
+/// outstanding keys stay readable until their disposition is recorded.
 #[doc(hidden)]
 pub fn sweep_at(cfg: &Config, now: i128) {
     let mut flow = FlowRetention::local(cfg);
@@ -484,6 +1142,19 @@ pub fn sweep_at(cfg: &Config, now: i128) {
         {
             continue;
         }
+        if found["mode"] == "work"
+            && found["keepThread"] == true
+            && read_stored(&dir.join("accepted.json"))
+                .and_then(|record| {
+                    record
+                        .get("acceptedAt")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .is_none()
+        {
+            continue;
+        }
         if flow.as_mut().is_some_and(|flow| {
             found["flowJournalHome"]
                 .as_str()
@@ -492,13 +1163,19 @@ pub fn sweep_at(cfg: &Config, now: i128) {
         }) {
             continue;
         }
-        let _ = fs::remove_dir_all(&dir);
+        if fs::remove_dir_all(&dir).is_ok() {
+            if let Some(file) = index_file(cfg, key) {
+                let _ = fs::remove_file(file);
+            }
+        }
     }
 }
 
 /// What a caller asks for.
 pub struct Request {
     pub key: String,
+    /// On resume, null or omitted fields in this object inherit the predecessor's resolved role,
+    /// including model and effort. For a new job this must be a complete resolved role.
     pub role: Value,
     pub prompt: String,
     pub images: Vec<Vec<u8>>,
@@ -517,6 +1194,15 @@ pub fn submit(cfg: &Config, req: &Request, spawn_worker: bool) -> Result<(Value,
     submit_for(cfg, req, spawn_worker, "codex")
 }
 
+fn retain_work_thread(work: bool, resume: bool, caller: Option<bool>, role: &Value) -> bool {
+    work && (resume
+        || caller.unwrap_or_else(|| {
+            role.get("keepThread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        }))
+}
+
 pub fn submit_for(
     cfg: &Config,
     req: &Request,
@@ -524,7 +1210,31 @@ pub fn submit_for(
     provider: &str,
 ) -> Result<(Value, bool)> {
     let dir = job_dir(cfg, &req.key)?;
-    let role = check_role(&req.role)?;
+    let role_input = if let Some(predecessor) = &req.resume {
+        // Replaying an existing key must not depend on the predecessor still being retained.
+        let prior = read_stored(&dir.join("request.json")).filter(|stored| {
+            stored["resume"]["key"].as_str() == Some(predecessor.as_str())
+                && stored["role"].is_object()
+        });
+        let mut inherited = match prior {
+            Some(stored) => stored["role"].clone(),
+            None => job_settings(cfg, predecessor)?["role"].clone(),
+        };
+        if !req.role.is_null() && !req.role.is_object() {
+            return fail("A resume role must be an object or null.");
+        }
+        if let (Some(target), Some(overrides)) = (inherited.as_object_mut(), req.role.as_object()) {
+            for (key, value) in overrides {
+                if !value.is_null() {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        inherited
+    } else {
+        req.role.clone()
+    };
+    let role = check_role(&role_input)?;
     let kind = role
         .get("kind")
         .and_then(Value::as_str)
@@ -564,11 +1274,7 @@ pub fn submit_for(
     if req.keep_thread == Some(false) && req.resume.is_some() {
         return fail("--resume continues a kept thread, and the call that continues it keeps it too; drop --no-keep-thread.");
     }
-    let keep = work
-        && (req.resume.is_some()
-            || req
-                .keep_thread
-                .unwrap_or(role.get("keepThread") == Some(&json!(true))));
+    let keep = retain_work_thread(work, req.resume.is_some(), req.keep_thread, &role_input);
     if kind == "decisions" {
         if role.get("questions").is_none_or(Value::is_null) {
             return fail("A decisions call needs questions: --questions <file.json>, or the questions file of the role.");
@@ -625,20 +1331,36 @@ pub fn submit_for(
                 && earlier.get("keepThread") == Some(&json!(false))
             {
                 return fail(format!("Job {resume} was ephemeral: Codex kept no thread of it, so there is nothing to continue; nothing was spent. \
-Submit the earlier request again under a new key with --keep-thread, or make a new call under a new key and attach the previous answer."));
+Submit the earlier request again under a new key with --keep-thread, or make a new call under a new key and attach the previous answer. Start the first job with --keep-thread to continue it later."));
             }
-            let thread = earlier.get("threadId").and_then(Value::as_str);
+            let thread = earlier
+                .get("threadId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
             if earlier.get("mode").and_then(Value::as_str) != Some("work") || thread.is_none() {
                 return fail(format!("Job {resume} has no Codex thread to continue."));
             }
-            if !is_terminal(status_of(&earlier)) {
+            if !is_terminal(status_of(&earlier)) && status_of(&earlier) != "cancelled" {
                 return fail(format!(
                     "Job {resume} is still {}; wait for it before continuing its thread.",
                     status_of(&earlier)
                 ));
             }
+            if !matches!(status_of(&earlier), "succeeded" | "suspect" | "timeout") {
+                return fail(format!("Job {resume} ended with status {}; its thread is not eligible for continuation.", status_of(&earlier)));
+            }
+            if earlier
+                .get("account")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return fail(format!(
+                    "Job {resume} has no recorded account for its thread; nothing was spent."
+                ));
+            }
             // The thread lives in the Codex home of the account that ran the earlier job; the continuation goes there.
-            resumed = json!({ "key": resume, "threadId": thread, "account": earlier.get("account").cloned().unwrap_or(Value::Null) });
+            resumed = json!({ "key": resume, "threadId": thread, "account": earlier.get("account").cloned().unwrap_or(Value::Null), "threadArchived": earlier.get("threadArchived").cloned().unwrap_or(Value::Null) });
         }
     }
     let mut request = Map::new();
@@ -728,11 +1450,56 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             let ext = inputs[index]["ext"].as_str().unwrap();
             fs::write(dir.join(format!("in-{index}.{ext}")), bytes)?;
         }
+        if let Some(predecessor) = &req.resume {
+            // Older jobs have no recovery receipt. Walk their retained requests to the
+            // beginning of the conversation, or to the first newer recovery receipt.
+            let mut next = Some(predecessor.to_string());
+            let mut visited = BTreeSet::new();
+            let mut original = None;
+            while let Some(key) = next {
+                if !visited.insert(key.clone()) {
+                    break;
+                }
+                let previous_dir = job_dir(cfg, &key)?;
+                if let Some(saved) = read_stored(&previous_dir.join("recovery.json")) {
+                    original = Some((previous_dir, saved, true));
+                    break;
+                }
+                let Some(previous) = read_stored(&previous_dir.join("request.json")) else {
+                    break;
+                };
+                next = previous["resume"]["key"].as_str().map(str::to_owned);
+                original = Some((previous_dir, previous, false));
+            }
+            if let Some((previous_dir, source, saved)) = original {
+                if let Some(prompt) = source["prompt"].as_str() {
+                    let mut images = Vec::new();
+                    if let Some(items) = source["images"].as_array() {
+                        for (index, item) in items.iter().enumerate() {
+                            let ext = item["ext"].as_str().unwrap_or("png");
+                            let old_index = item["index"].as_u64().unwrap_or(index as u64);
+                            let prefix = if saved { "recovery" } else { "in" };
+                            let name = format!("recovery-{index}.{ext}");
+                            fs::copy(
+                                previous_dir.join(format!("{prefix}-{old_index}.{ext}")),
+                                dir.join(&name),
+                            )?;
+                            images.push(json!({ "index": index, "ext": ext }));
+                        }
+                    }
+                    fs::write(
+                        dir.join("recovery.json"),
+                        pretty(&json!({ "prompt": prompt, "images": images })),
+                    )?;
+                }
+            }
+        }
         let timeout_ms = role
             .get("timeoutMin")
             .and_then(Value::as_f64)
             .unwrap_or(30.0)
             * 60_000.0;
+        // `receiptEvidenceGaps` names receipt fields that have not been observed.
         let mut job = json!({
             "key": req.key, "role": role["name"], "kind": kind, "mode": mode, "model": role["model"], "effort": role["effort"],
             "status": "queued", "requestSha256": request_sha, "timeoutMs": crate::role::js_number(timeout_ms),
@@ -741,7 +1508,9 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             "codexSpawnAt": null, "codexPid": null, "codexStart": null, "account": null, "accountsSkipped": [],
             "error": null, "resetsAt": null, "tokens": null, "result": null, "actions": null,
             "credits": { "allowed": req.credits, "limitUsedUp": null, "balanceBefore": null, "balanceAfter": null }, "paid": req.paid,
-            "keepThread": keep, "threadId": null, "resumedFrom": resumed.get("key").cloned().unwrap_or(Value::Null), "servers": null,
+            "keepThread": keep, "threadId": null, "resumedFrom": resumed.get("key").cloned().unwrap_or(Value::Null), "servers": null, "acceptedAt": null, "turns": [], "compactionRecovery": null,
+            "executionSettings": { "role": role, "credits": req.credits, "paid": req.paid, "keepThread": keep },
+            "receiptEvidenceGaps": ["model", "actualEffort", "elapsedMs", "requestCount", "inputUnits", "cachedInputUnits", "outputUnits", "reasoningUnits", "usageSource", "unitKind", "compactions", "toolRouterFailures"],
             "createdAt": iso(), "startedAt": null, "turnRequestedAt": null, "turnStartedAt": null, "finishedAt": null,
         });
         if req.key.starts_with("flow-") {
@@ -763,6 +1532,7 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
             return Err(error);
         }
     };
+    index_job(cfg, &req.key, &job["createdAt"]);
     sweep_at(cfg, now_ms());
     if spawn_worker {
         spawn_detached_worker(cfg, &req.key, &kind)?;
@@ -1099,6 +1869,68 @@ fn summary(audit: &Value) -> Value {
         "refused": audit.get("refused").cloned().unwrap_or(json!([])) })
 }
 
+/// A missing audit source is not a measured zero commands.
+fn recorded_commands(audit: &Value) -> Option<u64> {
+    let actions = audit.get("actions")?.as_array()?;
+    Some(
+        actions
+            .iter()
+            .filter(|action| action.get("type").and_then(Value::as_str) == Some("command"))
+            .count() as u64,
+    )
+}
+
+/// Identify a short question after substantial work. Schema validity is limited to the
+/// keywords checked by `claude::conforms`; other JSON Schema constraints are not checked.
+fn suspect_reason(role: &Value, text: &str, commands: Option<u64>) -> Option<Value> {
+    let count = commands?;
+    let length = text.chars().count();
+    if role.get("mode").and_then(Value::as_str) != Some("work")
+        || count < 20
+        || length > 240
+        || !(text.contains('?') || text.contains('？'))
+    {
+        return None;
+    }
+    if let Some(schema) = role.get("outputSchema").filter(|s| !s.is_null()) {
+        if serde_json::from_str::<Value>(text)
+            .ok()
+            .is_some_and(|value| crate::claude::conforms(&value, schema, "answer").is_ok())
+        {
+            return None;
+        }
+    }
+    Some(
+        json!({ "rule": "short_question_after_work", "commands": count,
+        "minimumCommands": 20, "characters": length, "maximumCharacters": 240 }),
+    )
+}
+
+fn upsert_turn(existing: &Value, turn: Value) -> Vec<Value> {
+    let mut turns = existing.as_array().cloned().unwrap_or_default();
+    if let Some(found) = turns
+        .iter_mut()
+        .find(|entry| entry["turnId"] == turn["turnId"])
+    {
+        *found = turn;
+    } else {
+        turns.push(turn);
+    }
+    turns
+}
+
+// The outer deadline can stop the server before its turn thread persists the final receipt.
+// Only an already accepted turn may be marked; a request alone does not prove a turn existed.
+fn mark_timed_out_turns(existing: &Value) -> Vec<Value> {
+    let mut turns = existing.as_array().cloned().unwrap_or_default();
+    if let Some(turn) = turns.last_mut() {
+        if turn["endReason"] == "unknown" {
+            turn["endReason"] = json!("timed_out");
+        }
+    }
+    turns
+}
+
 /// The state a running job shares between the worker and the model call.
 #[derive(Clone)]
 pub struct JobState {
@@ -1120,7 +1952,42 @@ impl JobState {
             return Ok(());
         }
         let mut current = self.current.lock().unwrap();
+        if self.decided() {
+            return Ok(());
+        }
         let next = merge(&current, &fields);
+        write_job(&self.dir, &next)?;
+        *current = next;
+        Ok(())
+    }
+    /// Update a receipt under the same lock used to persist the job, preserving other turns.
+    fn save_turn(&self, turn: Value) -> Result<()> {
+        let mut current = self.current.lock().unwrap();
+        if self.decided() {
+            return Ok(());
+        }
+        let gaps: Vec<&str> = [
+            "model",
+            "actualEffort",
+            "elapsedMs",
+            "requestCount",
+            "inputUnits",
+            "cachedInputUnits",
+            "outputUnits",
+            "reasoningUnits",
+            "usageSource",
+            "unitKind",
+            "compactions",
+            "toolRouterFailures",
+        ]
+        .into_iter()
+        .filter(|field| turn[*field].is_null())
+        .collect();
+        let turns = upsert_turn(&current["turns"], turn);
+        let next = merge(
+            &current,
+            &json!({ "turns": turns, "receiptEvidenceGaps": gaps }),
+        );
         write_job(&self.dir, &next)?;
         *current = next;
         Ok(())
@@ -1188,12 +2055,18 @@ fn perform(cfg: &Config, dir: &Path, beat: &dyn Fn()) -> Result<Option<Value>> {
     let Some(current) = claim(cfg, dir, &current, 2000, beat)? else {
         return Ok(read_job(dir));
     };
-    let request: Value = serde_json::from_str(&fs::read_to_string(dir.join("request.json"))?)
+    let mut request: Value = serde_json::from_str(&fs::read_to_string(dir.join("request.json"))?)
         .map_err(|e| GatewayError(e.to_string()))?;
     let timeout_ms = current
         .get("timeoutMs")
         .and_then(Value::as_f64)
         .unwrap_or(1_800_000.0) as u64;
+    let prompt = work_prompt(
+        request["prompt"].as_str().unwrap_or(""),
+        request["role"]["mode"] == "work",
+        timeout_ms,
+    );
+    request["prompt"] = json!(prompt);
     let state = JobState {
         dir: dir.to_path_buf(),
         current: Arc::new(Mutex::new(current)),
@@ -1223,7 +2096,15 @@ fn perform(cfg: &Config, dir: &Path, beat: &dyn Fn()) -> Result<Option<Value>> {
     });
     // The whole call, the steps before the model turn included, has a grace period beyond the time limit of the job.
     let (status, fields) = match rx.recv_timeout(Duration::from_millis(timeout_ms + GRACE_MS)) {
-        Ok(Ok(fields)) => ("succeeded".to_string(), fields),
+        Ok(Ok(fields)) => (
+            if fields.get("suspectReason").is_some_and(|v| !v.is_null()) {
+                "suspect"
+            } else {
+                "succeeded"
+            }
+            .to_string(),
+            fields,
+        ),
         Ok(Err(failed)) => (
             failed.code.to_string(),
             json!({ "error": failed.message, "resetsAt": failed.resets_at }),
@@ -1236,7 +2117,10 @@ fn perform(cfg: &Config, dir: &Path, beat: &dyn Fn()) -> Result<Option<Value>> {
     state.decided.store(true, Ordering::SeqCst);
     // The job keeps its place in the queue until nothing of the call is left: the final status is written after that.
     let extra = call.stop();
-    let current = state.get();
+    let mut current = state.get();
+    if status == "timeout" {
+        current["turns"] = json!(mark_timed_out_turns(&current["turns"]));
+    }
     finish(dir, &current, &status, &merge(&fields, &extra)).map(Some)
 }
 
@@ -1313,6 +2197,19 @@ impl Call {
             old.stop();
         }
         Ok(server)
+    }
+
+    fn account_home(&self, account: &Account) -> PathBuf {
+        if account.codex_home.is_absolute() {
+            account.codex_home.clone()
+        } else {
+            let cwd = if self.work_mode() {
+                self.cfg.root.as_ref().unwrap()
+            } else {
+                &self.dir
+            };
+            cwd.join(&account.codex_home)
+        }
     }
 
     fn started(&self, server: &AppServer) -> std::result::Result<(), TurnFailed> {
@@ -1405,7 +2302,7 @@ impl Call {
                 .unwrap_or(Value::Null);
             match allowed {
                 Some(true) => {
-                    let _ = self.state.save(json!({ "account": account.name, "accountsSkipped": skipped,
+                    let _ = self.state.save(json!({ "account": account.name, "threadCodexHome": self.account_home(account), "accountsSkipped": skipped,
                         "credits": merge(&self.state.get()["credits"], &json!({ "limitUsedUp": false, "balanceBefore": wallet.get("balance").cloned().unwrap_or(Value::Null) })) }));
                     return Ok((server, wallet));
                 }
@@ -1440,7 +2337,7 @@ impl Call {
                     .ok()
                     .and_then(|l| l.get("rateLimits").and_then(|r| r.get("credits")).cloned())
                     .unwrap_or(Value::Null);
-                let _ = self.state.save(json!({ "account": account.name,
+                let _ = self.state.save(json!({ "account": account.name, "threadCodexHome": self.account_home(&account),
                     "credits": merge(&self.state.get()["credits"], &json!({ "limitUsedUp": true, "balanceBefore": wallet.get("balance").cloned().unwrap_or(Value::Null) })) }));
                 return Ok((server, wallet));
             }
@@ -1493,6 +2390,18 @@ impl Call {
             })
             .collect();
         let model = self.role["model"].as_str().unwrap_or("").to_string();
+        let recovery = read_stored(&self.dir.join("recovery.json")).and_then(|saved| {
+            let prompt = saved["prompt"].as_str()?;
+            let mut input = vec![json!({ "type": "text", "text": prompt })];
+            for item in saved["images"].as_array()? {
+                let index = item["index"].as_u64()?;
+                let ext = item["ext"].as_str()?;
+                let path = self.dir.join(format!("recovery-{index}.{ext}"));
+                let full = std::path::absolute(&path).unwrap_or(path);
+                input.push(json!({ "type": "localImage", "path": full.display().to_string() }));
+            }
+            Some(input)
+        });
         let effort = self.role["effort"].as_str().unwrap_or("medium").to_string();
         let resume = self
             .request
@@ -1500,9 +2409,17 @@ impl Call {
             .and_then(|r| r.get("threadId"))
             .and_then(Value::as_str)
             .map(String::from);
+        server.set_resume_archived(self.request["resume"]["threadArchived"] == true);
         let state = self.state.clone();
         let mut on_thread = |id: &str, servers: &Value| {
-            let _ = state.save(json!({ "threadId": if keep_thread { json!(id) } else { Value::Null }, "servers": servers }));
+            let mut fields = json!({ "threadId": if keep_thread { json!(id) } else { Value::Null }, "servers": servers });
+            if keep_thread {
+                fields["threadArchived"] = json!(false);
+                fields["threadArchiveReason"] = json!("Turn did not end on a live connection.");
+                fields["threadDeleted"] = json!(false);
+                fields["threadDeleteReason"] = json!("Conversation is still retained.");
+            }
+            let _ = state.save(fields);
         };
         let state_r = self.state.clone();
         let mut on_turn_request = || -> std::result::Result<(), TurnFailed> {
@@ -1518,6 +2435,28 @@ impl Call {
         };
         let state_s = self.state.clone();
         let mut on_turn_start = || state_s.keep(json!({ "turnStartedAt": iso() }));
+        let state_receipt = self.state.clone();
+        let job_key = self.state.get()["key"].clone();
+        let mut on_turn_receipt = |turn: &Value| -> std::result::Result<(), TurnFailed> {
+            let mut turn = turn.clone();
+            turn["jobKey"] = job_key.clone();
+            state_receipt
+                .save_turn(turn)
+                .map_err(|e| TurnFailed::new("failed", e.0))
+        };
+        let state_recovery = self.state.clone();
+        let mut on_compaction_recovery =
+            |note: Option<&str>| -> std::result::Result<(), TurnFailed> {
+                state_recovery
+                    .save(json!({ "compactionRecovery": note }))
+                    .map_err(|e| TurnFailed::new("failed", e.0))
+            };
+        let state_tokens = self.state.clone();
+        let mut on_tokens = |tokens: &Value| -> std::result::Result<(), TurnFailed> {
+            state_tokens
+                .save(json!({ "tokens": tokens }))
+                .map_err(|e| TurnFailed::new("failed", e.0))
+        };
         let result = server
             .run_turn(
                 self.request["prompt"].as_str().unwrap_or(""),
@@ -1526,6 +2465,7 @@ impl Call {
                 &effort,
                 &cwd,
                 &images,
+                recovery.as_deref(),
                 resume.as_deref(),
                 keep_thread,
                 Duration::from_millis(self.timeout_ms),
@@ -1533,6 +2473,9 @@ impl Call {
                     on_thread: &mut on_thread,
                     on_turn_request: &mut on_turn_request,
                     on_turn_start: &mut on_turn_start,
+                    on_turn_receipt: &mut on_turn_receipt,
+                    on_compaction_recovery: &mut on_compaction_recovery,
+                    on_tokens: &mut on_tokens,
                 },
             )
             .map_err(|mut error| {
@@ -1540,7 +2483,11 @@ impl Call {
                     error.code = "auth_required";
                 }
                 error
-            })?;
+            });
+        if let Some((archived, reason)) = server.archive_outcome() {
+            let _ = self.state.save(json!({ "threadArchived": archived, "threadArchiveReason": if archived { Value::Null } else { json!(reason) } }));
+        }
+        let result = result?;
         // ChatGPT settles the balance some time after the call, so this figure may still be the old one.
         let after = server
             .rate_limits()
@@ -1553,11 +2500,24 @@ impl Call {
             })
             .unwrap_or(Value::Null);
         let _ = self.state.save(json!({ "credits": merge(&self.state.get()["credits"], &json!({ "balanceAfter": after })) }));
+        let commands = if self.work_mode() {
+            recorded_commands(&server.snapshot())
+        } else {
+            None
+        };
+        let suspect = suspect_reason(&self.role, &result.text, commands);
         let mut data = Value::Null;
         if self.role.get("outputSchema").is_some_and(|s| !s.is_null()) {
-            data = serde_json::from_str(&result.text).map_err(|_| {
-                TurnFailed::new("failed", "The model answered outside the JSON schema.")
-            })?;
+            data = match serde_json::from_str(&result.text) {
+                Ok(value) => value,
+                Err(_) if suspect.is_some() => Value::Null,
+                Err(_) => {
+                    return Err(TurnFailed::new(
+                        "failed",
+                        "The model answered outside the JSON schema.",
+                    ))
+                }
+            };
         }
         let mut images_out = Vec::new();
         for (index, (bytes, revised, generation)) in result.images.iter().enumerate() {
@@ -1581,7 +2541,7 @@ impl Call {
             ));
         }
         Ok(
-            json!({ "tokens": result.tokens, "result": { "text": result.text, "data": data, "images": images_out, "durationMs": result.duration_ms } }),
+            json!({ "tokens": result.tokens, "suspectReason": suspect, "result": { "text": result.text, "data": data, "images": images_out, "durationMs": result.duration_ms, "turns": self.state.get()["turns"] } }),
         )
     }
 

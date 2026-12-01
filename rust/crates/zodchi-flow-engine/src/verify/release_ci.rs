@@ -1,85 +1,21 @@
 //! Read-only GitHub Actions evidence for a pinned release target.
 use super::super::levels::GithubPolicy;
+use crate::github_actions::{self, pages, pick, positive, Answer};
+pub(super) use crate::github_actions::{order, regressed, Api};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path, time::Duration};
-use zodchi_core::process;
-
-type Answer<T> = Result<T, String>;
-
-pub(super) trait Api {
-    fn get(&mut self, path: &str, query: &[(&str, &str)], paginate: bool) -> Answer<Value>;
-}
 
 pub(super) struct Github<'a>(pub &'a Path);
 
 impl Api for Github<'_> {
     fn get(&mut self, path: &str, query: &[(&str, &str)], paginate: bool) -> Answer<Value> {
-        let mut command = process::command_without_window("gh");
-        command
-            .args([
-                "api",
-                "--hostname",
-                "github.com",
-                "--method",
-                "GET",
-                "--header",
-                "Accept: application/vnd.github+json",
-                "--header",
-                "X-GitHub-Api-Version: 2022-11-28",
-                path,
-            ])
-            .env("GH_PROMPT_DISABLED", "1")
-            .env_remove("GH_DEBUG");
-        if paginate {
-            command.args(["--paginate", "--slurp"]);
-        }
-        for (key, value) in query {
-            command.args(["-f", &format!("{key}={value}")]);
-        }
-        let output = process::run(command, &[], self.0, Duration::from_secs(45)).map_err(|_| {
-            "Cannot start the GitHub CLI (gh). Check that it is on PATH.".to_owned()
-        })?;
-        if output.timed_out {
-            return Err("The read-only GitHub request timed out.".into());
-        }
-        if output.code != Some(0) {
-            return Err(format!(
-                "GitHub CLI returned {:?}. Check GitHub access, API rate limits and support for gh api --slurp.",
-                output.code
-            ));
-        }
-        // Provider output can contain private repository information. Keep only
-        // selected evidence fields and never include raw stderr in the journal.
-        serde_json::from_slice(&output.stdout)
-            .map_err(|_| "GitHub CLI returned an unreadable API response.".into())
+        github_actions::Github::new(self.0, Duration::from_secs(45)).get(path, query, paginate)
     }
 }
 
 pub(super) struct Observation {
     pub evidence: Value,
     pub reason: Option<String>,
-}
-
-fn pick(value: &Value, fields: &[&str]) -> Value {
-    Value::Object(
-        fields
-            .iter()
-            .map(|&field| (field.to_owned(), value[field].clone()))
-            .collect(),
-    )
-}
-
-fn positive(value: &Value) -> Option<u64> {
-    value.as_u64().filter(|id| *id > 0)
-}
-
-/// A later workflow run supersedes earlier runs. An Actions rerun increments the
-/// attempt within that run and supersedes all evidence from earlier attempts.
-pub(super) fn order(run: &Value) -> Option<(u64, u64)> {
-    Some((
-        positive(&run["run_number"])?,
-        positive(&run["run_attempt"])?,
-    ))
 }
 
 fn repository_matches(repo: &Value, policy: &GithubPolicy) -> bool {
@@ -110,34 +46,6 @@ fn run_matches(run: &Value, policy: &GithubPolicy, sha: &str) -> bool {
         && run["head_sha"] == sha
 }
 
-fn pages<'a>(response: &'a Value, field: &str) -> Answer<Vec<&'a Value>> {
-    let pages = response
-        .as_array()
-        .filter(|pages| !pages.is_empty())
-        .ok_or_else(|| "GitHub returned no list pages.".to_owned())?;
-    let total = pages[0]["total_count"].as_u64();
-    let mut entries = Vec::new();
-    let mut ids = BTreeSet::new();
-    for page in pages {
-        let rows = page[field]
-            .as_array()
-            .filter(|_| page["total_count"].as_u64() == total)
-            .ok_or_else(|| format!("GitHub returned an inconsistent {field} listing."))?;
-        for row in rows {
-            if !positive(&row["id"]).is_some_and(|id| ids.insert(id)) {
-                return Err(format!(
-                    "GitHub returned a missing or duplicate ID in {field}."
-                ));
-            }
-            entries.push(row);
-        }
-    }
-    if total != Some(entries.len() as u64) {
-        return Err(format!("GitHub returned an incomplete {field} listing."));
-    }
-    Ok(entries)
-}
-
 fn latest(api: &mut impl Api, policy: &GithubPolicy, sha: &str) -> Answer<Value> {
     let path = format!(
         "repos/{}/actions/workflows/{}/runs",
@@ -153,53 +61,18 @@ fn latest(api: &mut impl Api, policy: &GithubPolicy, sha: &str) -> Answer<Value>
         ],
         true,
     )?;
-    let mut newest = None::<&Value>;
-    let mut numbers = BTreeSet::new();
-    for run in pages(&response, "workflow_runs")? {
-        let number = run["run_number"].as_u64();
-        if !run_matches(run, policy, sha) || !numbers.insert(number) {
-            return Err("GitHub returned a run outside the pinned repository, workflow, push branch or commit, or a duplicate run number.".into());
-        }
-        if newest.is_none_or(|current| number > current["run_number"].as_u64()) {
-            newest = Some(run);
-        }
-    }
+    let newest = github_actions::latest_run(&response, |run| run_matches(run, policy, sha))
+        .map_err(|error| match error {
+            github_actions::LatestError::Pages(error) => error,
+            github_actions::LatestError::InvalidRun => "GitHub returned a run outside the pinned repository, workflow, push branch or commit, or a duplicate run number.".into(),
+        })?;
     let run = newest.ok_or_else(|| {
         format!(
             "No run of {} for this exact commit on push to {}.",
             policy.workflow_path, policy.branch
         )
     })?;
-    let mut summary = pick(
-        run,
-        &[
-            "id",
-            "run_number",
-            "run_attempt",
-            "workflow_id",
-            "path",
-            "event",
-            "head_branch",
-            "head_sha",
-            "status",
-            "conclusion",
-        ],
-    );
-    for field in ["repository", "head_repository"] {
-        summary[field] = pick(&run[field], &["id", "full_name"]);
-    }
-    Ok(summary)
-}
-
-fn check_run_id(job: &Value, policy: &GithubPolicy) -> Option<u64> {
-    let (repository, id) = job["check_run_url"]
-        .as_str()?
-        .strip_prefix("https://api.github.com/repos/")?
-        .split_once("/check-runs/")?;
-    if !repository.eq_ignore_ascii_case(&policy.repository) {
-        return None;
-    }
-    id.parse::<u64>().ok().filter(|id| *id > 0)
+    Ok(github_actions::normalize_run(run))
 }
 
 fn jobs(api: &mut impl Api, policy: &GithubPolicy, run: &Value) -> Answer<Value> {
@@ -213,26 +86,13 @@ fn jobs(api: &mut impl Api, policy: &GithubPolicy, run: &Value) -> Answer<Value>
         let Some(check) = policy.checks.iter().find(|check| job["name"] == check.name) else {
             continue;
         };
-        let mut summary = pick(
-            job,
-            &[
-                "id",
-                "run_id",
-                "run_attempt",
-                "head_sha",
-                "name",
-                "status",
-                "conclusion",
-                "labels",
-            ],
-        );
-        summary["checkRunId"] = json!(check_run_id(job, policy));
-        summary["steps"] = json!(job["steps"]
+        let mut summary = github_actions::normalize_job(job, &policy.repository);
+        summary["steps"] = json!(summary["steps"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|step| check.steps.iter().any(|name| step["name"] == *name))
-            .map(|step| pick(step, &["name", "number", "status", "conclusion"]))
+            .cloned()
             .collect::<Vec<_>>());
         jobs.push(summary);
     }
@@ -311,11 +171,6 @@ pub(super) fn validate(
         }
     }
     Ok(())
-}
-
-pub(super) fn regressed(run: &Value, previous: &Value) -> bool {
-    order(run) < order(previous)
-        || (run["run_number"] == previous["run_number"] && run["id"] != previous["id"])
 }
 
 fn inspect(

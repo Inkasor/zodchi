@@ -65,6 +65,19 @@ pub fn flow_review_ledger_deferred(
             result["openFindings"] == json!([]),
         )?;
         w.assertion(
+            "the approved result names the deferred finding and its follow-up".into(),
+            result["deferredFindings"]
+                == json!([{
+                    "id": "F2", "severity": "important", "firstRound": 2,
+                    "finding": "F2 important src/other.mjs:1: no comment says what clamp keeps"
+                }])
+                && result["next"].as_str().is_some_and(|next| {
+                    next.contains("not fixed")
+                        && next.contains("new package")
+                        && next.contains("owner's acceptance")
+                }),
+        )?;
+        w.assertion(
             "the deferred finding remains visible in the ledger".into(),
             f2.and_then(|entry| entry["history"].as_array())
                 .is_some_and(|history| {
@@ -77,6 +90,16 @@ pub fn flow_review_ledger_deferred(
         w.assertion(
             "status exposes the retained finding".into(),
             status.is_some_and(|value| value.to_string().contains(r#""F2""#)),
+        )?;
+        let (code, short, _) = w.command_with_env(
+            exe,
+            &["flow".into(), "status".into(), run, "--short".into()],
+            &f.repo,
+            &[("ZODCHI_AGENT", "0")],
+        )?;
+        w.assertion(
+            "short status reports the number of deferred findings".into(),
+            code == 0 && short.contains("approved · 1 deferred"),
         )
     })
 }
@@ -177,7 +200,8 @@ pub fn flow_review_ledger_continue_accepted_gap(
         let (_, status) = f.status(w, exe, &run, &[])?;
         let status = status.unwrap_or(Value::Null);
         let form = &status["answerForm"];
-        let template = "g4-1: accept\n<one or more lines of explanation>";
+        let gap_example = "g4-1: accept\n<one or more lines of explanation>";
+        let template = format!("For every gap, write <gap id>: <option>, followed by optional explanation lines. Options: accept, attach context or verification, review again.\n{gap_example}\nAnswer file: at most 8000 Unicode characters and 32768 bytes, including whitespace and line endings.");
         let reply_command = format!("zodchi flow reply {run} --file <answer.txt>");
         let resume_command = format!("zodchi flow code-package --resume {run} --detach");
         w.assertion(
@@ -190,7 +214,14 @@ pub fn flow_review_ledger_continue_accepted_gap(
         )?;
         w.assertion(
             "status shows the answer template for the open gap".into(),
-            form["template"] == template,
+            form["template"] == template
+                && form["kind"] == "review-gaps"
+                && form["gapIds"] == json!(["g4-1"])
+                && form["maxChars"] == 8000
+                && form["maxBytes"] == 32768
+                && form["flags"] == json!(["--allow-files <file.json> (optional scope approval)"])
+                && form["closeCommand"]
+                    == json!(["zodchi", "flow", "close", run, "--reason", "<text>"]),
         )?;
 
         let short_args = [
@@ -212,7 +243,7 @@ pub fn flow_review_ledger_continue_accepted_gap(
             code == 0
                 && short.starts_with(&format!("clamp  {run}  code-package  waiting"))
                 && status["question"].as_str().is_some_and(|question| unindented.contains(question))
-                && unindented.contains(template)
+                && unindented.contains(&template)
                 && short.contains(&reply_command)
                 && short.contains(&resume_command),
         )?;
@@ -259,7 +290,7 @@ pub fn flow_review_ledger_continue_accepted_gap(
         )?;
         w.assertion(
             "the error identifies the wrong line and shows the template".into(),
-            stderr.contains("Line 1") && stderr.contains(template),
+            stderr.contains("Line 1") && stderr.contains(gap_example),
         )?;
         w.assertion(
             "the error lists the open gap and its options".into(),

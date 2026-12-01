@@ -87,3 +87,25 @@ A project can extend the installed `flow-work` role in `.zodchi/roles/flow-work.
 
 Flow resolves that role from the project and uses the private export for the worker's files. The selected role
 settings are saved in the request journal. Expert role files use the client's context and compaction defaults.
+
+## Continue and accept a gateway work job
+
+Work jobs are ephemeral by default. Use `--keep-thread` on the first job to continue its conversation later (a role can also request retention). After each turn, a kept conversation is archived in Codex so it does not appear in the user's thread list; it is unarchived for `--resume`. Flow writer conversations are deleted when their step ends and at the latest when the run ends. To ask a completed or
+suspect work job again, write the follow-up to a file and choose a fresh key:
+
+```sh
+zodchi run --keep-thread --key prior-key --prompt task.md
+zodchi run --resume prior-key --key follow-up-key --prompt follow-up.md
+zodchi accept follow-up-key
+```
+
+The re-ask is an explicit additional model call. It continues the retained conversation, inherits the stored work
+role, model, effort and execution settings, and keeps the new conversation. Explicit role, model, effort, timeout
+and other supplied options override the inherited values. Repeating the same request with the same new key reuses
+the job; a missing or ineligible thread is refused. Reading a result, completion and re-asking do not accept it.
+
+A `suspect` result contains the answer and `suspectReason` with the rule and its counts. It is terminal and exits
+nonzero: the heuristic signals a possible problem, not proof that the task was lost. Inspect the answer before
+deciding whether to re-ask or accept it. `zodchi accept <key>` records an explicit, durable and idempotent
+acceptance separately from the job's status. Acceptance leaves the result and conversation intact immediately;
+ordinary storage cleanup can reclaim accepted jobs later.

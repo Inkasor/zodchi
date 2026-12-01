@@ -62,6 +62,8 @@ type Resume = fn(&str, Option<&Value>, Option<&str>) -> Result<Exit>;
 type Handoff = fn(&str, &Value, &Value, &Value, &Path) -> Value;
 type ReplyHook = fn(&mut Journal, &ReplyRun<'_>, &Reply<'_>) -> Result<Exit>;
 type RemarkHook = fn(&Journal, &str, &str, &mut Value) -> Result<bool>;
+type AnswerFormHook =
+    fn(&str, &Value, &Value) -> Option<zodchi_flow_engine::answer_form::AnswerForm>;
 type ShutdownFiles = for<'a> fn(&'a Journal, &Value) -> Option<(&'a str, Value)>;
 type PinClaim = for<'a> fn(&'a Value, &str) -> Result<Option<ShutdownClaim<'a>>>;
 
@@ -89,6 +91,7 @@ pub(crate) struct Entry {
     pub reply_policy: ReplyPolicy,
     pub handle_reply: Option<ReplyHook>,
     pub remark: Option<RemarkHook>,
+    pub answer_form: Option<AnswerFormHook>,
     pub allows_paid_worker: bool,
     pub worker_error: Option<&'static str>,
     pub stop_sign_in: Option<fn(&Value) -> Option<SignIn>>,
@@ -126,6 +129,7 @@ impl Entry {
             reply_policy: ReplyPolicy::TEXT,
             handle_reply: None,
             remark: None,
+            answer_form: None,
             allows_paid_worker: false,
             worker_error: None,
             stop_sign_in: None,

@@ -22,6 +22,7 @@ struct Gateway<W> {
     pending: Vec<Pending>,
     image_thread: bool,
     reject_auth_at: Option<String>,
+    deletion_process: bool,
 }
 
 struct Turn {
@@ -67,6 +68,7 @@ pub fn run() -> io::Result<()> {
         stdout: io::stdout().lock(),
         pending: Vec::new(),
         image_thread: false,
+        deletion_process: false,
     };
     let mut close_at = None;
     loop {
@@ -97,7 +99,7 @@ pub fn run() -> io::Result<()> {
                 if !last_line.is_empty() {
                     gateway.request(&last_line)?;
                 }
-                if !gateway.file("fake-slow-exit").exists() {
+                if gateway.deletion_process || !gateway.file("fake-slow-exit").exists() {
                     return gateway.exit();
                 }
                 gateway.append("fake-closing", &format!("{}\n", process::id()))?;
@@ -172,6 +174,40 @@ impl<W: Write> Gateway<W> {
         let id = id.take();
         let params = &msg["params"];
         let method = msg.get("method");
+        if method.and_then(Value::as_str) == Some("thread/delete") {
+            self.deletion_process = true;
+            let thread_id = params["threadId"].as_str().unwrap_or("");
+            self.append(
+                "fake-thread-deletions.jsonl",
+                &format!(
+                    "{}\n",
+                    json!({"method": "thread/delete", "threadId": thread_id})
+                ),
+            )?;
+            let mut state = self.thread_state()?;
+            if self.file("fake-thread-delete-error").exists() {
+                return self.send(json!({"id": id, "error": {"code": -32603, "message": "fixture deletion failed"}}));
+            }
+            if self.file("fake-thread-delete-unknown").exists() {
+                return self.send(
+                    json!({"id": id, "error": {"code": -32601, "message": "unknown method"}}),
+                );
+            }
+            if state[thread_id] != "live" {
+                return self.send(json!({"id": id, "error": {"code": -32600,
+                    "message": format!("no rollout found for thread id {thread_id}")}}));
+            }
+            state[thread_id] = json!("deleted");
+            fs::write(self.file("fake-thread-state.json"), state.to_string())?;
+            return self.send(json!({"id": id, "result": {}}));
+        }
+        if method.and_then(Value::as_str) == Some("thread/resume") {
+            let thread_id = params["threadId"].as_str().unwrap_or("");
+            if self.thread_state()?[thread_id] == "deleted" {
+                return self.send(json!({"id": id, "error": {"code": -32600,
+                    "message": format!("no rollout found for thread id {thread_id}")}}));
+            }
+        }
         if let Some(fault) = self.reject_auth_at.as_deref() {
             let method = method.and_then(Value::as_str).unwrap_or("");
             let response = match method {
@@ -192,6 +228,42 @@ impl<W: Write> Gateway<W> {
                 }
             };
             return self.send(response);
+        }
+        if let Some(
+            verb @ ("thread/start" | "thread/resume" | "thread/archive" | "thread/unarchive"),
+        ) = method.and_then(Value::as_str)
+        {
+            let thread_id = params["threadId"].as_str().unwrap_or("thread-1");
+            let path = self.file("fake-thread-events.jsonl");
+            let mut archived = false;
+            match fs::read_to_string(&path) {
+                Ok(contents) => {
+                    for row in contents
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    {
+                        if row["threadId"] == thread_id {
+                            match row["method"].as_str() {
+                                Some("thread/archive") => archived = true,
+                                Some("thread/unarchive") => archived = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            if matches!(verb, "thread/archive" | "thread/unarchive") || path.exists() {
+                self.append(
+                    "fake-thread-events.jsonl",
+                    &format!("{}\n", json!({"method": verb, "threadId": thread_id})),
+                )?;
+            }
+            if verb == "thread/resume" && archived {
+                return self.send(json!({"id": id, "error": {"code": -32600,
+                    "message": format!("session {thread_id} is archived. Run `codex unarchive {thread_id}` to unarchive it first.")}}));
+            }
         }
         let result = match method.and_then(Value::as_str) {
             Some("initialize") => json!({}),
@@ -238,12 +310,24 @@ impl<W: Write> Gateway<W> {
                 json!({})
             }
             Some("config/read") => json!({"config": {}}),
-            Some("thread/start") => {
+            Some("thread/start") | Some("thread/resume")
+                if method.and_then(Value::as_str) == Some("thread/start")
+                    || params["threadId"].is_string() =>
+            {
                 let instructions = &params["developerInstructions"];
                 self.image_thread =
                     truthy(instructions) && js_string(instructions).contains("image job");
-                json!({"thread": {"id": "thread-1"}, "sandbox": "read-only", "approvalPolicy": "never", "instructionSources": []})
+                if method.and_then(Value::as_str) == Some("thread/start")
+                    && params["ephemeral"] != true
+                {
+                    let mut state = self.thread_state()?;
+                    state[params["threadId"].as_str().unwrap_or("thread-1")] = json!("live");
+                    fs::write(self.file("fake-thread-state.json"), state.to_string())?;
+                }
+                json!({"thread": {"id": params["threadId"].as_str().unwrap_or("thread-1")}, "sandbox": "read-only", "approvalPolicy": "never", "instructionSources": []})
             }
+            Some("thread/archive") => json!({}),
+            Some("thread/unarchive") => json!({"thread": {"id": params["threadId"]}}),
             Some("mcpServerStatus/list") => json!({"data": [], "nextCursor": null}),
             Some("turn/start") => {
                 self.send(json!({"id": id, "result": {"turn": {"id": "turn-1"}}}))?;
@@ -258,6 +342,14 @@ impl<W: Write> Gateway<W> {
         };
         self.send(json!({"id": id, "result": result}))?;
         Ok(())
+    }
+
+    fn thread_state(&self) -> io::Result<Value> {
+        match fs::read(self.file("fake-thread-state.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(json!({})),
+            Err(error) => Err(error),
+        }
     }
 
     fn start_login(&mut self, id: Value) -> io::Result<()> {
@@ -419,7 +511,7 @@ impl<W: Write> Gateway<W> {
     }
 
     fn exit(&self) -> io::Result<()> {
-        if self.reject_auth_at.is_some() {
+        if self.reject_auth_at.is_some() || self.deletion_process {
             return Ok(());
         }
         self.append("fake-exited", &format!("{}\n", process::id()))

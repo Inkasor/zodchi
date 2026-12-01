@@ -95,7 +95,7 @@ pub fn flow_round_exhaustion(bin: &Path, out: &Path, scratch: Option<&Path>) -> 
         )?;
         w.assertion(
             "stopped by the rounds rule".into(),
-            result["stoppedAt"] == "stop rule: 2 review rounds without approval",
+            result["status"] == "waiting" && result["stoppedAt"] == "review round limit",
         )?;
         let open = result["openFindings"].as_array();
         w.assertion(
@@ -109,7 +109,9 @@ pub fn flow_round_exhaustion(bin: &Path, out: &Path, scratch: Option<&Path>) -> 
         )?;
         w.assertion(
             "the question goes back to a human".into(),
-            contains(&result["question"], "after 2 rounds"),
+            contains(&result["question"], "After 2 review rounds")
+                && contains(&result["question"], "expert")
+                && contains(&result["question"], "close command"),
         )?;
 
         let count = f.commits()?.len();
@@ -119,8 +121,8 @@ pub fn flow_round_exhaustion(bin: &Path, out: &Path, scratch: Option<&Path>) -> 
         let claim = f.claim()?.unwrap_or(Value::Null);
         observe(w, observations, "claimAtStop", claim["status"].clone());
         w.assertion(
-            "the claim is closed as stopped".into(),
-            claim["status"] == "stopped",
+            "the claim stays open while the owner decides".into(),
+            claim["status"] == "open",
         )?;
 
         let steps = f.steps()?;

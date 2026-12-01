@@ -2,6 +2,8 @@ use serde_json::Value;
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
 pub(super) struct FixtureBinaries {
+    // Shared by several test targets; not every target starts the CLI.
+    #[allow(dead_code)]
     pub(super) cli: PathBuf,
     pub(super) flow_codex: PathBuf,
 }

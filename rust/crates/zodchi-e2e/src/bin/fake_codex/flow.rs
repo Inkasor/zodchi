@@ -193,6 +193,49 @@ impl<W: Write> Flow<W> {
         };
         let params = &message["params"];
         let method = message.get("method");
+        if method.and_then(Value::as_str) == Some("thread/delete") {
+            let thread_id = params["threadId"].as_str().unwrap_or("");
+            let mut state = self.thread_state()?;
+            self.observe_deletion(thread_id)?;
+            if self.home.join("fake-thread-delete-error").exists() {
+                return self.send(json!({"id": id, "error": {"code": -32603, "message": "fixture deletion failed"}}));
+            }
+            if self.home.join("fake-thread-delete-unknown").exists() {
+                return self.send(
+                    json!({"id": id, "error": {"code": -32601, "message": "unknown method"}}),
+                );
+            }
+            if state[thread_id] != "live" {
+                return self.send(json!({"id": id, "error": {"code": -32600,
+                    "message": format!("no rollout found for thread id {thread_id}")}}));
+            }
+            state[thread_id] = json!("deleted");
+            self.write_thread_state(&state)?;
+            return self.send(json!({"id": id, "result": {}}));
+        }
+        if method.and_then(Value::as_str) == Some("thread/resume") {
+            let thread_id = params["threadId"].as_str().unwrap_or("");
+            if self.thread_state()?[thread_id] == "deleted" {
+                return self.send(json!({"id": id, "error": {"code": -32600,
+                    "message": format!("no rollout found for thread id {thread_id}")}}));
+            }
+        }
+        if let Some(
+            verb @ ("thread/start" | "thread/resume" | "thread/archive" | "thread/unarchive"),
+        ) = method.and_then(Value::as_str)
+        {
+            let thread_id = params["threadId"].as_str().unwrap_or("thread-1");
+            let archived = self.thread_archived(thread_id)?;
+            if matches!(verb, "thread/archive" | "thread/unarchive")
+                || self.home.join("fake-thread-events.jsonl").exists()
+            {
+                self.observe_thread(verb, thread_id)?;
+            }
+            if verb == "thread/resume" && archived {
+                return self.send(json!({"id": id, "error": {"code": -32600,
+                    "message": format!("session {thread_id} is archived. Run `codex unarchive {thread_id}` to unarchive it first.")}}));
+            }
+        }
         let result = match method.and_then(Value::as_str) {
             Some("initialize") => json!({}),
             Some("account/read") => {
@@ -208,6 +251,8 @@ impl<W: Write> Flow<W> {
             Some("account/rateLimits/read") => json!({"ordinaryUsageAllowed": true,
                 "rateLimits": {"primary": {"usedPercent": 1}, "credits": {"hasCredits": false, "balance": "0"}}}),
             Some("config/read") => json!({"config": {}}),
+            Some("thread/archive") => json!({}),
+            Some("thread/unarchive") => json!({"thread": {"id": params["threadId"]}}),
             Some(verb @ ("thread/start" | "thread/resume")) => {
                 if verb == "thread/start"
                     && params["model"].as_str() == Some("unsupported-model")
@@ -225,9 +270,23 @@ impl<W: Write> Flow<W> {
                 let thread_id = &params["threadId"];
                 let id = if truthy(thread_id) {
                     thread_id.clone()
+                } else if params["ephemeral"] != true
+                    && self.home.join("fake-unique-threads").exists()
+                {
+                    let count = self
+                        .thread_state()?
+                        .as_object()
+                        .map_or(0, |state| state.len())
+                        + 1;
+                    json!(format!("thread-{count}"))
                 } else {
                     json!("thread-1")
                 };
+                if verb == "thread/start" && params["ephemeral"] != true {
+                    let mut state = self.thread_state()?;
+                    state[id.as_str().unwrap_or("")] = json!("live");
+                    self.write_thread_state(&state)?;
+                }
                 let mut result = json!({"thread": {"id": id}});
                 copy_field(&mut result, "sandbox", params, "sandbox");
                 result["approvalPolicy"] = json!("never");
@@ -246,6 +305,101 @@ impl<W: Write> Flow<W> {
             }
         };
         self.send(json!({"id": id, "result": result}))
+    }
+
+    fn thread_state(&self) -> Result<Value, Error> {
+        let path = self.home.join("fake-thread-state.json");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() || is_link(&metadata) => Err(Error::OutOfSlice(
+                "expected a regular fake-thread-state.json",
+            )),
+            Ok(_) => Ok(serde_json::from_slice(&fs::read(path)?).unwrap_or_else(|_| json!({}))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(json!({})),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write_thread_state(&self, state: &Value) -> Result<(), Error> {
+        let _ = self.thread_state()?;
+        fs::write(self.home.join("fake-thread-state.json"), state.to_string())?;
+        Ok(())
+    }
+
+    fn observe_deletion(&self, thread_id: &str) -> Result<(), Error> {
+        let path = self.home.join("fake-thread-deletions.jsonl");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() || is_link(&metadata) => {
+                return Err(Error::OutOfSlice(
+                    "expected a regular fake-thread-deletions.jsonl",
+                ))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(
+            file,
+            "{}",
+            json!({"method": "thread/delete", "threadId": thread_id})
+        )?;
+        Ok(())
+    }
+
+    fn thread_archived(&self, thread_id: &str) -> Result<bool, Error> {
+        let path = self.home.join("fake-thread-events.jsonl");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() || is_link(&metadata) => {
+                return Err(Error::OutOfSlice(
+                    "expected a regular fake-thread-events.jsonl",
+                ))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let mut archived = false;
+        for row in contents
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        {
+            if row["threadId"] == thread_id {
+                match row["method"].as_str() {
+                    Some("thread/archive") => archived = true,
+                    Some("thread/unarchive") => archived = false,
+                    _ => {}
+                }
+            }
+        }
+        Ok(archived)
+    }
+
+    fn observe_thread(&self, method: &str, thread_id: &str) -> Result<(), Error> {
+        let path = self.home.join("fake-thread-events.jsonl");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() || is_link(&metadata) => {
+                return Err(Error::OutOfSlice(
+                    "expected a regular fake-thread-events.jsonl",
+                ))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(file, "{}", json!({"method": method, "threadId": thread_id}))?;
+        Ok(())
     }
 
     fn start(&mut self, params: &Value) -> Result<(), Error> {
