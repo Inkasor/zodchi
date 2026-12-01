@@ -1133,6 +1133,64 @@ fn continuation_questions_keep_edits_and_deliver_the_answer_once() {
 }
 
 #[test]
+fn continuation_answer_allows_a_new_missing_file() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    question_answer(&f, "write continue 1", "question");
+    f.grant(&id);
+    let waiting = f.flow(&["code-package", "--resume", &id], 2, None);
+    assert!(waiting.to_string().contains("Which choice?"));
+
+    let new_path = "new-test.txt";
+    assert!(!f.workspace(&id).join(new_path).exists());
+    assert!(!f.repo.join(new_path).exists());
+    let answer = f.root.join("owner-answer.txt");
+    fs::write(&answer, "Use the blue choice.").unwrap();
+    let allowed = f.root.join("allowed.json");
+    fs::write(&allowed, json!([new_path]).to_string()).unwrap();
+    f.flow(
+        &[
+            "reply",
+            &id,
+            "--file",
+            answer.to_str().unwrap(),
+            "--allow-files",
+            allowed.to_str().unwrap(),
+        ],
+        0,
+        None,
+    );
+    fs::write(
+        f.root.join("codex/fake-flow/write-continue-1.json"),
+        json!({"status":"done", "summary":"finished", "questions":[], "criteria":[],
+            "changedFiles":[], "checks":[], "flowWrites":{"new-test.txt":"created\n"}})
+        .to_string(),
+    )
+    .unwrap();
+    approve_review(&f, 1);
+    f.flow(&["code-package", "--resume", &id], 0, None);
+
+    let turns = f.turns();
+    let writers: Vec<_> = turns
+        .iter()
+        .filter(|turn| turn["step"] == "write continue 1")
+        .collect();
+    assert_eq!(writers.len(), 2);
+    assert!(writers[1]["resumed"].is_string());
+    assert_eq!(writers[0]["resumed"], writers[1]["resumed"]);
+    let prompt = writers[1]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("Use the blue choice."));
+    assert!(prompt.contains("Files changed outside the writer since the last turn: none."));
+    assert_eq!(
+        fs::read_to_string(f.repo.join(new_path)).unwrap(),
+        "created\n"
+    );
+    assert!(f.events(&id).iter().any(|event| {
+        event["kind"] == "done" && event["step"] == "checks 1" && event["result"]["ok"] == true
+    }));
+}
+
+#[test]
 fn answered_continuation_requires_its_own_unchanged_snapshot() {
     for missing in [false, true] {
         let f = Fixture::new();

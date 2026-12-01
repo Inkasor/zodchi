@@ -85,6 +85,25 @@ fn continuation_snapshot(root: &Path, allowed: &[String]) -> Result<Value> {
     agent::workspace_snapshot(root, &paths)
 }
 
+// A newly included path that still does not exist is not a filesystem change.
+fn continuation_snapshot_changes(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+) -> Vec<String> {
+    let missing = Value::String("missing".into());
+    let mut changed: Vec<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| {
+            before.get(*path).unwrap_or(&missing) != after.get(*path).unwrap_or(&missing)
+        })
+        .cloned()
+        .collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
 fn writer_effort_label(actual: Option<&str>, selected: Option<&str>) -> String {
     match (actual, selected) {
         (Some(actual), _) => format!("actual {actual}"),
@@ -4799,7 +4818,14 @@ impl Run {
                     if progress["readySnapshot"].is_null() {
                         return self.infra(&turn, fail(format!("The recorded end-of-turn workspace snapshot for {previous} is unavailable; cannot continue.")));
                     }
-                    if current != progress["readySnapshot"] {
+                    let ready_matches =
+                        match (current.as_object(), progress["readySnapshot"].as_object()) {
+                            (Some(current), Some(ready)) => {
+                                continuation_snapshot_changes(current, ready).is_empty()
+                            }
+                            _ => current == progress["readySnapshot"],
+                        };
+                    if !ready_matches {
                         return self.infra(&turn, fail("The writer workspace no longer matches the recorded end of the preceding turn; cannot continue."));
                     }
                     let source = continuation_snapshot(&self.git.root, &allowed);
@@ -4813,14 +4839,7 @@ impl Run {
                             GatewayError("The current source snapshot is unavailable.".into())
                         }),
                     )?;
-                    let mut outside: Vec<_> = before_source
-                        .keys()
-                        .chain(after_source.keys())
-                        .filter(|path| before_source.get(*path) != after_source.get(*path))
-                        .cloned()
-                        .collect();
-                    outside.sort();
-                    outside.dedup();
+                    let outside = continuation_snapshot_changes(&before_source, &after_source);
                     let approval = self.approved_paths(round);
                     let mut scope = self.claimed.clone();
                     let dirty = self.infra(&turn, Git::new(&root).dirty())?;
@@ -7589,12 +7608,48 @@ fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        advance_findings_ledger, changed_line_in_diff, finding_location, findings_ledger,
-        not_converging, open_important, package_review_schema, preview_server, writer_effort_label,
-        Pick,
+        advance_findings_ledger, changed_line_in_diff, continuation_snapshot_changes,
+        finding_location, findings_ledger, not_converging, open_important, package_review_schema,
+        preview_server, writer_effort_label, Pick,
     };
     use serde_json::{json, Value};
     use zodchi_core::claude::conforms;
+
+    #[test]
+    fn continuation_snapshots_only_ignore_absent_missing_paths() {
+        let absent = json!({"same": "content"});
+        let missing = json!({"same": "content", "new": "missing"});
+        let first = json!({"same": "content", "new": "first"});
+        let second = json!({"same": "content", "new": "second"});
+        let also_first = json!({"same": "content", "new": "first"});
+        let null = json!({"same": "content", "new": null});
+        for (left, right, expected) in [
+            (&absent, &missing, false),
+            (&missing, &absent, false),
+            (&first, &missing, true),
+            (&missing, &first, true),
+            (&first, &absent, true),
+            (&absent, &first, true),
+            (&first, &second, true),
+            (&second, &first, true),
+            (&first, &also_first, false),
+            (&missing, &missing, false),
+            (&null, &absent, true),
+        ] {
+            let changes = continuation_snapshot_changes(
+                left.as_object().unwrap(),
+                right.as_object().unwrap(),
+            );
+            assert_eq!(
+                changes,
+                if expected {
+                    vec!["new".to_owned()]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
 
     #[test]
     fn check_rules_display_allowed_path_spelling() {
