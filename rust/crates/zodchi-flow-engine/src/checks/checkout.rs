@@ -32,13 +32,23 @@ impl ProjectPaths {
             fs::create_dir(&self.parent)?;
         }
         self.record_repository();
+        self.checkout_at(root, &self.parent, cache, export)
+    }
+
+    fn checkout_at(
+        &self,
+        root: &Path,
+        parent: &Path,
+        cache: &[String],
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
         // Git writes into a unique stage. If the engine dies during the export, an old Git process cannot write
         // into the next holder's checkout. Keep the path short for Git object paths on Windows.
-        let stage = StagedExport::new(&self.parent)?;
+        let stage = StagedExport::new(parent)?;
         let staging = stage.0.as_path();
         export(staging)?;
         crate::boundary::cut("check export staging");
-        let checkout = self.parent.join("checkout");
+        let checkout = parent.join("checkout");
         let cache_receipt = ".git/zodchi-check-cache.json";
         let has_previous = directory_path(root, &checkout.join(".git"), false)?;
         let previous = has_previous
@@ -66,7 +76,7 @@ impl ProjectPaths {
         }
         // Park caches at a fixed path until the new checkout is in place. If the engine is cut between these
         // moves, the next step can still restore them without involving the interrupted export.
-        let parked = self.parent.with_extension("cache");
+        let parked = parent.with_extension("cache");
         for entry in &eligible {
             let from = checkout.join(entry);
             if previous
@@ -80,9 +90,9 @@ impl ProjectPaths {
                 }
             }
         }
-        for entry in fs::read_dir(&self.parent)? {
+        for entry in fs::read_dir(parent)? {
             let path = entry?.path();
-            if path != staging && path != self.parent.join("repository.json") {
+            if path != staging && path != parent.join("repository.json") {
                 clear_export(&path)?;
             }
         }
@@ -101,6 +111,26 @@ impl ProjectPaths {
         }
         clear_export(&parked)?;
         Ok(checkout)
+    }
+}
+
+impl BoundProjectPaths<'_> {
+    pub fn checkout(
+        &self,
+        cache: &[String],
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        if matches!(self.storage, BoundStorage::Legacy) {
+            return self.original.checkout(cache, export);
+        }
+        let root = self.storage_base()?;
+        ensure_ordinary_dirs(root, self.parent.parent().expect("workspace parent"))?;
+        if !directory_path(root, &self.parent, false)? {
+            clear_export(&self.parent)?;
+            fs::create_dir(&self.parent)?;
+        }
+        self.original.record_repository_at(&self.parent);
+        self.original.checkout_at(root, &self.parent, cache, export)
     }
 }
 

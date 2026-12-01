@@ -20,6 +20,11 @@ impl ProjectPaths {
     pub fn new(home: &Path, git: &Git) -> Result<Self> {
         let top = git.run(&["rev-parse", "--show-toplevel"])?;
         let top = top.trim_end_matches(['\r', '\n']);
+        Self::from_top(home, top)
+    }
+
+    #[doc(hidden)]
+    pub fn from_top(home: &Path, top: &str) -> Result<Self> {
         let slug = repo_slug(top)?;
         let home = std::path::absolute(home)?;
         Ok(Self {
@@ -32,10 +37,14 @@ impl ProjectPaths {
     /// Records the repository beside its check checkout, so cleanup can find caches of deleted repositories. Only a
     /// real checkout writes it (a dry run writes nothing), at most once a day, and a failure never stops the checks.
     pub(super) fn record_repository(&self) {
+        self.record_repository_at(&self.parent);
+    }
+
+    pub(super) fn record_repository_at(&self, parent: &Path) {
         let Some(repository) = &self.repository else {
             return;
         };
-        let record = self.parent.join("repository.json");
+        let record = parent.join("repository.json");
         let current = repository.to_string_lossy();
         let fresh = read_stored(&record).is_some_and(|value| {
             value["path"].as_str() == Some(current.as_ref())
@@ -50,6 +59,65 @@ impl ProjectPaths {
                 &json!({ "path": current.as_ref(), "lastUsed": iso() }),
             );
         }
+    }
+
+    #[doc(hidden)]
+    pub fn bind_slot(
+        &self,
+        slot: &CheckSlot,
+        nested_storage: Option<&Path>,
+    ) -> Result<BoundProjectPaths<'_>> {
+        if slot.files.is_empty() || slot.workspace_home.join(CHECKS_DIR) != self.check_root() {
+            return fail("The check slot does not belong to this workspace home.");
+        }
+        check_slot_repository(slot, self)?;
+        let slug = self
+            .parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("repository slug");
+        if let Some(private) = nested_storage {
+            let valid_name = private
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(".nested-slot-"))
+                .is_some_and(|suffix| {
+                    suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            let home = self.check_root().parent().expect("workspace home");
+            if private.parent() != Some(self.check_root())
+                || !valid_name
+                || !directory_path(home, private, false)?
+                || slot.files.len() != 1
+                || Some(fs::canonicalize(private)?.as_path()) != slot.files[0].receipt.parent()
+            {
+                return fail("The nested storage does not match the held check slot.");
+            }
+            return Ok(BoundProjectPaths {
+                original: self,
+                parent: private.join("workspaces").join(slug).join("workspace"),
+                cache: private.join("cache").join(slug),
+                storage: BoundStorage::Nested(private.to_path_buf()),
+            });
+        }
+        let (parent, cache) = match slot.workspace_dirs() {
+            Some(pair) => pair,
+            None if slot.wildcard_slot_one && slot.owner["repoSlug"].is_null() => {
+                (self.parent.clone(), self.cache.clone())
+            }
+            None => return fail("The check slot has no workspace paths."),
+        };
+        let storage = if parent == self.parent && cache == self.cache {
+            BoundStorage::Legacy
+        } else {
+            BoundStorage::Lane
+        };
+        Ok(BoundProjectPaths {
+            original: self,
+            parent,
+            cache,
+            storage,
+        })
     }
 
     pub fn private_places(&self) -> [(String, &'static str); 2] {
@@ -72,6 +140,105 @@ impl ProjectPaths {
         }
         Ok(())
     }
+}
+
+// Mirrors CheckSlot::set_repository, which needs &mut self; the next package claiming slots.rs changes it to &self and removes this copy.
+fn check_slot_repository(slot: &CheckSlot, paths: &ProjectPaths) -> Result<()> {
+    let repo = paths
+        .parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("repository slug");
+    if match slot.owner["repoSlug"].as_str() {
+        Some(known) => known != repo,
+        None => !slot.wildcard_slot_one,
+    } {
+        return fail("The check workspace does not match the admitted repository.");
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub struct BoundProjectPaths<'a> {
+    pub(super) original: &'a ProjectPaths,
+    pub(super) parent: PathBuf,
+    pub(super) cache: PathBuf,
+    pub(super) storage: BoundStorage,
+}
+
+pub(super) enum BoundStorage {
+    Legacy,
+    Lane,
+    Nested(PathBuf),
+}
+
+impl BoundProjectPaths<'_> {
+    pub fn checkout_parent(&self) -> &Path {
+        &self.parent
+    }
+
+    pub fn cache(&self) -> &Path {
+        &self.cache
+    }
+
+    pub fn check_root(&self) -> &Path {
+        self.original.check_root()
+    }
+
+    pub fn create_env_cache(&self, env: &BTreeMap<String, String>) -> Result<()> {
+        if matches!(self.storage, BoundStorage::Legacy) {
+            return self.original.create_env_cache(env);
+        }
+        if env
+            .values()
+            .any(|value| value.contains(self.cache.to_string_lossy().as_ref()))
+        {
+            ensure_ordinary_dirs(self.storage_base()?, &self.cache)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn storage_base(&self) -> Result<&Path> {
+        let home = self.original.check_root().parent().expect("workspace home");
+        match &self.storage {
+            BoundStorage::Legacy | BoundStorage::Lane => Ok(home),
+            BoundStorage::Nested(private) => {
+                if !directory_path(home, private, false)? {
+                    return fail("The nested storage directory is no longer ordinary.");
+                }
+                Ok(private)
+            }
+        }
+    }
+}
+
+pub(super) fn ensure_ordinary_dirs(base: &Path, target: &Path) -> Result<()> {
+    let relative = target
+        .strip_prefix(base)
+        .map_err(|_| GatewayError("Storage path is outside its base.".into()))?;
+    let mut current = base.to_path_buf();
+    for part in relative.components() {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return fail("Invalid storage path component.");
+        }
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if ordinary_directory(&meta) => continue,
+            Ok(_) => return fail("Storage path contains a non-directory or link."),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if !ordinary_directory(&fs::symlink_metadata(&current)?) {
+                    return fail("Storage path contains a non-directory or link.");
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn ordinary_directory(meta: &Metadata) -> bool {
