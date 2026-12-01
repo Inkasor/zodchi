@@ -339,8 +339,10 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
     // The JSON was already validated. Consume complete string tokens, and
     // track object fields by scope so escaped spellings count as the same key.
     static TOKENS: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
-        regex::bytes::Regex::new(r#"(?-u:("(?:[^"\\]|\\.)*")[ \r\n\t]*:|"(?:[^"\\]|\\.)*"|[{}\[\]])"#)
-            .expect("JSON token pattern")
+        regex::bytes::Regex::new(
+            r#"(?-u:("(?:[^"\\]|\\.)*")[ \r\n\t]*:|"(?:[^"\\]|\\.)*"|[{}\[\]])"#,
+        )
+        .expect("JSON token pattern")
     });
     let mut objects = Vec::<BTreeSet<String>>::new();
     let mut scopes = Vec::<bool>::new();
@@ -353,8 +355,14 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
                 .expect("JSON object key scope")
                 .insert(key.clone())
             {
-                let section = if scopes.last().copied().unwrap_or(false) { " preReview" } else { "" };
-                return fail(format!("{CONFIG}: duplicate field {key:?} in the committed{section} policy."));
+                let section = if scopes.last().copied().unwrap_or(false) {
+                    " preReview"
+                } else {
+                    ""
+                };
+                return fail(format!(
+                    "{CONFIG}: duplicate field {key:?} in the committed{section} policy."
+                ));
             }
             pending = key == "preReview";
         } else {
@@ -372,8 +380,12 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
                     scopes.push(pending || scopes.last().copied().unwrap_or(false));
                     pending = false;
                 }
-                b"]" => { scopes.pop(); }
-                _ => { pending = false; }
+                b"]" => {
+                    scopes.pop();
+                }
+                _ => {
+                    pending = false;
+                }
             }
         }
     }
