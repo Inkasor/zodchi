@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use zodchi_flow_engine::{catalog, git::Git, stages, Exit};
 
 const PACKAGE_ARGS: &str = include_str!("../../zodchi-flow-engine/src/args.rs");
-const PACKAGE_START: &str = include_str!("../../zodchi-flow-code-package/src/code_package.rs");
+const PACKAGE_START: &str =
+    include_str!("../../zodchi-flow-code-package/src/code_package/launch.rs");
 const BRANCH_REVIEW: &str = include_str!("../../zodchi-flow-branch-review/src/branch_review.rs");
 const RESEARCH: &str = include_str!("../../zodchi-flow-research/src/research.rs");
 const DESIGN_BRIEF: &str = include_str!("../../zodchi-flow-design-brief/src/design_brief.rs");
