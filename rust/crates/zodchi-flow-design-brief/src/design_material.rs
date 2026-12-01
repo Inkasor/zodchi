@@ -1011,7 +1011,7 @@ mod tests {
             let restored = task_material(&goal, &[], &[], true).unwrap();
             let mut snapshot = json!({ "withWords": restored });
             let field = ["allow", "Private", "Words"].concat();
-            snapshot[field] = json!([["fix", "ture"].concat()]);
+            snapshot[field] = json!([(["fix", "ture"].concat())]);
             let (material, _) = finish_capture(
                 json!({}),
                 CapturedTask {
