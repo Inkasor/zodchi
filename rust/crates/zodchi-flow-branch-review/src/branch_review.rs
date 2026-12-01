@@ -1,5 +1,8 @@
 //! Branch review pins the committed trees and authors, then runs independent reviews through the shared journal.
 
+use crate::preflight::{
+    branch_review_budget, branch_review_preflight, PreflightDecision, PreviewModels, SplitInput,
+};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,10 +38,10 @@ const MAX_ROUNDS: u64 = 3;
 const PROMPT_RESERVE: usize = 1024;
 const START_COMMAND: &str = "zodchi flow branch-review --args <file.json>";
 const PREVIEW_COMMAND: &str = "zodchi flow branch-review --args <file.json> --dry-run";
-struct ReviewStep {
+pub(crate) struct ReviewStep {
     name: &'static str,
-    model_role: &'static str,
-    gateway_role: &'static str,
+    pub(crate) model_role: &'static str,
+    pub(crate) gateway_role: &'static str,
     instruction: &'static str,
 }
 
@@ -57,7 +60,7 @@ const REVIEWS: [ReviewStep; 2] = [
     },
 ];
 
-fn review_steps(architecture: bool) -> &'static [ReviewStep] {
+pub(crate) fn review_steps(architecture: bool) -> &'static [ReviewStep] {
     &REVIEWS[..if architecture { 2 } else { 1 }]
 }
 
@@ -91,103 +94,6 @@ fn review_models(
             .map_err(GatewayError)?;
         used.push(pick.name());
         pair.insert(review.model_role.into(), pick.to_json());
-    }
-    pair.insert("skipped".into(), json!(skipped));
-    Ok(pair)
-}
-
-// Preview the same ordered candidates without asking either provider for availability.
-fn preview_models(
-    table: &Map<String, Value>,
-    authors: &[String],
-    architecture: bool,
-    cfg: &Config,
-) -> Result<Map<String, Value>> {
-    let mut pair = Map::new();
-    let mut earlier: Vec<(&str, Vec<String>)> = Vec::new();
-    let mut skipped: Vec<String> = Vec::new();
-    let mut unconfirmed: Vec<String> = Vec::new();
-    for review in review_steps(architecture) {
-        let role = review.model_role;
-        let candidates = models::candidates(table, role).map_err(|reason| {
-            GatewayError(
-                format!("{reason} {}", unconfirmed.join(" "))
-                    .trim_end()
-                    .to_string(),
-            )
-        })?;
-        let source = table["@sources"][role]
-            .as_str()
-            .unwrap_or("the provided role table");
-        if candidates.is_empty() {
-            return fail(format!("No candidate for {role}. {source} supplies an empty candidates list. Configure args.models.{role}.candidates. {}", unconfirmed.join(" ")).trim_end());
-        }
-        let first = skipped.len();
-        let mut chosen = None;
-        let mut possible = Vec::new();
-        for pick in candidates {
-            let reason = if !matches!(pick.provider.as_str(), "codex" | "claude") {
-                Some(
-                    "not a Codex or Claude candidate: provider must be codex or claude".to_string(),
-                )
-            } else if pick.model.is_empty() {
-                Some("candidate is missing a model name".to_string())
-            } else if authors.contains(&pick.name())
-                || earlier
-                    .iter()
-                    .any(|(_, names)| names.iter().all(|name| name == &pick.name()))
-            {
-                Some("requires a model distinct from the authors and earlier reviewers".to_string())
-            } else if let Err(error) = load_role(cfg, review.gateway_role, &Overrides::default()) {
-                Some(error.0)
-            } else if pick.provider == "claude" && table[models::CLAUDE_ENTRY]["enabled"] != true {
-                Some("Claude is not an executor of this run: not enabled (\"claude\": true in flow.json in the Zodchi home)".to_string())
-            } else if pick.provider == "claude"
-                && !(pick.model.len() <= 64
-                    && pick.model.starts_with(|c: char| c.is_ascii_alphanumeric())
-                    && pick
-                        .model
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)))
-            {
-                Some(
-                    "a Claude candidate needs a plain model name (letters, digits, . - _)"
-                        .to_string(),
-                )
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                if chosen.is_none() {
-                    skipped.push(format!(
-                        "{role} {}: {reason} (role source: {source})",
-                        pick.name()
-                    ));
-                }
-            } else {
-                let name = pick.name();
-                let conditional = earlier
-                    .iter()
-                    .find(|(_, names)| names.contains(&name))
-                    .map(|(earlier_role, _)| format!("{role} is conditional: {name} conflicts with the unconfirmed {earlier_role} candidate {name}; the live launch decides."));
-                possible.push(name);
-                if chosen.is_none() {
-                    chosen = Some((pick, conditional));
-                }
-            }
-        }
-        let (pick, conditional) = chosen.ok_or_else(|| GatewayError(format!("No available candidate for {role}. {}. For a different candidate, configure args.models.{role}.candidates. {}", skipped[first..].join("; "), unconfirmed.join(" ")).trim_end().to_string()))?;
-        let mut value = pick.to_json();
-        // Both providers require an availability check at launch, including the local Codex
-        // account check. Preview deliberately makes no provider request.
-        let note = format!("{role} is unconfirmed; the live launch confirms it.");
-        value["confirmation"] = json!(note);
-        if let Some(conditional) = conditional {
-            value["conditional"] = json!(conditional);
-        }
-        unconfirmed.push(note);
-        pair.insert(role.into(), value);
-        earlier.push((role, possible));
     }
     pair.insert("skipped".into(), json!(skipped));
     Ok(pair)
@@ -983,8 +889,7 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
     }
     let material = compose_prompt(&instruction, &attachments)?;
     let needed = material.len() + PROMPT_RESERVE;
-    let mut split = None;
-    let over_limit = if needed > LIMIT_PROMPT {
+    let budget = if needed > LIMIT_PROMPT {
         let mut sizes: Vec<_> = attachments
             .iter()
             .skip(1)
@@ -1036,170 +941,132 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
                 unsupported.push(scrubber.text(file, &places));
             }
         }
-        if !unsupported.is_empty() {
-            split = Some(json!([]));
-            Some(format!("Review material needs {needed} bytes with its reserve (gateway limit {LIMIT_PROMPT} bytes). Largest contributions are {largest}. No split can use args.exclude for these paths: {}. Use a smaller committed range or remove optional context.", unsupported.join(", ")))
-        } else {
-            // A longer part can shrink by replacing receipts with diffs. Bound that
-            // possible saving by the serialized, scrubbed receipts still to its right
-            // (including a comma per receipt), and stop only when it cannot fit even
-            // after all of them disappear. The whole original diff is already known to
-            // exceed the limit, including the special no-exclusions/rename case.
-            // There are at most n*(n+1)/2 exact measurements and O(n) retained
-            // choices. Each measurement still screens/composes its material and scans
-            // O(n) paths and receipts (expected hash-set cost), so the worst case is
-            // O(n^2 * (material + n)), plus the one-time receipt sort. If receipts
-            // dominate, pruning may not reduce the quadratic measurement count.
-            let receipt_bytes: std::collections::HashMap<_, _> = all_receipts
+        let receipt_map: std::collections::HashMap<_, _> = all_receipts
+            .iter()
+            .map(|receipt| {
+                let path = receipt["path"].as_str().unwrap();
+                let mut visible = receipt.clone();
+                scrubber.value(&mut visible, &places);
+                (path, visible.to_string().len() + 1)
+            })
+            .collect();
+        let receipt_bytes: Vec<_> = included
+            .iter()
+            .map(|path| receipt_map.get(path.as_str()).copied().unwrap_or(0))
+            .collect();
+        let public_paths: Vec<_> = included
+            .iter()
+            .map(|path| scrubber.text(path, &places))
+            .collect();
+        let measure = |start: usize, end: usize| -> Result<usize> {
+            let part_files: std::collections::HashSet<_> = included[start..end].iter().collect();
+            let omit: Vec<_> = files
                 .iter()
-                .map(|receipt| {
-                    let path = receipt["path"].as_str().unwrap();
-                    let mut visible = receipt.clone();
-                    scrubber.value(&mut visible, &places);
-                    (path, visible.to_string().len() + 1)
-                })
+                .filter(|file| !part_files.contains(file))
+                .cloned()
                 .collect();
-            let mut remaining_receipts = vec![0usize; n + 1];
-            for index in (0..n).rev() {
-                remaining_receipts[index] = remaining_receipts[index + 1]
-                    .saturating_add(receipt_bytes[included[index].as_str()]);
-            }
-            let mut best: Vec<Option<(usize, usize, usize, usize)>> = vec![None; n + 1];
-            best[n] = Some((0, 0, n, 0));
-            for start in (0..n).rev() {
-                for end in start + 1..=n {
-                    let part_files: std::collections::HashSet<_> =
-                        included[start..end].iter().collect();
-                    let omit: Vec<_> = files
-                        .iter()
-                        .filter(|file| !part_files.contains(file))
-                        .cloned()
-                        .collect();
-                    let part_diff: String = if omit.is_empty() {
-                        diff.clone()
-                    } else {
-                        included[start..end]
-                            .iter()
-                            .map(|file| file_diffs[file].as_str())
-                            .collect()
-                    };
-                    let part_raw: String = if omit.is_empty() {
-                        paths.clone()
-                    } else {
-                        included[start..end]
-                            .iter()
-                            .map(|file| file_paths[file].as_str())
-                            .collect()
-                    };
-                    let part_paths = diff_files(&part_raw);
-                    let (part_screened, part_omissions) =
-                        review_source::screen(&part_diff, &part_paths, &scrubber, &places);
-                    let mut part_instruction = instruction.clone();
-                    if withheld > 0 {
-                        let old = format!(" Screening omitted material from {withheld} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.");
-                        let new = if part_omissions.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" Screening omitted material from {} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.", part_omissions.len())
-                        };
-                        part_instruction = part_instruction.replace(&old, &new);
-                    } else if !part_omissions.is_empty() {
-                        part_instruction.push_str(&format!(" Screening omitted material from {} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.", part_omissions.len()));
-                    }
-                    let mut part_attachments = Vec::with_capacity(attachments.len() + 1);
-                    part_attachments.push((attachments[0].0.clone(), part_screened.into_bytes()));
-                    part_attachments.extend_from_slice(&attachments[1..]);
-                    if !omit.is_empty() {
-                        let omitted: std::collections::HashSet<_> =
-                            omit.iter().map(String::as_str).collect();
-                        let receipts: Vec<_> = all_receipts
-                            .iter()
-                            .filter(|receipt| {
-                                receipt["path"]
-                                    .as_str()
-                                    .is_some_and(|path| omitted.contains(path))
-                            })
-                            .cloned()
-                            .collect();
-                        let mut visible = json!(receipts);
-                        scrubber.value(&mut visible, &places);
-                        let receipt = (
-                            "excluded-diff.json".to_string(),
-                            visible.to_string().into_bytes(),
-                        );
-                        if excluded_diff.is_empty() {
-                            part_attachments.insert(1, receipt);
-                            part_instruction.push_str(" Files in excluded-diff.json are part of this exact range. The before and after entries show whether each file exists and identify its Git blob and size. Use this manifest to verify presence and identity. Assess the omitted contents only to the extent covered by exact-tree verification evidence.");
-                        } else {
-                            part_attachments[1] = receipt;
-                        }
-                    }
-                    let size = compose_prompt(&part_instruction, &part_attachments)?.len()
-                        + PROMPT_RESERVE;
-                    // Oversized single files remain actionable when no all-fitting partition
-                    // exists. Prefer fewer such files, then fewer parts, then the longest
-                    // first part, matching the previous greedy choice on ties.
-                    if size <= LIMIT_PROMPT || end == start + 1 {
-                        let (oversized, count, _, _) = best[end].unwrap();
-                        let candidate = (
-                            oversized + if size > LIMIT_PROMPT { 1 } else { 0 },
-                            count + 1,
-                            end,
-                            size,
-                        );
-                        if best[start].is_none_or(|current| {
-                            (candidate.0, candidate.1, std::cmp::Reverse(candidate.2))
-                                < (current.0, current.1, std::cmp::Reverse(current.2))
-                        }) {
-                            best[start] = Some(candidate);
-                        }
-                    }
-                    if size.saturating_sub(remaining_receipts[end]) > LIMIT_PROMPT {
-                        break;
-                    }
-                }
-            }
-            let mut parts = Vec::new();
-            let mut oversized = Vec::new();
-            let mut start = 0;
-            while start < n {
-                let (_, _, end, chosen_size) = best[start].unwrap();
-                let paths: Vec<_> = included[start..end]
-                    .iter()
-                    .map(|path| scrubber.text(path, &places))
-                    .collect();
-                if chosen_size > LIMIT_PROMPT {
-                    oversized.extend(paths.iter().cloned());
-                }
-                parts.push(
-                    json!({"sizeBytes": chosen_size, "files": paths, "oversized": chosen_size > LIMIT_PROMPT}),
-                );
-                start = end;
-            }
-            let extra = if oversized.is_empty() {
-                String::new()
+            let part_diff: String = if omit.is_empty() {
+                diff.clone()
             } else {
-                format!(
-                    " A single file exceeds the limit with its required material: {}.",
-                    oversized.join(", ")
-                )
+                included[start..end]
+                    .iter()
+                    .map(|file| file_diffs[file].as_str())
+                    .collect()
             };
-            let proposal = format!(
-                " Proposed split: {} part(s) in path order.{extra}",
-                parts.len()
-            );
-            split = Some(json!(parts));
-            Some(format!("Review material needs {needed} bytes with its reserve (gateway limit {LIMIT_PROMPT} bytes). Largest contributions are {largest}.{proposal} Use a smaller committed range or remove optional context. Use args.exclude only for paths you explicitly want covered by blob receipts and separate verification evidence."))
-        }
+            let part_raw: String = if omit.is_empty() {
+                paths.clone()
+            } else {
+                included[start..end]
+                    .iter()
+                    .map(|file| file_paths[file].as_str())
+                    .collect()
+            };
+            let part_paths = diff_files(&part_raw);
+            let (part_screened, part_omissions) =
+                review_source::screen(&part_diff, &part_paths, &scrubber, &places);
+            let mut part_instruction = instruction.clone();
+            if withheld > 0 {
+                let old = format!(" Screening omitted material from {withheld} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.");
+                let new = if part_omissions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Screening omitted material from {} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.", part_omissions.len())
+                };
+                part_instruction = part_instruction.replace(&old, &new);
+            } else if !part_omissions.is_empty() {
+                part_instruction.push_str(&format!(" Screening omitted material from {} line(s) in candidate.diff. If a material claim depends on omitted content, record what was not verified.", part_omissions.len()));
+            }
+            let mut part_attachments = Vec::with_capacity(attachments.len() + 1);
+            part_attachments.push((attachments[0].0.clone(), part_screened.into_bytes()));
+            part_attachments.extend_from_slice(&attachments[1..]);
+            if !omit.is_empty() {
+                let omitted: std::collections::HashSet<_> =
+                    omit.iter().map(String::as_str).collect();
+                let receipts: Vec<_> = all_receipts
+                    .iter()
+                    .filter(|receipt| {
+                        receipt["path"]
+                            .as_str()
+                            .is_some_and(|path| omitted.contains(path))
+                    })
+                    .cloned()
+                    .collect();
+                let mut visible = json!(receipts);
+                scrubber.value(&mut visible, &places);
+                let receipt = (
+                    "excluded-diff.json".to_string(),
+                    visible.to_string().into_bytes(),
+                );
+                if excluded_diff.is_empty() {
+                    part_attachments.insert(1, receipt);
+                    part_instruction.push_str(" Files in excluded-diff.json are part of this exact range. The before and after entries show whether each file exists and identify its Git blob and size. Use this manifest to verify presence and identity. Assess the omitted contents only to the extent covered by exact-tree verification evidence.");
+                } else {
+                    part_attachments[1] = receipt;
+                }
+            }
+            Ok(compose_prompt(&part_instruction, &part_attachments)?.len() + PROMPT_RESERVE)
+        };
+        branch_review_budget(
+            needed,
+            Some(SplitInput {
+                paths: &public_paths,
+                receipt_bytes: &receipt_bytes,
+                unsupported: &unsupported,
+                largest: &largest,
+                measure: &measure,
+            }),
+        )?
     } else {
-        None
+        branch_review_budget(needed, None)?
     };
     if dry_run {
-        let model_result = models::table(&cfg, &repo, &overrides)
-            .map_err(GatewayError)
-            .and_then(|table| preview_models(&table, &authors, architecture, &cfg));
-        let model_error = model_result.as_ref().err().map(|error| error.0.clone());
-        let ready = over_limit.is_none() && model_error.is_none();
+        let table = models::table(&cfg, &repo, &overrides);
+        let mut role_checks = Vec::new();
+        let (model_result, refusal, split) = loop {
+            let table = table.as_ref().map_err(String::as_str);
+            match branch_review_preflight(
+                budget.as_ref(),
+                Some(PreviewModels {
+                    table,
+                    authors: &authors,
+                    architecture,
+                    role_checks: &role_checks,
+                }),
+            ) {
+                PreflightDecision::NeedsRole(role) => role_checks.push(
+                    load_role(&cfg, role, &Overrides::default())
+                        .map(|_| ())
+                        .map_err(|error| error.0),
+                ),
+                PreflightDecision::Preview {
+                    models,
+                    refusal,
+                    split,
+                } => break (models, refusal, split),
+                _ => unreachable!(),
+            }
+        };
+        let ready = refusal.is_none();
         let public_path = |path: &String| scrubber.text(path, &places);
         let included: Vec<_> = files
             .iter()
@@ -1263,25 +1130,26 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
                 "roles": review_steps(architecture).iter().map(|step| step.gateway_role).collect::<Vec<_>>() },
             "nextCommand": if ready { START_COMMAND } else { PREVIEW_COMMAND },
         });
-        if let Ok(pair) = model_result {
+        if let Some(pair) = model_result {
             result["models"] = json!(pair);
         }
         if let Some(parts) = &split {
             result["split"] = parts.clone();
         }
-        let reasons: Vec<_> = over_limit.into_iter().chain(model_error).collect();
-        let code = if !reasons.is_empty() {
+        let code = if let Some(reason) = refusal {
             result["approved"] = json!(false);
-            result["refused"] = json!(reasons.join(" "));
+            result["refused"] = json!(reason);
             2
         } else {
             0
         };
         return Ok(Prepared::Preview(Exit { code, result }));
     }
-    if let Some(reason) = over_limit {
+    if let PreflightDecision::Refused { reason, split } =
+        branch_review_preflight(budget.as_ref(), None)
+    {
         let mut exit = refused(reason);
-        exit.result["split"] = split.unwrap_or(Value::Null);
+        exit.result["split"] = split;
         return Ok(Prepared::Refused(exit));
     }
     let table = models::table(&cfg, &repo, &overrides).map_err(GatewayError)?;
