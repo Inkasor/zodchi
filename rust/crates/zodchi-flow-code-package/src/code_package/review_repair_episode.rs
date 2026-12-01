@@ -403,5 +403,50 @@ pub(super) fn rr_reviewer_applied(
 }
 
 #[cfg(test)]
+pub(super) fn rr_test_checked(
+    applied: &RrApplied,
+    step: String,
+    check: RrReceiptId,
+    result: Value,
+) -> RrCheckResult<RrChecked> {
+    struct FirstPass(Option<RrCheckpoint>);
+
+    impl RrEpisodePort for FirstPass {
+        fn check(&mut self, _key: &RrCheckKey<'_>) -> RrCheckResult<RrCheckpoint> {
+            Ok(self.0.take().expect("one scripted checkpoint"))
+        }
+
+        fn next_fix(
+            &mut self,
+            _episode: &RrEpisodeId,
+            _failed: &RrCheckpoint,
+            _used: u32,
+            _history: &[(Option<String>, Value)],
+        ) -> RrCheckResult<RrFixed> {
+            unreachable!("the commit fixture supplies a passing checkpoint")
+        }
+
+        fn exhausted(
+            &mut self,
+            _episode: &RrEpisodeId,
+            _failed: &RrCheckpoint,
+            _history: &[(Option<String>, Value)],
+        ) -> RrCheckResult<()> {
+            unreachable!("the commit fixture supplies a passing checkpoint")
+        }
+    }
+
+    rr_checked_effect(
+        applied,
+        &mut FirstPass(Some(RrCheckpoint {
+            step,
+            attempt: 1,
+            done: check,
+            result,
+        })),
+    )
+}
+
+#[cfg(test)]
 #[path = "review_repair_episode_tests.rs"]
 mod tests;

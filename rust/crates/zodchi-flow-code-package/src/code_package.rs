@@ -23,6 +23,11 @@ mod review_repair_checks_tests;
     dead_code,
     reason = "reviewer repairs have no production caller until the opt-in round is wired"
 )]
+mod review_repair_commit;
+#[allow(
+    dead_code,
+    reason = "reviewer repairs have no production caller until the opt-in round is wired"
+)]
 mod review_repair_effects;
 #[cfg(test)]
 mod review_repair_effects_tests;
