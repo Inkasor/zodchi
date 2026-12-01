@@ -549,6 +549,11 @@ For contributors, use the [source build](install-from-source.md). `zodchi releas
 9. **Close** the important findings with the same writer, then checks, commit and review again, until approval, a
    blocked review or `rounds` rounds.
 
+A new finding after the first round is deferred when it has no blocker reason and is outside the latest fix: a line
+within three lines of a new-side hunk, or a file without a usable line that the fix changed, counts as part of the fix.
+Deferred findings remain deferred; if any are still open on approval, `deferredFindings` lists their ID, severity,
+first round and finding text, and the status and next action call out their follow-up.
+
 ## The journal
 
 `~/.zodchi/flows/<run-id>/` (or `$ZODCHI_HOME/flows/`), outside the repository and every folder a model or a check

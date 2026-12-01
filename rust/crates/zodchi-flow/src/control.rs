@@ -581,6 +581,11 @@ pub(crate) fn describe_run(
                 "applied": applied,
                 "applicationStatus": application["status"],
             });
+            if verdict == Some("approved") {
+                if let Some(count) = receipt["deferredFindings"].as_array().map(Vec::len).filter(|count| *count > 0) {
+                    row["finish"]["deferredFindings"] = json!(count);
+                }
+            }
             if row["stoppedAt"].is_string() || receipt["stoppedAt"].is_string() {
                 row["stop"] = stopped_details(row, records, event, receipt);
             }
@@ -604,6 +609,11 @@ pub(crate) fn run_line(row: &Value) -> String {
     let mut state = row["state"].as_str().unwrap_or_default().to_owned();
     if let Some(outcome) = row["outcome"].as_str() {
         let _ = write!(state, " · {}", single_line(outcome));
+        if outcome == "approved" {
+            if let Some(count) = row["finish"]["deferredFindings"].as_u64().filter(|count| *count > 0) {
+                let _ = write!(state, " · {count} deferred");
+            }
+        }
     }
     columns.push(state);
     if let Some(stage) = row["stage"].as_str() {
@@ -987,7 +997,7 @@ pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&V
         .or_else(|| run["commit"].as_str());
     let (applied, application) = application(run, records, result);
     let (status, tree) = handoff_verification(records, result);
-    let findings: Vec<_> = if let Some(ledger) = records.iter().rev().find_map(|event| {
+    let findings: Vec<String> = if let Some(ledger) = records.iter().rev().find_map(|event| {
         (event["kind"] == "findings ledger")
             .then(|| event["findings"].as_array())
             .flatten()
@@ -1000,7 +1010,10 @@ pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&V
                     .and_then(|history| history.last())
                     .is_some_and(|item| item["state"] != "closed")
             })
-            .map(|entry| &entry["finding"])
+            .filter_map(|entry| {
+                let place = finding_place(&entry["finding"])?;
+                Some(if entry["deferred"] == true { format!("{place} · deferred") } else { place })
+            })
             .collect()
     } else {
         result["openFindings"]
@@ -1008,9 +1021,10 @@ pub(crate) fn describe_handoff(run: &Value, records: &[Value], result: Option<&V
             .or_else(|| result["blocking"].as_array())
             .into_iter()
             .flatten()
+            .filter_map(finding_place)
             .collect()
     };
-    let mut findings: Vec<String> = findings.into_iter().filter_map(finding_place).collect();
+    let mut findings = findings;
     for entry in result["openFindings"]
         .as_array()
         .into_iter()

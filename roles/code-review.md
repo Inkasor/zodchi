@@ -47,5 +47,7 @@ an ordinary gap that leaves the criteria judgeable stays in notVerified with
 the verdict decided by the findings.
 
 Answer with JSON by the schema only, in English. Every finding is actionable
-and cites a file and line or a symbol. verdict=approved only when no
+and cites a file and line or a symbol. For code changed in the reviewed diff,
+cite the file and new-side line number of the first affected changed line; use
+a symbol alone only when no line can be named. verdict=approved only when no
 important finding is open.

@@ -327,8 +327,10 @@ fn findings_ledger(events: &[Value]) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-// A zero-context Git diff reports the new-side range of each hunk. A deletion-only
-// hunk has length zero and therefore introduces no changed line in the candidate.
+// Include nearby locations because the first affected line can sit just outside the fix.
+const FINDING_HUNK_DISTANCE: u64 = 3;
+
+// A zero-context Git diff reports new-side ranges; a deletion-only hunk is at its start.
 fn changed_line_in_diff(diff: &str, line: u64) -> bool {
     diff.lines()
         .filter_map(|text| {
@@ -340,16 +342,23 @@ fn changed_line_in_diff(diff: &str, line: u64) -> bool {
             };
             Some((start, count))
         })
-        .any(|(start, count)| line >= start && line - start < count)
+        .any(|(start, count)| {
+            let end = start.saturating_add(count.saturating_sub(1));
+            line >= start.saturating_sub(FINDING_HUNK_DISTANCE)
+                && line <= end.saturating_add(FINDING_HUNK_DISTANCE)
+        })
 }
 
-fn finding_location(location: &str) -> Option<(&str, u64)> {
-    let (path, line) = location.rsplit_once(':')?;
-    let line = line.parse::<u64>().ok()?;
-    if path.is_empty() || line == 0 {
-        return None;
-    }
-    Some((path, line))
+fn finding_location(location: &str) -> Option<(&str, Option<u64>)> {
+    let location = location.trim();
+    let (path, line) = match location.split_once(':') {
+        Some((path, suffix)) => {
+            let digits = suffix.split(|ch: char| !ch.is_ascii_digit()).next().unwrap_or("");
+            (path, digits.parse::<u64>().ok().filter(|line| *line > 0))
+        }
+        None => (location, None),
+    };
+    (!path.is_empty()).then_some((path, line))
 }
 
 // `changed` identifies a location in the latest fix, not the cumulative package diff. A finding
@@ -3200,10 +3209,38 @@ impl Run {
                 }
                 self.out.insert("approved".into(), json!(true));
                 self.claim_status = "done";
+                let mut deferred: Vec<Value> = findings_ledger(self.journal.events())
+                    .iter()
+                    .filter(|entry| {
+                        entry["deferred"] == true
+                            && entry["history"].as_array().and_then(|h| h.last())
+                                .is_some_and(|h| h["state"] != "closed")
+                    })
+                    .map(|entry| json!({
+                        "id": entry["id"], "severity": entry["severity"], "firstRound": entry["firstRound"],
+                        "finding": finding_text(&entry["finding"], severity(entry["severity"].as_str().unwrap_or(""))),
+                    }))
+                    .collect();
+                if !deferred.is_empty() {
+                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = self.infra("review findings", scrubber)?;
+                    let places = self.private_places();
+                    for entry in &mut deferred {
+                        scrubber.value(entry, &places);
+                    }
+                    self.out.insert("deferredFindings".into(), json!(deferred));
+                }
                 if accepted_open {
                     self.out.insert("next".into(), json!("The owner accepted the isolated candidate with its open important findings."));
                 } else if !findings.is_empty() {
                     self.out.insert("next".into(), json!(format!("Approved with {} open finding(s) in openFindings (none is important): read them and decide, or close them in a new package.", findings.len())));
+                }
+                if self.out.contains_key("deferredFindings") {
+                    let follow_up = "Deferred findings were not fixed by this run; start a new package for them or obtain the owner's acceptance.";
+                    let next = self.out.get("next").and_then(Value::as_str)
+                        .map(|next| format!("{next} {follow_up}"))
+                        .unwrap_or_else(|| follow_up.to_string());
+                    self.out.insert("next".into(), json!(next));
                 }
                 if self.args.isolated
                     && self
@@ -6243,7 +6280,7 @@ impl Run {
                             path,
                         ]);
                         let diff = self.infra(&step, diff)?;
-                        if changed_line_in_diff(&diff, line) {
+                        if line.map_or(!diff.is_empty(), |line| changed_line_in_diff(&diff, line)) {
                             changed.insert(finding["location"].as_str().unwrap_or("").to_string());
                         }
                     }
@@ -7462,16 +7499,35 @@ mod tests {
 
     #[test]
     fn latest_fix_changed_lines_use_new_hunk_ranges() {
-        let diff = "@@ -1,2 +1,3 @@\n@@ -8 +9 @@\n@@ -12,2 +12,0 @@\n";
-        for line in [1, 2, 3, 9] {
-            assert!(changed_line_in_diff(diff, line));
+        let diff = "@@ -10,2 +10,3 @@\n@@ -30,2 +31,0 @@\n";
+        for line in [7, 10, 12, 13, 14, 15, 28, 31, 34] {
+            assert!(changed_line_in_diff(diff, line), "{line}");
         }
-        for line in [4, 8, 10, 12] {
-            assert!(!changed_line_in_diff(diff, line));
+        for line in [6, 16, 27, 35] {
+            assert!(!changed_line_in_diff(diff, line), "{line}");
         }
-        assert_eq!(finding_location("src/a.rs:9"), Some(("src/a.rs", 9)));
-        assert_eq!(finding_location("a_symbol"), None);
-        assert_eq!(finding_location("src/a.rs:0"), None);
+        assert_eq!(finding_location("src/a.rs:9"), Some(("src/a.rs", Some(9))));
+        assert_eq!(finding_location("src/a.rs:9:2"), Some(("src/a.rs", Some(9))));
+        assert_eq!(finding_location("src/a.rs:13-14"), Some(("src/a.rs", Some(13))));
+        assert_eq!(finding_location("src/a.rs:20,"), Some(("src/a.rs", Some(20))));
+        assert_eq!(finding_location("src/a.rs:0"), Some(("src/a.rs", None)));
+        assert_eq!(finding_location("src/a.rs:some_symbol"), Some(("src/a.rs", None)));
+        assert_eq!(finding_location("src/a.rs"), Some(("src/a.rs", None)));
+        assert_eq!(finding_location(""), None);
+
+        let findings: Vec<_> = ["src/a.rs:13", "src/a.rs:14", "src/a.rs:15", "src/a.rs:16", "src/a.rs", "src/b.rs", "src/a.rs:13-14", "src/a.rs:20-25", "src/a.rs:20,"]
+            .iter().enumerate().map(|(n, location)| json!({
+                "id": format!("F{n}"), "severity": "important", "location": location,
+            })).collect();
+        let ledger = advance_findings_ledger(&[], 2, &findings, |location| {
+            finding_location(location).is_some_and(|(path, line)| {
+                path == "src/a.rs" && line.map_or(true, |line| changed_line_in_diff(diff, line))
+            })
+        });
+        for (entry, deferred) in ledger.iter().zip([false, false, false, true, false, true, false, true, true]) {
+            assert_eq!(entry["deferred"], deferred);
+        }
+        assert_eq!(super::open_important(&ledger).len(), 5);
     }
 
     #[test]
