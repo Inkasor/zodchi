@@ -82,6 +82,7 @@ pub(crate) enum FallbackReason {
     DuplicatePath,
     OverlappingPaths,
     ClaimSpelling,
+    ClaimCaseCollision,
     ProtectedPath,
     UnsupportedChange,
     NonTextPreimage,
@@ -107,6 +108,25 @@ pub(crate) struct PlannedWrite {
 
 fn canonical(path: &str) -> bool {
     patch::plain(path) && claims::norm(path).is_ok_and(|normalized| normalized == path)
+}
+
+fn has_claim_case_collision(claimed: &BTreeMap<String, bool>) -> bool {
+    let mut spellings = BTreeMap::new();
+    for path in claimed.keys() {
+        for spelling in path
+            .match_indices('/')
+            .map(|(index, _)| &path[..index])
+            .chain(std::iter::once(path.as_str()))
+        {
+            if spellings
+                .insert(spelling.to_lowercase(), spelling)
+                .is_some_and(|previous| previous != spelling)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn decide(input: Admission<'_>) -> Decision {
@@ -285,6 +305,9 @@ pub(crate) fn decide(input: Admission<'_>) -> Decision {
         .any(|id| !input.must_fix_ids.contains(id))
     {
         return Fallback(F::UnknownMustFixId);
+    }
+    if has_claim_case_collision(input.claimed) {
+        return Fallback(F::ClaimCaseCollision);
     }
     Decision::Admit(RepairPlan {
         summary: patch.summary.clone(),
