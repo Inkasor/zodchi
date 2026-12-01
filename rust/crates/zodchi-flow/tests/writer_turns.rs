@@ -175,6 +175,24 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn writer_continuation_unarchives_and_archives_the_same_thread() {
+    let f = Fixture::new();
+    let id = f.start_waiting();
+    f.answer("write continue 1", "done", "finished\n");
+    approve_review(&f, 1);
+    f.grant(&id);
+    f.flow(&["code-package", "--resume", &id], 0, None);
+    let rows: Vec<Value> = fs::read_to_string(f.root.join("codex/fake-thread-events.jsonl"))
+        .unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let methods: Vec<&str> = rows.iter().map(|row| row["method"].as_str().unwrap()).collect();
+    let position = methods.windows(4).position(|window| window == [
+        "thread/archive", "thread/unarchive", "thread/resume", "thread/archive"
+    ]).expect("writer thread lifecycle");
+    let writer = &rows[position..position + 4];
+    assert!(writer.iter().all(|row| row["threadId"] == writer[0]["threadId"]));
+}
+
+#[test]
 fn accepted_job_reclamation_and_unconfirmed_missing_job_are_distinct() {
     for confirmed in [true, false] {
         let f = Fixture::new();

@@ -193,6 +193,31 @@ impl<W: Write> Gateway<W> {
             };
             return self.send(response);
         }
+        if let Some(verb @ ("thread/start" | "thread/resume" | "thread/archive" | "thread/unarchive")) = method.and_then(Value::as_str) {
+            let thread_id = params["threadId"].as_str().unwrap_or("thread-1");
+            let path = self.file("fake-thread-events.jsonl");
+            let mut archived = false;
+            match fs::read_to_string(&path) {
+                Ok(contents) => for row in contents.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
+                    if row["threadId"] == thread_id {
+                        match row["method"].as_str() {
+                            Some("thread/archive") => archived = true,
+                            Some("thread/unarchive") => archived = false,
+                            _ => {}
+                        }
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            if matches!(verb, "thread/archive" | "thread/unarchive") || path.exists() {
+                self.append("fake-thread-events.jsonl", &format!("{}\n", json!({"method": verb, "threadId": thread_id})))?;
+            }
+            if verb == "thread/resume" && archived {
+                return self.send(json!({"id": id, "error": {"code": -32600,
+                    "message": format!("session {thread_id} is archived. Run `codex unarchive {thread_id}` to unarchive it first.")}}));
+            }
+        }
         let result = match method.and_then(Value::as_str) {
             Some("initialize") => json!({}),
             Some("account/read") => {
@@ -238,12 +263,14 @@ impl<W: Write> Gateway<W> {
                 json!({})
             }
             Some("config/read") => json!({"config": {}}),
-            Some("thread/start") => {
+            Some("thread/start") | Some("thread/resume") if method.and_then(Value::as_str) == Some("thread/start") || params["threadId"].is_string() => {
                 let instructions = &params["developerInstructions"];
                 self.image_thread =
                     truthy(instructions) && js_string(instructions).contains("image job");
-                json!({"thread": {"id": "thread-1"}, "sandbox": "read-only", "approvalPolicy": "never", "instructionSources": []})
+                json!({"thread": {"id": params["threadId"].as_str().unwrap_or("thread-1")}, "sandbox": "read-only", "approvalPolicy": "never", "instructionSources": []})
             }
+            Some("thread/archive") => json!({}),
+            Some("thread/unarchive") => json!({"thread": {"id": params["threadId"]}}),
             Some("mcpServerStatus/list") => json!({"data": [], "nextCursor": null}),
             Some("turn/start") => {
                 self.send(json!({"id": id, "result": {"turn": {"id": "turn-1"}}}))?;

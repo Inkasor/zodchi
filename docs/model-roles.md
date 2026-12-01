@@ -90,7 +90,7 @@ settings are saved in the request journal. Expert role files use the client's co
 
 ## Continue and accept a gateway work job
 
-Work jobs keep their conversations by default unless the role disables retention or `--no-keep-thread` was specified. To ask a completed or
+Work jobs keep their conversations by default unless the role disables retention or `--no-keep-thread` was specified. After each turn, a kept conversation is archived in Codex so it does not appear in the user's thread list; it is unarchived for `--resume`. To ask a completed or
 suspect work job again, write the follow-up to a file and choose a fresh key:
 
 ```sh

@@ -1172,7 +1172,7 @@ Submit the earlier request again under a new key with --keep-thread, or make a n
                 ));
             }
             // The thread lives in the Codex home of the account that ran the earlier job; the continuation goes there.
-            resumed = json!({ "key": resume, "threadId": thread, "account": earlier.get("account").cloned().unwrap_or(Value::Null) });
+            resumed = json!({ "key": resume, "threadId": thread, "account": earlier.get("account").cloned().unwrap_or(Value::Null), "threadArchived": earlier.get("threadArchived").cloned().unwrap_or(Value::Null) });
         }
     }
     let mut request = Map::new();
@@ -2192,9 +2192,15 @@ impl Call {
             .and_then(|r| r.get("threadId"))
             .and_then(Value::as_str)
             .map(String::from);
+        server.set_resume_archived(self.request["resume"]["threadArchived"] == true);
         let state = self.state.clone();
         let mut on_thread = |id: &str, servers: &Value| {
-            let _ = state.save(json!({ "threadId": if keep_thread { json!(id) } else { Value::Null }, "servers": servers }));
+            let mut fields = json!({ "threadId": if keep_thread { json!(id) } else { Value::Null }, "servers": servers });
+            if keep_thread {
+                fields["threadArchived"] = json!(false);
+                fields["threadArchiveReason"] = json!("Turn did not end on a live connection.");
+            }
+            let _ = state.save(fields);
         };
         let state_r = self.state.clone();
         let mut on_turn_request = || -> std::result::Result<(), TurnFailed> {
@@ -2256,7 +2262,11 @@ impl Call {
                     error.code = "auth_required";
                 }
                 error
-            })?;
+            });
+        if let Some((archived, reason)) = server.archive_outcome() {
+            let _ = self.state.save(json!({ "threadArchived": archived, "threadArchiveReason": if archived { Value::Null } else { json!(reason) } }));
+        }
+        let result = result?;
         // ChatGPT settles the balance some time after the call, so this figure may still be the old one.
         let after = server
             .rate_limits()

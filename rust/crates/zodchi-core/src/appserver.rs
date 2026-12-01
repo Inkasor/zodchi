@@ -865,6 +865,7 @@ mod thread_identity_tests {
                 }}));
                 Ok(json!({ "turn": { "id": "turn" } }))
             }
+            "thread/archive" => Ok(json!({})),
             _ => panic!("unexpected fake request {method}"),
         }));
         let mut receipts = Vec::new();
@@ -1137,6 +1138,7 @@ mod thread_identity_tests {
                             Ok(json!({ "turnId": "turn" }))
                         }
                     }
+                    "thread/archive" => Ok(json!({})),
                     _ => panic!("unexpected fake request {method}"),
                 }));
             let mut receipts = Vec::new();
@@ -1260,6 +1262,7 @@ mod thread_identity_tests {
                     } else { Ok(json!({ "turnId": "turn" })) }
                 }
                 "turn/interrupt" => Ok(json!({})),
+                "thread/archive" => Ok(json!({})),
                 _ => panic!("unexpected fake request {method}"),
             }));
             let mut receipts = Vec::new();
@@ -1351,6 +1354,7 @@ mod thread_identity_tests {
                     }
                     Ok(json!({ "turnId": "turn" }))
                 }
+                "thread/archive" => Ok(json!({})),
                 _ => panic!("unexpected fake request {method}"),
             }));
             let mut receipts = Vec::new();
@@ -1420,6 +1424,7 @@ mod thread_identity_tests {
                 Ok(json!({ "turn": { "id": "turn" } }))
             }
             "turn/steer" => { recorded.lock().unwrap().push(params); Ok(json!({ "turnId": "turn" })) }
+            "thread/archive" => Ok(json!({})),
             _ => panic!("unexpected fake request {method}"),
         }));
         let mut receipts = Vec::new();
@@ -1461,6 +1466,7 @@ mod thread_identity_tests {
             "turn/start" => Ok(json!({ "turn": { "id": "turn" } })),
             "turn/steer" => { recorded.fetch_add(1, Ordering::SeqCst); Ok(json!({ "turnId": "turn" })) }
             "turn/interrupt" => Ok(json!({})),
+            "thread/archive" => Ok(json!({})),
             _ => panic!("unexpected fake request {method}"),
         }));
         let mut receipts = Vec::new();
@@ -1505,6 +1511,7 @@ mod thread_identity_tests {
                 shared.dispatch(json!({ "method": "turn/completed", "params": { "threadId": "thread", "turn": { "id": "turn", "status": "completed" } } }));
                 Err(TurnFailed::new("failed", "no active turn to steer"))
             }
+            "thread/archive" => Ok(json!({})),
             _ => panic!("unexpected fake request {method}"),
         }));
         let mut receipts = Vec::new();
@@ -1548,6 +1555,9 @@ pub struct AppServer {
     next_id: AtomicU64,
     started: Mutex<Option<TurnResult<()>>>,
     capabilities: Mutex<ProtocolCapabilities>,
+    resume_archived: Mutex<bool>,
+    unsupported_housekeeping: Mutex<HashSet<String>>,
+    archive_outcome: Mutex<Option<(bool, String)>>,
     #[cfg(test)]
     fake_send: Mutex<Option<Box<dyn FnMut(&str, Value) -> TurnResult<Value> + Send>>>,
     /// Shutdown: begun (no start after it) and finished (every stop() caller waits for it).
@@ -1588,6 +1598,9 @@ impl AppServer {
             next_id: AtomicU64::new(0),
             started: Mutex::new(None),
             capabilities: Mutex::new(ProtocolCapabilities::default()),
+            resume_archived: Mutex::new(false),
+            unsupported_housekeeping: Mutex::new(HashSet::new()),
+            archive_outcome: Mutex::new(None),
             #[cfg(test)]
             fake_send: Mutex::new(None),
             life: Mutex::new(Life::default()),
@@ -1601,6 +1614,57 @@ impl AppServer {
 
     pub fn snapshot(&self) -> Value {
         self.shared.snapshot()
+    }
+
+    pub fn set_resume_archived(&self, archived: bool) {
+        *self.resume_archived.lock().unwrap() = archived;
+    }
+
+    pub fn archive_outcome(&self) -> Option<(bool, String)> {
+        self.archive_outcome.lock().unwrap().clone()
+    }
+
+    fn housekeeping(&self, method: &str, thread_id: &str) -> TurnResult<Value> {
+        if self.unsupported_housekeeping.lock().unwrap().contains(method) {
+            return Err(TurnFailed::new("failed", "Method unsupported by Codex."));
+        }
+        // A blocked stdin write must be bounded too, not just the wait for the reply.
+        #[cfg(test)]
+        let fake = self.fake_send.lock().unwrap().is_some();
+        #[cfg(not(test))]
+        let fake = false;
+        let result = if fake {
+            self.send(method, json!({ "threadId": thread_id }), Duration::from_secs(2))
+        } else {
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let (tx, rx) = channel();
+            self.shared.pending.lock().unwrap().insert(id, (method.to_string(), tx.clone()));
+            let shared = Arc::clone(&self.shared);
+            let message = json!({ "id": id, "method": method, "params": { "threadId": thread_id } });
+            thread::spawn(move || {
+                if shared.write(&message).is_err() {
+                    let _ = tx.send(Err(json!({ "__gone__": true })));
+                }
+            });
+            let reply = rx.recv_timeout(Duration::from_secs(2));
+            self.shared.pending.lock().unwrap().remove(&id);
+            match reply {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(error)) if error.get("__gone__").is_some() =>
+                    Err(TurnFailed::new("unknown", "The Codex process exited.")),
+                Ok(Err(error)) => {
+                    let mut failed = TurnFailed::new("failed", format!("{method}: {}", error["message"].as_str().unwrap_or("error")));
+                    failed.rpc = Some(error);
+                    Err(failed)
+                }
+                Err(_) => Err(TurnFailed::new("timeout", format!("Codex did not answer {method}."))),
+            }
+        };
+        if result.as_ref().err().and_then(|e| e.rpc.as_ref())
+            .is_some_and(|rpc| rpc["code"] == -32601) {
+            self.unsupported_housekeeping.lock().unwrap().insert(method.to_string());
+        }
+        result
     }
 
     /// Account-level notifications of this process (`account/login/completed`, `account/updated`, ...) as
@@ -1972,7 +2036,18 @@ impl AppServer {
         let opened = match thread_id {
             Some(id) => {
                 params["threadId"] = json!(id);
-                self.send("thread/resume", params, Duration::from_secs(60))?
+                if !ephemeral && *self.resume_archived.lock().unwrap() {
+                    let _ = self.housekeeping("thread/unarchive", id);
+                }
+                let first = self.send("thread/resume", params.clone(), Duration::from_secs(60));
+                match first {
+                    Err(error) if !ephemeral && error.rpc.as_ref().and_then(|rpc| rpc["message"].as_str())
+                        .is_some_and(|message| message.contains(" is archived.")) => {
+                        let _ = self.housekeeping("thread/unarchive", id);
+                        self.send("thread/resume", params, Duration::from_secs(60))?
+                    }
+                    other => other?,
+                }
             }
             None => {
                 params["ephemeral"] = json!(ephemeral);
@@ -2084,6 +2159,8 @@ impl AppServer {
         let mut receipt: Option<Value> = None;
         let mut provider_status: Option<String> = None;
         let mut started_at: Option<Instant> = None;
+        let mut elapsed_before_housekeeping = None;
+        let mut safe_to_archive = true;
         let capabilities = *self.capabilities.lock().unwrap();
         let mut recovery =
             CompactionRecovery::new(work && capabilities.compaction, work && capabilities.steer);
@@ -2098,10 +2175,13 @@ impl AppServer {
                 params["outputSchema"] = schema.clone();
             }
             (hooks.on_turn_request)()?;
+            // Until a refusal or completion arrives, the request may have started a turn.
+            safe_to_archive = false;
             let accepted = self
                 .send("turn/start", params, Duration::from_secs(60))
                 .map_err(|e| {
                     if let Some(rpc) = &e.rpc {
+                        safe_to_archive = true;
                         if classify_error(rpc) == SAFETY_BLOCKED {
                             return TurnFailed::new(SAFETY_BLOCKED, SAFETY_MESSAGE);
                         }
@@ -2210,6 +2290,7 @@ impl AppServer {
                             }
                             "turn/completed" => {
                                 turn = params.get("turn").cloned().unwrap_or(json!({}));
+                                safe_to_archive = true;
                                 provider_status =
                                     turn.get("status").and_then(Value::as_str).map(String::from);
                                 break;
@@ -2333,10 +2414,24 @@ impl AppServer {
                 duration_ms: turn.get("durationMs").cloned().unwrap_or(Value::Null),
             })
         })();
+        if work && keep_thread && !safe_to_archive && started_at.is_some()
+            && !*self.shared.gone.lock().unwrap() {
+            elapsed_before_housekeeping = started_at.map(|start| start.elapsed());
+            let turn_id = receipt.as_ref().and_then(|value| value["turnId"].as_str()).unwrap_or("");
+            let until = Instant::now() + Duration::from_secs(1);
+            while let Ok(message) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                if message["method"] == "turn/completed" && !conflicts_with_turn(&message, turn_id) {
+                    safe_to_archive = true;
+                    break;
+                }
+                if message["method"] == "__gone__" || Instant::now() >= until { break; }
+            }
+        }
         self.shared.threads.lock().unwrap().remove(&thread_id);
+        let mut receipt_result = Ok(());
         if let Some(mut receipt) = receipt {
             receipt["elapsedMs"] = json!(started_at
-                .map(|start| { start.elapsed().as_millis().min(u64::MAX as u128) as u64 }));
+                .map(|start| { elapsed_before_housekeeping.unwrap_or_else(|| start.elapsed()).as_millis().min(u64::MAX as u128) as u64 }));
             let end_reason = match provider_status.as_deref() {
                 Some("completed") => "completed",
                 Some("interrupted") => "interrupted",
@@ -2350,8 +2445,26 @@ impl AppServer {
             };
             receipt["providerEndReason"] = json!(provider_status);
             receipt["endReason"] = json!(end_reason);
-            (hooks.on_turn_receipt)(&receipt)?;
+            receipt_result = (hooks.on_turn_receipt)(&receipt);
         }
+        if work && keep_thread {
+            let outcome = if !safe_to_archive || *self.shared.gone.lock().unwrap() {
+                (false, "Turn did not end on a live connection.".to_string())
+            } else {
+                match self.housekeeping("thread/archive", &thread_id) {
+                    Ok(_) => (true, String::new()),
+                    Err(error) => (false, if error.rpc.as_ref().is_some_and(|rpc| rpc["code"] == -32601) {
+                        "Archive method unsupported."
+                    } else if error.code == "timeout" {
+                        "Archive request timed out."
+                    } else {
+                        "Archive request failed."
+                    }.to_string()),
+                }
+            };
+            *self.archive_outcome.lock().unwrap() = Some(outcome);
+        }
+        receipt_result?;
         result
     }
 
@@ -2421,5 +2534,209 @@ mod tests {
         }
         let test_failure = action(&json!({ "type": "commandExecution", "exitCode": 1 })).unwrap();
         assert!(test_failure.get("environmentIssue").is_none());
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    fn rpc_error(code: i64, message: &str) -> TurnFailed {
+        let mut error = TurnFailed::new("failed", message);
+        error.rpc = Some(json!({"code": code, "message": message}));
+        error
+    }
+
+    fn scenario(keep: bool, status: &str, archive_error: Option<i64>,
+        resume: bool, recorded_archived: bool, initially_archived: bool)
+        -> (TurnResult<TurnOutput>, Vec<String>, Option<(bool, String)>, Vec<Value>) {
+        let root = std::env::temp_dir();
+        let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+        server.set_resume_archived(recorded_archived);
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed = Arc::clone(&calls);
+        let shared = Arc::clone(&server.shared);
+        let status = status.to_string();
+        let mut archived = initially_archived;
+        *server.fake_send.lock().unwrap() = Some(Box::new(move |method, _| {
+            observed.lock().unwrap().push(method.to_string());
+            match method {
+                "config/read" => Ok(json!({"config": {}})),
+                "thread/start" => Ok(json!({"thread": {"id": "thread"}})),
+                "thread/unarchive" => { archived = false; Ok(json!({"thread": {"id": "thread"}})) }
+                "thread/resume" if archived => Err(rpc_error(-32600, "session thread is archived. Run the unarchive command first.")),
+                "thread/resume" => Ok(json!({"thread": {"id": "thread"}})),
+                "mcpServerStatus/list" => Ok(json!({"data": [], "nextCursor": null})),
+                "turn/start" => {
+                    shared.dispatch(json!({"method": "item/completed", "params": {"threadId": "thread", "turnId": "turn",
+                        "item": {"type": "agentMessage", "text": "answer"}}}));
+                    shared.dispatch(json!({"method": "turn/completed", "params": {"threadId": "thread",
+                        "turn": {"id": "turn", "status": status}}}));
+                    Ok(json!({"turn": {"id": "turn"}}))
+                }
+                "thread/archive" => match archive_error {
+                    Some(code) => Err(rpc_error(code, "archive unavailable")),
+                    None => Ok(json!({})),
+                },
+                _ => panic!("unexpected request {method}"),
+            }
+        }));
+        let mut receipts = Vec::new();
+        let receipt_calls = Arc::clone(&calls);
+        let mut on_thread = |_: &str, _: &Value| {};
+        let mut on_request = || Ok(());
+        let mut on_start = || {};
+        let mut on_receipt = |value: &Value| {
+            if value["endReason"] != "unknown" { receipt_calls.lock().unwrap().push("receipt".into()); }
+            receipts.push(value.clone());
+            Ok(())
+        };
+        let mut on_recovery = |_: Option<&str>| Ok(());
+        let mut on_tokens = |_: &Value| Ok(());
+        let result = server.run_turn("task", &json!({"mode": "work"}), "model", "medium", &root,
+            &[], None, resume.then_some("thread"), keep, Duration::from_secs(1), TurnHooks {
+                on_thread: &mut on_thread, on_turn_request: &mut on_request, on_turn_start: &mut on_start,
+                on_turn_receipt: &mut on_receipt, on_compaction_recovery: &mut on_recovery, on_tokens: &mut on_tokens,
+            });
+        let observed = calls.lock().unwrap().clone();
+        (result, observed, server.archive_outcome(), receipts)
+    }
+
+    #[test]
+    fn kept_turns_archive_after_the_result_and_ephemeral_turns_do_not() {
+        for status in ["completed", "failed"] {
+            let (result, calls, archived, receipts) = scenario(true, status, None, false, false, false);
+            assert_eq!(result.is_ok(), status == "completed");
+            if let Ok(output) = result { assert_eq!(output.text, "answer"); }
+            assert_eq!(archived.unwrap().0, true);
+            assert_eq!(receipts.last().unwrap()["endReason"], status);
+            assert!(calls.iter().position(|v| v == "receipt").unwrap() < calls.iter().position(|v| v == "thread/archive").unwrap());
+        }
+        let (result, calls, archived, _) = scenario(false, "completed", None, false, false, false);
+        assert_eq!(result.unwrap().text, "answer");
+        assert!(!calls.iter().any(|v| v == "thread/archive"));
+        assert!(archived.is_none());
+    }
+
+    #[test]
+    fn archive_errors_are_recorded_without_changing_the_turn() {
+        let (_, _, _, baseline) = scenario(true, "completed", None, false, false, false);
+        for code in [-32601, -32000] {
+            let (result, _, archived, receipts) = scenario(true, "completed", Some(code), false, false, false);
+            assert_eq!(result.unwrap().text, "answer");
+            let (success, reason) = archived.unwrap();
+            assert!(!success && reason.starts_with("Archive"));
+            assert_eq!(receipts.last().unwrap()["endReason"], baseline.last().unwrap()["endReason"]);
+        }
+        let (result, _, archived, receipts) = scenario(true, "failed", Some(-32000), false, false, false);
+        assert_eq!(result.err().unwrap().code, "failed");
+        assert!(!archived.unwrap().0);
+        assert_eq!(receipts.last().unwrap()["endReason"], "failed");
+    }
+
+    #[test]
+    fn unknown_housekeeping_method_is_not_repeated_on_the_connection() {
+        let root = std::env::temp_dir();
+        let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        *server.fake_send.lock().unwrap() = Some(Box::new(move |method, _| {
+            seen.lock().unwrap().push(method.to_string());
+            Err(rpc_error(-32601, "method unavailable"))
+        }));
+        for method in ["thread/archive", "thread/archive", "thread/unarchive", "thread/unarchive"] {
+            assert!(server.housekeeping(method, "thread").is_err());
+        }
+        assert_eq!(*calls.lock().unwrap(), vec!["thread/archive", "thread/unarchive"]);
+    }
+
+    #[test]
+    fn rejected_and_interrupted_turns_are_archived_after_their_outcome() {
+        for rejected in [true, false] {
+            let root = std::env::temp_dir();
+            let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+            let shared = Arc::clone(&server.shared);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&calls);
+            *server.fake_send.lock().unwrap() = Some(Box::new(move |method, _| {
+                observed.lock().unwrap().push(method.to_string());
+                match method {
+                    "config/read" => Ok(json!({"config": {}})),
+                    "thread/start" => Ok(json!({"thread": {"id": "thread"}})),
+                    "mcpServerStatus/list" => Ok(json!({"data": [], "nextCursor": null})),
+                    "turn/start" if rejected => Err(rpc_error(-32600, "turn refused")),
+                    "turn/start" => Ok(json!({"turn": {"id": "turn"}})),
+                    "turn/interrupt" => {
+                        shared.dispatch(json!({"method": "turn/completed", "params": {"threadId": "thread",
+                            "turn": {"id": "turn", "status": "interrupted"}}}));
+                        Ok(json!({}))
+                    }
+                    "thread/archive" => Ok(json!({})),
+                    _ => panic!("unexpected request {method}"),
+                }
+            }));
+            let mut receipts = Vec::new();
+            let mut on_thread = |_: &str, _: &Value| {};
+            let mut on_request = || Ok(());
+            let mut on_start = || {};
+            let mut on_receipt = |value: &Value| { receipts.push(value.clone()); Ok(()) };
+            let mut on_recovery = |_: Option<&str>| Ok(());
+            let mut on_tokens = |_: &Value| Ok(());
+            let result = server.run_turn("task", &json!({"mode": "work"}), "model", "medium", &root,
+                &[], None, None, true, Duration::from_millis(10), TurnHooks {
+                    on_thread: &mut on_thread, on_turn_request: &mut on_request, on_turn_start: &mut on_start,
+                    on_turn_receipt: &mut on_receipt, on_compaction_recovery: &mut on_recovery, on_tokens: &mut on_tokens,
+                });
+            assert_eq!(result.err().unwrap().code, if rejected { "failed" } else { "timeout" });
+            assert!(server.archive_outcome().unwrap().0);
+            let calls = calls.lock().unwrap();
+            if !rejected {
+                assert!(calls.iter().position(|v| v == "turn/interrupt").unwrap() < calls.iter().position(|v| v == "thread/archive").unwrap());
+                assert_eq!(receipts.last().unwrap()["endReason"], "timed_out");
+            }
+        }
+    }
+
+    #[test]
+    fn archived_resume_is_unarchived_and_legacy_resume_is_left_alone() {
+        for (recorded, initial, expected) in [
+            (true, true, vec!["thread/unarchive", "thread/resume"]),
+            (false, true, vec!["thread/resume", "thread/unarchive", "thread/resume"]),
+            (false, false, vec!["thread/resume"]),
+        ] {
+            let (result, calls, archived, _) = scenario(true, "completed", None, true, recorded, initial);
+            assert_eq!(result.unwrap().text, "answer");
+            assert!(archived.unwrap().0);
+            let actual: Vec<&str> = calls.iter().map(String::as_str)
+                .filter(|method| matches!(*method, "thread/resume" | "thread/unarchive")).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn unarchive_failure_does_not_prevent_a_resumable_thread_and_retry_is_bounded() {
+        for resume_succeeds in [true, false] {
+            let root = std::env::temp_dir();
+            let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+            server.set_resume_archived(true);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&calls);
+            *server.fake_send.lock().unwrap() = Some(Box::new(move |method, _| {
+                observed.lock().unwrap().push(method.to_string());
+                match method {
+                    "config/read" => Ok(json!({"config": {}})),
+                    "thread/unarchive" => Err(rpc_error(-32601, "method unavailable")),
+                    "thread/resume" if resume_succeeds => Ok(json!({"thread": {"id": "thread"}})),
+                    "thread/resume" => Err(rpc_error(-32600, "session thread is archived. Run the unarchive command first.")),
+                    "mcpServerStatus/list" => Ok(json!({"data": [], "nextCursor": null})),
+                    _ => panic!("unexpected request {method}"),
+                }
+            }));
+            let result = server.open_thread(&json!({"mode": "work"}), "model", &root, false, Some("thread"));
+            assert_eq!(result.is_ok(), resume_succeeds);
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.iter().filter(|method| *method == "thread/unarchive").count(), 1);
+            assert_eq!(calls.iter().filter(|method| *method == "thread/resume").count(), if resume_succeeds { 1 } else { 2 });
+        }
     }
 }
