@@ -6,7 +6,7 @@
 use crate::process::kill_tree;
 use base64::Engine;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -764,6 +764,27 @@ fn warning_after(timeout: Duration) -> Duration {
     timeout.saturating_sub(Duration::from_secs(180).max(timeout / 10))
 }
 
+// All senders of thread notifications hold this lock while sending. Taking a snapshot
+// under it bounds the drain even when notifications continue arriving afterwards.
+fn snapshot_notifications(shared: &Shared, rx: &Receiver<Value>, queued: &mut VecDeque<Value>) {
+    let _threads = shared.threads.lock().unwrap();
+    queued.extend(rx.try_iter());
+}
+
+fn queued_completion(queued: &VecDeque<Value>, turn_id: &str) -> bool {
+    queued.iter().any(|message| {
+        message["method"] == "turn/completed" && !conflicts_with_turn(message, turn_id)
+    })
+}
+
+fn steer_turn_already_finished(error: &TurnFailed) -> bool {
+    let message = error.message.to_ascii_lowercase();
+    message.contains("already complet")
+        || message.contains("no active turn")
+        || message.contains("no running turn")
+        || message.contains("turn is not active")
+}
+
 impl CompactionRecovery {
     fn new(signal_declared: bool, steer_declared: bool) -> Self {
         Self {
@@ -1057,6 +1078,15 @@ mod thread_identity_tests {
             fail_steer: bool,
             original: Option<&str>,
         ) -> (bool, Vec<Value>, Vec<Value>, Option<String>) {
+            fn finish(shared: &Shared) {
+                shared.dispatch(json!({ "method": "item/completed", "params": {
+                    "threadId": "thread", "turnId": "turn",
+                    "item": { "type": "agentMessage", "text": "Finished." }
+                }}));
+                shared.dispatch(json!({ "method": "turn/completed", "params": {
+                    "threadId": "thread", "turn": { "id": "turn", "status": "completed" }
+                }}));
+            }
             let root = std::env::temp_dir().join(format!(
                 "gateway-turn-{}-{}",
                 std::process::id(),
@@ -1090,20 +1120,20 @@ mod thread_identity_tests {
                                 "item": { "type": "contextCompaction", "id": id.to_string() }
                             }}));
                         }
-                        shared.dispatch(json!({ "method": "item/completed", "params": {
-                            "threadId": "thread", "turnId": "turn",
-                            "item": { "type": "agentMessage", "text": "Finished." }
-                        }}));
-                        shared.dispatch(json!({ "method": "turn/completed", "params": {
-                            "threadId": "thread", "turn": { "id": "turn", "status": "completed" }
-                        }}));
+                        if !steer {
+                            finish(&shared);
+                        }
                         Ok(json!({ "turn": { "id": "turn" } }))
                     }
                     "turn/steer" => {
+                        let is_warning = params["input"][0]["text"] == TIME_WARNING;
                         recorded.lock().unwrap().push(params);
                         if fail_steer {
                             Err(TurnFailed::new("failed", "refused"))
                         } else {
+                            if is_warning {
+                                finish(&shared);
+                            }
                             Ok(json!({ "turnId": "turn" }))
                         }
                     }
@@ -1190,7 +1220,9 @@ mod thread_identity_tests {
     fn warning_and_timeout_preserve_observations() {
         assert_eq!(warning_after(Duration::from_secs(1800)), Duration::from_secs(1620));
         assert_eq!(warning_after(Duration::from_secs(3600)), Duration::from_secs(3240));
-        for (steering, fail_warning) in [(true, false), (false, false), (true, true)] {
+        for (steering, fail_warning, complete_on_failure) in [
+            (true, false, false), (false, false, false), (true, true, true), (true, true, false),
+        ] {
             let root = std::env::temp_dir().join(format!("warning-turn-{}-{}", std::process::id(), rand::random::<u64>()));
             fs::create_dir_all(&root).unwrap();
             assert!(Command::new("git").args(["init", "-q"]).arg(&root).status().unwrap().success());
@@ -1218,11 +1250,13 @@ mod thread_identity_tests {
                     let is_warning = params["input"][0]["text"] == TIME_WARNING;
                     recorded.lock().unwrap().push(params);
                     if fail_warning && is_warning {
-                        shared.dispatch(json!({ "method": "item/completed", "params": { "threadId": "thread", "turnId": "turn",
-                            "item": { "type": "agentMessage", "text": "Finished in time." } } }));
+                        if complete_on_failure {
+                            shared.dispatch(json!({ "method": "item/completed", "params": { "threadId": "thread", "turnId": "turn",
+                                "item": { "type": "agentMessage", "text": "Finished in time." } } }));
+                        }
                         shared.dispatch(json!({ "method": "turn/completed", "params": { "threadId": "thread",
-                            "turn": { "id": "turn", "status": "completed" } } }));
-                        Err(TurnFailed::new("failed", "already complete"))
+                            "turn": { "id": if complete_on_failure { "turn" } else { "other" }, "status": "completed" } } }));
+                        Err(TurnFailed::new("failed", "steering unavailable"))
                     } else { Ok(json!({ "turnId": "turn" })) }
                 }
                 "turn/interrupt" => Ok(json!({})),
@@ -1241,7 +1275,7 @@ mod thread_identity_tests {
                     on_thread: &mut on_thread, on_turn_request: &mut on_request, on_turn_start: &mut on_start,
                     on_turn_receipt: &mut on_receipt, on_compaction_recovery: &mut on_recovery, on_tokens: &mut on_tokens,
                 });
-            if fail_warning {
+            if complete_on_failure {
                 assert_eq!(result.ok().unwrap().text, "Finished in time.");
             } else {
                 assert_eq!(result.err().unwrap().code, "timeout");
@@ -1250,13 +1284,13 @@ mod thread_identity_tests {
             let receipt = receipts.last().unwrap();
             assert_eq!(receipt["compactions"], 1);
             assert_eq!(receipt["toolRouterFailures"], 1);
-            assert_eq!(receipt["endReason"], if fail_warning { "completed" } else { "timed_out" });
+            assert_eq!(receipt["endReason"], if complete_on_failure { "completed" } else { "timed_out" });
             let calls = calls.lock().unwrap();
             if steering {
                 assert_eq!(calls.len(), 2);
                 assert_eq!(calls[0]["input"][0]["text"], "task");
                 assert_eq!(calls[1]["input"][0]["text"], TIME_WARNING);
-                assert_eq!(receipt["timeLimitWarning"], if fail_warning { json!("failed") } else { json!(true) });
+                assert_eq!(receipt["timeLimitWarning"], if complete_on_failure { Value::Null } else if fail_warning { json!("failed") } else { json!(true) });
             } else {
                 assert!(calls.is_empty());
                 assert!(receipt["timeLimitWarning"].is_null());
@@ -1362,6 +1396,132 @@ mod thread_identity_tests {
             assert!(calls.is_empty());
             assert!(receipt["timeLimitWarning"].is_null());
         }
+    }
+
+    #[test]
+    fn queued_completion_takes_priority_over_the_warning() {
+        let root = std::env::temp_dir();
+        let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+        *server.capabilities.lock().unwrap() = ProtocolCapabilities { compaction: true, steer: true };
+        let shared = Arc::clone(&server.shared);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        *server.fake_send.lock().unwrap() = Some(Box::new(move |method, params| match method {
+            "config/read" => Ok(json!({ "config": {} })),
+            "thread/resume" => Ok(json!({ "thread": { "id": "thread" } })),
+            "mcpServerStatus/list" => Ok(json!({ "data": [], "nextCursor": null })),
+            "turn/start" => {
+                for message in [
+                    json!({ "method": "item/completed", "params": { "threadId": "thread", "turnId": "turn", "item": { "type": "other" } } }),
+                    json!({ "method": "turn/completed", "params": { "threadId": "thread", "turn": { "id": "other", "status": "completed" } } }),
+                    json!({ "method": "item/completed", "params": { "threadId": "thread", "turnId": "turn", "item": { "type": "agentMessage", "text": "Final answer" } } }),
+                    json!({ "method": "turn/completed", "params": { "threadId": "thread", "turn": { "id": "turn", "status": "completed", "durationMs": 7 } } }),
+                ] { shared.dispatch(message); }
+                Ok(json!({ "turn": { "id": "turn" } }))
+            }
+            "turn/steer" => { recorded.lock().unwrap().push(params); Ok(json!({ "turnId": "turn" })) }
+            _ => panic!("unexpected fake request {method}"),
+        }));
+        let mut receipts = Vec::new();
+        let mut on_thread = |_: &str, _: &Value| {};
+        let mut on_request = || Ok(());
+        let mut on_start = || {};
+        let mut on_receipt = |value: &Value| { receipts.push(value.clone()); Ok(()) };
+        let mut on_recovery = |_: Option<&str>| Ok(());
+        let mut on_tokens = |_: &Value| Ok(());
+        let result = server.run_turn("task", &json!({ "mode": "work" }), "model", "medium", &root, &[],
+            None, Some("thread"), true, Duration::from_secs(5), TurnHooks {
+                on_thread: &mut on_thread, on_turn_request: &mut on_request, on_turn_start: &mut on_start,
+                on_turn_receipt: &mut on_receipt, on_compaction_recovery: &mut on_recovery, on_tokens: &mut on_tokens,
+            }).unwrap();
+        assert_eq!(result.text, "Final answer");
+        assert_eq!(result.duration_ms, 7);
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(receipts.last().unwrap()["endReason"], "completed");
+        assert!(receipts.last().unwrap()["timeLimitWarning"].is_null());
+        let foreign = VecDeque::from([json!({ "method": "turn/completed", "params": {
+            "threadId": "thread", "turn": { "id": "other", "status": "completed" }
+        }})]);
+        assert!(!queued_completion(&foreign, "turn"));
+    }
+
+    #[test]
+    fn continuous_notifications_do_not_postpone_warning_until_timeout() {
+        let root = std::env::temp_dir();
+        let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+        *server.capabilities.lock().unwrap() = ProtocolCapabilities { compaction: true, steer: true };
+        let shared = Arc::clone(&server.shared);
+        let hook_shared = Arc::clone(&shared);
+        let warnings = Arc::new(AtomicU64::new(0));
+        let recorded = Arc::clone(&warnings);
+        *server.fake_send.lock().unwrap() = Some(Box::new(move |method, _| match method {
+            "config/read" => Ok(json!({ "config": {} })),
+            "thread/resume" => Ok(json!({ "thread": { "id": "thread" } })),
+            "mcpServerStatus/list" => Ok(json!({ "data": [], "nextCursor": null })),
+            "turn/start" => Ok(json!({ "turn": { "id": "turn" } })),
+            "turn/steer" => { recorded.fetch_add(1, Ordering::SeqCst); Ok(json!({ "turnId": "turn" })) }
+            "turn/interrupt" => Ok(json!({})),
+            _ => panic!("unexpected fake request {method}"),
+        }));
+        let mut receipts = Vec::new();
+        let mut on_thread = |_: &str, _: &Value| {};
+        let mut on_request = || Ok(());
+        let mut on_start = || {};
+        let mut on_receipt = |value: &Value| {
+            if warnings.load(Ordering::SeqCst) == 0 {
+                hook_shared.dispatch(json!({ "method": "item/completed", "params": {
+                    "threadId": "thread", "turnId": "turn", "item": { "type": "other" }
+                }}));
+            }
+            receipts.push(value.clone());
+            Ok(())
+        };
+        let mut on_recovery = |_: Option<&str>| Ok(());
+        let mut on_tokens = |_: &Value| Ok(());
+        let result = server.run_turn("task", &json!({ "mode": "work" }), "model", "medium", &root, &[],
+            None, Some("thread"), true, Duration::from_millis(120), TurnHooks {
+                on_thread: &mut on_thread, on_turn_request: &mut on_request, on_turn_start: &mut on_start,
+                on_turn_receipt: &mut on_receipt, on_compaction_recovery: &mut on_recovery, on_tokens: &mut on_tokens,
+            });
+        assert_eq!(result.err().unwrap().code, "timeout");
+        assert_eq!(warnings.load(Ordering::SeqCst), 1);
+        assert_eq!(receipts.last().unwrap()["timeLimitWarning"], true);
+        assert_eq!(receipts.last().unwrap()["endReason"], "timed_out");
+    }
+
+    #[test]
+    fn finished_turn_rejection_does_not_record_a_warning_failure() {
+        let root = std::env::temp_dir();
+        let server = AppServer::new(Path::new("unused"), Path::new("unused"), &root, None, None);
+        *server.capabilities.lock().unwrap() = ProtocolCapabilities { compaction: true, steer: true };
+        let shared = Arc::clone(&server.shared);
+        *server.fake_send.lock().unwrap() = Some(Box::new(move |method, _| match method {
+            "config/read" => Ok(json!({ "config": {} })),
+            "thread/resume" => Ok(json!({ "thread": { "id": "thread" } })),
+            "mcpServerStatus/list" => Ok(json!({ "data": [], "nextCursor": null })),
+            "turn/start" => Ok(json!({ "turn": { "id": "turn" } })),
+            "turn/steer" => {
+                shared.dispatch(json!({ "method": "item/completed", "params": { "threadId": "thread", "turnId": "turn", "item": { "type": "agentMessage", "text": "Finished" } } }));
+                shared.dispatch(json!({ "method": "turn/completed", "params": { "threadId": "thread", "turn": { "id": "turn", "status": "completed" } } }));
+                Err(TurnFailed::new("failed", "no active turn to steer"))
+            }
+            _ => panic!("unexpected fake request {method}"),
+        }));
+        let mut receipts = Vec::new();
+        let mut on_thread = |_: &str, _: &Value| {};
+        let mut on_request = || Ok(());
+        let mut on_start = || {};
+        let mut on_receipt = |value: &Value| { receipts.push(value.clone()); Ok(()) };
+        let mut on_recovery = |_: Option<&str>| Ok(());
+        let mut on_tokens = |_: &Value| Ok(());
+        let result = server.run_turn("task", &json!({ "mode": "work" }), "model", "medium", &root, &[],
+            None, Some("thread"), true, Duration::from_secs(5), TurnHooks {
+                on_thread: &mut on_thread, on_turn_request: &mut on_request, on_turn_start: &mut on_start,
+                on_turn_receipt: &mut on_receipt, on_compaction_recovery: &mut on_recovery, on_tokens: &mut on_tokens,
+            }).unwrap();
+        assert_eq!(result.text, "Finished");
+        assert!(receipts.iter().all(|receipt| receipt["timeLimitWarning"].is_null()));
+        assert_eq!(receipts.last().unwrap()["endReason"], "completed");
     }
 }
 
@@ -1982,6 +2142,7 @@ impl AppServer {
             let deadline = turn_start + timeout;
             let warning_at = turn_start + warning_after(timeout);
             let mut warning_sent = false;
+            let mut queued = VecDeque::new();
             let mut failed_tools = HashSet::new();
             let send_steer = |input: &[Value]| -> TurnResult<()> {
                 let response = self.send("turn/steer", steer_params(&thread_id, &turn_id, input),
@@ -1996,7 +2157,11 @@ impl AppServer {
             loop {
                 let next = if work && capabilities.steer && !warning_sent { deadline.min(warning_at) } else { deadline };
                 let left = next.saturating_duration_since(Instant::now());
-                match rx.recv_timeout(left) {
+                let received = match queued.pop_front() {
+                    Some(message) => Ok(message),
+                    None => rx.recv_timeout(left),
+                };
+                match received {
                     Ok(message) => {
                         let params = message.get("params").cloned().unwrap_or(json!({}));
                         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
@@ -2072,9 +2237,19 @@ impl AppServer {
                 let now = Instant::now();
                 if work && capabilities.steer && !warning_sent && now >= warning_at && now < deadline {
                     warning_sent = true;
-                    let warning = send_steer(&[json!({ "type": "text", "text": TIME_WARNING })]);
-                    receipt.as_mut().unwrap()["timeLimitWarning"] = if warning.is_ok() { json!(true) } else { json!("failed") };
-                    (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
+                    snapshot_notifications(&self.shared, &rx, &mut queued);
+                    if !queued_completion(&queued, &turn_id) {
+                        let warning = send_steer(&[json!({ "type": "text", "text": TIME_WARNING })]);
+                        if warning.is_err() {
+                            snapshot_notifications(&self.shared, &rx, &mut queued);
+                        }
+                        if !(warning.is_err() && queued_completion(&queued, &turn_id))
+                            && !warning.as_ref().is_err_and(steer_turn_already_finished)
+                        {
+                            receipt.as_mut().unwrap()["timeLimitWarning"] = if warning.is_ok() { json!(true) } else { json!("failed") };
+                            (hooks.on_turn_receipt)(receipt.as_ref().unwrap())?;
+                        }
+                    }
                 }
             }
             if gone {
