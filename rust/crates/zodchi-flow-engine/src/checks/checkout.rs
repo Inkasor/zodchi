@@ -273,14 +273,42 @@ impl StagedExport {
 }
 
 pub(super) fn move_cache(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to.parent().expect("cache parent"))?;
-    fs::rename(from, to).map_err(|e| {
-        GatewayError(format!(
-            "Cannot move the check cache {} to {}: {e}",
-            from.display(),
-            to.display()
-        ))
+    move_cache_with(from, to, |ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     })
+}
+
+pub(super) fn move_cache_with(from: &Path, to: &Path, mut wait: impl FnMut(u64)) -> Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    fs::create_dir_all(to.parent().expect("cache parent"))?;
+    let mut delays = [
+        100, 200, 400, 800, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500,
+        1500, 1500, 1500, 1500, 1500,
+    ]
+    .into_iter();
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if cfg!(windows)
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    )
+                {
+                    if let Some(delay) = delays.next() {
+                        wait(delay);
+                        continue;
+                    }
+                }
+                return Err(GatewayError(format!(
+                    "Cannot move the check cache {} to {}: {error}",
+                    from.display(),
+                    to.display()
+                )));
+            }
+        }
+    }
 }
 
 pub(super) fn ignored_cache(snapshot: &Git, entry: &str) -> Result<bool> {
