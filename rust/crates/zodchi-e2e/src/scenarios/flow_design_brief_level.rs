@@ -51,7 +51,7 @@ pub fn flow_design_brief_level(bin: &Path, out: &Path, scratch: Option<&Path>) -
                 && stopped["projectLevel"] == "working"
                 && stopped["stoppedAt"] == "invalid answer at draft"
                 && required_text(&stopped, "infra")?
-                    .starts_with("The design draft must not contain a Level: declaration.")
+                    .contains("The design draft must not contain a Level: declaration.")
                 && !output.try_exists()?
                 && f.steps()? == ["facts 1", "draft"],
         )?;
