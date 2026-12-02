@@ -159,10 +159,9 @@ fn valid_manifest(run: &Value) -> bool {
         && run["inputs"]
             .as_object()
             .is_some_and(|map| map.keys().all(|key| INPUTS.contains(&key.as_str())))
-        && run["policy"].as_object().is_some_and(|map| {
-            map.keys()
-                .all(|key| POLICY_FIELDS.contains(&key.as_str()))
-        })
+        && run["policy"]
+            .as_object()
+            .is_some_and(|map| map.keys().all(|key| POLICY_FIELDS.contains(&key.as_str())))
 }
 
 fn load_source(
@@ -172,7 +171,9 @@ fn load_source(
     journal: &Journal,
     run: &Value,
 ) -> Result<(Source, ApprovedCandidate)> {
-    let result = journal.read_value("result.json").ok_or_else(|| GatewayError(SOURCE.into()))?;
+    let result = journal
+        .read_value("result.json")
+        .ok_or_else(|| GatewayError(SOURCE.into()))?;
     if result["runId"] != request.id
         || result["approved"] != true
         || result["verdict"] != "approved"
@@ -203,7 +204,8 @@ fn load_source(
     }
     raw["repo"] = run["repo"].clone();
     zodchi_flow_engine::args::parse(&raw).map_err(|_| GatewayError(MANIFEST.into()))?;
-    let mut source = Source::load(home, repo, request.id).map_err(|_| GatewayError(SOURCE.into()))?;
+    let mut source =
+        Source::load(home, repo, request.id).map_err(|_| GatewayError(SOURCE.into()))?;
     if finished_event(journal.events(), Some(&source.result))
         .is_none_or(|event| event["verdict"] != "approved")
         || source.result["approved"] != true
@@ -234,8 +236,7 @@ fn load_source(
         .as_str()
         .ok_or_else(|| GatewayError(PROVENANCE.into()))?;
     for oid in [base, commit] {
-        if object(git, &format!("{oid}^{{commit}}"))
-            .map_err(|_| GatewayError(PROVENANCE.into()))?
+        if object(git, &format!("{oid}^{{commit}}")).map_err(|_| GatewayError(PROVENANCE.into()))?
             != oid
         {
             return fail(PROVENANCE);
@@ -246,8 +247,8 @@ fn load_source(
     if base_policy != candidate_policy {
         return fail(DRIFT);
     }
-    let candidate =
-        approved_candidate(&source, git, request.id).map_err(|_| GatewayError(PROVENANCE.into()))?;
+    let candidate = approved_candidate(&source, git, request.id)
+        .map_err(|_| GatewayError(PROVENANCE.into()))?;
     let review = source.review_context();
     let round = review["round"]
         .as_u64()
@@ -291,7 +292,10 @@ fn load_source(
                 .filter(|cycle| *cycle > 0)?;
             format!("privacy-{round}-{cycle}/")
         };
-        Some(format!("refs/zodchi/candidates/{}/{suffix}{round}", request.id))
+        Some(format!(
+            "refs/zodchi/candidates/{}/{suffix}{round}",
+            request.id
+        ))
     });
     if review["reviewedCommit"] != candidate.commit
         || recorded["n"] != round
@@ -309,7 +313,10 @@ fn load_source(
         })
         || reviewed_ref.as_deref().is_none_or(|reference| {
             source.result["candidate"]["ref"] != reference
-                || super::direct_commit(git, reference).ok().flatten().as_deref()
+                || super::direct_commit(git, reference)
+                    .ok()
+                    .flatten()
+                    .as_deref()
                     != Some(candidate.commit.as_str())
         })
     {
@@ -383,14 +390,14 @@ impl LandingPlan {
 
     fn pin(&self) -> Value {
         json!({"policy": self.policy.pin(), "settings": self.settings.to_json(), "selection": self.selection,
-            "package": self.settings.checks, "full": timed_pin(&self.full), "integration": self.commands,
-            "land": timed_pin(&self.land), "timeoutMinutes": self.timeout,
-            "batchOrder": [
-                {"group": "package", "source": self.settings.check_source},
-                {"group": "full", "source": checks::PRE_REVIEW_SOURCE},
-                {"group": "land", "source": checks::PRE_REVIEW_SOURCE},
-                {"group": "integration", "source": levels::INTEGRATION_SOURCE}
-            ]})
+        "package": self.settings.checks, "full": timed_pin(&self.full), "integration": self.commands,
+        "land": timed_pin(&self.land), "timeoutMinutes": self.timeout,
+        "batchOrder": [
+            {"group": "package", "source": self.settings.check_source},
+            {"group": "full", "source": checks::PRE_REVIEW_SOURCE},
+            {"group": "land", "source": checks::PRE_REVIEW_SOURCE},
+            {"group": "integration", "source": levels::INTEGRATION_SOURCE}
+        ]})
     }
 
     fn run(
@@ -472,14 +479,17 @@ fn receipt_matches(plan: &LandingPlan, tree: &str, receipt: &Value) -> bool {
             .map(|command| (command.clone(), levels::INTEGRATION_SOURCE, None)),
     );
     evidence.len() == expected.len()
-        && evidence.iter().zip(expected).all(|(row, (command, source, timed))| {
-            row["command"] == command
-                && row["source"] == source
-                && row["exitCode"] == 0
-                && timed.is_none_or(|check| {
-                    row["checkId"] == check.id && row["timeoutSec"] == check.timeout_sec
-                })
-        })
+        && evidence
+            .iter()
+            .zip(expected)
+            .all(|(row, (command, source, timed))| {
+                row["command"] == command
+                    && row["source"] == source
+                    && row["exitCode"] == 0
+                    && timed.is_none_or(|check| {
+                        row["checkId"] == check.id && row["timeoutSec"] == check.timeout_sec
+                    })
+            })
 }
 
 fn receipt_recorded(journal: &Journal, step: &str, tree: &str, receipt: &Value) -> bool {
@@ -492,7 +502,10 @@ fn receipt_recorded(journal: &Journal, step: &str, tree: &str, receipt: &Value) 
         .filter(|event| {
             event["step"] == step
                 && event["attempt"] == 1
-                && matches!(event["kind"].as_str(), Some("check started" | "check ended"))
+                && matches!(
+                    event["kind"].as_str(),
+                    Some("check started" | "check ended")
+                )
         })
         .collect();
     let green_seq = journal
@@ -655,13 +668,19 @@ fn retain(git: &Git, journal: &mut Journal, staged: &Value, commit: &str) -> Res
         None if !recorded => {
             let absent = "0".repeat(commit.len());
             let transaction = format!("option no-deref\nupdate {reference} {commit} {absent}\n");
-            git.run_env(&["update-ref", "--stdin"], &[], Some(transaction.as_bytes()))?;
+            git.run_env(
+                &["update-ref", "--stdin"],
+                &[],
+                Some(transaction.as_bytes()),
+            )?;
         }
         _ => return fail(UNRESOLVED),
     }
     verify_retention(git, staged, commit)?;
     if !recorded {
-        journal.append(json!({"kind": "package landing retained", "reference": reference, "commit": commit}))?;
+        journal.append(
+            json!({"kind": "package landing retained", "reference": reference, "commit": commit}),
+        )?;
     }
     Ok(())
 }
@@ -734,9 +753,9 @@ fn finish_publication(
             cut("package landing effect");
             completion(journal, request, commit, tree)
         }
-        publish::PublicationState::DirtyWorktree { paths, remaining } => {
-            Ok(json!({"status": "blocked", "reason": INTERRUPTED, "detail": {"paths": paths, "remaining": remaining}}))
-        }
+        publish::PublicationState::DirtyWorktree { paths, remaining } => Ok(
+            json!({"status": "blocked", "reason": INTERRUPTED, "detail": {"paths": paths, "remaining": remaining}}),
+        ),
         _ => fail(UNRESOLVED),
     }
 }
@@ -861,7 +880,8 @@ fn run(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
         }
         let placement = publish::inspect(git, request.branch, request.expect)
             .map_err(|_| GatewayError(UNSAFE.into()))?;
-        publish::fresh_clean(&placement, request.expect).map_err(|_| GatewayError(UNSAFE.into()))?;
+        publish::fresh_clean(&placement, request.expect)
+            .map_err(|_| GatewayError(UNSAFE.into()))?;
         // Admit target policy before writing any staged objects.
         let target_tree = object(git, &format!("{}^{{tree}}", request.expect))
             .map_err(|_| GatewayError(TARGET.into()))?;
@@ -1075,14 +1095,7 @@ fn object(git: &Git, expression: &str) -> Result<String> {
 }
 
 fn policy_entry(git: &Git, tree: &str) -> Result<Option<(String, String, String)>> {
-    let output = git.run(&[
-        "--no-replace-objects",
-        "ls-tree",
-        "-z",
-        tree,
-        "--",
-        POLICY,
-    ])?;
+    let output = git.run(&["--no-replace-objects", "ls-tree", "-z", tree, "--", POLICY])?;
     if output.is_empty() {
         return Ok(None);
     }
@@ -1225,7 +1238,8 @@ fn stage(
         if parent.len() != 1 || !ancestor(git, &parent[0], target)? {
             return fail(PROVENANCE);
         }
-        let red = red_tree(git, base, &parent[0], scratch).map_err(|_| GatewayError(DRIFT.into()))?;
+        let red =
+            red_tree(git, base, &parent[0], scratch).map_err(|_| GatewayError(DRIFT.into()))?;
         let red_commit = wrapper(git, &red, &parent[0])?;
         let Some(tree) = merge(git, &parent[0], &current, &red_commit)? else {
             return Ok(None);
@@ -1281,7 +1295,10 @@ mod publish {
     pub(super) enum PublicationState {
         AtStaged,
         RetrySameIntent,
-        DirtyWorktree { paths: Vec<String>, remaining: usize },
+        DirtyWorktree {
+            paths: Vec<String>,
+            remaining: usize,
+        },
         Unresolved,
     }
 
@@ -1328,7 +1345,9 @@ mod publish {
                 || branches.len() > 1
                 || heads[0].len() != expect.len()
                 || !super::super::runner::oid(heads[0])
-                || branches.iter().any(|reference| !reference.starts_with("refs/heads/"))
+                || branches
+                    .iter()
+                    .any(|reference| !reference.starts_with("refs/heads/"))
                 || detached > 1
                 || (branches.is_empty() && detached != 1)
                 || (!branches.is_empty() && detached != 0)
@@ -1503,13 +1522,17 @@ mod publish {
             "--exclude-standard",
             "-z",
         ])?;
-        if ignored.split('\0').filter(|p| !p.is_empty()).any(|ignored| {
-            changed.split('\0').filter(|p| !p.is_empty()).any(|path| {
-                ignored == path
-                    || ignored.starts_with(&format!("{path}/"))
-                    || path.starts_with(&format!("{ignored}/"))
+        if ignored
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .any(|ignored| {
+                changed.split('\0').filter(|p| !p.is_empty()).any(|path| {
+                    ignored == path
+                        || ignored.starts_with(&format!("{path}/"))
+                        || path.starts_with(&format!("{ignored}/"))
+                })
             })
-        }) {
+        {
             return fail("Ignored files obstruct the update.");
         }
         Ok(())
