@@ -909,6 +909,9 @@ impl Run {
 #[path = "review_repair_confirm.rs"]
 pub(in crate::code_package) mod review_repair_confirm;
 
+#[path = "review_repair_inspect.rs"]
+pub(in crate::code_package) mod review_repair_inspect;
+
 #[cfg(test)]
 #[path = "review_repair_commit_tests.rs"]
 mod tests;
