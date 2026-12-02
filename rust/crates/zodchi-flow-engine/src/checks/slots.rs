@@ -2,7 +2,8 @@ mod domain;
 mod queue;
 
 use super::slot_workspaces::{
-    candidate_slot_dirs, probe_slot_conflict, scan_other_slots, usable_slug, workspace_slot_dirs,
+    candidate_slot_dirs, preferred_lanes, probe_slot_conflict, scan_other_slots, usable_slug,
+    workspace_slot_dirs,
 };
 use super::*;
 
@@ -521,10 +522,9 @@ impl CheckSlot {
                 } else {
                     Vec::new()
                 };
-                for number in 1..=count {
-                    if domain.is_some_and(|domain| !domain.allows(number)) {
-                        continue;
-                    }
+                let candidates = preferred_lanes(&home, workspace, lanes);
+                let mut deferred = None;
+                'lanes: for (index, &number) in candidates.iter().enumerate() {
                     let mut candidate = Vec::new();
                     let mut complete = true;
                     for dir in candidate_slot_dirs(dirs, legacy_dir, number) {
@@ -617,7 +617,19 @@ impl CheckSlot {
                     }
                     let mut descendants = Vec::new();
                     for (_, previous) in &recover {
-                        collect_descendant_dirs(previous, &mut descendants)?;
+                        if let Err(error) = collect_descendant_dirs(previous, &mut descendants) {
+                            // Warmth only reorders attempts. Defer a busy descendant while a
+                            // lower lane is untried, keeping the first error if admission fails.
+                            if error
+                                .0
+                                .starts_with("The descendant check slot is still in use:")
+                                && candidates[index + 1..].iter().any(|&lane| lane < number)
+                            {
+                                deferred.get_or_insert(error);
+                                continue 'lanes;
+                            }
+                            return Err(error);
+                        }
                     }
                     reclaim_descendant_dirs(&recover, descendants, step, |child, step| {
                         settle_process(child, step).map(|_| ())
@@ -636,6 +648,9 @@ impl CheckSlot {
                     }
                     journal.append(event)?;
                     return Ok(slot);
+                }
+                if let Some(error) = deferred {
+                    return Err(error);
                 }
             }
             drop(gates);

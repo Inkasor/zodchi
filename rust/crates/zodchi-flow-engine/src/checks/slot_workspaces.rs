@@ -1,3 +1,7 @@
+mod usage;
+
+pub(super) use usage::preferred_lanes;
+
 use super::slots::{
     canonical_slot_dirs, collect_descendant_dirs, conflicts, existing_slot_in, is_current_holder,
     read_slot_receipt, reclaim_descendant_dirs,
