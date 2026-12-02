@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 use zodchi_core::util::{fail, Result};
 use zodchi_flow_engine::{
-    checks::{self, CheckBatch, CheckOutcome, CheckSlot, CommandEnvironment, ProjectPaths},
+    checks::{self, CheckBatch, CheckOutcome, CommandEnvironment, ProjectPaths},
     git::Git,
     journal::{is_run_id, Journal},
     package_source::Source,
@@ -219,6 +219,20 @@ pub(crate) struct TreeChecks<'a> {
     pub limit: Duration,
 }
 
+enum TreeCheckAdmission<'a> {
+    Production(&'a Path),
+    #[cfg(test)]
+    Explicit {
+        home: &'a Path,
+        selection: (
+            &'a [std::path::PathBuf],
+            bool,
+            Option<&'a std::ffi::OsStr>,
+            bool,
+        ),
+    },
+}
+
 impl TreeChecks<'_> {
     pub(crate) fn run(
         &self,
@@ -229,8 +243,25 @@ impl TreeChecks<'_> {
         tree: &str,
         attempt: u32,
     ) -> Result<CheckOutcome> {
-        let mut slot = CheckSlot::acquire_for(home, journal, step, attempt, self.paths)?;
-        checks::reap_unended(journal)?;
+        self.run_with(
+            TreeCheckAdmission::Production(home),
+            git,
+            journal,
+            step,
+            tree,
+            attempt,
+        )
+    }
+
+    fn run_with(
+        &self,
+        admission: TreeCheckAdmission<'_>,
+        git: &Git,
+        journal: &mut Journal,
+        step: &str,
+        tree: &str,
+        attempt: u32,
+    ) -> Result<CheckOutcome> {
         let logs = journal.file(&format!("logs/{step}"));
         let batch = CheckBatch {
             step,
@@ -247,13 +278,31 @@ impl TreeChecks<'_> {
             checks: self.commands,
             verify: ("integration.verify", &[]),
         };
-        batch.run(
-            &mut slot,
-            journal,
-            self.paths,
-            &self.plan.project().cache,
-            |staging| git.checkout_for_checks(tree, staging),
-        )
+        let (outcome, _) = match admission {
+            TreeCheckAdmission::Production(home) => batch.run_admitted(
+                home,
+                journal,
+                self.paths,
+                &self.plan.project().cache,
+                Some(self.plan),
+                (&[], &[]),
+                &[],
+                |staging: &Path| git.checkout_for_checks(tree, staging),
+            ),
+            #[cfg(test)]
+            TreeCheckAdmission::Explicit { home, selection } => batch.run_admitted_in(
+                home,
+                journal,
+                self.paths,
+                &self.plan.project().cache,
+                Some(self.plan),
+                (&[], &[]),
+                &[],
+                selection,
+                |staging: &Path| git.checkout_for_checks(tree, staging),
+            ),
+        }?;
+        Ok(outcome)
     }
 }
 

@@ -138,7 +138,7 @@ impl Fixture {
         assert_eq!(evidence[0]["command"], OBSERVE);
         assert_eq!(evidence[0]["source"], SOURCE);
         assert_eq!(evidence[0]["exitCode"], 0);
-        let log = journal.file(&format!("logs/{STEP}/checks-1.log"));
+        let log = journal.file(&format!("logs/{STEP}")).join("checks-1.log");
         assert_eq!(evidence[0]["log"], log.display().to_string());
         assert_eq!(
             fs::read_to_string(checkout.join("observed")).unwrap(),
