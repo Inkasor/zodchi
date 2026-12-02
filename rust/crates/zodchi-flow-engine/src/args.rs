@@ -312,13 +312,58 @@ pub fn preparation_identifier(text: &str) -> bool {
     let mut bytes = text.bytes();
     !matches!(
         text,
-        "_" | "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn"
-            | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl"
-            | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub"
-            | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super"
-            | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while"
-            | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override"
-            | "priv" | "typeof" | "unsized" | "virtual" | "yield" | "try" | "gen"
+        "_" | "as"
+            | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "try"
+            | "gen"
     ) && bytes
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
@@ -617,7 +662,9 @@ pub fn preparation_cargo_command(
                     .as_bytes()
                     .first()
                     .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 || !tests.insert(name.to_ascii_lowercase())
             {
                 return false;
@@ -629,7 +676,11 @@ pub fn preparation_cargo_command(
             return false;
         }
         match option {
-            "--locked" | "--lib" | "--tests" | "--all-targets" | "--all-features"
+            "--locked"
+            | "--lib"
+            | "--tests"
+            | "--all-targets"
+            | "--all-features"
             | "--no-default-features" => index += 1,
             "--manifest-path" | "-p" | "--profile" | "--features" => {
                 let Some(value) = words.get(index + 1) else {
@@ -748,7 +799,8 @@ pub fn read_preparation_artifact(
     }
     let root = std::path::absolute(root).map_err(|_| GatewayError(ARTIFACT.into()))?;
     for ancestor in root.ancestors() {
-        let meta = std::fs::symlink_metadata(ancestor).map_err(|_| GatewayError(ARTIFACT.into()))?;
+        let meta =
+            std::fs::symlink_metadata(ancestor).map_err(|_| GatewayError(ARTIFACT.into()))?;
         if !meta.is_dir() || !preparation_ordinary_metadata(&meta) {
             return fail(ARTIFACT);
         }
@@ -756,7 +808,8 @@ pub fn read_preparation_artifact(
     let mut current = root;
     for part in path.split('/') {
         current.push(part);
-        let meta = std::fs::symlink_metadata(&current).map_err(|_| GatewayError(ARTIFACT.into()))?;
+        let meta =
+            std::fs::symlink_metadata(&current).map_err(|_| GatewayError(ARTIFACT.into()))?;
         if !preparation_ordinary_metadata(&meta) {
             return fail(ARTIFACT);
         }
@@ -773,7 +826,9 @@ pub fn read_preparation_artifact(
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000);
     }
-    let file = options.open(&current).map_err(|_| GatewayError(ARTIFACT.into()))?;
+    let file = options
+        .open(&current)
+        .map_err(|_| GatewayError(ARTIFACT.into()))?;
     let meta = file.metadata().map_err(|_| GatewayError(ARTIFACT.into()))?;
     if !meta.is_file() || !preparation_ordinary_metadata(&meta) || meta.len() > 1_048_576 {
         return fail(ARTIFACT);
@@ -842,7 +897,10 @@ pub fn validate_preparation_command(
     if words.get(index) == Some(&"--profile") {
         let profile = *words.get(index + 1).ok_or_else(invalid)?;
         if profile.len() > 64
-            || !profile.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || !profile
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
             || !profile
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
@@ -901,8 +959,7 @@ pub fn validate_preparation_prior(
                 prefix.push('/');
             }
             prefix.push_str(part);
-            if name.to_lowercase() == prefix.to_lowercase()
-                && (name != &prefix || mode != "040000")
+            if name.to_lowercase() == prefix.to_lowercase() && (name != &prefix || mode != "040000")
             {
                 return fail(UNSAFE_PATH);
             }
@@ -1056,7 +1113,9 @@ pub fn validate_preparation_cargo_manifest(
         |name: &Option<String>, path: &Option<String>| -> zodchi_core::util::Result<()> {
             if path.as_deref().is_some_and(|path| !preparation_path(path))
                 || integration
-                    && (name.as_deref().is_none_or(|name| name.eq_ignore_ascii_case(test))
+                    && (name
+                        .as_deref()
+                        .is_none_or(|name| name.eq_ignore_ascii_case(test))
                         || path.as_deref().is_some_and(|path| {
                             path.to_lowercase() == format!("tests/{test}.rs").to_lowercase()
                         }))

@@ -14,12 +14,16 @@ pub(super) fn validate_target(git: &Git, entries: &ParentEntries, frozen: &Value
             .as_bytes()
             .first()
             .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        || !package.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || !package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         || !name
             .as_bytes()
             .first()
             .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return fail(INVALID);
     }
@@ -66,7 +70,10 @@ pub(super) fn registered_policy(
     let (_, blob) = entries
         .get(zodchi_flow_engine::verify::CONFIG)
         .ok_or_else(|| GatewayError(PRIOR.into()))?;
-    let bytes = git_bytes(request.git, &["--no-replace-objects", "cat-file", "blob", blob])?;
+    let bytes = git_bytes(
+        request.git,
+        &["--no-replace-objects", "cat-file", "blob", blob],
+    )?;
     let mut config: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let mut loops = BTreeSet::new();
     let mut additions: BTreeMap<(usize, usize), Vec<String>> = BTreeMap::new();
@@ -175,15 +182,19 @@ pub(super) fn registered_policy(
                 .join(" ");
             row["cmd"] = json!(narrow);
             let full = string(
-                &config["levels"]["integration"]["areas"][area_index]["commands"]
-                    [full_matches[0]],
+                &config["levels"]["integration"]["areas"][area_index]["commands"][full_matches[0]],
             )?;
             let words: Vec<_> = full.split(' ').collect();
-            if !words.iter().any(|word| matches!(*word, "--tests" | "--all-targets"))
+            if !words
+                .iter()
+                .any(|word| matches!(*word, "--tests" | "--all-targets"))
                 && words.iter().any(|word| matches!(*word, "--lib" | "--test"))
             {
                 let targets = additions.entry((area_index, full_matches[0])).or_default();
-                if targets.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+                if targets
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+                {
                     return fail(INVALID);
                 }
                 targets.push(name.to_string());
@@ -199,7 +210,12 @@ pub(super) fn registered_policy(
         }
         *value = json!(text);
     }
-    Policy::parse(request.parent, request.parent, blob.clone(), &config["levels"])?;
+    Policy::parse(
+        request.parent,
+        request.parent,
+        blob.clone(),
+        &config["levels"],
+    )?;
     Ok(Some(
         serde_json::to_string_pretty(&config).map_err(|_| invalid())? + "\n",
     ))
@@ -248,11 +264,14 @@ pub(super) fn inline_registrations(
             let anchor = string(&entry["anchor"])?;
             let module = string(&entry["module"])?;
             let test = string(&entry["test"])?;
-            let frozen = array(&manifest["frozen"])?.iter().find(|frozen| {
-                frozen["path"] == test && frozen["target"]["kind"] == "inline"
-            }).ok_or_else(invalid)?;
+            let frozen = array(&manifest["frozen"])?
+                .iter()
+                .find(|frozen| frozen["path"] == test && frozen["target"]["kind"] == "inline")
+                .ok_or_else(invalid)?;
             let cargo_manifest = string(&frozen["target"]["manifest"])?;
-            let directory = cargo_manifest.strip_suffix("Cargo.toml").ok_or_else(invalid)?;
+            let directory = cargo_manifest
+                .strip_suffix("Cargo.toml")
+                .ok_or_else(invalid)?;
             if path != format!("{directory}src/lib.rs") {
                 return fail(INVALID);
             }
@@ -272,7 +291,8 @@ pub(super) fn inline_registrations(
             };
             if test != child.trim_start_matches('/')
                 || !array(&manifest["frozen"])?.iter().any(|frozen| {
-                    frozen["path"] == test && frozen["target"]["kind"] == "inline"
+                    frozen["path"] == test
+                        && frozen["target"]["kind"] == "inline"
                         && frozen["target"]["name"] == module
                 })
             {
@@ -321,4 +341,3 @@ pub(super) fn inline_registrations(
     }
     Ok(())
 }
-

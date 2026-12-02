@@ -27,6 +27,7 @@ pub use code_package::{
 
 #[doc(hidden)]
 pub use automatic_branch::apply;
+pub use code_package::tests_first;
 #[doc(hidden)]
 pub use code_package::{
     check_fix_decision, choice_form, credits, dry_run, handle_reply, queue_remark,
@@ -36,4 +37,3 @@ pub use code_package::{
 };
 #[doc(hidden)]
 pub use integrate::{integrate, land};
-pub use code_package::tests_first;

@@ -66,17 +66,26 @@ fn target_name(text: &str) -> bool {
 }
 
 fn parent_entries(git: &Git, tree: &str) -> Result<ParentEntries> {
-    let output = git_bytes(git, &["--no-replace-objects", "ls-tree", "-r", "-t", "-z", tree])?;
+    let output = git_bytes(
+        git,
+        &["--no-replace-objects", "ls-tree", "-r", "-t", "-z", tree],
+    )?;
     let mut entries = BTreeMap::new();
     let mut folded = BTreeSet::new();
-    for row in output.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
+    for row in output
+        .split(|byte| *byte == 0)
+        .filter(|row| !row.is_empty())
+    {
         let row = std::str::from_utf8(row).map_err(|_| GatewayError(UNSAFE_PATH.into()))?;
         let (header, path) = row.split_once('\t').ok_or_else(invalid)?;
         let parts: Vec<_> = header.split(' ').collect();
         if parts.len() != 3 || !safe_path(path) || !folded.insert(path.to_lowercase()) {
             return fail(UNSAFE_PATH);
         }
-        entries.insert(path.to_string(), (parts[0].to_string(), parts[2].to_string()));
+        entries.insert(
+            path.to_string(),
+            (parts[0].to_string(), parts[2].to_string()),
+        );
     }
     Ok(entries)
 }
@@ -112,7 +121,8 @@ fn validate_scratch(
                     .filter(|(offset, _)| {
                         *offset == 0 || source.as_bytes().get(offset - 1) == Some(&b'\n')
                     })
-                    .count() != 1
+                    .count()
+                    != 1
             {
                 return fail(INVALID);
             }
@@ -542,10 +552,11 @@ fn validate_materialization(
     if actual_paths != expected {
         return fail(STAGING);
     }
-    if directories
-        .iter()
-        .any(|path| actual.get(path).is_none_or(|(mode, _)| *mode & 0x10000 == 0))
-    {
+    if directories.iter().any(|path| {
+        actual
+            .get(path)
+            .is_none_or(|(mode, _)| *mode & 0x10000 == 0)
+    }) {
         return fail(STAGING);
     }
     for path in image.keys().chain(overlay.keys()) {
@@ -617,7 +628,9 @@ fn overlay_tree(
     let result = (|| {
         let tree = materialize(&stage, request.parent, format, alternate, image, overlay)?;
         if tree.len() != request.parent.len()
-            || !tree.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !tree
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
             return fail(STAGING);
         }
@@ -637,13 +650,19 @@ fn journal_begin(journal: &mut Journal, pin: &Value) -> Result<(String, Option<V
             matches!(
                 event["kind"].as_str(),
                 Some(
-                    "tests-first admitted" | "tests-first execution intent" | "tests-first prepared"
+                    "tests-first admitted"
+                        | "tests-first execution intent"
+                        | "tests-first prepared"
                 )
             )
         })
         .cloned()
         .collect();
-    let expected = ["tests-first admitted", "tests-first execution intent", "tests-first prepared"];
+    let expected = [
+        "tests-first admitted",
+        "tests-first execution intent",
+        "tests-first prepared",
+    ];
     if events.len() > expected.len()
         || events
             .iter()
@@ -753,13 +772,26 @@ fn test_evidence(log: &str, test: &str, expected_red: bool, marker: Option<&str>
     };
     let outcome = format!("test {test} ... {status}");
     let lines: Vec<_> = log.lines().collect();
-    if lines.iter().filter(|line| **line == "running 1 test").count() != 1
-        || lines.iter().filter(|line| **line == outcome.as_str()).count() != 1
+    if lines
+        .iter()
+        .filter(|line| **line == "running 1 test")
+        .count()
+        != 1
+        || lines
+            .iter()
+            .filter(|line| **line == outcome.as_str())
+            .count()
+            != 1
         || lines
             .iter()
             .filter(|line| line.starts_with("test ") && line.contains(" ... "))
-            .count() != 1
-        || lines.iter().filter(|line| line.starts_with("test result:")).count() != 1
+            .count()
+            != 1
+        || lines
+            .iter()
+            .filter(|line| line.starts_with("test result:"))
+            .count()
+            != 1
         || !lines.iter().any(|line| line.starts_with(summary))
     {
         return false;
@@ -770,7 +802,12 @@ fn test_evidence(log: &str, test: &str, expected_red: bool, marker: Option<&str>
             && !log.contains("error: aborting");
     }
     let header = format!("---- {test} stdout ----");
-    if lines.iter().filter(|line| **line == header.as_str()).count() != 1 {
+    if lines
+        .iter()
+        .filter(|line| **line == header.as_str())
+        .count()
+        != 1
+    {
         return false;
     }
     let Some(start) = lines.iter().position(|line| *line == header.as_str()) else {
@@ -813,7 +850,10 @@ fn run_phase(
     let command = string(&binding["command"])?.to_string();
     let timeout = binding["timeoutSec"].as_u64().ok_or_else(invalid)?;
     let step = format!("tests-first phase {number}");
-    let logs = journal.dir.join("tests-first-logs").join(number.to_string());
+    let logs = journal
+        .dir
+        .join("tests-first-logs")
+        .join(number.to_string());
     let commands = [command];
     let extra = &plan.project().env;
     let batch = CheckBatch {
@@ -877,11 +917,13 @@ fn run_phase(
                 } else {
                     None
                 };
-                if code != Some(expected_code) || !text.as_deref().is_some_and(|text| {
-                    test.is_some_and(|test| {
-                        test_evidence(text, test, role == "expectedRed", marker)
+                if code != Some(expected_code)
+                    || !text.as_deref().is_some_and(|text| {
+                        test.is_some_and(|test| {
+                            test_evidence(text, test, role == "expectedRed", marker)
+                        })
                     })
-                }) {
+                {
                     return fail(failure);
                 }
             } else if code != Some(0) {
@@ -893,7 +935,9 @@ fn run_phase(
             }))
         },
     )?;
-    let bytes = captured["formatted"].as_str().map(|text| text.as_bytes().to_vec());
+    let bytes = captured["formatted"]
+        .as_str()
+        .map(|text| text.as_bytes().to_vec());
     Ok((
         json!({
             "role": role,
@@ -921,7 +965,10 @@ fn admission(request: &Preparation<'_>) -> Result<Admitted> {
     }
     if args.wave
         || request.raw.get("sourceRun").is_some()
-        || args.base.as_deref().is_some_and(|base| base != request.parent)
+        || args
+            .base
+            .as_deref()
+            .is_some_and(|base| base != request.parent)
     {
         return fail(INVALID);
     }
@@ -932,7 +979,10 @@ fn admission(request: &Preparation<'_>) -> Result<Admitted> {
         _ => return fail(INVALID),
     };
     if request.parent.len() != length
-        || !request.parent.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !request
+            .parent
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         || git_text(
             request.git,
             &[
@@ -966,7 +1016,10 @@ fn admission(request: &Preparation<'_>) -> Result<Admitted> {
         let expected = entries.get(claim).map_or("absent", |(_, id)| id.as_str());
         args::validate_preparation_prior(&entries, claim, expected)?;
     }
-    let root = object(manifest, &["version", "frozen", "registrations", "interface", "static"])?;
+    let root = object(
+        manifest,
+        &["version", "frozen", "registrations", "interface", "static"],
+    )?;
     if root.get("version") != Some(&json!(1)) {
         return fail(INVALID);
     }
@@ -977,10 +1030,16 @@ fn admission(request: &Preparation<'_>) -> Result<Admitted> {
     let mut overlay = BTreeMap::new();
     let mut bytes_total = input_size;
     for frozen in array(&manifest["frozen"])? {
-        object(frozen, &["path", "artifact", "sha256", "prior", "target", "checks"])?;
+        object(
+            frozen,
+            &["path", "artifact", "sha256", "prior", "target", "checks"],
+        )?;
         let path = string(&frozen["path"])?;
         if !safe_path(path)
-            || args.files.iter().any(|claim| claim.to_lowercase() == path.to_lowercase())
+            || args
+                .files
+                .iter()
+                .any(|claim| claim.to_lowercase() == path.to_lowercase())
             || !paths.insert(path.to_lowercase())
         {
             return fail(UNSAFE_PATH);
@@ -995,14 +1054,16 @@ fn admission(request: &Preparation<'_>) -> Result<Admitted> {
         if bytes_total > 1_048_576 {
             return fail(INVALID);
         }
-        if std::str::from_utf8(&bytes).is_err()
-            || sha256_hex(&bytes) != string(&frozen["sha256"])?
+        if std::str::from_utf8(&bytes).is_err() || sha256_hex(&bytes) != string(&frozen["sha256"])?
         {
             return fail(ARTIFACT);
         }
         overlay.insert(path.to_string(), bytes);
         validate_target(request.git, &entries, frozen)?;
-        object(&frozen["checks"], &["format", "compile", "lint", "fixture", "expectedRed"])?;
+        object(
+            &frozen["checks"],
+            &["format", "compile", "lint", "fixture", "expectedRed"],
+        )?;
         for role in ["format", "compile", "lint"] {
             ids.push(check_id(&frozen["checks"][role])?);
             roles.push((role, Some(frozen), None));
@@ -1046,7 +1107,10 @@ fn admission(request: &Preparation<'_>) -> Result<Admitted> {
     validate_scratch(manifest, &args.files, &entries, request.git)?;
     inline_registrations(request, manifest, &args.files, &entries, &mut overlay)?;
     if let Some(policy) = registered_policy(request, manifest, &entries)? {
-        overlay.insert(zodchi_flow_engine::verify::CONFIG.to_string(), policy.into_bytes());
+        overlay.insert(
+            zodchi_flow_engine::verify::CONFIG.to_string(),
+            policy.into_bytes(),
+        );
     }
     let mut admitted_paths: Vec<&str> = overlay.keys().map(String::as_str).collect();
     for scratch in array(&manifest["interface"]["scratch"])? {
@@ -1137,7 +1201,11 @@ fn admission(request: &Preparation<'_>) -> Result<Admitted> {
             .map_or(fallback.as_path(), |(_, value)| Path::new(value.as_str()));
         args::validate_preparation_cache(
             target,
-            &[Path::new(&args.repo), Path::new(&actual_top), paths.check_root()],
+            &[
+                Path::new(&args.repo),
+                Path::new(&actual_top),
+                paths.check_root(),
+            ],
         )?;
     }
     if entries
@@ -1186,7 +1254,10 @@ pub fn prepare(request: &Preparation<'_>, journal: &mut Journal) -> Result<Value
         .events()
         .iter()
         .any(|event| event["kind"] == "tests-first execution intent")
-        && !journal.events().iter().any(|event| event["kind"] == "tests-first prepared");
+        && !journal
+            .events()
+            .iter()
+            .any(|event| event["kind"] == "tests-first prepared");
     if unfinished {
         zodchi_flow_engine::checks::reap_unended(journal)
             .map_err(|_| GatewayError(UNKNOWN.into()))?;
@@ -1316,7 +1387,12 @@ pub fn prepare(request: &Preparation<'_>, journal: &mut Journal) -> Result<Value
     let mut changes = serde_json::Map::new();
     for (path, bytes) in &red {
         let output = request.git.output(
-            &["--no-replace-objects", "hash-object", "--no-filters", "--stdin"],
+            &[
+                "--no-replace-objects",
+                "hash-object",
+                "--no-filters",
+                "--stdin",
+            ],
             &[],
             Some(bytes),
         )?;
@@ -1326,18 +1402,23 @@ pub fn prepare(request: &Preparation<'_>, journal: &mut Journal) -> Result<Value
         let blob = String::from_utf8(output.stdout).map_err(|_| staging())?;
         let blob = blob.trim_end_matches(['\r', '\n']);
         if blob.len() != request.parent.len()
-            || !blob.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !blob
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
             return fail(STAGING);
         }
         let text = std::str::from_utf8(bytes).map_err(|_| staging())?;
         let prior = entries.get(path);
-        changes.insert(path.clone(), json!({
-            "prior": prior.map_or("absent", |(_, id)| id.as_str()),
-            "blob": blob,
-            "mode": prior.map_or("100644", |(mode, _)| mode.as_str()),
-            "text": text,
-        }));
+        changes.insert(
+            path.clone(),
+            json!({
+                "prior": prior.map_or("absent", |(_, id)| id.as_str()),
+                "blob": blob,
+                "mode": prior.map_or("100644", |(mode, _)| mode.as_str()),
+                "text": text,
+            }),
+        );
     }
     let receipt = json!({
         "status": "prepared",

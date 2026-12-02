@@ -27,16 +27,25 @@ impl CheckBatch<'_> {
         if self.checks.1.len() + self.verify.1.len() != 1 {
             return fail("tests-first: invalid manifest");
         }
-        let previously_recorded = journal.events().iter().any(|event| event["step"] == self.step);
+        let previously_recorded = journal
+            .events()
+            .iter()
+            .any(|event| event["step"] == self.step);
         let request = plan.requires_legacy_check_paths().then_some(1);
         let mut slot = CheckSlot::acquire_production_for(
-            home, journal, self.step, self.attempt, paths, request,
+            home,
+            journal,
+            self.step,
+            self.attempt,
+            paths,
+            request,
         )?;
         reap_unended(journal)?;
         if !matches!(
             recorded_attempt(journal, self.step, self.attempt, self.tree),
             RecordedAttempt::Absent
-        ) || previously_recorded {
+        ) || previously_recorded
+        {
             return fail("tests-first: preparation outcome unknown");
         }
         let bound = paths.bind_slot(&slot, None)?;
@@ -97,8 +106,7 @@ impl CheckBatch<'_> {
         }
         super::super::workspace::clear_export(&checkout)
             .map_err(|_| GatewayError("tests-first: preparation outcome unknown".into()))?;
-        if !fs::symlink_metadata(&checkout)
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        if !fs::symlink_metadata(&checkout).is_err_and(|error| error.kind() == ErrorKind::NotFound)
         {
             return fail("tests-first: preparation outcome unknown");
         }
