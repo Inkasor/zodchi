@@ -717,9 +717,9 @@ impl CheckSlot {
                         if count == 1 {
                             break None;
                         }
-                        let mask = stuck_lanes.iter().fold(0u8, |mask, stuck| {
-                            mask | (1 << (stuck.number - 1))
-                        });
+                        let mask = stuck_lanes
+                            .iter()
+                            .fold(0u8, |mask, stuck| mask | (1 << (stuck.number - 1)));
                         match scan_numbered_other_slots(
                             dirs, &home, legacy_dir, number, workspace, step, mask,
                         )? {
@@ -1397,10 +1397,7 @@ fn inspect_descendant_slot(
 
 // Every generation is a sibling under the original holder's check root.
 // Keep the locks and receipts until all reachable chains have been inspected.
-pub(super) fn collect_descendant_dirs(
-    owner: &Value,
-    held: &mut HeldDescendants,
-) -> Result<()> {
+pub(super) fn collect_descendant_dirs(owner: &Value, held: &mut HeldDescendants) -> Result<()> {
     inspect_descendants(owner, held).map_err(DescendantInspectionError::into_gateway_error)
 }
 
@@ -1531,8 +1528,10 @@ pub(super) fn reclaim_descendant_dirs(
 }
 
 fn record_slot_skip(journal: &mut Journal, step: &str, attempt: u32, number: usize) -> Result<()> {
-    journal.append(json!({ "kind": "check slot skipped", "step": step, "attempt": attempt,
-        "slot": number, "reason": "descendant in use" }))
+    journal.append(
+        json!({ "kind": "check slot skipped", "step": step, "attempt": attempt,
+        "slot": number, "reason": "descendant in use" }),
+    )
 }
 
 pub(super) fn record_slot_wait(
