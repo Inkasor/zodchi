@@ -1,11 +1,10 @@
+#[cfg(test)]
+use super::{
+    choose_screened_task, ALLOW_TASK_WORDS, CONTINUE_SCREENED, REPHRASE_TASK, TASK_SCREENING_STEP,
+};
 use super::{
     has_repositories, ModelStep, OwnerDecisions, PlanGap, DRAFT, FACTS, FOLLOW_UP_REVIEW, NAME,
     PLAN, REQUIRED_HEADINGS, ROLES, VERSION,
-};
-#[cfg(test)]
-use super::{
-    choose_screened_task, ALLOW_TASK_WORDS, CONTINUE_SCREENED, REPHRASE_TASK,
-    TASK_SCREENING_STEP,
 };
 use crate::design_material::{self, AnswerScreening, Origin, Source};
 use engine::{
@@ -1167,4 +1166,3 @@ mod tests {
         ));
     }
 }
-

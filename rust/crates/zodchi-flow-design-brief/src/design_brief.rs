@@ -345,7 +345,8 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                 review,
                 question,
             } => {
-                let path = journal.write_text("candidate.md", &brief(&run, &steps[draft], level))?;
+                let path =
+                    journal.write_text("candidate.md", &brief(&run, &steps[draft], level))?;
                 context["review"] = steps[review].clone();
                 FactCounts::from_steps(&material, &steps)
                     .report(&mut context, has_repositories(&material));
@@ -366,7 +367,13 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                     context["stoppedAt"] = json!("owner stopped at review clarifications");
                 }
                 return save_result(
-                    &mut journal, &run, &material, &steps, context, outcome, level,
+                    &mut journal,
+                    &run,
+                    &material,
+                    &steps,
+                    context,
+                    outcome,
+                    level,
                 );
             }
         };

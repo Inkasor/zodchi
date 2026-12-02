@@ -86,9 +86,9 @@
         {
           "paths": ["rust/crates/zodchi-flow-design-brief/"],
           "cargo": ["zodchi-flow-design-brief"],
-          "e2e": ["flow-design-brief-decision"],
+          "e2e": ["flow-design-brief-decision", "flow-design-brief-level"],
           "commands": [
-            "node scripts/e2e.mjs --cargo-profile check flow-design-brief-decision"
+            "node scripts/e2e.mjs --cargo-profile check flow-design-brief-decision flow-design-brief-level"
           ]
         },
         {
