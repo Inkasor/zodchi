@@ -61,6 +61,11 @@ mod review_repair_role_tests;
     reason = "reviewer repairs have no production caller until the opt-in round is wired"
 )]
 mod review_repair_writer;
+#[allow(
+    dead_code,
+    reason = "reviewer repairs have no production caller until the opt-in round is wired"
+)]
+mod review_repair_writer_apply;
 mod review_request;
 mod review_rounds;
 mod run_loop;

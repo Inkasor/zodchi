@@ -305,10 +305,12 @@ fn expected_plan(git: &Git, input: &RrInput<'_>, proposal: &RepairPlan) -> Resul
     Ok(plan)
 }
 
-fn check_boundary(git: &Git, input: &RrInput<'_>, plan: &patch::Plan) -> Result<(bool, bool)> {
-    if git.rev("HEAD")? != input.parent
-        || git.rev(&format!("{}^{{tree}}", input.parent))? != input.tree
-    {
+pub(super) fn check_boundary(
+    git: &Git,
+    input: &RrInput<'_>,
+    plan: &patch::Plan,
+) -> Result<(bool, bool)> {
+    if git.rev("HEAD")? != input.parent {
         return fail("worktree parent or tree changed");
     }
     let paths: Vec<_> = input.claimed.keys().cloned().collect();
@@ -374,7 +376,7 @@ fn check_boundary(git: &Git, input: &RrInput<'_>, plan: &patch::Plan) -> Result<
     Ok((before, after))
 }
 
-fn replace_files(git: &Git, plan: &patch::Plan) -> Result<()> {
+pub(super) fn replace_files(git: &Git, plan: &patch::Plan) -> Result<()> {
     use std::io::Write;
     for (path, bytes) in &plan.writes {
         if plan.before.get(path) == plan.after.get(path) {
@@ -426,7 +428,7 @@ fn replace_files(git: &Git, plan: &patch::Plan) -> Result<()> {
     Ok(())
 }
 
-fn sync_postimages(git: &Git, plan: &patch::Plan) -> Result<()> {
+pub(super) fn sync_postimages(git: &Git, plan: &patch::Plan) -> Result<()> {
     for path in plan.writes.keys() {
         if plan.before.get(path) == plan.after.get(path) {
             continue;
@@ -596,7 +598,7 @@ struct RunLog<'a> {
 }
 
 // The ordinary policy accepts owner exceptions; reviewer repairs must not.
-fn protected_before_exceptions(args: &Args, path: &str) -> bool {
+pub(super) fn protected_before_exceptions(args: &Args, path: &str) -> bool {
     let lower = path.to_lowercase();
     let segments: Vec<_> = lower.split('/').collect();
     is_protected(args, path)
