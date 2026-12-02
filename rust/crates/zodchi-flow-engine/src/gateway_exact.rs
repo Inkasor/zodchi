@@ -682,27 +682,38 @@ fn project_level_prompt(
     } else {
         Some(role)
     };
-    let Some(stem) = stem.filter(|stem| {
+    let stem = stem.filter(|stem| {
         !stem.is_empty()
             && stem
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    }) else {
-        return Ok(());
-    };
+    });
     let Some(dir) = zodchi_core::role::role_dirs(cfg).pop() else {
         return Ok(());
     };
-    let text = match std::fs::read_to_string(dir.join(format!("{stem}.levels.md"))) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => {
-            return Err(stop(
-                "Project-level guidance is unavailable or invalid.".into(),
-            ))
-        }
+    let read_paragraph = |path: &Path| -> std::result::Result<Option<String>, CallError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(stop(
+                    "Project-level guidance is unavailable or invalid.".into(),
+                ))
+            }
+        };
+        Ok(level_paragraph(&text, level)
+            .map_err(|e| stop(e.0))?
+            .map(str::to_string))
     };
-    if let Some(paragraph) = level_paragraph(&text, level).map_err(|e| stop(e.0))? {
+    let role_paragraph = match stem {
+        Some(stem) => read_paragraph(&dir.join(format!("{stem}.levels.md")))?,
+        None => None,
+    };
+    let paragraph = match role_paragraph {
+        Some(paragraph) => Some(paragraph),
+        None => read_paragraph(&dir.join("default.levels.md"))?,
+    };
+    if let Some(paragraph) = paragraph {
         prompt.push_str(&format!(
             "\n\n<zodchi-project-level>\nProject level: {}\n{}\n</zodchi-project-level>",
             level.as_str(),
