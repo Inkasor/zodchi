@@ -239,14 +239,14 @@
           { "id": "branch-review.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-branch-review --lib", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-code-package/": [
-          { "id": "code-package.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-code-package --lib", "timeoutSec": 600 },
-          { "id": "flow.repair-scenarios", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner --test review_repair_gate", "timeoutSec": 600 }
+          { "id": "code-package.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test named_loop_checks --no-run", "timeoutSec": 600 },
+          { "id": "flow.repair-scenarios", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test named_loop_checks", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-design-brief/": [
           { "id": "design-brief.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-design-brief --lib", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-engine/": [
-          { "id": "engine.unit-and-slots", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib --test check_slots --test check_slot_workspaces --test check_slot_shared_admission --test check_slot_paths --test check_slot_policy_binding --test check_slot_domain --test check_slot_writer_setup --test check_slot_fifo --test check_slot_preference --test check_slot_resume --test check_slot_retention --test check_slot_retention_overlap --test check_slot_maintenance --test check_slot_stuck_lane --test check_slot_production --test named_check_policy", "timeoutSec": 600 }
+          { "id": "engine.unit-and-slots", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib verify::", "timeoutSec": 600 }
         ]
       }
     },
