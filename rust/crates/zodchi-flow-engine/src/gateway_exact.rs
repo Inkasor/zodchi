@@ -514,8 +514,7 @@ fn run_call_with_submit(
                 || matches!(
                     role,
                     agent::ROLE | WRITER_GATEWAY_ROLE | REVIEWER_GATEWAY_ROLE
-                ))
-        {
+                )) {
             credit_balances(&fin)
         } else {
             None

@@ -216,7 +216,9 @@ fn classify_saved_review_job<'a>(
                 terminal = Some(SavedReviewJob::Done(&row["result"]));
             }
             Some("safety blocked") if intent && row["provider"] == key.pick.provider => {
-                terminal = Some(SavedReviewJob::Refused(RrReviewRecoveryRefusal::SafetyBlocked));
+                terminal = Some(SavedReviewJob::Refused(
+                    RrReviewRecoveryRefusal::SafetyBlocked,
+                ));
             }
             _ => return invalid(),
         }
@@ -279,11 +281,13 @@ fn promote_review(
         request_digest: &pin.request_digest,
         answer,
     };
-    Ok(match save_pending_review(&mut log, lane, key, pin, source)? {
-        Ok(receipt) if lane == ReviewLane::Full => RrReviewRecovery::Complete(receipt),
-        Ok(receipt) => RrReviewRecovery::ReviewOnlyComplete(receipt),
-        Err(reason) => RrReviewRecovery::Refused(RrReviewRecoveryRefusal::Record(reason)),
-    })
+    Ok(
+        match save_pending_review(&mut log, lane, key, pin, source)? {
+            Ok(receipt) if lane == ReviewLane::Full => RrReviewRecovery::Complete(receipt),
+            Ok(receipt) => RrReviewRecovery::ReviewOnlyComplete(receipt),
+            Err(reason) => RrReviewRecovery::Refused(RrReviewRecoveryRefusal::Record(reason)),
+        },
+    )
 }
 
 fn validate_full(answer: &Value) -> std::result::Result<(), String> {
@@ -375,7 +379,11 @@ fn dispatch_review(
     if !matches!(state, TransportState::Fresh) {
         return continue_review(port, run_id, key, state);
     }
-    let prepared = port.prepare(&ReviewLane::Full.step(key), &ReviewLane::Only.step(key), key)?;
+    let prepared = port.prepare(
+        &ReviewLane::Full.step(key),
+        &ReviewLane::Only.step(key),
+        key,
+    )?;
     let (lane, primary, result) = match prepared {
         RrReviewPreparation::Primary(result) => (ReviewLane::Full, None, result),
         RrReviewPreparation::ReviewOnly {
@@ -391,9 +399,9 @@ fn dispatch_review(
     let request = match result {
         Preparation::Ready(request) => request,
         Preparation::Withheld(locations) => {
-            return Ok(RrReviewRecovery::Refused(RrReviewRecoveryRefusal::Withheld(
-                locations,
-            )));
+            return Ok(RrReviewRecovery::Refused(
+                RrReviewRecoveryRefusal::Withheld(locations),
+            ));
         }
         Preparation::TooLarge {
             size: SizeVerdict::TooLarge,

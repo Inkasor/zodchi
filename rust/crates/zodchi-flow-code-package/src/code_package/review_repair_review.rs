@@ -202,7 +202,9 @@ fn classify_rr_review(
             .as_object()
             .is_none_or(|o| o.len() != if lane == ReviewLane::Full { 7 } else { 8 })
         || (lane == ReviewLane::Only
-            && (input["primarySize"].as_object().is_none_or(|o| o.len() != 2)
+            && (input["primarySize"]
+                .as_object()
+                .is_none_or(|o| o.len() != 2)
                 || input["primarySize"]["verdict"] != "too_large"
                 || input["primarySize"]["bytes"]
                     .as_u64()
@@ -369,12 +371,12 @@ fn rr_review_record(
             state @ (RrReviewState::Pending(_) | RrReviewState::Complete(_)),
             RrReviewAction::Pin(_),
         ) => Ok(state),
-        (RrReviewState::Pending(pin), RrReviewAction::Save(source)) => {
-            Ok(match save_pending_review(log, ReviewLane::Full, key, &pin, source)? {
+        (RrReviewState::Pending(pin), RrReviewAction::Save(source)) => Ok(
+            match save_pending_review(log, ReviewLane::Full, key, &pin, source)? {
                 Ok(receipt) => RrReviewState::Complete(receipt),
                 Err(reason) => RrReviewState::Refused(reason),
-            })
-        }
+            },
+        ),
         (RrReviewState::Complete(receipt), RrReviewAction::Save(source)) => {
             if !source_matches(
                 &source,

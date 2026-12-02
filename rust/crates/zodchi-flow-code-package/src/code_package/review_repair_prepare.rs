@@ -844,7 +844,9 @@ impl Run {
         let places = self.private_places();
         let mut findings = self.withheld_brief(&scrubber);
         if !findings.is_empty() {
-            return Ok(RrReviewPreparation::Primary(Preparation::Withheld(findings)));
+            return Ok(RrReviewPreparation::Primary(Preparation::Withheld(
+                findings,
+            )));
         }
         if matches!(inputs.scope, RepairScope::Initial { .. }) {
             let (_, _, locations, choices) =
@@ -853,7 +855,9 @@ impl Run {
             findings.extend(choices.iter().map(privacy::privacy_line_description));
         }
         if !findings.is_empty() {
-            return Ok(RrReviewPreparation::Primary(Preparation::Withheld(findings)));
+            return Ok(RrReviewPreparation::Primary(Preparation::Withheld(
+                findings,
+            )));
         }
         let evidence = verification["evidence"]
             .as_array()
