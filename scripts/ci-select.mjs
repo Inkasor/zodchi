@@ -104,7 +104,9 @@ export function loadCoverage(coverageManifest = oracleManifest) {
     if (!nativeOnly && (provisional || rust?.provisional || typeof rust?.file !== "string" || !rust.file.trim() ||
         typeof rust.parity !== "string" || !parityReceipt.test(rust.parity) ||
         /\b(?:provisional|unproven|pending|fail(?:ed|ure)?|blocked|skip(?:ped)?)\b/i.test(rust.parity))) continue;
-    if (!/^scripts\/e2e(?:\.mjs|\/scenarios\/[a-z0-9-]+\.mjs)$/.test(source) ||
+    // A scenario written in Rust from the start has no Node source: its row leaves `source` out.
+    const bornInRust = nativeOnly && source === undefined;
+    if ((!bornInRust && !/^scripts\/e2e(?:\.mjs|\/scenarios\/[a-z0-9-]+\.mjs)$/.test(source)) ||
         typeof rust?.file !== "string" || !rust.file.startsWith(rustScenarioDir) || !/^[a-z0-9_-]+\.rs$/.test(rust.file.slice(rustScenarioDir.length)) ||
         !fs.statSync(path.join(root, rust.file), { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`Invalid source mapping or missing Rust file for configured port ${id}: ${rust?.file}`);

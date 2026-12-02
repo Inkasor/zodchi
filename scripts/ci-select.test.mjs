@@ -277,7 +277,11 @@ test("the production manifest routes every historical ID to a Rust source", () =
   assert.equal(nativeOnly, true);
   assert.deepEqual([...ports.keys()], [...pinned.keys()]);
   const manifest = JSON.parse(fs.readFileSync(new URL("./e2e/oracle/manifest.json", import.meta.url)));
-  for (const row of manifest.scenarios) assert.match(row.nodeReplayRevision, /^[a-f0-9]{40}$/);
+  for (const row of manifest.scenarios) {
+    // A row without a Node source is a scenario written in Rust from the start: nothing to replay.
+    if (row.source === undefined) assert.equal(row.nodeReplayRevision, undefined, row.id);
+    else assert.match(row.nodeReplayRevision, /^[a-f0-9]{40}$/);
+  }
 });
 
 const retired = "fixture-retired";
@@ -583,6 +587,23 @@ test("a manifest requires unique IDs, an accepted parity receipt and a real Rust
   data.scenarios.push(data.scenarios[0]);
   fs.writeFileSync(manifest, JSON.stringify(data));
   assert.throws(() => loadCoverage(manifest), /duplicate scenario in the oracle manifest: fixture-retired/);
+});
+
+test("a scenario born in Rust is listed without a Node source only in a Rust-only manifest", t => {
+  const manifest = path.join(scratch(t), "coverage.json");
+  const born = "fixture-born-in-rust";
+  const write = (runner, rust = { file: fixtureRust.file }) => fs.writeFileSync(manifest, JSON.stringify({
+    runner,
+    scenarios: [{ id: retired, source: "scripts/e2e.mjs", rust: fixtureRust }, { id: born, rust }],
+  }));
+  write("rust");
+  const { pinned, ports } = loadCoverage(manifest);
+  assert.deepEqual([...pinned.keys()], [retired, born]);
+  assert.deepEqual(ports.get(born), { source: undefined, file: fixtureRust.file });
+  write("rust", { file: "rust/crates/zodchi-e2e/src/scenarios/missing_fixture.rs" });
+  assert.throws(() => loadCoverage(manifest), /missing Rust file for configured port fixture-born-in-rust/);
+  write(undefined, fixtureRust);
+  assert.throws(() => loadCoverage(manifest), /Invalid source mapping or missing Rust file for configured port fixture-born-in-rust/);
 });
 
 test("mixed exit status gives failures precedence over blocks and checks successful traces", async t => {
