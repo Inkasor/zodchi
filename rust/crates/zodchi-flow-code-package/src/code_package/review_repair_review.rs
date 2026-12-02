@@ -376,6 +376,13 @@ impl RrReviewRefusal {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "repair review transport has no production caller until the opt-in round is wired"
+)]
+#[path = "review_repair_review_recovery.rs"]
+pub(in crate::code_package) mod recovery;
+
 #[cfg(test)]
 #[path = "review_repair_review_tests.rs"]
 mod tests;
