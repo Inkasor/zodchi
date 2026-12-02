@@ -13,9 +13,12 @@ use zodchi_core::util::{fail, GatewayError, Result};
 
 impl Plan {
     pub fn writer_blocks_rust_build(&self) -> bool {
-        ["cargo", "rustc"]
-            .iter()
-            .all(|tool| self.writer.blocked_tools.iter().any(|blocked| blocked == tool))
+        ["cargo", "rustc"].iter().all(|tool| {
+            self.writer
+                .blocked_tools
+                .iter()
+                .any(|blocked| blocked == tool)
+        })
     }
 }
 

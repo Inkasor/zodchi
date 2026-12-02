@@ -45,7 +45,8 @@
           "cargo": ["zodchi-flow"],
           "e2e": ["flow-workflow-help"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow --all-targets", "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow --all-targets",
+            "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
           ]
         },
         {
@@ -234,7 +235,7 @@
         ],
         "rust/crates/zodchi-flow-code-package/": [
           { "id": "code-package.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-code-package --lib --test tests_first_prepare", "timeoutSec": 600 },
-          { "id": "flow.repair-scenarios", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner --test review_repair_gate --test named_loop_checks", "timeoutSec": 600 }
+          { "id": "flow.repair-scenarios", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner --test review_repair_gate --test named_loop_checks --test writer_draft_checks", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-design-brief/": [
           { "id": "design-brief.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-design-brief --lib", "timeoutSec": 600 }

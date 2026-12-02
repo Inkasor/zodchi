@@ -1010,12 +1010,7 @@ impl Run {
         )
     }
 
-    pub(super) fn run_draft_checks(
-        &mut self,
-        step: &str,
-        round: u32,
-        tree: &str,
-    ) -> Step<Value> {
+    pub(super) fn run_draft_checks(&mut self, step: &str, round: u32, tree: &str) -> Step<Value> {
         self.run_checks_inner(step, round, review_repair_checks::CheckTarget::Draft(tree))
     }
 
@@ -1024,7 +1019,8 @@ impl Run {
             return Ok("Draft checks passed. Finish any remaining work; if everything is written, answer done.".into());
         }
         let scrubber = Scrubber::new(&self.cfg)?;
-        let places = self.check_result_output_places(Some(step), result, CheckOutputStyle::OrdinaryFix)?;
+        let places =
+            self.check_result_output_places(Some(step), result, CheckOutputStyle::OrdinaryFix)?;
         let mut excerpt = self.check_failure_prose(result, &scrubber, 12 * 1024, false, &places);
         if excerpt.len() > 12 * 1024 {
             let mut end = 12 * 1024;

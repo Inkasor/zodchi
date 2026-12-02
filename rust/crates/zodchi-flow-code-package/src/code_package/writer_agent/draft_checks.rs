@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 impl Run {
     pub(super) fn draft_check_feedback(
@@ -29,9 +29,12 @@ impl Run {
         let attempt = prior["attempt"].as_u64().unwrap_or(0);
         let round = prior["round"].as_u64().unwrap_or(0) as u32;
         let step = format!("draft checks after {turn} attempt {attempt}");
-        let pin = self.journal.events().iter().find(|event| {
-            event["kind"] == "writer draft" && event["step"] == step
-        }).cloned();
+        let pin = self
+            .journal
+            .events()
+            .iter()
+            .find(|event| event["kind"] == "writer draft" && event["step"] == step)
+            .cloned();
         let tree = if let Some(pin) = pin {
             if pin["writerStep"] != writer_step
                 || pin["round"] != prior["round"]
@@ -41,13 +44,23 @@ impl Run {
                 || pin["progressSeq"] != progress["seq"]
                 || pin["tree"].as_str().is_none()
             {
-                return self.infra(next_turn, fail("The saved draft check does not match the preceding writer turn."));
+                return self.infra(
+                    next_turn,
+                    fail("The saved draft check does not match the preceding writer turn."),
+                );
             }
             pin["tree"].as_str().unwrap_or("").to_string()
         } else {
-            if self.journal.events().iter().any(|event| {
-                event["kind"] == "intent" && event["step"] == next_turn
-            }) || self.args.budget().is_some_and(|budget| budget.exhausted(&self.journal)) {
+            if self
+                .journal
+                .events()
+                .iter()
+                .any(|event| event["kind"] == "intent" && event["step"] == next_turn)
+                || self
+                    .args
+                    .budget()
+                    .is_some_and(|budget| budget.exhausted(&self.journal))
+            {
                 return Ok(None);
             }
             let stored = store_draft_tree(&self.git, root, scope);
@@ -68,7 +81,9 @@ impl Run {
 }
 
 fn preceding_more(events: &[Value], writer_step: &str, prior: &Value) -> bool {
-    let Some(bound) = prior["seq"].as_u64() else { return false };
+    let Some(bound) = prior["seq"].as_u64() else {
+        return false;
+    };
     let start = events.iter().rev().find(|event| {
         event["kind"] == "writer turn started"
             && event["writerStep"] == writer_step
@@ -95,7 +110,9 @@ fn preceding_more(events: &[Value], writer_step: &str, prior: &Value) -> bool {
         let Some(answer) = answer else { continue };
         let more = {
             answer["result"]["status"] == "more"
-                && answer["result"]["questions"].as_array().is_some_and(Vec::is_empty)
+                && answer["result"]["questions"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
         };
         if !more {
             return false;
@@ -112,7 +129,12 @@ fn store_draft_tree(git: &Git, root: &Path, scope: &[String]) -> Result<String> 
     let result = (|| -> Result<String> {
         let writer = Git::new(root);
         let format = writer.run(&["rev-parse", "--show-object-format"])?;
-        let objects = writer.run(&["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
+        let objects = writer.run(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ])?;
         let objects = objects.trim();
         if objects.contains(['\n', '\r']) || !Path::new(objects).is_absolute() {
             return fail("The writer object directory is ambiguous.");
@@ -120,7 +142,10 @@ fn store_draft_tree(git: &Git, root: &Path, scope: &[String]) -> Result<String> 
         let scratch = Git::new(&dir);
         let object_format = format!("--object-format={}", format.trim());
         scratch.run(&["init", "--bare", "--quiet", "--template=", &object_format])?;
-        std::fs::write(dir.join("objects").join("info").join("alternates"), format!("{objects}\n"))?;
+        std::fs::write(
+            dir.join("objects").join("info").join("alternates"),
+            format!("{objects}\n"),
+        )?;
         let git_dir = format!("--git-dir={}", dir.display());
         let work_tree = format!("--work-tree={}", root.display());
         let seed = writer.run(&["rev-parse", "HEAD^{tree}"])?;
@@ -128,23 +153,67 @@ fn store_draft_tree(git: &Git, root: &Path, scope: &[String]) -> Result<String> 
         scratch.run(&[&git_dir, &work_tree, "add", "-u", "--", "."])?;
         let untracked = writer.run(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         for path in untracked.split('\0').filter(|path| !path.is_empty()) {
-            scratch.run(&["--literal-pathspecs", &git_dir, &work_tree, "add", "-f", "--", path])?;
+            scratch.run(&[
+                "--literal-pathspecs",
+                &git_dir,
+                &work_tree,
+                "add",
+                "-f",
+                "--",
+                path,
+            ])?;
         }
-        let staged = writer.run(&["diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z"])?;
+        let staged = writer.run(&[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--diff-filter=A",
+            "--no-renames",
+            "-z",
+        ])?;
         for path in staged.split('\0').filter(|path| !path.is_empty()) {
             if root.join(path).exists() {
-                scratch.run(&["--literal-pathspecs", &git_dir, &work_tree, "add", "-f", "--", path])?;
+                scratch.run(&[
+                    "--literal-pathspecs",
+                    &git_dir,
+                    &work_tree,
+                    "add",
+                    "-f",
+                    "--",
+                    path,
+                ])?;
             }
         }
         let tree = scratch.run(&[&git_dir, &work_tree, "write-tree"])?;
         let tree = tree.trim();
-        let changed = scratch.run(&[&git_dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames", seed.trim(), tree])?;
-        if changed.split('\0').filter(|path| !path.is_empty()).any(|path| patch::claimed_as(scope, path).is_none()) {
+        let changed = scratch.run(&[
+            &git_dir,
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            "--no-renames",
+            seed.trim(),
+            tree,
+        ])?;
+        if changed
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .any(|path| patch::claimed_as(scope, path).is_none())
+        {
             return fail("The draft tree changes paths outside the accepted scope.");
         }
         scratch.run(&[&git_dir, "update-ref", "refs/zodchi/draft-tree", tree])?;
         let source = dir.to_string_lossy();
-        git.run(&["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", &source, "refs/zodchi/draft-tree"])?;
+        git.run(&[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            &source,
+            "refs/zodchi/draft-tree",
+        ])?;
         let kind = git.run(&["cat-file", "-t", tree])?;
         if kind.trim() != "tree" {
             return fail("The imported draft object is not a tree.");

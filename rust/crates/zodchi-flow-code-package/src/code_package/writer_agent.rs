@@ -852,9 +852,8 @@ impl Run {
                         }
                     }
                     if !same_turn && repair.is_none() {
-                        draft_feedback = self.draft_check_feedback(
-                            step, &turn, &prior, &progress, &root, &scope,
-                        )?;
+                        draft_feedback = self
+                            .draft_check_feedback(step, &turn, &prior, &progress, &root, &scope)?;
                     }
                     let key = self.infra(
                         &turn,
