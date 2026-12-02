@@ -657,5 +657,9 @@ fn run_call_with_submit(
 }
 
 #[cfg(test)]
+#[path = "gateway_project_level_tests.rs"]
+mod project_level_tests;
+
+#[cfg(test)]
 #[path = "gateway_exact_tests.rs"]
 mod tests;
