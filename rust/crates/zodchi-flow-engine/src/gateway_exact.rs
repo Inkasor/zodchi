@@ -1,11 +1,70 @@
 use super::*;
 
+pub struct ExactRequest<'a> {
+    pub key: &'a str,
+    pub pin_seq: u64,
+    pub digest: &'a str,
+    pub body: &'a Value,
+}
+
+pub fn budget_exhausted(journal: &Journal, budget: Option<Budget>) -> bool {
+    budget.is_some_and(|budget| budget.exhausted(journal))
+}
+
+pub fn submit_exact(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    request: ExactRequest<'_>,
+    validate: impl Fn(&Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Value, CallError> {
+    submit_exact_with(journal, cfg, call, request, validate, |exec, key, body| {
+        exec.submit(key, body)
+    })
+}
+
+fn submit_exact_with(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    request: ExactRequest<'_>,
+    validate: impl Fn(&Value) -> std::result::Result<(), String>,
+    submit: impl Fn(&dyn Executor, &str, &Value) -> Result<bool>,
+) -> std::result::Result<Value, CallError> {
+    run_call_with_submit(
+        journal,
+        cfg,
+        call,
+        CallOptions {
+            exact: Some(request),
+            no_resubmission: true,
+            ..Default::default()
+        },
+        |value| validate(value),
+        submit,
+    )
+    .map(Step::completed)
+}
+
 pub(super) fn run_call(
     journal: &mut Journal,
     cfg: &Config,
     call: Call<'_>,
     options: CallOptions<'_>,
     validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Step, CallError> {
+    run_call_with_submit(journal, cfg, call, options, validate, |exec, key, body| {
+        exec.submit(key, body)
+    })
+}
+
+fn run_call_with_submit(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    options: CallOptions<'_>,
+    validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
+    submit: impl Fn(&dyn Executor, &str, &Value) -> Result<bool>,
 ) -> std::result::Result<Step, CallError> {
     let CallOptions {
         decision,
@@ -16,6 +75,7 @@ pub(super) fn run_call(
         scrub,
         no_resubmission,
         private_writer_result,
+        exact,
     } = options;
     let Call {
         id,
@@ -28,6 +88,53 @@ pub(super) fn run_call(
         writer_workspace,
     } = call;
     let attempt = journal.attempt(step);
+    if let Some(request) = &exact {
+        let valid_pin = journal.events().last().is_some_and(|row| {
+            row["seq"].as_u64() == Some(request.pin_seq)
+                && request.pin_seq > 0
+                && row["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind == "pin" || kind.ends_with(" pin"))
+                && row["step"] == step
+                && row["round"].as_u64() == Some(u64::from(round))
+                && row["attempt"].as_u64() == Some(1)
+        });
+        let clean = !journal.events().iter().any(|row| {
+            row["step"] == step
+                && row["attempt"].as_u64() == Some(1)
+                && matches!(
+                    row["kind"].as_str(),
+                    Some("intent" | "done" | "safety blocked")
+                )
+        });
+        if attempt != 1
+            || !matches!(role, REVIEWER_GATEWAY_ROLE | "reviewer" | "repairConfirmer")
+            || writer_workspace.is_some()
+            || !prompt.is_empty()
+            || decision.is_some()
+            || budget.is_some()
+            || browser.is_some()
+            || !owner_private_places.is_empty()
+            || local.is_some()
+            || scrub.is_some()
+            || private_writer_result
+            || !no_resubmission
+            || request.key != base_key(id, step, 1)
+            || !is_key(request.key)
+            || !request.body.is_object()
+            || request.body["prompt"]
+                .as_str()
+                .is_none_or(|p| p.trim().is_empty() || p.len() > LIMIT_PROMPT)
+            || sha256_hex(request.body.to_string()) != request.digest
+            || !valid_pin
+            || !clean
+        {
+            return Err(CallError::Stop {
+                at: format!("exact request at {step}"),
+                reason: "The exact gateway request is not a fresh pinned request.".into(),
+            });
+        }
+    }
     if let Some(done) = journal.last("done", step, attempt) {
         let result = &done["result"];
         if private_writer_result && result["writerReceipt"].is_object() {
@@ -103,6 +210,22 @@ pub(super) fn run_call(
     };
     let base = base_key(id, step, attempt);
     let intents = journal.all("intent", step, attempt);
+    let repair_review = role == "reviewer"
+        && (exact.as_ref().is_some_and(|request| {
+            journal.events().iter().any(|row| {
+                row["kind"] == "rr review pin"
+                    && row["step"] == step
+                    && row["seq"].as_u64() == Some(request.pin_seq)
+            })
+        }) || intents.last().is_some_and(|intent| {
+            intent["pinSeq"].as_u64().is_some_and(|seq| {
+                journal.events().iter().any(|row| {
+                    row["kind"] == "rr review pin"
+                        && row["step"] == step
+                        && row["seq"].as_u64() == Some(seq)
+                })
+            })
+        }));
     if let Some(LocalMode::Drain(expected) | LocalMode::Retry(expected)) = local {
         if intents.last().and_then(|row| row["key"].as_str()) != Some(expected) {
             return Err(unknown(
@@ -112,7 +235,23 @@ pub(super) fn run_call(
     }
     let mut retries = intents.len().saturating_sub(1) as u32;
     let file = format!("requests/{}.json", slug(&base));
-    let (mut key, stored, guard, mut fresh) = if let Some(last) = intents.last() {
+    let (mut key, stored, guard, mut fresh) = if let Some(request) = &exact {
+        journal.write_value(&file, request.body).map_err(infra)?;
+        journal
+            .append(json!({
+                "kind": "intent", "step": step, "round": round, "attempt": attempt,
+                "effect": "gateway job", "digest": request.digest, "key": request.key,
+                "request": file, "role": role, "model": pick.model, "effort": pick.effort,
+                "executor": exec.name(), "pinSeq": request.pin_seq,
+            }))
+            .map_err(infra)?;
+        (
+            request.key.to_string(),
+            (*request.body).clone(),
+            Value::Null,
+            true,
+        )
+    } else if let Some(last) = intents.last() {
         let Some(key) = last["key"].as_str().filter(|key| is_key(key)) else {
             return Err(unknown(
                 "the intent has no valid gateway key, so lookup could not start".into(),
@@ -278,7 +417,7 @@ pub(super) fn run_call(
                     });
                 }
             }
-            let created = exec.submit(&key, &submission).map_err(infra)?;
+            let created = submit(exec.as_ref(), &key, &submission).map_err(infra)?;
             crate::boundary::cut(&format!("submit {step}"));
             journal.append(json!({ "kind": "submitted", "step": step, "attempt": attempt, "key": key, "created": created })).map_err(infra)?;
         } else if !exec.exists(&key) {
@@ -371,10 +510,12 @@ pub(super) fn run_call(
             writer_workspace.is_some() && status == "timeout" && fin["turnStartedAt"].is_string();
         let credits = if exec.name() == "local-gateway"
             && pick.provider == "codex"
-            && matches!(
-                role,
-                agent::ROLE | WRITER_GATEWAY_ROLE | REVIEWER_GATEWAY_ROLE
-            ) {
+            && (repair_review
+                || matches!(
+                    role,
+                    agent::ROLE | WRITER_GATEWAY_ROLE | REVIEWER_GATEWAY_ROLE
+                ))
+        {
             credit_balances(&fin)
         } else {
             None

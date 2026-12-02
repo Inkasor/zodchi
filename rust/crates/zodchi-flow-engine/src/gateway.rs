@@ -746,6 +746,7 @@ struct CallOptions<'a> {
     scrub: Option<&'a dyn Fn(&str) -> String>,
     no_resubmission: bool,
     private_writer_result: bool,
+    exact: Option<exact::ExactRequest<'a>>,
 }
 
 fn ask_with(

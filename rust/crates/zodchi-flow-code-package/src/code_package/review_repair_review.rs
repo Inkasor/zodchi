@@ -1,6 +1,7 @@
 //! Durable pin and replay of a repair review (reviewer repairs, slice 4E.1).
 
 use serde_json::{json, Value};
+use zodchi_flow_engine::journal::Journal;
 use zodchi_flow_engine::models::Pick;
 
 use super::super::{
@@ -103,11 +104,40 @@ fn valid_request(body: &Value) -> bool {
         .is_some_and(|prompt| !prompt.trim().is_empty() && prompt.len() <= LIMIT_PROMPT)
 }
 
-fn path(key: &RrReviewKey<'_>, digest: &str) -> String {
-    format!(
-        "requests/rr-review-{}-{}-{digest}.json",
-        key.round, key.gap_cycle
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewLane {
+    Full,
+    Only,
+}
+
+impl ReviewLane {
+    fn step(self, key: &RrReviewKey<'_>) -> String {
+        let name = if self == Self::Full {
+            "review"
+        } else {
+            "review-only"
+        };
+        format!("rr {name} {}.{}", key.round, key.gap_cycle)
+    }
+
+    fn request_path(self, key: &RrReviewKey<'_>, digest: &str) -> String {
+        let name = if self == Self::Full {
+            "review"
+        } else {
+            "review-only"
+        };
+        format!(
+            "requests/rr-{name}-{}-{}-{digest}.json",
+            key.round, key.gap_cycle
+        )
+    }
+}
+
+fn validate_review_answer(lane: ReviewLane, answer: &Value) -> std::result::Result<(), String> {
+    if lane == ReviewLane::Only && answer.get("repair") != Some(&Value::Null) {
+        return Err("Review-only answer must have a null repair.".into());
+    }
+    parse_repair_review(answer).map(|_| ())
 }
 
 fn envelope(row: &Value, key: &RrReviewKey<'_>) -> bool {
@@ -118,6 +148,7 @@ fn classify_rr_review(
     log: &impl RrReviewLog,
     run_id: &str,
     key: &RrReviewKey<'_>,
+    lane: ReviewLane,
 ) -> RrReviewState {
     use RrReviewRefusal as Refusal;
     let refuse = RrReviewState::Refused;
@@ -129,7 +160,7 @@ fn classify_rr_review(
     {
         return refuse(Refusal::InvalidIdentity);
     }
-    let step = format!("rr review {}.{}", key.round, key.gap_cycle);
+    let step = lane.step(key);
     let expected_key = gateway::base_key(run_id, &step, 1);
     let rows: Vec<_> = log
         .events()
@@ -167,7 +198,15 @@ fn classify_rr_review(
         return refuse(Refusal::InvalidPin);
     };
     if !envelope(pin, key)
-        || input.as_object().is_none_or(|o| o.len() != 7)
+        || input
+            .as_object()
+            .is_none_or(|o| o.len() != if lane == ReviewLane::Full { 7 } else { 8 })
+        || (lane == ReviewLane::Only
+            && (input["primarySize"].as_object().is_none_or(|o| o.len() != 2)
+                || input["primarySize"]["verdict"] != "too_large"
+                || input["primarySize"]["bytes"]
+                    .as_u64()
+                    .is_none_or(|n| n <= LIMIT_PROMPT as u64)))
         || input["gapCycle"].as_u64() != Some(u64::from(key.gap_cycle))
         || !hex(candidate, &[40, 64])
         || !hex(tree, &[40, 64])
@@ -177,7 +216,7 @@ fn classify_rr_review(
             .all(|field| input["pick"][field].is_string())
         || Pick::from_json(&input["pick"]).to_json() != input["pick"]
         || saved_key.is_empty()
-        || file != path(key, digest)
+        || file != lane.request_path(key, digest)
     {
         return refuse(Refusal::InvalidPin);
     }
@@ -207,7 +246,7 @@ fn classify_rr_review(
             || answer["key"] != saved_key
             || answer["requestDigest"] != digest
             || answer["answerDigest"] != answer_digest
-            || parse_repair_review(result).is_err()
+            || validate_review_answer(lane, result).is_err()
         {
             return refuse(Refusal::InvalidSavedAnswer);
         }
@@ -238,6 +277,75 @@ fn source_matches(source: &RrReviewAnswer<'_>, key: &str, seq: u64, digest: &str
     source.key == key && source.pin_seq == seq && source.request_digest == digest
 }
 
+fn pin_fresh_review(
+    log: &mut impl RrReviewLog,
+    run_id: &str,
+    key: &RrReviewKey<'_>,
+    body: &Value,
+    primary_bytes: Option<usize>,
+) -> Result<std::result::Result<RrReviewPin, RrReviewRefusal>> {
+    if !valid_request(body) || primary_bytes.is_some_and(|n| n <= LIMIT_PROMPT) {
+        return Ok(Err(RrReviewRefusal::InvalidPreparedRequest));
+    }
+    let lane = if primary_bytes.is_some() {
+        ReviewLane::Only
+    } else {
+        ReviewLane::Full
+    };
+    log.verify_candidate(key.candidate, key.tree)?;
+    let digest = sha256_hex(body.to_string());
+    let file = lane.request_path(key, &digest);
+    let gateway_key = gateway::base_key(run_id, &lane.step(key), 1);
+    log.write_request(&file, body)?;
+    let mut input = json!({
+        "gapCycle": key.gap_cycle, "candidate": key.candidate, "tree": key.tree,
+        "pick": key.pick.to_json(), "key": gateway_key,
+        "requestDigest": digest, "request": file
+    });
+    if let Some(bytes) = primary_bytes {
+        input["primarySize"] = json!({"verdict": "too_large", "bytes": bytes});
+    }
+    let seq = log.append(json!({
+        "kind": "rr review pin", "step": lane.step(key), "round": key.round, "attempt": 1,
+        "input": input
+    }))?;
+    Ok(Ok(RrReviewPin {
+        key: gateway_key,
+        seq,
+        request_digest: digest,
+        request: body.clone(),
+    }))
+}
+
+fn save_pending_review(
+    log: &mut impl RrReviewLog,
+    lane: ReviewLane,
+    key: &RrReviewKey<'_>,
+    pin: &RrReviewPin,
+    source: RrReviewAnswer<'_>,
+) -> Result<std::result::Result<RrReviewReceipt, RrReviewRefusal>> {
+    if !source_matches(&source, &pin.key, pin.seq, &pin.request_digest) {
+        return Ok(Err(RrReviewRefusal::WrongAnswerSource));
+    }
+    if validate_review_answer(lane, source.answer).is_err() {
+        return Ok(Err(RrReviewRefusal::InvalidNewAnswer));
+    }
+    let answer_digest = sha256_hex(source.answer.to_string());
+    let seq = log.append(json!({
+        "kind": "rr review answer", "step": lane.step(key), "round": key.round, "attempt": 1,
+        "pinSeq": pin.seq, "key": pin.key, "requestDigest": pin.request_digest,
+        "answerDigest": answer_digest, "result": source.answer
+    }))?;
+    Ok(Ok(RrReviewReceipt {
+        key: pin.key.clone(),
+        seq,
+        pin_seq: pin.seq,
+        request_digest: pin.request_digest.clone(),
+        answer_digest,
+        answer: source.answer.clone(),
+    }))
+}
+
 fn rr_review_record(
     log: &mut impl RrReviewLog,
     run_id: &str,
@@ -245,33 +353,14 @@ fn rr_review_record(
     action: RrReviewAction<'_>,
 ) -> Result<RrReviewState> {
     use RrReviewRefusal as Refusal;
-    let state = classify_rr_review(log, run_id, key);
-    let step = format!("rr review {}.{}", key.round, key.gap_cycle);
+    let state = classify_rr_review(log, run_id, key, ReviewLane::Full);
     match (state, action) {
         (state, RrReviewAction::Inspect) | (state @ RrReviewState::Refused(_), _) => Ok(state),
         (RrReviewState::Fresh, RrReviewAction::Pin(body)) => {
-            if !valid_request(body) {
-                return Ok(RrReviewState::Refused(Refusal::InvalidPreparedRequest));
-            }
-            log.verify_candidate(key.candidate, key.tree)?;
-            let digest = sha256_hex(body.to_string());
-            let file = path(key, &digest);
-            let gateway_key = gateway::base_key(run_id, &step, 1);
-            log.write_request(&file, body)?;
-            let seq = log.append(json!({
-                "kind": "rr review pin", "step": step, "round": key.round, "attempt": 1,
-                "input": {
-                    "gapCycle": key.gap_cycle, "candidate": key.candidate, "tree": key.tree,
-                    "pick": key.pick.to_json(), "key": gateway_key,
-                    "requestDigest": digest, "request": file
-                }
-            }))?;
-            Ok(RrReviewState::Pending(RrReviewPin {
-                key: gateway_key,
-                seq,
-                request_digest: digest,
-                request: body.clone(),
-            }))
+            Ok(match pin_fresh_review(log, run_id, key, body, None)? {
+                Ok(pin) => RrReviewState::Pending(pin),
+                Err(reason) => RrReviewState::Refused(reason),
+            })
         }
         (RrReviewState::Fresh, RrReviewAction::Save(_)) => {
             Ok(RrReviewState::Refused(Refusal::AnswerWithoutPin))
@@ -281,26 +370,10 @@ fn rr_review_record(
             RrReviewAction::Pin(_),
         ) => Ok(state),
         (RrReviewState::Pending(pin), RrReviewAction::Save(source)) => {
-            if !source_matches(&source, &pin.key, pin.seq, &pin.request_digest) {
-                return Ok(RrReviewState::Refused(Refusal::WrongAnswerSource));
-            }
-            if parse_repair_review(source.answer).is_err() {
-                return Ok(RrReviewState::Refused(Refusal::InvalidNewAnswer));
-            }
-            let answer_digest = sha256_hex(source.answer.to_string());
-            let seq = log.append(json!({
-                "kind": "rr review answer", "step": step, "round": key.round, "attempt": 1,
-                "pinSeq": pin.seq, "key": pin.key, "requestDigest": pin.request_digest,
-                "answerDigest": answer_digest, "result": source.answer
-            }))?;
-            Ok(RrReviewState::Complete(RrReviewReceipt {
-                key: pin.key,
-                seq,
-                pin_seq: pin.seq,
-                request_digest: pin.request_digest,
-                answer_digest,
-                answer: source.answer.clone(),
-            }))
+            Ok(match save_pending_review(log, ReviewLane::Full, key, &pin, source)? {
+                Ok(receipt) => RrReviewState::Complete(receipt),
+                Err(reason) => RrReviewState::Refused(reason),
+            })
         }
         (RrReviewState::Complete(receipt), RrReviewAction::Save(source)) => {
             if !source_matches(
@@ -319,31 +392,31 @@ fn rr_review_record(
     }
 }
 
-struct RunReviewLog<'a> {
-    run: &'a mut Run,
+struct JournalReviewLog<'a> {
+    journal: &'a mut Journal,
+    git: &'a Git,
 }
 
-impl RrReviewLog for RunReviewLog<'_> {
+impl RrReviewLog for JournalReviewLog<'_> {
     fn events(&self) -> &[Value] {
-        self.run.journal.events()
+        self.journal.events()
     }
     fn read_request(&self, path: &str) -> Option<Value> {
-        self.run.journal.read_value(path)
+        self.journal.read_value(path)
     }
     fn write_request(&mut self, path: &str, body: &Value) -> Result<()> {
-        self.run.journal.write_value(path, body).map(|_| ())
+        self.journal.write_value(path, body).map(|_| ())
     }
     fn append(&mut self, row: Value) -> Result<u64> {
-        self.run.journal.append(row)?;
-        self.run
-            .journal
+        self.journal.append(row)?;
+        self.journal
             .last_event()
             .and_then(|row| row["seq"].as_u64())
             .filter(|seq| *seq > 0)
             .ok_or_else(|| GatewayError("Journal did not assign a sequence.".into()))
     }
     fn verify_candidate(&mut self, candidate: &str, tree: &str) -> Result<()> {
-        verify_review_candidate(&self.run.git, candidate, tree)
+        verify_review_candidate(self.git, candidate, tree)
     }
 }
 
@@ -354,7 +427,15 @@ impl Run {
         action: RrReviewAction<'_>,
     ) -> Result<RrReviewState> {
         let id = self.id.clone();
-        rr_review_record(&mut RunReviewLog { run: self }, &id, key, action)
+        rr_review_record(
+            &mut JournalReviewLog {
+                journal: &mut self.journal,
+                git: &self.git,
+            },
+            &id,
+            key,
+            action,
+        )
     }
 }
 

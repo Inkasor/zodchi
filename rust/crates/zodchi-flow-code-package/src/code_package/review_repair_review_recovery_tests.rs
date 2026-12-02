@@ -256,6 +256,8 @@ fn saved_gateway_done_promotes_without_the_job_and_complete_replays_without_arti
     assert_eq!(journal.events().len(), 4);
     let after = journal.events().to_vec();
     fs::remove_file(journal.file(before[0]["input"]["request"].as_str().unwrap())).unwrap();
+    // The fixture Git keeps a live reader inside the repository; Windows refuses to remove its directory.
+    f.git.release_reader();
     fs::remove_dir_all(&f.git.root).unwrap();
 
     let RrReviewRecovery::Complete(replayed) = f.recover(&mut journal) else {
@@ -577,6 +579,8 @@ fn screened_size_selects_only_review_and_the_saved_result_keeps_its_lane() {
     for file in [&before[0]["input"]["request"], &before[1]["request"]] {
         fs::remove_file(script.journal.file(file.as_str().unwrap())).unwrap();
     }
+    // The fixture Git keeps a live reader inside the repository; Windows refuses to remove its directory.
+    f.git.release_reader();
     fs::remove_dir_all(&f.git.root).unwrap();
 
     let RrReviewRecovery::ReviewOnlyComplete(replayed) = script.run() else {

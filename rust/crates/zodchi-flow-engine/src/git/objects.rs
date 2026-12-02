@@ -27,6 +27,17 @@ impl Git {
         }
     }
 
+    /// Stops the object reader of this handle; the next read starts a new one.
+    /// The reader is a live child inside the repository, and Windows refuses to remove
+    /// the directory of a running process: a caller that removes the repository calls this first.
+    pub fn release_reader(&self) {
+        if let Ok(mut state) = self.reader.lock() {
+            if matches!(*state, ReaderState::Running(_)) {
+                *state = ReaderState::New;
+            }
+        }
+    }
+
     // None means the caller must use the original command, including for missing or ambiguous objects.
     #[track_caller]
     pub(super) fn batch(
