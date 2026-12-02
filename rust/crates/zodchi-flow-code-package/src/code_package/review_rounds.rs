@@ -1127,13 +1127,14 @@ impl Run {
                     outcome.findings = writer_findings.clone();
                     outcome.important = writer_findings;
                     outcome.verdict = "changes_requested";
-                    waiting = self.gaps.iter().any(|gap| {
-                        gap.state == GapState::Open
-                            && (named_review
-                                || (self.levels.as_ref().is_some_and(|policy| {
-                                    policy.gap_check_ids().next().is_some()
-                                }) && gap.evidence.what.starts_with("check:")))
-                    });
+                    waiting =
+                        self.gaps.iter().any(|gap| {
+                            gap.state == GapState::Open
+                                && (named_review
+                                    || (self.levels.as_ref().is_some_and(|policy| {
+                                        policy.gap_check_ids().next().is_some()
+                                    }) && gap.evidence.what.starts_with("check:")))
+                        });
                 } else if self.gaps.iter().any(|gap| gap.state == GapState::Open) {
                     waiting = true;
                 } else {
