@@ -61,7 +61,7 @@ fn waiting_writer(f: &Scenario) {
 }
 
 fn run_path(f: &Scenario, id: &str) -> std::path::PathBuf {
-    f.root().join("zodchi/flows").join(id).join("run.json")
+    f.root().join("zodchi").join("flows").join(id).join("run.json")
 }
 
 #[test]
@@ -145,9 +145,9 @@ fn an_explicit_option_wins_without_reading_an_invalid_checkout_default() {
         refused["refused"],
         ".zodchi/verify.json.projectLevel: expected prototype, working, production, or enterprise."
     );
-    let flows = f.root().join("zodchi/flows");
+    let flows = f.root().join("zodchi").join("flows");
     assert!(!flows.exists() || fs::read_dir(&flows).unwrap().next().is_none());
-    assert!(!f.root().join("codex/fake-turns.jsonl").exists());
+    assert!(!f.root().join("codex").join("fake-turns.jsonl").exists());
 
     let waiting = f
         .invoke(&[

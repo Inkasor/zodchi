@@ -4,6 +4,9 @@ pub fn status(id: &str) -> Result<Exit> {
     let mut exit = journal::status(id, registry::status_hooks())?;
     crate::runs::discard_stale_receipt(id, &mut exit.result)?;
     let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if let Ok(Some(level)) = zodchi_flow_engine::journal::read_project_level(&run) {
+        exit.result["projectLevel"] = json!(level.as_str());
+    }
     let events = journal.snapshot()?;
     add_check_slot_skips(&events, &mut exit.result);
     if exit.result["status"] == "waiting" {
@@ -104,6 +107,9 @@ pub(crate) fn describe_run(
     result: Option<&Value>,
     worker: Option<&Value>,
 ) {
+    if let Ok(Some(level)) = zodchi_flow_engine::journal::read_project_level(run) {
+        row["projectLevel"] = json!(level.as_str());
+    }
     let event = journal::last_state_event(records).unwrap_or(&Value::Null);
     add_check_slot_skips(records, row);
     if let Some(wait) = zodchi_flow_engine::external_wait::checkpoint(records) {
@@ -155,6 +161,9 @@ pub(super) fn single_line(value: &str) -> String {
 
 pub(crate) fn run_line(row: &Value) -> String {
     let mut columns = Vec::new();
+    if let Some(level) = row["projectLevel"].as_str() {
+        columns.push(format!("project level: {level}"));
+    }
     if let Some(label) = row["label"].as_str().filter(|label| !label.is_empty()) {
         columns.push(single_line(label));
     }

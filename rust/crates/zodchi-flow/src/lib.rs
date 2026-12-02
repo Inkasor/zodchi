@@ -114,7 +114,7 @@ pub fn environment_keys() -> impl Iterator<Item = &'static str> {
     .chain(checks::KEEP)
 }
 
-pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--detach]
+pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--detach] [--level <name>]
        zodchi flow code-package --args <file.json> --dry-run
        zodchi flow branch-review --args <file.json> --dry-run
        zodchi flow repo-audit --args <file.json> --dry-run
@@ -179,6 +179,7 @@ const RUN_FLAGS: &[(&str, &str)] = &[
     ("--rerun", "step"),
     ("--detach", "boolean"),
     ("--dry-run", "boolean"),
+    ("--level", "name"),
 ];
 
 const HELP_FLAGS: [&str; 2] = ["--help", "-h"];
@@ -360,8 +361,21 @@ pub fn starts_run(args: &[String]) -> bool {
     let Some((name, tail)) = args.split_first() else {
         return false;
     };
+    if !level_eligible(name, tail) {
+        return false;
+    }
+    let Ok((tail, _)) = take_project_level(tail) else {
+        return false;
+    };
+    if name == "wave" {
+        return matches!(tail.as_slice(), [run, _] if run == "run")
+            || matches!(tail.as_slice(), [run, _, detach] if run == "run" && detach == "--detach");
+    }
     if name == zodchi_flow_engine::verify::NAME {
-        return registry::verify_entry::starts_run(tail);
+        return registry::verify_entry::starts_run(&tail);
+    }
+    if video_research_start(name, &tail) {
+        return true;
     }
     // The launcher may predate workflows in the next release.
     if !name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -372,7 +386,7 @@ pub fn starts_run(args: &[String]) -> bool {
     {
         return false;
     }
-    run_options(tail).is_ok_and(|options| {
+    run_options(&tail).is_ok_and(|options| {
         options
             .file
             .is_some_and(|file| !file.is_empty() && !file.starts_with("--"))
@@ -380,6 +394,42 @@ pub fn starts_run(args: &[String]) -> bool {
             && options.rerun.is_none()
             && !options.dry_run
     })
+}
+
+fn video_research_start(name: &str, tail: &[String]) -> bool {
+    matches!(tail, [command, flag, _] if name == "video" && command == "research" && flag == "--args")
+}
+
+fn level_eligible(name: &str, tail: &[String]) -> bool {
+    let mut words = tail.iter();
+    let first = loop {
+        match words.next() {
+            Some(word) if word == "--level" => {
+                let value = words.next();
+                if name == "wave"
+                    && value
+                        .and_then(|name| zodchi_flow_engine::journal::ProjectLevel::from_name(name))
+                        .is_none()
+                {
+                    // Let take_project_level report the malformed option before wave dispatch.
+                    return true;
+                }
+            }
+            word => break word.map(String::as_str),
+        }
+    };
+    if name == "wave" {
+        return matches!(first, Some("run" | "resume"));
+    }
+    if command_help::is_control(name) {
+        return false;
+    }
+    !matches!(
+        (name, first),
+        ("video", Some("publish" | "stats"))
+            | ("voiceover", Some("voices" | "plan"))
+            | ("youtube-publish", Some("connect" | "whoami"))
+    )
 }
 
 /// Whether a Flow invocation requests help for the catalog, a command, or a wave subcommand.
@@ -394,7 +444,7 @@ pub fn requests_dry_run(args: &[String]) -> bool {
         match arg.as_str() {
             "--dry-run" => return true,
             "--args" | "--resume" | "--resume-approval" | "--rerun" | "--file"
-            | "--allow-files" | "--profile" | "--repo" | "--reason" | "--only" => {
+            | "--allow-files" | "--profile" | "--repo" | "--reason" | "--only" | "--level" => {
                 options.next();
             }
             _ => {}
@@ -438,8 +488,10 @@ fn wave(args: &[String]) -> Result<Exit> {
             control::launch_wave,
             control::WAVE_HOOKS,
         ),
-        ["resume", id] => wave::reconcile_locked(id, control::WAVE_HOOKS),
-        ["resume", id, "--detach"] => control::resume_wave(id),
+        ["resume", id] => {
+            with_resumed_project_level(id, || wave::reconcile_locked(id, control::WAVE_HOOKS))
+        }
+        ["resume", id, "--detach"] => with_resumed_project_level(id, || control::resume_wave(id)),
         ["status", id] | ["status", id, "--json"] => wave::status(id),
         ["wait", id] => wave::wait(id, None),
         ["wait", id, "--timeout-min", minutes] => {
@@ -513,6 +565,23 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
             _ => command_help::usage_for(path).ok_or_else(|| GatewayError(USAGE.into())),
         };
     }
+    let eligible = level_eligible(name, &args[1..]);
+    let (tail, explicit) = if eligible {
+        take_project_level(&args[1..])?
+    } else {
+        (args[1..].to_vec(), None)
+    };
+    let mut cleaned = vec![name.clone()];
+    cleaned.extend(tail);
+    let args = cleaned.as_slice();
+    let name = &args[0];
+    if explicit.is_some()
+        && (run_options(&args[1..])
+            .is_ok_and(|options| options.resume.is_some() || options.rerun.is_some())
+            || (name == "wave" && args.get(1).is_none_or(|arg| arg != "run")))
+    {
+        return fail("--level is only for a new run.");
+    }
     if name == "land-package" {
         return zodchi_flow_code_package::land_package(&args[1..]);
     }
@@ -576,7 +645,16 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
             return Ok(exit);
         }
         [command, id] if command == "apply" => return zodchi_flow_code_package::apply(id),
-        [command, rest @ ..] if command == "wave" => return wave(rest),
+        [command, rest @ ..] if command == "wave" => {
+            if rest.first().is_some_and(|word| word == "run") {
+                let level = match resolve_project_level(explicit, std::path::Path::new(".")) {
+                    Ok(level) => level,
+                    Err(exit) => return Ok(exit),
+                };
+                return zodchi_flow_engine::journal::with_project_level(level, || wave(rest));
+            }
+            return wave(rest);
+        }
         [command, rest @ ..] if command == "integrate" => {
             return zodchi_flow_code_package::integrate(rest)
         }
@@ -586,9 +664,53 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
             return input::remark(id, file);
         }
         [command, id, rest @ ..] if command == "reply" => return input::reply(id, rest),
-        [command, id] if command == "_worker" => return control::worker(id, None),
-        [command, id, rerun] if command == "_worker" => return control::worker(id, Some(rerun)),
+        [command, id] if command == "_worker" => {
+            return with_resumed_project_level(id, || control::worker(id, None))
+        }
+        [command, id, rerun] if command == "_worker" => {
+            return with_resumed_project_level(id, || control::worker(id, Some(rerun)))
+        }
         _ => {}
+    }
+    if name == "verify" && registry::verify_entry::starts_run(&args[1..]) {
+        let given = args
+            .windows(2)
+            .find(|pair| pair[0] == "--args")
+            .map(|pair| read_args(&pair[1]))
+            .transpose()?;
+        let repo = given
+            .as_ref()
+            .and_then(|value| value["repo"].as_str())
+            .or_else(|| {
+                args.windows(2)
+                    .find(|pair| pair[0] == "--repo")
+                    .map(|pair| pair[1].as_str())
+            })
+            .unwrap_or(".");
+        let level = match resolve_project_level(explicit, std::path::Path::new(repo)) {
+            Ok(level) => level,
+            Err(exit) => return Ok(exit),
+        };
+        return zodchi_flow_engine::journal::with_project_level(level, || {
+            entry
+                .and_then(|entry| entry.special)
+                .and_then(|special| special(&args[1..]))
+                .expect("verify special")
+        });
+    }
+    if video_research_start(name, &args[1..]) {
+        let given = read_args(&args[3])?;
+        let repo = given["repo"].as_str().unwrap_or(".");
+        let level = match resolve_project_level(explicit, std::path::Path::new(repo)) {
+            Ok(level) => level,
+            Err(exit) => return Ok(exit),
+        };
+        return zodchi_flow_engine::journal::with_project_level(level, || {
+            entry
+                .and_then(|entry| entry.special)
+                .and_then(|special| special(&args[1..]))
+                .expect("video research special")
+        });
     }
     if let Some(result) = entry
         .and_then(|entry| entry.special)
@@ -612,14 +734,16 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
     let given = file.map(read_args).transpose()?;
     let approval = resume_approval.map(read_args).transpose()?;
     match (resume, given) {
-        (Some(id), given) => control::resume_with_approval(
-            name,
-            id,
-            given.as_ref(),
-            approval.as_ref(),
-            rerun,
-            detach,
-        ),
+        (Some(id), given) => with_resumed_project_level(id, || {
+            control::resume_with_approval(
+                name,
+                id,
+                given.as_ref(),
+                approval.as_ref(),
+                rerun,
+                detach,
+            )
+        }),
         (None, Some(given)) => {
             if rerun.is_some() {
                 return fail("--rerun goes with --resume <run-id>");
@@ -628,10 +752,76 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
                 let preview = preview.ok_or_else(|| GatewayError(unsupported_preview()))?;
                 return preview(&given);
             }
+            let repo = given["repo"].as_str().unwrap_or(".");
+            let level = match resolve_project_level(explicit, std::path::Path::new(repo)) {
+                Ok(level) => level,
+                Err(exit) => return Ok(exit),
+            };
             let launch = detach.then_some(control::launch_start as boundary::Launch);
-            let exit = registry::start(entry, &given, launch)?;
+            let exit = zodchi_flow_engine::journal::with_project_level(level, || {
+                registry::start(entry, &given, launch)
+            })?;
             Ok(cleanup::after_run(exit))
         }
         (None, None) => fail(USAGE),
     }
+}
+
+fn take_project_level(
+    tail: &[String],
+) -> Result<(Vec<String>, Option<zodchi_flow_engine::journal::ProjectLevel>)> {
+    let mut rest = Vec::new();
+    let mut level = None;
+    let mut words = tail.iter();
+    while let Some(word) = words.next() {
+        if word == "--level" {
+            if level.is_some() {
+                return fail("--level may be given only once.");
+            }
+            level = Some(
+                words
+                    .next()
+                    .and_then(|name| zodchi_flow_engine::journal::ProjectLevel::from_name(name))
+                    .ok_or_else(|| {
+                        GatewayError(
+                            "--level: expected prototype, working, production, or enterprise."
+                                .into(),
+                        )
+                    })?,
+            );
+        } else {
+            rest.push(word.clone());
+            if matches!(
+                word.as_str(),
+                "--args" | "--resume" | "--resume-approval" | "--rerun" | "--repo" | "--only"
+            ) {
+                if let Some(value) = words.next() {
+                    rest.push(value.clone());
+                }
+            }
+        }
+    }
+    Ok((rest, level))
+}
+
+fn resolve_project_level(
+    level: Option<zodchi_flow_engine::journal::ProjectLevel>,
+    repo: &std::path::Path,
+) -> std::result::Result<Option<zodchi_flow_engine::journal::ProjectLevel>, Exit> {
+    if level.is_some() {
+        return Ok(level);
+    }
+    zodchi_flow_engine::verify::checkout_project_level(repo).map_err(|error| Exit {
+        code: 2,
+        result: json!({ "refused": error.0 }),
+    })
+}
+
+fn with_resumed_project_level<T>(id: &str, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    let config = zodchi_core::config::Config::new(None)?;
+    let Ok((_, run)) = journal::Journal::open(&config.home, id) else {
+        return operation();
+    };
+    let level = zodchi_flow_engine::journal::read_project_level(&run)?;
+    zodchi_flow_engine::journal::with_project_level(level, operation)
 }

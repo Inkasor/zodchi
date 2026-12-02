@@ -34,7 +34,34 @@ const CONFIG_FIELDS: &[&str] = &[
     "writerEnv",
     "writerBlockedTools",
     "levels",
+    "projectLevel",
 ];
+
+pub fn checkout_project_level(repo: &Path) -> Result<Option<crate::journal::ProjectLevel>> {
+    let bytes = match std::fs::read(repo.join(CONFIG)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return fail("Cannot read .zodchi/verify.json for the project level."),
+    };
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| GatewayError(".zodchi/verify.json must be a JSON object.".into()))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| GatewayError(".zodchi/verify.json must be a JSON object.".into()))?;
+    let Some(level) = object.get("projectLevel") else {
+        return Ok(None);
+    };
+    level
+        .as_str()
+        .and_then(crate::journal::ProjectLevel::from_name)
+        .map(Some)
+        .ok_or_else(|| {
+            GatewayError(
+                ".zodchi/verify.json.projectLevel: expected prototype, working, production, or enterprise."
+                    .into(),
+            )
+        })
+}
 
 #[derive(Clone, Copy)]
 pub enum Selection {

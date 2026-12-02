@@ -236,18 +236,27 @@ fn run_call_with_submit(
     let mut retries = intents.len().saturating_sub(1) as u32;
     let file = format!("requests/{}.json", slug(&base));
     let (mut key, stored, guard, mut fresh) = if let Some(request) = &exact {
-        journal.write_value(&file, request.body).map_err(infra)?;
+        let mut stored = request.body.clone();
+        let mut prompt = stored["prompt"].as_str().unwrap_or_default().to_string();
+        project_level_prompt(journal, cfg, role, &mut prompt)?;
+        if prompt.len() > LIMIT_PROMPT {
+            return Err(CallError::Context {
+                bytes: prompt.len(),
+            });
+        }
+        stored["prompt"] = json!(prompt);
+        journal.write_value(&file, &stored).map_err(infra)?;
         journal
             .append(json!({
                 "kind": "intent", "step": step, "round": round, "attempt": attempt,
-                "effect": "gateway job", "digest": request.digest, "key": request.key,
+                "effect": "gateway job", "digest": sha256_hex(stored.to_string()), "key": request.key,
                 "request": file, "role": role, "model": pick.model, "effort": pick.effort,
                 "executor": exec.name(), "pinSeq": request.pin_seq,
             }))
             .map_err(infra)?;
         (
             request.key.to_string(),
-            (*request.body).clone(),
+            stored,
             Value::Null,
             true,
         )
@@ -285,7 +294,9 @@ fn run_call_with_submit(
             .then(|| {
                 let run = journal
                     .read_value("run.json")
-                    .ok_or_else(|| GatewayError("The run pin is missing.".into()))?;
+                    .ok_or_else(|| {
+                        GatewayError("Cannot read run.json for project-level guidance.".into())
+                    })?;
                 let variable = browser.and_then(|pin| pin["variable"].as_str());
                 WriterSettings::from_pin(&run["verificationPlan"], variable)
             })
@@ -304,10 +315,11 @@ fn run_call_with_submit(
             );
         }
         prompt.push_str(&suffix);
-        let prompt = match scrub {
+        let mut prompt = match scrub {
             Some(scrub) => scrub(&prompt),
             None => prompt,
         };
+        project_level_prompt(journal, cfg, role, &mut prompt)?;
         if prompt.len() > LIMIT_PROMPT {
             return Err(CallError::Context {
                 bytes: prompt.len(),
@@ -654,6 +666,86 @@ fn run_call_with_submit(
         journal.append(done).map_err(infra)?;
         return Ok(Step::Done(data));
     }
+}
+
+fn project_level_prompt(
+    journal: &Journal,
+    cfg: &Config,
+    role: &str,
+    prompt: &mut String,
+) -> std::result::Result<(), CallError> {
+    let stop = |reason: String| CallError::Stop {
+        at: "infrastructure".into(),
+        reason,
+    };
+    let run = journal
+        .read_value("run.json")
+        .ok_or_else(|| stop("Cannot read run.json for project-level guidance.".into()))?;
+    let Some(level) = crate::journal::read_project_level(&run).map_err(|e| stop(e.0))? else {
+        return Ok(());
+    };
+    let stem = if role.to_ascii_lowercase().ends_with(".json") {
+        Path::new(role)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+    } else {
+        Some(role)
+    };
+    let Some(stem) = stem.filter(|stem| {
+        !stem.is_empty()
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }) else {
+        return Ok(());
+    };
+    let Some(dir) = zodchi_core::role::role_dirs(cfg).pop() else {
+        return Ok(());
+    };
+    let text = match std::fs::read_to_string(dir.join(format!("{stem}.levels.md"))) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(stop("Project-level guidance is unavailable or invalid.".into())),
+    };
+    if let Some(paragraph) = level_paragraph(&text, level).map_err(|e| stop(e.0))? {
+        prompt.push_str(&format!(
+            "\n\n<zodchi-project-level>\nProject level: {}\n{}\n</zodchi-project-level>",
+            level.as_str(),
+            paragraph
+        ));
+    }
+    Ok(())
+}
+
+fn level_paragraph(
+    text: &str,
+    level: crate::journal::ProjectLevel,
+) -> std::result::Result<Option<&str>, GatewayError> {
+    let invalid = || GatewayError("Project-level guidance is unavailable or invalid.".into());
+    let mut seen = std::collections::HashSet::new();
+    let mut current = None;
+    let mut selected = None;
+    let mut has_line = false;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(name) = line.strip_prefix("## ") {
+            let section = crate::journal::ProjectLevel::from_name(name).ok_or_else(invalid)?;
+            if !seen.insert(name) {
+                return Err(invalid());
+            }
+            current = Some(section);
+            has_line = false;
+        } else {
+            let section = current.ok_or_else(invalid)?;
+            if has_line || line.starts_with('#') {
+                return Err(invalid());
+            }
+            has_line = true;
+            if section == level {
+                selected = Some(line);
+            }
+        }
+    }
+    Ok(selected)
 }
 
 #[cfg(test)]

@@ -26,6 +26,73 @@ pub struct Journal {
     events: Vec<Value>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectLevel {
+    Prototype,
+    Working,
+    Production,
+    Enterprise,
+}
+
+impl ProjectLevel {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "prototype" => Some(Self::Prototype),
+            "working" => Some(Self::Working),
+            "production" => Some(Self::Production),
+            "enterprise" => Some(Self::Enterprise),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prototype => "prototype",
+            Self::Working => "working",
+            Self::Production => "production",
+            Self::Enterprise => "enterprise",
+        }
+    }
+}
+
+pub fn read_project_level(run: &Value) -> Result<Option<ProjectLevel>> {
+    let Some(value) = run
+        .get("inputs")
+        .and_then(|inputs| inputs.get("projectLevel"))
+    else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(ProjectLevel::from_name)
+        .map(Some)
+        .ok_or_else(|| {
+            GatewayError(
+                "run.json inputs.projectLevel: expected prototype, working, production, or enterprise."
+                    .into(),
+            )
+        })
+}
+
+thread_local! {
+    static LAUNCH_PROJECT_LEVEL: std::cell::Cell<Option<ProjectLevel>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct RestoreProjectLevel(Option<ProjectLevel>);
+
+impl Drop for RestoreProjectLevel {
+    fn drop(&mut self) {
+        LAUNCH_PROJECT_LEVEL.with(|level| level.set(self.0));
+    }
+}
+
+pub fn with_project_level<T>(level: Option<ProjectLevel>, start: impl FnOnce() -> T) -> T {
+    let old = LAUNCH_PROJECT_LEVEL.with(|slot| slot.replace(level));
+    let _restore = RestoreProjectLevel(old);
+    start()
+}
+
 // A durable journal event that can be written while events.jsonl is held by the worker.
 pub const SHUTDOWN_REQUEST: &str = "shutdown-request.json";
 pub const PENDING_REMARKS: &str = "pending-remarks";
@@ -566,12 +633,14 @@ impl Journal {
         fs::create_dir(&dir)
             .map_err(|e| GatewayError(format!("Cannot make the journal {}: {e}", dir.display())))?;
         fs::File::create(dir.join("events.jsonl"))?.sync_all()?;
-        let pinned = zodchi_core::config::dev_build_commit(home).map(|commit| {
-            let mut run = run.clone();
-            run["buildCommit"] = json!(commit);
-            run
-        });
-        write_json_atomic(&dir.join("run.json"), pinned.as_ref().unwrap_or(run))?;
+        let mut pinned = run.clone();
+        if let Some(commit) = zodchi_core::config::dev_build_commit(home) {
+            pinned["buildCommit"] = json!(commit);
+        }
+        if let Some(level) = LAUNCH_PROJECT_LEVEL.with(|slot| slot.get()) {
+            pinned["inputs"]["projectLevel"] = json!(level.as_str());
+        }
+        write_json_atomic(&dir.join("run.json"), &pinned)?;
         if run["workflow"] == WORKFLOW {
             crate::cleanup::note_package_home(home, id);
         }
