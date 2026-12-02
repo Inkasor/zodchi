@@ -182,7 +182,7 @@ pub(super) fn open_check_slot() -> Result<Vec<SlotFiles>> {
 pub(super) fn open_default_check_slot() -> Result<Vec<SlotFiles>> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    // Always take the per-user lock first, including when this token can write to ProgramData.
+    // Always take the per-user lock first, including when this account may write to ProgramData.
     let local = slot_directory("LOCALAPPDATA").ok_or_else(|| {
         GatewayError("The per-user check slot requires LOCALAPPDATA to be set.".into())
     })?;
