@@ -7,7 +7,7 @@ pub use named::NamedPhase;
 use super::{parse_config, Args, Git, Plan, ProjectPaths, ProjectSettings, WriterSettings, CONFIG};
 use crate::checks::TimedCheck;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use zodchi_core::util::{fail, GatewayError, Result};
 
@@ -465,7 +465,10 @@ impl Policy {
             ))
         })?;
         let config = read_config(git, &blob)?;
-        let (policy, plan) = Self::load(git, trust, seed, blob, &config, args, paths)?;
+        let (policy, mut plan) = Self::load(git, trust, seed, blob, &config, args, paths)?;
+        if run["verificationPlan"].get("checkEnvTemplate").is_none() {
+            plan.check_env_template = None;
+        }
         if run["verificationPolicy"] != policy.pin() || run["verificationPlan"] != plan.to_json() {
             return fail(format!("The pinned {MODE} verification policy or package plan is missing or differs from {CONFIG} at {trust}."));
         }
@@ -498,7 +501,10 @@ impl Policy {
         policy.verify_names.clone_from(&args.verify_names);
         let mut plan = Plan::from_commands(vec![], checks, vec![]);
         plan.check_source = PACKAGE_SOURCE;
-        plan.project = ProjectSettings::configured(config, &paths.cache)?;
+        let mut template = BTreeMap::new();
+        plan.project =
+            ProjectSettings::configured_retaining(config, &paths.cache, Some(&mut template))?;
+        plan.check_env_template = Some(template);
         let browser = args.browser.as_ref().map(|(name, _)| name.as_str());
         let writer = WriterSettings::configured(config, &paths.cache, browser)?;
         if args.agent {
