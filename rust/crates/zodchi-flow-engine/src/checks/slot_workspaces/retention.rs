@@ -19,6 +19,9 @@ impl CheckSlot {
             return fail("At least one check slot directory is required.");
         }
         let home = fs::canonicalize(home)?;
+        if !ordinary_directory(&fs::symlink_metadata(&home)?) {
+            return fail(format!("Unsafe home directory: {}", home.display()));
+        }
         let now_ms = now
             .duration_since(UNIX_EPOCH)
             .map_err(|error| GatewayError(error.to_string()))?
@@ -26,12 +29,15 @@ impl CheckSlot {
         let managed = LANE_ROOTS.map(|name| home.join(name));
         let mut dirs = Vec::new();
         for dir in selected_slot_dirs {
-            let selected = resolve_selection(dir)?;
-            if let Some(root) = managed.iter().find(|root| paths_overlap(&selected, root)) {
+            let selected = resolve_selection(dir)
+                .map_err(|error| GatewayError(format!("{}: {error}", dir.display())))?;
+            if let Some(root) = managed_root(&home, &selected)
+                .map_err(|error| GatewayError(format!("{}: {error}", dir.display())))?
+            {
                 return fail(format!(
-                    "Check slot directory {} overlaps {}",
+                    "Check slot directory {} is inside managed retention root {}",
                     selected.display(),
-                    root.display()
+                    home.join(root).display()
                 ));
             }
             dirs.push(selected);
@@ -85,20 +91,78 @@ impl CheckSlot {
 }
 
 fn resolve_selection(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::Component;
+
+        let mut ancestor = path;
+        while let Err(error) = fs::symlink_metadata(ancestor) {
+            if error.kind() != ErrorKind::NotFound {
+                break;
+            }
+            let Some(Component::Normal(name)) = ancestor.components().next_back() else {
+                break;
+            };
+            let chars: Vec<_> = name.encode_wide().collect();
+            if chars.contains(&(b':' as u16)) || matches!(chars.last(), Some(46 | 32)) {
+                return fail(format!("Ambiguous selection: {}", path.display()));
+            }
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            ancestor = parent;
+        }
+        let mut components = path.components();
+        while let Some(component) = components.next_back() {
+            if component == Component::ParentDir {
+                let prefix = components.as_path();
+                let prefix = if prefix.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    prefix
+                };
+                let resolved = fs::canonicalize(prefix)?;
+                if !ordinary_directory(&fs::symlink_metadata(&resolved)?) {
+                    return fail(format!("Ambiguous selection: {}", path.display()));
+                }
+            }
+        }
+    }
     let absolute = std::path::absolute(path)?;
+    // Rebuild from components to remove trailing separators without cancelling parents.
+    #[cfg(not(windows))]
+    let absolute: PathBuf = absolute.components().collect();
     let mut ancestor = absolute.as_path();
     let mut missing = Vec::new();
     loop {
         match fs::symlink_metadata(ancestor) {
             Ok(_) => {
                 let mut resolved = fs::canonicalize(ancestor)?;
+                if !ordinary_directory(&fs::symlink_metadata(&resolved)?) {
+                    return fail(format!("Unsafe directory: {}", resolved.display()));
+                }
                 for component in missing.iter().rev() {
                     resolved.push(component);
                 }
                 return Ok(resolved);
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                let name = ancestor.file_name().ok_or(error)?;
+                let component = ancestor.components().next_back().ok_or(error)?;
+                let std::path::Component::Normal(name) = component else {
+                    return fail(format!("Ambiguous selection: {}", path.display()));
+                };
+                if !Path::new(name).components().eq([component]) {
+                    return fail(format!("Ambiguous selection: {}", path.display()));
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    let chars: Vec<_> = name.encode_wide().collect();
+                    if chars.contains(&(b':' as u16)) || matches!(chars.last(), Some(46 | 32)) {
+                        return fail(format!("Ambiguous selection: {}", path.display()));
+                    }
+                }
                 missing.push(name);
                 ancestor = ancestor
                     .parent()
@@ -109,22 +173,78 @@ fn resolve_selection(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    // If all components of the shorter path match, it contains the longer one.
-    left.components().zip(right.components()).all(|(a, b)| {
-        #[cfg(windows)]
-        {
-            same_windows_name(a.as_os_str(), b.as_os_str())
+fn managed_root(home: &Path, selected: &Path) -> Result<Option<&'static str>> {
+    let depth = home.components().count();
+    let Some(candidate) = selected
+        .ancestors()
+        .find(|path| path.components().count() == depth + 1)
+    else {
+        return Ok(None);
+    };
+    let Some(prefix) = candidate.parent() else {
+        return Ok(None);
+    };
+    if !same_home_prefix(home, prefix)? {
+        return Ok(None);
+    }
+    let Some(name) = candidate.file_name() else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        let bytes = name.as_encoded_bytes();
+        if !bytes.is_ascii() {
+            return fail(format!("Ambiguous name under home: {}", candidate.display()));
         }
-        #[cfg(not(windows))]
-        {
-            a == b
+        Ok(LANE_ROOTS
+            .into_iter()
+            .find(|root| bytes.eq_ignore_ascii_case(root.as_bytes())))
+    }
+    #[cfg(windows)]
+    {
+        for root in LANE_ROOTS {
+            if same_windows_name(name, std::ffi::OsStr::new(root))? {
+                return Ok(Some(root));
+            }
         }
-    })
+        Ok(None)
+    }
+}
+
+#[cfg(unix)]
+fn same_home_prefix(home: &Path, prefix: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    if home == prefix {
+        return Ok(true);
+    }
+    let home_meta = fs::symlink_metadata(home)?;
+    let prefix_meta = match fs::symlink_metadata(prefix) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(ordinary_directory(&home_meta)
+        && ordinary_directory(&prefix_meta)
+        && home_meta.dev() == prefix_meta.dev()
+        && home_meta.ino() == prefix_meta.ino())
 }
 
 #[cfg(windows)]
-fn same_windows_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+fn same_home_prefix(home: &Path, prefix: &Path) -> Result<bool> {
+    let mut left = home.components();
+    let mut right = prefix.components();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(a), Some(b)) if same_windows_name(a.as_os_str(), b.as_os_str())? => {}
+            (None, None) => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn same_windows_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> Result<bool> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -134,12 +254,15 @@ fn same_windows_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     }
 
     if a == b {
-        return true;
+        return Ok(true);
     }
     let a: Vec<_> = a.encode_wide().chain([0]).collect();
     let b: Vec<_> = b.encode_wide().chain([0]).collect();
-    // Both buffers are NUL-terminated. CSTR_EQUAL is 2.
-    unsafe { compare(a.as_ptr(), -1, b.as_ptr(), -1, 1) == 2 }
+    let result = unsafe { compare(a.as_ptr(), -1, b.as_ptr(), -1, 1) };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(result == 2)
 }
 
 fn list_dir(home: &Path, path: &Path) -> Result<Vec<PathBuf>> {
