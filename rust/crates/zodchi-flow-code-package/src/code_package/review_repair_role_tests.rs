@@ -239,3 +239,21 @@ fn read_back_and_repin_refuse_partial_or_corrupt_saved_pins() {
         assert_eq!(actual, before);
     }
 }
+
+#[test]
+fn shipped_ordinary_package_uses_the_selected_writing_and_review_efforts() {
+    let shipped: Value = serde_json::from_str(include_str!("../../../../../models.json")).unwrap();
+    let roles = &shipped["roles"];
+    for (role, model, effort) in [
+        ("writer", "gpt-6.1-terra", "low"),
+        ("reviewer", "gpt-6.2-sol", "xhigh"),
+        ("architect", "gpt-6.2-astra", "high"),
+        ("repairConfirmer", "gpt-6.1-terra", "xhigh"),
+    ] {
+        assert_eq!(
+            roles[role]["candidates"][0],
+            json!({"provider": "codex", "model": model, "effort": effort}),
+            "{role}"
+        );
+    }
+}

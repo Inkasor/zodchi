@@ -255,7 +255,7 @@ Adding paths requires a new package with those paths declared, or an explicit ap
 On resume, Flow checks the added paths for conflicting claims and drift before applying the recorded result.
 The agent writer requires the local gateway. Either chat client can start it.
 
-The distribution's role table ships Terra 6.1 `xhigh` and Sol `high` for ordinary code packages. Existing
+The distribution's role table ships Terra 6.1 `low` for writers and Sol 6.2 `xhigh` for reviewers of ordinary code packages. Existing
 user-owned role tables keep their choices. A run's `models` override can request a one-off expert.
 
 The committed `.zodchi/verify.json` can declare default `checks` and `verify` command lists. Explicit package

@@ -31,10 +31,10 @@ those selections. Use `zodchi flow status <run-id>` to check the run's picks.
 
 | Use | Role | Default |
 | --- | --- | --- |
-| Code package with tools and brief writing | `writer` | Terra 6.1 `xhigh` |
+| Code package with tools and brief writing | `writer` | Terra 6.1 `low` |
 | Scenario selection and visual acceptance | `acceptor` | Terra 6.1 `medium` |
 | One-shot patch | `expertWriter` | Astra 6.2 `high` |
-| Independent package review | `reviewer` | Sol 6.2 `medium` |
+| Independent package review | `reviewer` | Sol 6.2 `xhigh` |
 | Research | `researcher` | Luna 6 `max` |
 | Architectural review | `architect` | Astra 6.2 `high` |
 
