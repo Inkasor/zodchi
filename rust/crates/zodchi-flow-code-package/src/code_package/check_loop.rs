@@ -1,4 +1,5 @@
 use super::*;
+use std::path::PathBuf;
 
 const FIX_INSTRUCTION: &str = "Repair the candidate on the named tree using the evidence below and check-failure.json. Do not run builds or checks, change their policy, or alter protected or frozen scenarios. If the evidence points outside your writable scope, report it as blocked.";
 
@@ -206,25 +207,105 @@ fn screened_shape<'a>(
     })
 }
 
+enum CheckOutputStyle {
+    OrdinaryFix,
+    Candidate,
+}
+
+fn attempt_output_places(
+    events: &[Value],
+    check_step: Option<&str>,
+    result: &Value,
+    mut base: Vec<(String, &'static str)>,
+    legacy: &[(String, &'static str); 2],
+    style: CheckOutputStyle,
+    resolve: impl FnOnce(&str, u32, &str) -> Result<[PathBuf; 2]>,
+) -> Result<Vec<(String, &'static str)>> {
+    let alias = match style {
+        CheckOutputStyle::OrdinaryFix => "<tmp>",
+        CheckOutputStyle::Candidate => "<candidate>",
+    };
+    if result["evidence"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        let mut matches = events.iter().filter(|event| {
+            event["kind"] == "done"
+                && event["result"] == *result
+                && check_step.is_none_or(|step| event["step"] == step)
+        });
+        let receipt = matches
+            .next()
+            .ok_or_else(|| GatewayError("Invalid check output receipt.".into()))?;
+        if matches.next().is_some() {
+            return fail("Invalid check output receipt.");
+        }
+        let step = receipt["step"]
+            .as_str()
+            .filter(|step| !step.is_empty())
+            .ok_or_else(|| GatewayError("Invalid check output receipt.".into()))?;
+        let tree = result["tree"]
+            .as_str()
+            .filter(|tree| !tree.is_empty())
+            .ok_or_else(|| GatewayError("Invalid check output receipt.".into()))?;
+        let attempt = receipt["attempt"]
+            .as_u64()
+            .and_then(|attempt| u32::try_from(attempt).ok())
+            .ok_or_else(|| GatewayError("Invalid check output receipt.".into()))?;
+        let [parent, cache] = resolve(step, attempt, tree)?;
+        let actual = [
+            (parent.display().to_string(), "<check-workspace>"),
+            (cache.display().to_string(), "<cache>"),
+        ];
+        if &actual != legacy {
+            let mut places = vec![
+                (parent.join("checkout").display().to_string(), alias),
+                actual[0].clone(),
+                actual[1].clone(),
+            ];
+            places.extend(base);
+            return Ok(places);
+        }
+    }
+    if let Some(checkout) = result["checkout"].as_str() {
+        base.push((checkout.to_string(), alias));
+    }
+    Ok(base)
+}
+
 impl Run {
+    fn check_result_output_places(
+        &self,
+        check_step: Option<&str>,
+        result: &Value,
+        style: CheckOutputStyle,
+    ) -> Result<Vec<(String, &'static str)>> {
+        attempt_output_places(
+            self.journal.events(),
+            check_step,
+            result,
+            self.private_places(),
+            &self.check_paths.private_places(),
+            style,
+            |step, attempt, tree| {
+                self.check_paths
+                    .recorded_check_paths(&self.journal, step, attempt, tree)
+            },
+        )
+    }
+
     fn check_failure_prose(
         &self,
         result: &Value,
         scrubber: &Scrubber,
         budget: usize,
         expert: bool,
+        places: &[(String, &str)],
     ) -> String {
-        let mut places = self.private_places();
-        if let Some(checkout) = result["checkout"].as_str() {
-            places.push((
-                checkout.to_string(),
-                if expert { "<candidate>" } else { "<tmp>" },
-            ));
-        }
         let clean = |raw: &str| {
             let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
             let redacted = Scrubber::redact_lines(raw, &withheld);
-            let mut text = scrubber.text(&checks::sanitize(&redacted, &places), &places);
+            let mut text = scrubber.text(&checks::sanitize(&redacted, places), places);
             if raw.ends_with('\n') && !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -285,11 +366,10 @@ impl Run {
             .sum();
         let budget = (24 * 1024 / count.max(1)).min(4096);
         let mut lines = Vec::new();
+        let mut last_places = self.private_places();
         for (step, result) in history {
-            let mut places = self.private_places();
-            if let Some(checkout) = result["checkout"].as_str() {
-                places.push((checkout.to_string(), "<candidate>"));
-            }
+            let places =
+                self.check_result_output_places(None, result, CheckOutputStyle::Candidate)?;
             let clean = |raw: &str| {
                 let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
                 let redacted = Scrubber::redact_lines(raw, &withheld);
@@ -314,16 +394,11 @@ impl Run {
             } else {
                 lines.push("Initial failed checks:".into());
             }
-            lines.push(self.check_failure_prose(result, &scrubber, budget, true));
+            lines.push(self.check_failure_prose(result, &scrubber, budget, true, &places));
+            last_places = places;
         }
         if let Some(direction) = direction {
-            let mut places = self.private_places();
-            if let Some(checkout) = history
-                .last()
-                .and_then(|(_, result)| result["checkout"].as_str())
-            {
-                places.push((checkout.to_string(), "<candidate>"));
-            }
+            let places = last_places;
             let withheld: Vec<_> = scrubber.input_withholdings(direction).collect();
             let redacted = Scrubber::redact_lines(direction, &withheld);
             lines.push(format!(
@@ -400,10 +475,8 @@ impl Run {
             ])
             .to_string(),
         );
-        let mut places = self.private_places();
-        if let Some(checkout) = result["checkout"].as_str() {
-            places.push((checkout.to_string(), "<candidate>"));
-        }
+        let places =
+            self.check_result_output_places(Some(checkpoint), result, CheckOutputStyle::Candidate)?;
         let scrubber = Scrubber::new(&self.cfg)?;
         let clean = |raw: &str| {
             let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
@@ -543,15 +616,23 @@ impl Run {
             } else {
                 let scrubber = Scrubber::new(&self.cfg);
                 let scrubber = self.infra(&step, scrubber)?;
+                let places = self.check_result_output_places(
+                    Some(&checkpoint),
+                    &res,
+                    CheckOutputStyle::OrdinaryFix,
+                );
+                let places = self.infra(&step, places)?;
                 failure_text = format!(
                     "{FIX_INSTRUCTION}\n\n{}",
-                    self.check_failure_prose(&res, &scrubber, 8 * 1024, false)
+                    self.check_failure_prose(&res, &scrubber, 8 * 1024, false, &places)
                 );
                 if let Some(direction) = grant.and_then(|event| event["fixDirection"].as_str()) {
-                    let mut places = self.private_places();
-                    if let Some(checkout) = res["checkout"].as_str() {
-                        places.push((checkout.to_string(), "<candidate>"));
-                    }
+                    let places = self.check_result_output_places(
+                        Some(&checkpoint),
+                        &res,
+                        CheckOutputStyle::Candidate,
+                    );
+                    let places = self.infra(&step, places)?;
                     let withheld: Vec<_> = scrubber.input_withholdings(direction).collect();
                     let redacted = Scrubber::redact_lines(direction, &withheld);
                     failure_text.push_str(&format!(
@@ -596,14 +677,18 @@ impl Run {
             {
                 let scrubber = Scrubber::new(&self.cfg);
                 let scrubber = self.infra(&step, scrubber)?;
-                let mut old_places = self.private_places();
-                if let Some(checkout) = res["checkout"].as_str() {
-                    old_places.push((checkout.to_string(), "<candidate>"));
-                }
-                let mut next_places = self.private_places();
-                if let Some(checkout) = next["checkout"].as_str() {
-                    next_places.push((checkout.to_string(), "<candidate>"));
-                }
+                let old_places = self.check_result_output_places(
+                    Some(&checkpoint),
+                    &res,
+                    CheckOutputStyle::Candidate,
+                );
+                let old_places = self.infra(&step, old_places)?;
+                let next_places = self.check_result_output_places(
+                    Some(&check_name),
+                    &next,
+                    CheckOutputStyle::Candidate,
+                );
+                let next_places = self.infra(&step, next_places)?;
                 let old_shape =
                     screened_shape(&res, &self.journal.file("logs"), &old_places, &scrubber);
                 let next_shape =

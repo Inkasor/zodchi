@@ -366,15 +366,6 @@ impl Run {
             return Ok(result);
         }
         let attempt = self.attempt(step);
-        let slot = checks::CheckSlot::acquire_for(
-            &self.cfg.home,
-            &mut self.journal,
-            step,
-            attempt,
-            &self.check_paths,
-        );
-        let mut slot = self.infra(step, slot)?;
-        self.reap_checks(step)?;
         let prior_runs = self
             .journal
             .events()
@@ -419,25 +410,20 @@ impl Run {
                 ),
             },
         };
-        let run = if let Some(selected) = &pre_review {
-            batch.run_with_pre_review(
-                &mut slot,
-                &mut self.journal,
-                &self.check_paths,
-                &self.verify_plan.project().cache,
-                &selected.checks,
-                |staging| self.git.checkout_for_checks(&tree, staging),
-            )
-        } else {
-            batch.run(
-                &mut slot,
-                &mut self.journal,
-                &self.check_paths,
-                &self.verify_plan.project().cache,
-                |staging| self.git.checkout_for_checks(&tree, staging),
-            )
-        };
-        let (checkout, evidence) = match self.infra(step, run)? {
+        let run = batch.run_admitted(
+            &self.cfg.home,
+            &mut self.journal,
+            &self.check_paths,
+            &self.verify_plan.project().cache,
+            Some(&self.verify_plan),
+            (&[], &[]),
+            pre_review
+                .as_ref()
+                .map_or(&[][..], |selection| selection.checks.as_slice()),
+            |staging| self.git.checkout_for_checks(&tree, staging),
+        );
+        let (outcome, _) = self.infra(step, run)?;
+        let (checkout, evidence) = match outcome {
             checks::CheckOutcome::Finished { checkout, evidence } => (checkout, evidence),
             checks::CheckOutcome::Unknown(why) => {
                 self.halt_infra(step, format!("unknown outcome at {step}"), why);
