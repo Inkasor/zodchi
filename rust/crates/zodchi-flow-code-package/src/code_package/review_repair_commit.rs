@@ -963,7 +963,11 @@ fn read_commit_records(journal: &Journal, step: &str, round: u32) -> Result<RrCo
     Ok(records)
 }
 
-fn verify_commit_order(records: &RrCommitRecords, intent: &Value, permits_plan: bool) -> Result<()> {
+fn verify_commit_order(
+    records: &RrCommitRecords,
+    intent: &Value,
+    permits_plan: bool,
+) -> Result<()> {
     let intent_seq = seq(intent);
     let digest = &intent["digest"];
     let invalid_plan = records.plan.as_ref().is_some_and(|p| {
@@ -1071,12 +1075,11 @@ pub(super) fn rr_inspect_saved_commit(
             let stage_tip = direct_ref(stage, input.branch)?;
             let pin = direct_ref(destination, &pin_ref)?;
             let pin_step = format!("rr pin isolated {}", episode.round);
-            let pin_records = journal.events().iter().any(|e| {
-                e["step"] == pin_step && (e["kind"] == "intent" || e["kind"] == "done")
-            });
-            if stage_tip.as_deref() != Some(episode.parent.as_str())
-                || pin.is_some()
-                || pin_records
+            let pin_records = journal
+                .events()
+                .iter()
+                .any(|e| e["step"] == pin_step && (e["kind"] == "intent" || e["kind"] == "done"));
+            if stage_tip.as_deref() != Some(episode.parent.as_str()) || pin.is_some() || pin_records
             {
                 return fail("Unrecorded repair publication.");
             }
@@ -1217,7 +1220,8 @@ pub(super) fn rr_inspect_saved_commit(
                 .ok_or_else(|| GatewayError("Missing repair commit.".into()))?;
             let receipt = binding.receipt(made, intent);
             if let Some(done) = &records.done {
-                let nested_done = nested_done.ok_or_else(|| GatewayError("Missing completed pin.".into()))?;
+                let nested_done =
+                    nested_done.ok_or_else(|| GatewayError("Missing completed pin.".into()))?;
                 if nested_done.seq >= seq(done) {
                     return fail("Invalid completed pin order.");
                 }

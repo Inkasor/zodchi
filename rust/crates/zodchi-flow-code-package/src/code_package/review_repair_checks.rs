@@ -330,8 +330,7 @@ fn verify_check_sources(
         key.apply_digest,
     ) || key.last_fix.is_some_and(|(seq, digest)| {
         !source(&rr_apply_fix_step(key.round, key.fixes_used), seq, digest)
-    })
-    {
+    }) {
         return fail("Repair check source receipt is missing or changed.");
     }
     if git.rev(&format!("{}^{{commit}}", key.parent))? != key.parent

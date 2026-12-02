@@ -320,9 +320,10 @@ fn classify_pin_saved(
         });
     }
     match saved.current.as_deref() {
-        Some(value) if value == commit => {
-            Ok(RrPublication::Published(RrPublicationProof { intent, receipt }))
-        }
+        Some(value) if value == commit => Ok(RrPublication::Published(RrPublicationProof {
+            intent,
+            receipt,
+        })),
         Some(_) => fail("Repair pin ref conflicts."),
         None => Ok(RrPublication::IntentOnly {
             intent,
@@ -367,9 +368,7 @@ pub(super) fn rr_pin(
             intent,
             expected: Some(result),
             ..
-        } => {
-            (result["commit"].as_str().unwrap_or("").to_string(), intent)
-        }
+        } => (result["commit"].as_str().unwrap_or("").to_string(), intent),
         RrPublication::Missing => {
             let commit = if saved.unchanged {
                 key.parent.to_string()
