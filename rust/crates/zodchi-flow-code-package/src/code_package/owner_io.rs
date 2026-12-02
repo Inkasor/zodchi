@@ -7,6 +7,10 @@ pub fn credits(
     max_chars: usize,
     max_bytes: usize,
 ) {
+    let gap_context = super::review_rounds::recorded_gap_context(events);
+    if !gap_context.is_empty() {
+        result["reviewGapContext"] = json!(gap_context);
+    }
     if let Some(credits) = gateway::credits_report(events, None) {
         result["credits"] = credits;
     }

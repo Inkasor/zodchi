@@ -34,3 +34,11 @@ no findings. For each gap, state what you could not establish and why. Set write
 can supply a test or other evidence within the package. Set it to false if the owner must decide or supply
 information. Keep the "what" wording when the same gap remains open in another review. Consider any owner
 decisions and material in owner-gap-reply.json. Use an empty gaps list when there are no gaps to report.
+
+<!-- gap-file-context -->
+
+For a gap that exact files from the checked candidate alone can settle, set writerCloseable to false
+when no writer work is needed and list every needed repository-relative path in candidateFiles.
+Use paths only, not symbols, patterns, excerpts or commands. Omit the field or use null if a run,
+judgment or other evidence is still needed. File-only gaps bypass writer work only in the owner-gap
+branch. Use automatic gap context attachments when reassessing and do not request supplied material again.

@@ -1,10 +1,24 @@
 use super::*;
+use super::review_rounds::gap_context_receipts;
 
 #[path = "automatic_context.rs"]
 mod automatic_context;
 #[path = "review_repair_request.rs"]
 pub(super) mod review_repair_request;
 pub(super) use automatic_context::plan_automatic_context;
+
+#[derive(Clone, Copy)]
+pub(super) enum GapReviewTrigger<'a> {
+    Initial,
+    Owner(&'a GapReply),
+    Automatic(u64),
+}
+
+pub(super) struct ReviewPromptInput<'a> {
+    pub(super) review_number: u32,
+    pub(super) trigger: GapReviewTrigger<'a>,
+    pub(super) staged_gap_context: Option<&'a Value>,
+}
 
 pub(super) fn check_package_review(review: &Value) -> std::result::Result<(), String> {
     check_review(review)?;
@@ -13,6 +27,10 @@ pub(super) fn check_package_review(review: &Value) -> std::result::Result<(), St
 
 pub(super) fn package_review_schema(reviewer: &Pick) -> Value {
     let mut schema = schema(REVIEW_SCHEMA);
+    schema["properties"]["gaps"]["items"]["properties"]
+        .as_object_mut()
+        .expect("gap schema properties")
+        .remove("candidateFiles");
     if reviewer.provider == "claude" {
         // The text executor validates locally before handing the answer to the package decoder.
         // Only the structured output request needs every property to be required.
@@ -26,6 +44,54 @@ pub(super) fn package_review_schema(reviewer: &Pick) -> Value {
             .retain(|field| field != "blocker");
     }
     schema
+}
+
+fn gap_file_review_schema(reviewer: &Pick, enabled: bool) -> Value {
+    if !enabled {
+        return package_review_schema(reviewer);
+    }
+    let mut result = schema(REVIEW_SCHEMA);
+    if reviewer.provider == "claude" {
+        result["required"]
+            .as_array_mut()
+            .expect("review schema required fields")
+            .retain(|field| field != "gaps");
+        result["properties"]["findings"]["items"]["required"]
+            .as_array_mut()
+            .expect("finding required fields")
+            .retain(|field| field != "blocker");
+    } else {
+        result["properties"]["gaps"]["items"]["required"]
+            .as_array_mut()
+            .expect("gap required fields")
+            .push(json!("candidateFiles"));
+    }
+    result
+}
+
+pub(super) fn gap_files_enabled(run: &Value) -> bool {
+    run["reviewGapContextVersion"].as_u64() == Some(1)
+}
+
+fn check_gap_file_review(review: &Value, enabled: bool) -> std::result::Result<(), String> {
+    let mut legacy = review.clone();
+    if let Some(gaps) = legacy.get_mut("gaps").and_then(Value::as_array_mut) {
+        for gap in gaps {
+            if let Some(files) = gap.as_object_mut().and_then(|fields| fields.remove("candidateFiles")) {
+                if !enabled {
+                    return Err("a gap has unexpected fields".into());
+                }
+                if !files.is_null()
+                    && files.as_array().is_none_or(|items| {
+                        items.is_empty() || items.len() > 8 || items.iter().any(|v| !v.is_string())
+                    })
+                {
+                    return Err("candidateFiles must be null or a list of one to eight paths".into());
+                }
+            }
+        }
+    }
+    check_package_review(&legacy)
 }
 
 pub(super) fn review_context(
@@ -78,7 +144,7 @@ fn review_context_with_limit(
     Ok(context)
 }
 
-fn valid_context_path(path: &str) -> bool {
+pub(super) fn valid_context_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains(['\\', ':'])
@@ -88,7 +154,7 @@ fn valid_context_path(path: &str) -> bool {
             .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
-fn safe_context(path: &str, text: &str, scrubber: &Scrubber, places: &[(String, &str)]) -> bool {
+pub(super) fn safe_context(path: &str, text: &str, scrubber: &Scrubber, places: &[(String, &str)]) -> bool {
     if !review_source::source_path(path)
         || scrubber.input_withholdings(path).next().is_some()
         || scrubber.text(path, places) != path
@@ -113,7 +179,7 @@ fn safe_context(path: &str, text: &str, scrubber: &Scrubber, places: &[(String, 
     omissions.is_empty()
 }
 
-fn blob_size(git: &Git, blob: &str) -> Result<usize> {
+pub(super) fn blob_size(git: &Git, blob: &str) -> Result<usize> {
     let format = git.run(&["rev-parse", "--show-object-format=storage"])?;
     let length = match format.trim() {
         "sha1" => 40,
@@ -133,7 +199,7 @@ fn blob_size(git: &Git, blob: &str) -> Result<usize> {
         .map_err(|_| GatewayError("Invalid owner review context receipt.".into()))
 }
 
-fn blob_text(git: &Git, blob: &str, size: usize) -> Result<String> {
+pub(super) fn blob_text(git: &Git, blob: &str, size: usize) -> Result<String> {
     let output = git.output(&["cat-file", "blob", blob], &[], None)?;
     if !output.status.success() || output.stdout.len() != size || output.stdout.contains(&0) {
         return fail("Invalid owner review context blob.");
@@ -142,7 +208,7 @@ fn blob_text(git: &Git, blob: &str, size: usize) -> Result<String> {
         .map_err(|_| GatewayError("Invalid owner review context blob.".into()))
 }
 
-fn owner_receipts(events: &[Value], before: Option<u64>) -> Result<Vec<(String, String)>> {
+pub(super) fn owner_receipts(events: &[Value], before: Option<u64>) -> Result<Vec<(String, String)>> {
     let mut receipts = Vec::new();
     let mut seen = HashSet::new();
     for event in events {
@@ -184,7 +250,7 @@ fn owner_receipts(events: &[Value], before: Option<u64>) -> Result<Vec<(String, 
     Ok(receipts)
 }
 
-fn load_owner_context(
+pub(super) fn load_owner_context(
     git: &Git,
     receipts: &[(String, String)],
     scrubber: &Scrubber,
@@ -215,111 +281,10 @@ pub(super) fn admit_owner_review_context(
     scrubber: &Scrubber,
     places: &[(String, &str)],
 ) -> Result<Value> {
-    let pin_error = || GatewayError("Reply needs a checked candidate pin to use --context.".into());
-    let candidate = waiting["candidate"]
-        .as_str()
-        .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(pin_error)?;
-    let repo = waiting["contextRepo"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(pin_error)?;
-    let git = Git::new(Path::new(repo));
-    let explicit: Vec<String> = run["inputs"]["args"]["reviewContext"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let prior = owner_receipts(events, None)?;
-    let retained = load_owner_context(&git, &prior, scrubber, places)?;
-    let limit = LIMIT_PROMPT / 2;
-    let budget_error = || {
-        GatewayError(format!(
-            "Reply needs explicit and owner review context within {limit} bytes."
-        ))
-    };
-    let mut used = retained
-        .iter()
-        .try_fold(0usize, |n, (_, text)| n.checked_add(text.len()))
-        .ok_or_else(budget_error)?;
-    let explicit_files = review_context(&git, candidate, &explicit).map_err(|_| budget_error())?;
-    for (_, text) in &explicit_files {
-        used = used
-            .checked_add(text.len())
-            .filter(|n| *n <= limit)
-            .ok_or_else(budget_error)?;
-    }
-    let mut seen: HashSet<String> = explicit
-        .into_iter()
-        .chain(prior.into_iter().map(|(path, _)| path))
-        .collect();
-    let mut result = Vec::new();
-    for (index, path) in paths.iter().enumerate() {
-        let number = index + 1;
-        if !valid_context_path(path) {
-            return fail(format!(
-                "Reply needs --context path #{number} to be an exact repository-relative Git path."
-            ));
-        }
-        if !seen.insert((*path).to_string()) {
-            continue;
-        }
-        let regular = || {
-            GatewayError(format!(
-                "Reply needs --context path #{number} to be a regular file in the checked candidate."
-            ))
-        };
-        let out = git
-            .output(
-                &[
-                    "--literal-pathspecs",
-                    "ls-tree",
-                    "-z",
-                    candidate,
-                    "--",
-                    path,
-                ],
-                &[],
-                None,
-            )
-            .map_err(|_| regular())?;
-        let entry = std::str::from_utf8(&out.stdout).map_err(|_| regular())?;
-        let (meta, actual) = entry
-            .strip_suffix('\0')
-            .and_then(|s| s.split_once('\t'))
-            .ok_or_else(regular)?;
-        let parts: Vec<_> = meta.split(' ').collect();
-        if !out.status.success()
-            || actual != *path
-            || parts.len() != 3
-            || !matches!(parts[0], "100644" | "100755")
-            || parts[1] != "blob"
-        {
-            return Err(regular());
-        }
-        let size = blob_size(&git, parts[2]).map_err(|_| regular())?;
-        used = used
-            .checked_add(size)
-            .filter(|n| *n <= limit)
-            .ok_or_else(budget_error)?;
-        let text = blob_text(&git, parts[2], size).map_err(|_| {
-            GatewayError(format!(
-                "Reply needs --context path #{number} to be UTF-8 text without NUL."
-            ))
-        })?;
-        if !safe_context(path, &text, scrubber, places) {
-            return fail(format!(
-                "Reply needs --context path #{number} that review screening does not withhold."
-            ));
-        }
-        result.push(json!({ "path": path, "blob": parts[2] }));
-    }
-    Ok(json!(result))
+    super::review_rounds::admit_candidate_context(
+        waiting, run, events, paths, scrubber, places, false,
+    )
+    .map_err(super::review_rounds::CandidateContextError::owner_error)
 }
 
 impl Run {
@@ -332,11 +297,20 @@ impl Run {
         round: u32,
         pick: &Pick,
         mut prompt: String,
-        reply_seq: u64,
+        trigger: GapReviewTrigger<'_>,
         validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
     ) -> std::result::Result<Value, gateway::CallError> {
         let attempt = self.attempt(step);
-        let schema = package_review_schema(pick);
+        let run = self.journal.read_value("run.json").ok_or_else(|| gateway::CallError::Stop {
+            at: format!("infrastructure at {step}"),
+            reason: "Cannot read run.json for gap context eligibility.".into(),
+        })?;
+        let schema = gap_file_review_schema(pick, gap_files_enabled(&run));
+        let (trigger_key, trigger_seq) = match trigger {
+            GapReviewTrigger::Owner(reply) => ("gapReplySeq", reply.seq),
+            GapReviewTrigger::Automatic(seq) => ("gapContextSeq", seq),
+            GapReviewTrigger::Initial => unreachable!("initial review uses the regular dispatch"),
+        };
         let stop = |at, reason| gateway::CallError::Stop {
             at: format!("{at} at {step}"),
             reason,
@@ -360,10 +334,16 @@ impl Run {
             let exec = executor::for_pick(&self.cfg, pick)
                 .map_err(|reason| stop("infrastructure", reason))?;
             let dispatch = if let Some(intent) = intent {
-                if intent["gapReplySeq"] != reply_seq || intent["key"] != key {
+                let other_key = if trigger_key == "gapReplySeq" { "gapContextSeq" } else { "gapReplySeq" };
+                if intent[trigger_key] != trigger_seq || !intent[other_key].is_null() || intent["key"] != key {
+                    let reason = if trigger_key == "gapReplySeq" {
+                        format!("The saved review intent does not match gap reply {trigger_seq}.")
+                    } else {
+                        format!("The saved review intent does not match gap context {trigger_seq}.")
+                    };
                     return Err(stop(
                         "unknown outcome",
-                        format!("The saved review intent does not match gap reply {reply_seq}."),
+                        reason,
                     ));
                 }
                 // The server executor has its own account-bound recovery for an intent with a missing key.
@@ -417,10 +397,12 @@ impl Run {
                 gateway::allow_credits(exec.as_ref(), &self.cfg, &mut stored);
                 let file = format!("requests/{key}.json");
                 self.journal.write_value(&file, &stored).map_err(infra)?;
-                self.record_intent(step, round, "gateway job", &sha256_hex(stored.to_string()), json!({
+                let mut intent = json!({
                     "key": key, "request": file, "role": REVIEWER_GATEWAY_ROLE, "model": pick.model,
-                    "effort": pick.effort, "executor": exec.name(), "gapReplySeq": reply_seq,
-                })).map_err(infra)?;
+                    "effort": pick.effort, "executor": exec.name(),
+                });
+                intent[trigger_key] = json!(trigger_seq);
+                self.record_intent(step, round, "gateway job", &sha256_hex(stored.to_string()), intent).map_err(infra)?;
                 Some(stored)
             };
             if let Some(stored) = dispatch {
@@ -454,19 +436,29 @@ impl Run {
         round: &ReviewRound<'_>,
         step: &str,
         previous_writer_review: u32,
-        reply: Option<&GapReply>,
+        trigger: GapReviewTrigger<'_>,
     ) -> Step<(Value, Vec<GapEvidence>)> {
         let n = self.review_number;
         self.step = step.to_string();
         let reviews = format!("reviews/review-{n}.json");
         let review_file = self.journal.file(&reviews).display().to_string();
         let attempt = self.attempt(step);
+        let run = self.journal.read_value("run.json").ok_or_else(|| {
+            GatewayError("Cannot read run.json for gap context eligibility.".into())
+        });
+        let enabled = gap_files_enabled(&self.infra(step, run)?);
         let prompt = if self.done(step).is_some()
             || self.journal.last("intent", step, attempt).is_some()
         {
             String::new()
         } else {
-            let built = self.review_prompt(round, step, previous_writer_review, reply);
+            let built = match trigger {
+                GapReviewTrigger::Initial => self.review_prompt(round, step, previous_writer_review, None),
+                GapReviewTrigger::Owner(reply) => self.review_prompt(round, step, previous_writer_review, Some(reply)),
+                GapReviewTrigger::Automatic(_) => self.build_review_prompt(round, step, previous_writer_review, ReviewPromptInput {
+                    review_number: n, trigger, staged_gap_context: None,
+                }),
+            };
             match self.infra(step, built)? {
                 ScreenedPrompt::Prompt(prompt) => prompt,
                 ScreenedPrompt::Withheld(locations) => {
@@ -509,19 +501,53 @@ impl Run {
             Some(self.infra(step, scrubber)?)
         };
         let places = self.private_places();
+        let cfg = self.cfg.clone();
         let normalize = |data: &mut Value| {
+            check_gap_file_review(data, enabled)?;
+            let mut paths = Vec::new();
+            let gaps = if enabled { data.get_mut("gaps").and_then(Value::as_array_mut) } else { None };
+            if let Some(gaps) = gaps {
+                for gap in gaps {
+                    paths.push(gap.as_object_mut().and_then(|fields| fields.remove("candidateFiles")));
+                }
+            }
             if let Some(scrubber) = &scrubber {
                 review_source::scrub_review(data, scrubber, &places, &approved);
             }
-            check_package_review(data)
+            if paths.iter().any(|value| value.as_ref().is_some_and(Value::is_array)) {
+                let path_scrubber = Scrubber::new(&cfg).map_err(|error| error.0)?;
+                for value in paths.iter_mut().flatten() {
+                    if let Some(items) = value.as_array_mut() {
+                        for item in items {
+                            let path = item.as_str().expect("validated path");
+                            if !valid_context_path(path) {
+                                *item = json!(".");
+                            } else if !review_source::source_path(path)
+                                || path_scrubber.input_withholdings(path).next().is_some()
+                                || path_scrubber.text(path, &places) != path
+                            {
+                                *item = json!("..");
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(gaps) = data.get_mut("gaps").and_then(Value::as_array_mut) {
+                for (gap, value) in gaps.iter_mut().zip(paths) {
+                    if let (Some(fields), Some(value)) = (gap.as_object_mut(), value) {
+                        fields.insert("candidateFiles".into(), value);
+                    }
+                }
+            }
+            check_gap_file_review(data, enabled)
         };
-        let call_result = if let Some(reply) = reply {
-            self.call_gap_review(step, round.n, &reviewer, prompt, reply.seq, normalize)
+        let call_result = if !matches!(trigger, GapReviewTrigger::Initial) {
+            self.call_gap_review(step, round.n, &reviewer, prompt, trigger, normalize)
         } else {
             let mut prompt = prompt;
             let attached = self.attach_remarks(step, round.n, REVIEWER_GATEWAY_ROLE, &mut prompt);
             self.infra(step, attached)?;
-            let schema = package_review_schema(&reviewer);
+            let schema = gap_file_review_schema(&reviewer, enabled);
             let call = gateway::Call {
                 id: &self.id,
                 step,
@@ -566,7 +592,15 @@ impl Run {
         let data = self.call_result(step, round.n, call_result)?;
         let w = self.journal.write_value(&reviews, &data);
         self.infra(step, w)?;
-        let gaps = self.infra(step, review_gap_evidence(&data).map_err(GatewayError))?;
+        let mut gap_data = data.clone();
+        if let Some(gaps) = gap_data.get_mut("gaps").and_then(Value::as_array_mut) {
+            for gap in gaps {
+                if let Some(fields) = gap.as_object_mut() {
+                    fields.remove("candidateFiles");
+                }
+            }
+        }
+        let gaps = self.infra(step, review_gap_evidence(&gap_data).map_err(GatewayError))?;
         // The severity comes from the structured field; the strings are only how the result and the prompts show them.
         let mut findings = Vec::new();
         let mut important = Vec::new();
@@ -693,7 +727,25 @@ impl Run {
         previous_writer_review: u32,
         reply: Option<&GapReply>,
     ) -> Result<ScreenedPrompt> {
-        let n = self.review_number;
+        self.build_review_prompt(round, step, previous_writer_review, ReviewPromptInput {
+            review_number: self.review_number,
+            trigger: reply.map_or(GapReviewTrigger::Initial, GapReviewTrigger::Owner),
+            staged_gap_context: None,
+        })
+    }
+
+    pub(super) fn build_review_prompt(
+        &self,
+        round: &ReviewRound<'_>,
+        step: &str,
+        previous_writer_review: u32,
+        input: ReviewPromptInput<'_>,
+    ) -> Result<ScreenedPrompt> {
+        let n = input.review_number;
+        let reply = match input.trigger {
+            GapReviewTrigger::Owner(reply) => Some(reply),
+            _ => None,
+        };
         let ReviewRound {
             candidate,
             summary,
@@ -756,7 +808,9 @@ impl Run {
                 ". The configured Full verification will run on this candidate tree after an approving review"
             }
         );
-        let history = if reply.is_some() {
+        let history = if matches!(input.trigger, GapReviewTrigger::Automatic(_)) {
+            format!("This is review {n} of the same candidate. Read the previous review (review-{}.json) and reassess the open gaps using the program-attached candidate files.", n - 1)
+        } else if reply.is_some() {
             format!("This is review {n} of the same candidate. Read the previous review (review-{}.json) and the owner's gap decisions (owner-gap-reply.json). Reassess the open gaps using the evidence provided.", n - 1)
         } else if n > 1 {
             format!("This is review round {n}. The previous review is attached as review-{}.json; the writer closed its important findings (its words are in the summary above), and the package's commits sit on top of the base.", n - 1)
@@ -769,8 +823,25 @@ impl Run {
             "The base commit has no REVIEW.md: judge by the brief."
         };
         let summary = scrubber.text(summary, &places);
+        let run = self.journal.read_value("run.json").ok_or_else(|| {
+            GatewayError("Cannot read run.json for gap context eligibility.".into())
+        })?;
+        let review_template = if gap_files_enabled(&run) {
+            REVIEW
+        } else {
+            REVIEW.split_once("\n<!-- gap-file-context -->")
+                .map_or(REVIEW, |(legacy, _)| legacy)
+        };
+        let automatic_template;
+        let review_template = if matches!(input.trigger, GapReviewTrigger::Automatic(_)) {
+            automatic_template =
+                review_template.replace("owner-gap-reply.json", "the owner reply attachment");
+            automatic_template.as_str()
+        } else {
+            review_template
+        };
         let mut text = render(
-            REVIEW,
+            review_template,
             &[
                 ("step", step.to_string()),
                 ("run", self.id.clone()),
@@ -892,13 +963,27 @@ impl Run {
         }
         let receipts = owner_receipts(self.journal.events(), Some(u64::from(n)))?;
         let owner = load_owner_context(&self.git, &receipts, &scrubber, &places)?;
+        let mut gap_receipts = gap_context_receipts(self.journal.events(), round.n, candidate, n)?;
+        if let Some(staged) = input.staged_gap_context {
+            let invalid = || GatewayError("Invalid staged automatic gap context.".into());
+            for item in staged.as_array().ok_or_else(invalid)? {
+                let path = item["path"].as_str().filter(|p| valid_context_path(p)).ok_or_else(invalid)?;
+                let blob = item["blob"].as_str().ok_or_else(invalid)?;
+                gap_receipts.push((path.to_string(), blob.to_string()));
+            }
+        }
+        let gap_context = load_owner_context(&self.git, &gap_receipts, &scrubber, &places)?;
         let owner_bytes = owner
             .iter()
+            .chain(&gap_context)
             .try_fold(0usize, |n, (_, text)| n.checked_add(text.len()))
             .ok_or_else(|| GatewayError("Invalid owner review context reservation.".into()))?;
+        if owner_bytes > LIMIT_PROMPT / 2 {
+            return fail("Invalid owner review context reservation.");
+        }
         let mut explicit_bytes = 0usize;
         if !self.args.review_context.is_empty() {
-            let limit = if owner.is_empty() {
+            let limit = if owner.is_empty() && gap_context.is_empty() {
                 LIMIT_PROMPT / 2
             } else {
                 (LIMIT_PROMPT / 2).checked_sub(owner_bytes).ok_or_else(|| {
@@ -908,7 +993,7 @@ impl Run {
             let explicit =
                 review_context_with_limit(&self.git, candidate, &self.args.review_context, limit)
                     .map_err(|error| {
-                        if !owner.is_empty() && error.0.starts_with("The review context exceeds ") {
+                        if (!owner.is_empty() || !gap_context.is_empty()) && error.0.starts_with("The review context exceeds ") {
                             GatewayError(format!(
                                 "Explicit review context conflicts with the owner review context reservation ({} bytes).",
                                 LIMIT_PROMPT / 2
@@ -921,7 +1006,7 @@ impl Run {
                 explicit_bytes = explicit_bytes.checked_add(text.len()).ok_or_else(|| {
                     GatewayError("Invalid explicit review context reservation.".into())
                 })?;
-                if !owner.is_empty()
+                if (!owner.is_empty() || !gap_context.is_empty())
                     && explicit_bytes
                         .checked_add(owner_bytes)
                         .is_none_or(|total| total > LIMIT_PROMPT / 2)
@@ -949,6 +1034,24 @@ impl Run {
             for (path, body) in &owner {
                 let label = loop {
                     let label = format!("owner-context-{label_number}.txt");
+                    label_number += 1;
+                    if !required.iter().any(|(name, _)| name == &label)
+                        && !files.iter().any(|(name, _)| name == &label)
+                        && label != "writer-checks.json"
+                    {
+                        break label;
+                    }
+                };
+                text.push_str(&format!("\n{label}: {path}"));
+                required.push((label, body.as_bytes().to_vec()));
+            }
+        }
+        if !gap_context.is_empty() {
+            text.push_str("\n\nAutomatic gap context from the checked candidate:");
+            let mut label_number = 1usize;
+            for (path, body) in &gap_context {
+                let label = loop {
+                    let label = format!("gap-context-{label_number}.txt");
                     label_number += 1;
                     if !required.iter().any(|(name, _)| name == &label)
                         && !files.iter().any(|(name, _)| name == &label)
@@ -1042,6 +1145,7 @@ impl Run {
                 }
                 if self.args.review_context.iter().any(|p| p.as_str() == path)
                     || owner.iter().any(|(p, _)| p == path)
+                    || gap_context.iter().any(|(p, _)| p == path)
                 {
                     continue;
                 }
@@ -1132,7 +1236,7 @@ impl Run {
                 compact_omissions = true;
                 continue;
             }
-            if !owner.is_empty() && !automatic.is_empty() {
+            if (!owner.is_empty() || !gap_context.is_empty()) && !automatic.is_empty() {
                 let (_, path, _) = automatic.pop().expect("automatic context is nonempty");
                 automatic_omissions.push((path, "size".into()));
                 compact_omissions = false;

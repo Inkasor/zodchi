@@ -284,6 +284,11 @@ pub(crate) fn render_run(row: &Value) -> String {
     render_questions(&mut text, row);
     render_stop(&mut text, &row["stop"]);
     let finish = &row["finish"];
+    for message in row["reviewGapContext"].as_array().into_iter().flatten() {
+        if let Some(message) = message.as_str() {
+            let _ = write!(text, "\n  {message}");
+        }
+    }
     if let Some(count) = finish["openFindings"].as_u64() {
         let _ = write!(text, "\n  open findings: {count}");
     }

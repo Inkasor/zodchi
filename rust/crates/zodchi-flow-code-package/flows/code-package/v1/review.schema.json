@@ -106,6 +106,13 @@
           "writerCloseable": {
             "type": "boolean",
             "description": "Whether the writer can supply a test or other evidence within the package's scope"
+          },
+          "candidateFiles": {
+            "type": ["array", "null"],
+            "items": { "type": "string" },
+            "minItems": 1,
+            "maxItems": 8,
+            "description": "Exact candidate-tree paths that alone could settle this gap, or null when other evidence is needed"
           }
         }
       }
