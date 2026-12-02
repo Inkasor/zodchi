@@ -710,6 +710,26 @@ impl Run {
                 String::new()
             } else {
                 let same_turn = attempt > 1 && self.last_writer_answer(&turn).is_some();
+                let approval_text = if repair.is_none() && (n > 0 || same_turn) {
+                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = self.infra(&turn, scrubber)?;
+                    let paths: Vec<_> = self
+                        .approved_paths(round)
+                        .into_iter()
+                        .filter(|path| patch::claimed_as(&self.claimed, path).is_none())
+                        .filter(|path| scrubber.input_withholdings(path).next().is_none())
+                        .collect();
+                    if paths.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n\nOwner-approved additional writable paths for this round:\n{}\nThis approval supersedes earlier writable-path restrictions for the listed paths only.",
+                            agent_boundary(&paths)
+                        )
+                    }
+                } else {
+                    String::new()
+                };
                 let turn_budget = if self.args.budget().is_some() {
                     writer_turn_budget(true, 0)
                 } else {
@@ -914,6 +934,7 @@ impl Run {
                         if repair.is_some() {
                             prompt.push_str(&format!("\n\nAllowed files: {}", allowed.join(", ")));
                         }
+                        prompt.push_str(&approval_text);
                         self.record_writer_start(step, &turn, round, &root, &allowed)?;
                         Some(prompt)
                     }
@@ -957,6 +978,7 @@ impl Run {
                     if n > 0 || attempt > 1 {
                         preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
                     }
+                    preamble.push_str(&approval_text);
                     let scrubber = Scrubber::new(&self.cfg);
                     let scrubber = self.infra(&turn, scrubber)?;
                     let places = self.private_places();
