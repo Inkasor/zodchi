@@ -292,6 +292,7 @@ impl Run {
     }
 
     pub(super) fn apply_step(&mut self, step: &str, round: u32, p: &Patch) -> Step<()> {
+        self.rr_refuse_legacy_apply(step)?;
         self.step = step.to_string();
         if let Some(done) = self.done(step) {
             return self.replay_apply(step, &done);

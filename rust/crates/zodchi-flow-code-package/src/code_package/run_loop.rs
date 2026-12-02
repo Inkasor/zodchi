@@ -122,6 +122,9 @@ pub(super) fn finish_result(
 
 impl Run {
     pub(super) fn machine(mut self) -> Result<Exit> {
+        if self.rr_refuse_legacy_recovery().is_err() {
+            return self.finish(false);
+        }
         self.step = "claim".into();
         let conflicts = match self.claim() {
             Ok(c) => c,
