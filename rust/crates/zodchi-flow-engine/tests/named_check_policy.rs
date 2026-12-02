@@ -6,7 +6,7 @@ use zodchi_flow_engine::args;
 use zodchi_flow_engine::checks::ProjectPaths;
 use zodchi_flow_engine::git::Git;
 use zodchi_flow_engine::verify::levels::{NamedPhase, Policy, MODE};
-use zodchi_flow_engine::verify::{Plan, CONFIG};
+use zodchi_flow_engine::verify::CONFIG;
 
 const FLOW_TEST: &str =
     "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test";
@@ -632,7 +632,7 @@ fn a_levels_plan_pins_its_environment_template_and_may_use_any_check_lane() {
     let fixture = Fixture::new(Some(&config));
     let trust = fixture.git.rev("HEAD").unwrap();
     let args = args::parse(&fixture.input()).unwrap();
-    let (_, plan) = Policy::admit(&fixture.git, &trust, &trust, &args, &fixture.paths)
+    let (policy, plan) = Policy::admit(&fixture.git, &trust, &trust, &args, &fixture.paths)
         .unwrap()
         .unwrap();
 
@@ -643,7 +643,23 @@ fn a_levels_plan_pins_its_environment_template_and_may_use_any_check_lane() {
     assert_eq!(pin["env"]["LANE_FIXED"], "fixed");
     assert_ne!(pin["env"]["LANE_TARGET"], template["LANE_TARGET"]);
 
-    let resumed = Plan::from_pin(&pin, None).unwrap();
+    let run = json!({
+        "verificationMode": MODE,
+        "verificationPolicy": policy.pin(),
+        "verificationPlan": pin
+    });
+    let replay = |run| Policy::from_run(&fixture.git, &trust, &trust, run, &args, &fixture.paths);
+    let (_, resumed) = replay(&run).unwrap().unwrap();
     assert!(!resumed.requires_legacy_check_paths());
-    assert_eq!(resumed.to_json(), pin);
+    assert_eq!(resumed.to_json(), run["verificationPlan"]);
+
+    // A run pinned by a build that did not retain the template resumes and stays on the first lane.
+    let mut earlier = run.clone();
+    earlier["verificationPlan"]
+        .as_object_mut()
+        .unwrap()
+        .remove("checkEnvTemplate");
+    let (_, legacy) = replay(&earlier).unwrap().unwrap();
+    assert!(legacy.requires_legacy_check_paths());
+    assert_eq!(legacy.to_json(), earlier["verificationPlan"]);
 }
