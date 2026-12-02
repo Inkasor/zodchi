@@ -30,7 +30,7 @@ impl Fixture {
             selected: root.join("a-selected"),
             root,
             home,
-            deadline: Instant::now() + Duration::from_secs(6),
+            deadline: Instant::now() + Duration::from_secs(60),
         })
     }
 

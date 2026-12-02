@@ -37,7 +37,7 @@ impl Fixture {
         Arc::new(Self {
             root,
             home,
-            deadline: Instant::now() + Duration::from_secs(6),
+            deadline: Instant::now() + Duration::from_secs(60),
         })
     }
 

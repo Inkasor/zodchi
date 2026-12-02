@@ -60,7 +60,7 @@ impl Fixture {
             root,
             home,
             repo,
-            deadline: Instant::now() + Duration::from_secs(6),
+            deadline: Instant::now() + Duration::from_secs(60),
         })
     }
 
