@@ -282,8 +282,8 @@ pub(super) fn move_cache_with(from: &Path, to: &Path, mut wait: impl FnMut(u64))
     const ERROR_ACCESS_DENIED: i32 = 5;
     fs::create_dir_all(to.parent().expect("cache parent"))?;
     let mut delays = [
-        100, 200, 400, 800, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500,
-        1500, 1500, 1500, 1500, 1500,
+        100, 200, 400, 800, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500,
+        1500, 1500, 1500,
     ]
     .into_iter();
     loop {
