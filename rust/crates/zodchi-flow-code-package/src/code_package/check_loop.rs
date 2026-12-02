@@ -273,7 +273,7 @@ impl Run {
             .join("\n\n")
     }
 
-    fn check_fix_history(
+    pub(super) fn check_fix_history(
         &self,
         history: &[(Option<String>, Value)],
         direction: Option<&str>,
