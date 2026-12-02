@@ -1,5 +1,6 @@
 mod limit_question;
 
+use super::review_request::named_review_gap::NamedGapDecision;
 use super::review_request::{
     blob_size, blob_text, gap_files_enabled, load_owner_context, owner_receipts, review_context,
     safe_context, valid_context_path, GapReviewTrigger, ReviewPromptInput,
@@ -991,10 +992,16 @@ impl Run {
         let previous_writer_review = self.review_number;
         let mut reply = None;
         let mut automatic = None;
+        let mut named: Option<(u64, Value)> = None;
         loop {
             self.review_number += 1;
             let step = format!("review {}", self.review_number);
-            let trigger = if let Some(seq) = automatic.take() {
+            let trigger = if let Some((seq, evidence)) = named.as_ref() {
+                GapReviewTrigger::NamedCheck {
+                    seq: *seq,
+                    evidence,
+                }
+            } else if let Some(seq) = automatic.take() {
                 GapReviewTrigger::Automatic(seq)
             } else if let Some(reply) = reply.as_ref() {
                 GapReviewTrigger::Owner(reply)
@@ -1002,6 +1009,7 @@ impl Run {
                 GapReviewTrigger::Initial
             };
             let (review, reported) = self.review(round, &step, previous_writer_review, trigger)?;
+            let named_review = named.take().is_some();
             reply = None;
             let findings = strings(&review["findings"]);
             let raw = self
@@ -1119,6 +1127,13 @@ impl Run {
                     outcome.findings = writer_findings.clone();
                     outcome.important = writer_findings;
                     outcome.verdict = "changes_requested";
+                    waiting = self.gaps.iter().any(|gap| {
+                        gap.state == GapState::Open
+                            && (named_review
+                                || (self.levels.as_ref().is_some_and(|policy| {
+                                    policy.gap_check_ids().next().is_some()
+                                }) && gap.evidence.what.starts_with("check:")))
+                    });
                 } else if self.gaps.iter().any(|gap| gap.state == GapState::Open) {
                     waiting = true;
                 } else {
@@ -1139,12 +1154,57 @@ impl Run {
                     .is_some();
                 let has_reply = self.journal.last("rerun", &wait_step, attempt).is_some();
                 let existing_wait = self.journal.last("waiting", &wait_step, attempt).is_some();
+                let has_named = self
+                    .journal
+                    .last("named gap plan", &step, attempt)
+                    .is_some();
+                if has_named && (has_reply || !outcome.important.is_empty()) {
+                    self.named_gap_decision(round, &step, previous_writer_review, &raw, &requests)?;
+                }
                 let mut fallback = None;
-                if !has_reply && outcome.important.is_empty() && (has_decision || !existing_wait) {
+                if !has_reply
+                    && !named_review
+                    && outcome.important.is_empty()
+                    && (has_decision || has_named || !existing_wait)
+                {
                     let run = self.journal.read_value("run.json").ok_or_else(|| {
                         GatewayError("Cannot read run.json for gap context eligibility.".into())
                     });
                     let enabled = gap_files_enabled(&self.infra(&step, run)?);
+                    if !has_decision {
+                        match self.named_gap_decision(
+                            round,
+                            &step,
+                            previous_writer_review,
+                            &raw,
+                            &requests,
+                        )? {
+                            NamedGapDecision::Unchanged => {}
+                            NamedGapDecision::Owner => {
+                                let answer =
+                                    self.review_gap_reply(round.n, &step, round.candidate, None)?;
+                                if answer
+                                    .decisions
+                                    .iter()
+                                    .any(|decision| decision.option != GapOption::Accept)
+                                {
+                                    reply = Some(answer);
+                                    continue;
+                                }
+                                outcome.verdict = if outcome.important.is_empty() {
+                                    "approved"
+                                } else {
+                                    "changes_requested"
+                                };
+                                self.show_review_round(round, &outcome);
+                                return Ok(outcome);
+                            }
+                            NamedGapDecision::ReReview { seq, evidence } => {
+                                named = Some((seq, evidence));
+                                continue;
+                            }
+                        }
+                    }
                     if enabled {
                         match self.automatic_gap_context(
                             round,
@@ -1254,11 +1314,17 @@ impl Run {
                     }
                     None => format!("g{}-{}", self.review_number, index + 1),
                 };
-                let state = if evidence.writer_closeable && round < self.args.rounds {
-                    GapState::Finding
-                } else {
-                    GapState::Open
-                };
+                let named_request = evidence.what.starts_with("check:")
+                    && self
+                        .levels
+                        .as_ref()
+                        .is_some_and(|policy| policy.gap_check_ids().next().is_some());
+                let state =
+                    if evidence.writer_closeable && round < self.args.rounds && !named_request {
+                        GapState::Finding
+                    } else {
+                        GapState::Open
+                    };
                 if state == GapState::Open {
                     requests.push(
                         raw["gaps"][index]["candidateFiles"]

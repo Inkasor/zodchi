@@ -3,6 +3,8 @@ use super::*;
 
 #[path = "automatic_context.rs"]
 mod automatic_context;
+#[path = "named_review_gap.rs"]
+pub(super) mod named_review_gap;
 #[path = "review_repair_request.rs"]
 pub(super) mod review_repair_request;
 pub(super) use automatic_context::plan_automatic_context;
@@ -12,6 +14,7 @@ pub(super) enum GapReviewTrigger<'a> {
     Initial,
     Owner(&'a GapReply),
     Automatic(u64),
+    NamedCheck { seq: u64, evidence: &'a Value },
 }
 
 pub(super) struct ReviewPromptInput<'a> {
@@ -325,6 +328,7 @@ impl Run {
         let (trigger_key, trigger_seq) = match trigger {
             GapReviewTrigger::Owner(reply) => ("gapReplySeq", reply.seq),
             GapReviewTrigger::Automatic(seq) => ("gapContextSeq", seq),
+            GapReviewTrigger::NamedCheck { seq, .. } => ("gapCheckSeq", seq),
             GapReviewTrigger::Initial => unreachable!("initial review uses the regular dispatch"),
         };
         let stop = |at, reason| gateway::CallError::Stop {
@@ -332,6 +336,27 @@ impl Run {
             reason,
         };
         let infra = |error: GatewayError| stop("infrastructure", error.0);
+        let saved_key = gateway::base_key(&self.id, step, attempt);
+        if let Some(intent) = self.journal.last("intent", step, attempt) {
+            let conflict = ["gapReplySeq", "gapContextSeq", "gapCheckSeq"]
+                .iter()
+                .any(|field| *field != trigger_key && !intent[*field].is_null());
+            let validate_binding = trigger_key == "gapCheckSeq" || self.done(step).is_none();
+            if (validate_binding
+                && (intent[trigger_key] != trigger_seq || conflict || intent["key"] != saved_key))
+                || (trigger_key != "gapCheckSeq" && !intent["gapCheckSeq"].is_null())
+            {
+                let label = match trigger_key {
+                    "gapReplySeq" => "gap reply",
+                    "gapContextSeq" => "gap context",
+                    _ => "gap check evidence",
+                };
+                return Err(stop(
+                    "unknown outcome",
+                    format!("The saved review intent does not match {label} {trigger_seq}."),
+                ));
+            }
+        }
         if self.done(step).is_none() && self.journal.last("safety blocked", step, attempt).is_none()
         {
             let intent = self.journal.last("intent", step, attempt);
@@ -486,16 +511,17 @@ impl Run {
                 GapReviewTrigger::Owner(reply) => {
                     self.review_prompt(round, step, previous_writer_review, Some(reply))
                 }
-                GapReviewTrigger::Automatic(_) => self.build_review_prompt(
-                    round,
-                    step,
-                    previous_writer_review,
-                    ReviewPromptInput {
-                        review_number: n,
-                        trigger,
-                        staged_gap_context: None,
-                    },
-                ),
+                GapReviewTrigger::Automatic(_) | GapReviewTrigger::NamedCheck { .. } => self
+                    .build_review_prompt(
+                        round,
+                        step,
+                        previous_writer_review,
+                        ReviewPromptInput {
+                            review_number: n,
+                            trigger,
+                            staged_gap_context: None,
+                        },
+                    ),
             };
             match self.infra(step, built)? {
                 ScreenedPrompt::Prompt(prompt) => prompt,
@@ -540,8 +566,18 @@ impl Run {
         };
         let places = self.private_places();
         let cfg = self.cfg.clone();
+        let named_enabled = self
+            .levels
+            .as_ref()
+            .is_some_and(|policy| policy.gap_check_ids().next().is_some());
         let normalize = |data: &mut Value| {
             check_gap_file_review(data, enabled)?;
+            let original_whats: Vec<_> = data["gaps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|gap| gap["what"].as_str().unwrap_or("").to_string())
+                .collect();
             let mut paths = Vec::new();
             let gaps = if enabled {
                 data.get_mut("gaps").and_then(Value::as_array_mut)
@@ -558,6 +594,18 @@ impl Run {
             }
             if let Some(scrubber) = &scrubber {
                 review_source::scrub_review(data, scrubber, &places, &approved);
+            }
+            if named_enabled {
+                if let Some(gaps) = data.get_mut("gaps").and_then(Value::as_array_mut) {
+                    for (gap, original) in gaps.iter_mut().zip(original_whats) {
+                        if gap["what"]
+                            .as_str()
+                            .is_some_and(|what| what.starts_with("check:") && what != original)
+                        {
+                            gap["what"] = json!("check:[screened]");
+                        }
+                    }
+                }
             }
             if paths
                 .iter()
@@ -787,6 +835,33 @@ impl Run {
         )
     }
 
+    pub(super) fn review_prompt_limit(
+        &self,
+        scrubber: &Scrubber,
+        places: &[(String, &str)],
+    ) -> Result<usize> {
+        // Reserve the material appended by gap dispatch, without recording remarks yet.
+        let mut tail_bytes = 0usize;
+        {
+            let pending = self
+                .journal
+                .pending_remarks_for_role(self.journal.events(), Some(REVIEWER_GATEWAY_ROLE))?;
+            if !pending.is_empty() {
+                tail_bytes +=
+                    "\n\nOwner remarks for this step. Use them as context within the agreed scope."
+                        .len();
+                for remark in &pending {
+                    tail_bytes = tail_bytes.saturating_add("\n\nOwner remark:\n".len());
+                    tail_bytes =
+                        tail_bytes.saturating_add(scrubber.text(&remark.text, places).len());
+                }
+            }
+            tail_bytes = tail_bytes
+                .saturating_add(gateway::owner_suffix(&self.journal, &self.cfg, places)?.len());
+        }
+        Ok(LIMIT_PROMPT.saturating_sub(tail_bytes))
+    }
+
     pub(super) fn build_review_prompt(
         &self,
         round: &ReviewRound<'_>,
@@ -808,26 +883,7 @@ impl Run {
         } = *round;
         let scrubber = Scrubber::new(&self.cfg)?;
         let places = self.private_places();
-        // Reserve the material appended by gap dispatch, without recording remarks yet.
-        let mut tail_bytes = 0usize;
-        {
-            let pending = self
-                .journal
-                .pending_remarks_for_role(self.journal.events(), Some(REVIEWER_GATEWAY_ROLE))?;
-            if !pending.is_empty() {
-                tail_bytes +=
-                    "\n\nOwner remarks for this step. Use them as context within the agreed scope."
-                        .len();
-                for remark in &pending {
-                    tail_bytes = tail_bytes.saturating_add("\n\nOwner remark:\n".len());
-                    tail_bytes =
-                        tail_bytes.saturating_add(scrubber.text(&remark.text, &places).len());
-                }
-            }
-            tail_bytes = tail_bytes
-                .saturating_add(gateway::owner_suffix(&self.journal, &self.cfg, &places)?.len());
-        }
-        let prompt_limit = LIMIT_PROMPT.saturating_sub(tail_bytes);
+        let prompt_limit = self.review_prompt_limit(&scrubber, &places)?;
         let omissions = self.withheld_brief(&scrubber);
         if !omissions.is_empty() {
             return Ok(ScreenedPrompt::Withheld(omissions));
@@ -861,7 +917,9 @@ impl Run {
                 ". The configured Full verification will run on this candidate tree after an approving review"
             }
         );
-        let history = if matches!(input.trigger, GapReviewTrigger::Automatic(_)) {
+        let history = if matches!(input.trigger, GapReviewTrigger::NamedCheck { .. }) {
+            format!("This is review {n} of the same candidate. Read the previous review (review-{}.json) and reassess the open gaps using the attached check evidence. This is an evidence-only reassessment.", n - 1)
+        } else if matches!(input.trigger, GapReviewTrigger::Automatic(_)) {
             format!("This is review {n} of the same candidate. Read the previous review (review-{}.json) and reassess the open gaps using the program-attached candidate files.", n - 1)
         } else if reply.is_some() {
             format!("This is review {n} of the same candidate. Read the previous review (review-{}.json) and the owner's gap decisions (owner-gap-reply.json). Reassess the open gaps using the evidence provided.", n - 1)
@@ -887,7 +945,10 @@ impl Run {
                 .map_or(REVIEW, |(legacy, _)| legacy)
         };
         let automatic_template;
-        let review_template = if matches!(input.trigger, GapReviewTrigger::Automatic(_)) {
+        let review_template = if matches!(
+            input.trigger,
+            GapReviewTrigger::Automatic(_) | GapReviewTrigger::NamedCheck { .. }
+        ) {
             automatic_template =
                 review_template.replace("owner-gap-reply.json", "the owner reply attachment");
             automatic_template.as_str()
@@ -984,8 +1045,15 @@ impl Run {
             ));
         }
         if n > 1 {
-            let prev = std::fs::read(self.journal.file(&format!("reviews/review-{}.json", n - 1)))
-                .unwrap_or_default();
+            let previous =
+                std::fs::read(self.journal.file(&format!("reviews/review-{}.json", n - 1)));
+            let prev = if matches!(input.trigger, GapReviewTrigger::NamedCheck { .. }) {
+                previous.map_err(|error| {
+                    GatewayError(format!("Cannot read previous review: {error}"))
+                })?
+            } else {
+                previous.unwrap_or_default()
+            };
             required.push((format!("review-{}.json", n - 1), prev));
         }
         if let Some(reply) = reply {
@@ -1230,6 +1298,14 @@ impl Run {
                 automatic.push((label, path.to_string(), body));
             }
         }
+        self.append_named_gap_prompt(
+            input.trigger,
+            &mut text,
+            &mut required,
+            &files,
+            &scrubber,
+            &places,
+        )?;
         // Drop the largest optional attachments first when the request is too large.
         let mut optional: Vec<(String, Vec<u8>)> = Vec::new();
         if let Some(checks) = self.review_writer_checks(previous_writer_review)? {

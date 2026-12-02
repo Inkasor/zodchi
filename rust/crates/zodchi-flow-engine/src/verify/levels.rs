@@ -417,6 +417,14 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
 }
 
 impl Policy {
+    pub fn gap_check_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.named.gap_check_ids()
+    }
+
+    pub fn blob_id(&self) -> &str {
+        &self.blob
+    }
+
     pub(super) fn for_release(git: &Git, trust: &str) -> Result<(String, ReleasePolicy, Value)> {
         let blob = policy_blob(git, trust)?
             .ok_or_else(|| GatewayError(format!("The trusted commit {trust} has no {CONFIG}.")))?;

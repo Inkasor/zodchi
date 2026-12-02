@@ -61,6 +61,13 @@ pub(super) struct NamedPolicy {
 }
 
 impl NamedPolicy {
+    pub(super) fn gap_check_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.checks
+            .iter()
+            .filter(|(_, check)| check.uses.contains(&Use::Gap))
+            .map(|(id, _)| id.as_str())
+    }
+
     pub(super) fn parse(levels: &Value) -> Result<Self> {
         let Some(named) = levels.get("namedChecks") else {
             if levels.get("pathChecks").is_some() {

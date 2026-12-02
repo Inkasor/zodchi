@@ -480,6 +480,7 @@ impl Run {
                 }
             };
             if approved {
+                self.require_named_gap_approval(checks["tree"].as_str().expect("checked tree"))?;
                 if self.verify_plan.full_in_ci {
                     self.out
                         .insert("fullVerification".into(), json!({ "status": "pending_ci" }));
