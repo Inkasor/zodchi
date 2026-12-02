@@ -4,8 +4,8 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
+    process::{ChildStdin, Command, Stdio},
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -201,7 +201,11 @@ impl Drop for Fixture {
     }
 }
 
-struct OpenCheck(Child);
+struct OpenCheck {
+    pid: u32,
+    stdin: Option<ChildStdin>,
+    waiter: Option<thread::JoinHandle<()>>,
+}
 
 impl OpenCheck {
     fn start(f: &Fixture, journal: &mut Journal, step: &str) -> Self {
@@ -217,8 +221,30 @@ impl OpenCheck {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let child = Self(command.spawn().unwrap());
-        let pid = child.0.id();
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        // Keep the pipe open while the waiter owns and reaps the child.
+        // Closing it also releases the reader if setup or the test panics.
+        let stdin = child.stdin.take().unwrap();
+        let shared_child = Arc::new(Mutex::new(Some(child)));
+        let waiter_child = Arc::clone(&shared_child);
+        let waiter = match thread::Builder::new().spawn(move || {
+            let mut child = waiter_child.lock().unwrap().take().unwrap();
+            let _ = child.wait();
+        }) {
+            Ok(waiter) => waiter,
+            Err(error) => {
+                drop(stdin);
+                let mut child = shared_child.lock().unwrap().take().unwrap();
+                let _ = child.wait();
+                panic!("failed to start check waiter: {error}");
+            }
+        };
+        let child = Self {
+            pid,
+            stdin: Some(stdin),
+            waiter: Some(waiter),
+        };
         let start = process_start(pid).unwrap();
         journal
             .append(json!({
@@ -232,8 +258,10 @@ impl OpenCheck {
 
 impl Drop for OpenCheck {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.stdin.take());
+        if let Some(waiter) = self.waiter.take() {
+            let _ = waiter.join();
+        }
     }
 }
 
@@ -286,7 +314,7 @@ fn complete_shared_replay_still_admits_reaps_the_run_and_releases() {
         })
         .unwrap();
     finished(result, f.storage(false), 1);
-    assert_reaped_after_admission(&journal, "earlier check", open.0.id());
+    assert_reaped_after_admission(&journal, "earlier check", open.pid);
     assert!(!f.storage(false)[0].join("checkout").exists());
     assert!(!f.root.join("logs").exists());
     assert!(!f.dirs[0].join("check-slot.json").exists());
@@ -306,7 +334,7 @@ fn reaping_an_unmatched_start_does_not_make_it_command_evidence() {
             panic!("an unmatched start must not export")
         })
         .unwrap();
-    assert_reaped_after_admission(&journal, STEP, open.0.id());
+    assert_reaped_after_admission(&journal, STEP, open.pid);
     assert!(matches!(outcome, CheckOutcome::Unknown(_)));
     assert!(places.is_none());
     assert!(!f.root.join("logs").exists());
