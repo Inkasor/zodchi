@@ -1,7 +1,8 @@
 mod domain;
+mod queue;
 
 use super::slot_workspaces::{
-    candidate_slot_dirs, scan_other_slots, usable_slug, workspace_slot_dirs,
+    candidate_slot_dirs, probe_slot_conflict, scan_other_slots, usable_slug, workspace_slot_dirs,
 };
 use super::*;
 
@@ -466,6 +467,16 @@ impl CheckSlot {
             canonical_slot_dirs(&[home.join("locks")])?
         };
         let legacy_dir = legacy_dirs.first().map(PathBuf::as_path);
+        let queue = if nested {
+            None
+        } else {
+            queue::Queue::for_dirs(dirs, legacy_dir)
+        };
+        let lanes = (1..=count)
+            .filter(|number| domain.is_none_or(|domain| domain.allows(*number)))
+            .fold(0u8, |mask, number| mask | (1 << (number - 1)));
+        let need = queue::Need::new(workspace, lanes);
+        let mut ticket = None;
         let pid = std::process::id();
         let owner = json!({ "runId": journal.dir.file_name().and_then(|n| n.to_str()),
             "home": home.display().to_string(), "repoSlug": workspace.repo(), "step": step,
@@ -500,10 +511,16 @@ impl CheckSlot {
                 }
             }
             let mut observed = None;
+            let mut yielded = false;
             if !blocked {
                 if let Some(domain) = domain {
                     domain.reject_mismatch(dirs)?;
                 }
+                let older = if let Some(queue) = &queue {
+                    queue.older(&mut ticket, &need)?
+                } else {
+                    Vec::new()
+                };
                 for number in 1..=count {
                     if domain.is_some_and(|domain| !domain.allows(number)) {
                         continue;
@@ -551,6 +568,26 @@ impl CheckSlot {
                         }
                         break;
                     }
+                    let mut reserved = false;
+                    for older_need in &older {
+                        if older_need.allows(number)
+                            && !probe_slot_conflict(
+                                dirs,
+                                &home,
+                                legacy_dir,
+                                number,
+                                older_need.workspace(),
+                                step,
+                            )?
+                        {
+                            reserved = true;
+                            break;
+                        }
+                    }
+                    if reserved {
+                        yielded = true;
+                        continue;
+                    }
                     let mut owner = owner.clone();
                     if let Some(domain) = domain {
                         domain.stamp_owner(&mut owner);
@@ -588,6 +625,9 @@ impl CheckSlot {
                     for (files, _) in recover {
                         slot.publish_acquired(files)?;
                     }
+                    if let (Some(queue), Some(ticket)) = (&queue, ticket.take()) {
+                        queue.retire(ticket);
+                    }
                     drop(gates);
                     let mut event =
                         json!({ "kind": "check slot acquired", "step": step, "attempt": attempt });
@@ -601,7 +641,12 @@ impl CheckSlot {
             drop(gates);
             drop(admission);
             if !waiting {
-                record_slot_wait(journal, step, attempt, observed.as_ref())?;
+                let holder = if blocked || yielded {
+                    None
+                } else {
+                    observed.as_ref()
+                };
+                record_slot_wait(journal, step, attempt, holder)?;
                 waiting = true;
             }
             pause(100);

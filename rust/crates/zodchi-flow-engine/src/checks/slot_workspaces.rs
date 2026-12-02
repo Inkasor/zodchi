@@ -120,6 +120,30 @@ pub(super) fn scan_other_slots(
     workspace: CheckWorkspace<'_>,
     step: &str,
 ) -> Result<Option<Option<Value>>> {
+    scan_other_slots_mode(dirs, home, legacy_dir, number, workspace, step, true)
+}
+
+pub(super) fn probe_slot_conflict(
+    dirs: &[PathBuf],
+    home: &Path,
+    legacy_dir: Option<&Path>,
+    number: usize,
+    workspace: CheckWorkspace<'_>,
+    step: &str,
+) -> Result<bool> {
+    Ok(scan_other_slots_mode(dirs, home, legacy_dir, number, workspace, step, false)?.is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_other_slots_mode(
+    dirs: &[PathBuf],
+    home: &Path,
+    legacy_dir: Option<&Path>,
+    number: usize,
+    workspace: CheckWorkspace<'_>,
+    step: &str,
+    recover: bool,
+) -> Result<Option<Option<Value>>> {
     let mut unknown = false;
     for other in 1..=8 {
         if other == number {
@@ -168,6 +192,9 @@ pub(super) fn scan_other_slots(
         if recover_needed {
             if busy {
                 unknown = true;
+                continue;
+            }
+            if !recover {
                 continue;
             }
             let recover: Vec<_> = held
