@@ -63,6 +63,7 @@ mod step_io;
 mod worktree;
 mod writer_agent;
 mod writer_dispatch;
+mod writer_setup;
 
 pub use self::check_loop::check_fix_decision;
 use self::check_loop::*;
