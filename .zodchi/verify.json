@@ -9,7 +9,8 @@
   "levels": {
     "version": 1,
     "package": [
-      "node scripts/check.mjs"
+      "node scripts/check.mjs",
+      "node --test scripts/e2e/check-native-test-paths.test.mjs"
     ],
     "integration": {
       "areas": [
