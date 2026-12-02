@@ -141,6 +141,7 @@
         "checkTimeoutMin": "Number, default 60. Minutes per command, above 0 and at most 600.",
         "checks": "Command(s), default project checks or none. Run after writes and require exit code 0.",
         "verify": "Command(s), default project verify or none. Run after passing checks.",
+        "verifyNames": "Array of check names, default empty. Named checks of the pinned project policy to run in the package loop; an unknown name or a name of another phase is refused before the run starts.",
         "setup": "Command(s), default project setup or none in agent mode. Prepare each fresh writer workspace.",
         "browser": "Agent-only object, optional. Absolute executable and optional uppercase variable (default ZODCHI_ACCEPTANCE_CHROMIUM).",
         "reviewContext": "Path or array, default empty. Relative paths to regular committed UTF-8 source read for review.",
