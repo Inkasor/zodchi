@@ -2214,3 +2214,6 @@ fn finish(journal: &mut Journal, result: Value) -> Result<Exit> {
         result,
     })
 }
+
+#[cfg(test)]
+mod project_level_tests;

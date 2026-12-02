@@ -577,6 +577,10 @@ const SCENARIOS: &[(&str, Handler)] = &[
         Handler::Plain(scenarios::port_flow_design_brief_02::flow_design_brief_unsafe_evidence),
     ),
     (
+        "flow-design-brief-level",
+        Handler::Plain(scenarios::port_flow_design_brief_02::flow_design_brief_level),
+    ),
+    (
         "flow-design-brief-unfit-plan",
         Handler::Plain(scenarios::port_flow_design_brief_03::flow_design_brief_unfit_plan),
     ),

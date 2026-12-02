@@ -3397,6 +3397,7 @@ version = "1.0.10"
 dependencies = [
  "serde_json",
  "time",
+ "zodchi-core",
  "zodchi-flow-engine",
 ]
 

@@ -860,3 +860,7 @@ fn attachment<'a>(prompt: &'a str, name: &str) -> Option<&'a str> {
         .split("\n</attachment>")
         .next()
 }
+
+#[path = "flow_design_brief_level.rs"]
+mod level;
+pub use level::flow_design_brief_level;
