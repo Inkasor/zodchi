@@ -212,7 +212,9 @@ fn parse_verify_names(value: Option<&Value>) -> Result<Vec<String>, String> {
                 .filter(|name| crate::verify::levels::valid_name(name))
                 .ok_or_else(|| format!("args.verifyNames: invalid check name at index {i}"))?;
             if !seen.insert(name) {
-                return Err(format!("args.verifyNames: duplicate check name at index {i}"));
+                return Err(format!(
+                    "args.verifyNames: duplicate check name at index {i}"
+                ));
             }
             Ok(name.to_owned())
         })

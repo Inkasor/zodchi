@@ -94,24 +94,21 @@ impl NamedPolicy {
                 ));
             }
             let field = format!("namedChecks.checks.{name}");
-            object(
-                value,
-                &field,
-                &["template", "target", "timeoutSec", "uses"],
-            )?;
+            object(value, &field, &["template", "target", "timeoutSec", "uses"])?;
             let template = value["template"]
                 .as_str()
                 .filter(|s| valid_name(s))
                 .ok_or_else(|| invalid(&format!("{field}.template"), "invalid template name"))?;
-            let template_text = templates
-                .get(template)
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    invalid(
-                        &format!("{field}.template"),
-                        &format!("unknown template {template:?}"),
-                    )
-                })?;
+            let template_text =
+                templates
+                    .get(template)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        invalid(
+                            &format!("{field}.template"),
+                            &format!("unknown template {template:?}"),
+                        )
+                    })?;
             let target = value["target"]
                 .as_str()
                 .filter(|s| s.len() <= 64 && identifier(s))
@@ -298,7 +295,10 @@ impl NamedPolicy {
 
 pub(crate) fn valid_name(text: &str) -> bool {
     text.len() <= 64
-        && text.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && text
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
