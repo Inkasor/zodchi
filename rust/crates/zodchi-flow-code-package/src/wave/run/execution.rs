@@ -15,7 +15,7 @@ use zodchi_core::util::{GatewayError, Result};
 use zodchi_flow_engine::{
     boundary::{cut, Exit},
     git::Git,
-    journal::{self, Journal},
+    journal::{self, read_project_level, with_project_level, Journal, ProjectLevel},
 };
 
 /// Decide which effects a tick may perform from one projection. Waiting nodes
@@ -164,6 +164,7 @@ pub(crate) fn recover_launches(
 /// intent is deliberately recoverable only by looking up the recorded label.
 /// The reconciler stops with result `escalated` once no node can change without
 /// the owner; `wave resume` continues after the owner acted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile(
     home: &Path,
     wave: &str,
@@ -171,6 +172,7 @@ pub(crate) fn reconcile(
     frozen: &Value,
     plan: &Plan,
     hooks: Hooks,
+    level: Option<ProjectLevel>,
 ) -> Result<Exit> {
     let mut delay = 2u64;
     loop {
@@ -209,6 +211,7 @@ pub(crate) fn reconcile(
                 node,
                 *attempt,
                 hooks,
+                level,
             )? {
                 changed = false;
             }
@@ -403,6 +406,7 @@ fn launch_node(
     node_id: &str,
     attempt: u32,
     hooks: Hooks,
+    level: Option<ProjectLevel>,
 ) -> Result<bool> {
     let node = plan
         .packages
@@ -431,7 +435,7 @@ fn launch_node(
         attempt,
         note.as_deref(),
     )
-    .and_then(|args| (hooks.start_package)(&args));
+    .and_then(|args| with_project_level(level, || (hooks.start_package)(&args)));
     cut("wave launch run");
     if let Some(id) = exit
         .as_ref()
@@ -1081,10 +1085,15 @@ pub(super) fn review_args(
 /// events prevents two reconcilers from making scheduling decisions at once.
 pub fn reconcile_locked(id: &str, hooks: Hooks) -> Result<Exit> {
     let home = Config::new(None)?.home;
-    let (mut journal, run) = Journal::open(&home, id)?;
+    reconcile_at_home(&home, id, hooks)
+}
+
+fn reconcile_at_home(home: &Path, id: &str, hooks: Hooks) -> Result<Exit> {
+    let (mut journal, run) = Journal::open(home, id)?;
     if run["workflow"] != "wave" {
         return Err(GatewayError(format!("{id} is not a wave")));
     }
+    let level = read_project_level(&run)?;
     let _lock = journal.lock()?;
     journal.load()?;
     finish_owner_acceptance(&mut journal)?;
@@ -1103,7 +1112,7 @@ pub fn reconcile_locked(id: &str, hooks: Hooks) -> Result<Exit> {
     }
     let frozen = super::journal::with_fixes(frozen, journal.events())?;
     let plan = super::journal::restore(&frozen)?;
-    reconcile(&home, id, &mut journal, &frozen, &plan, hooks)
+    reconcile(home, id, &mut journal, &frozen, &plan, hooks, level)
 }
 
 /// The target moved past a finished, unlanded wave: start a new integration
