@@ -40,7 +40,10 @@ pub(crate) fn start_run(
     let allowances = package_args
         .as_object_mut()
         .and_then(|args| args.remove("allowInputLines"));
-    let tests_first = package_args.get("testsFirst").is_some();
+    // A null manifest is an absent one, like every other optional field.
+    let tests_first = package_args
+        .get("testsFirst")
+        .is_some_and(|manifest| !manifest.is_null());
     if tests_first {
         if package_args.get("isolated").is_none() {
             package_args["isolated"] = json!(true);
@@ -79,11 +82,8 @@ pub(crate) fn start_run(
         package_args["brief"] = json!(claims::norm(&brief.display().to_string())?);
     }
     let preparation_input = tests_first.then(|| package_args.clone());
-    if tests_first {
-        package_args
-            .as_object_mut()
-            .expect("parsed args")
-            .remove("testsFirst");
+    if let Some(fields) = package_args.as_object_mut() {
+        fields.remove("testsFirst");
     }
     let mut args = match args::parse(&package_args) {
         Ok(a) => a,
