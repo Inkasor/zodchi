@@ -1103,3 +1103,7 @@ pub(super) fn verification(checks: &Value, plan: &verify::Plan, wave: bool) -> V
     };
     json!({ "verifiedBy": by, "evidence": evidence, "note": note, "stamp": stamp, "tree": checks["tree"], "checkout": checks["checkout"] })
 }
+
+#[cfg(test)]
+#[path = "check_loop/attempt_redaction_tests.rs"]
+mod attempt_redaction_tests;
