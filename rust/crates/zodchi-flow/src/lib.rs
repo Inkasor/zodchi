@@ -157,6 +157,7 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow remark <run-id> --file <text>
        zodchi flow reply <run-id> --file <text> [--answered 1,2|all] [--no-new-decisions]
        zodchi flow reply <run-id> --allow-files <file.json> [--file <text>]
+       zodchi flow reply <run-id> --file <text> [--context <path> ...]
        zodchi flow video research --args <file.json>
        zodchi flow video publish <run-id> --file <file.json>
        zodchi flow video stats <run-id> --file <file.json>
@@ -166,6 +167,7 @@ pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--det
        zodchi flow youtube-publish whoami --profile <name>
        zodchi flow list [--repo <directory>]
 For a code-package evidence gap reply, use one <gap id>: <option> line per gap. Put supporting text below that line.
+For a code-package review-gap reply, --context requires an 'attach context or verification' decision in the answer file.
 Prints the result JSON. The journal is ~/.zodchi/flows/<run-id>/.
 Exit codes: 0 success, approved or closed by the owner, 1 a wrong call or command failure, 2 refused, stopped or not approved.
 In agent mode, exit 3 means sign-in required. For flow wait, exit 3 also covers a timeout (status: timeout).";
@@ -233,6 +235,7 @@ fn documented_commands(usage: &str) -> BTreeMap<&str, UsageCommand<'_>> {
                 Some("N") => "number",
                 Some("<file.json>") => "json-file",
                 Some("<directory>" | "<dir>") => "directory",
+                Some("<path>") if word == "--context" => "repo-path",
                 Some("checks|verify") => "checks|verify",
                 Some("<text>") if word == "--file" => "text-file",
                 Some(kind @ ("<text>" | "<name>")) => kind.trim_matches(['<', '>']),
@@ -487,6 +490,16 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
                 result: json!({ "usage": USAGE, "catalog": compiled_catalog() }),
             }),
             [name] if name == "cleanup" => cleanup::cli(&args[1..]),
+            [name] if name == "reply" => {
+                let mut exit =
+                    command_help::usage_for(path).ok_or_else(|| GatewayError(USAGE.into()))?;
+                if let Some(usage) = exit.result["usage"].as_str() {
+                    exit.result["usage"] = json!(format!(
+                        "{usage}\nFor a code-package review-gap reply, --context requires an 'attach context or verification' decision in the answer file."
+                    ));
+                }
+                Ok(exit)
+            }
             [name] if !command_help::is_control(name) => {
                 let entry = registry::catalog_entry(name)
                     .ok_or_else(|| GatewayError(format!("No workflow {name:?} in zodchi flow. Run zodchi flow list for the catalog.")))?;
