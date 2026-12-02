@@ -19,6 +19,7 @@ mod integrate;
 pub mod wave;
 pub use wave::validate_wave;
 
+pub use branch_integration::land_package::land_package;
 pub use code_package::{
     resume, start, start_detached, Exit, CUT_EXIT, REVIEWER_GATEWAY_ROLE, VERSION, WORKFLOW,
     WRITER_GATEWAY_ROLE,

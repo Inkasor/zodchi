@@ -236,6 +236,8 @@ fn documented_commands(usage: &str) -> BTreeMap<&str, UsageCommand<'_>> {
                 Some("<file.json>") => "json-file",
                 Some("<directory>" | "<dir>") => "directory",
                 Some("<path>") if word == "--context" => "repo-path",
+                Some("<branch-ref>") => "branch-ref",
+                Some("<full-oid>") => "full-oid",
                 Some("checks|verify") => "checks|verify",
                 Some("<text>") if word == "--file" => "text-file",
                 Some(kind @ ("<text>" | "<name>")) => kind.trim_matches(['<', '>']),
@@ -510,6 +512,9 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
             }
             _ => command_help::usage_for(path).ok_or_else(|| GatewayError(USAGE.into())),
         };
+    }
+    if name == "land-package" {
+        return zodchi_flow_code_package::land_package(&args[1..]);
     }
     let entry = registry::get(name);
     let preview = entry.and_then(|entry| entry.dry_run);

@@ -632,6 +632,17 @@ impl Policy {
         self.named.resolve(phase, changed_paths, &self.verify_names)
     }
 
+    pub fn landing_timed_checks(
+        &self,
+        changed_paths: &[&str],
+    ) -> Result<(Vec<TimedCheck>, Vec<TimedCheck>)> {
+        let pre_review = pre_review::select_pre_review(changed_paths, self)
+            .map(|selection| selection.checks)
+            .unwrap_or_default();
+        let land = self.resolve_named(NamedPhase::Land, changed_paths)?;
+        Ok((pre_review, land))
+    }
+
     pub fn select(&self, git: &Git, tree: &str) -> Result<Value> {
         // Disable rename collapsing so a move contributes both its old and new paths.
         let output = git.output(
