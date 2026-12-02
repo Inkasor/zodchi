@@ -264,7 +264,7 @@ pub(crate) fn with_idle_slot<T>(
         .filter_map(|f| f.receipt.parent().map(Path::to_path_buf))
         .collect();
     drop(opened);
-    with_idle_slot_in(home, &dirs, work)
+    with_idle_slot_in_mode(home, &dirs, false, work)
 }
 
 #[doc(hidden)]
@@ -273,9 +273,48 @@ pub fn with_idle_slot_in<T>(
     slot_dirs: &[PathBuf],
     work: impl FnOnce() -> Result<T>,
 ) -> Result<Option<T>> {
+    with_idle_slot_in_mode(home, slot_dirs, true, work)
+}
+
+fn idle_leaf(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if ordinary_file(&meta) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(_) => fail(format!("Unsafe lock or receipt: {}", path.display())),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn idle_receipt(path: &Path) -> Result<bool> {
+    idle_leaf(path)?;
+    match read_slot_receipt(path) {
+        SlotReceipt::Missing => Ok(true),
+        SlotReceipt::Owner(owner) => {
+            Ok(owner["child"].is_null() && owner["descendantSlot"].is_null())
+        }
+        SlotReceipt::Damaged => fail(format!("Damaged receipt: {}", path.display())),
+    }
+}
+
+fn with_idle_slot_in_mode<T>(
+    home: &Path,
+    slot_dirs: &[PathBuf],
+    fail_closed: bool,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
+    if fail_closed {
+        let locks = home.join("locks");
+        if !directory_path(home, &locks, true)? && !directory_path(home, &locks, false)? {
+            return fail(format!("Unsafe lock directory: {}", locks.display()));
+        }
+    }
     let dirs = canonical_slot_dirs(slot_dirs)?;
     let mut admission = Vec::new();
     for dir in &dirs {
+        if fail_closed {
+            idle_leaf(&dir.join("check-slot-admission.lock"))?;
+            idle_leaf(&dir.join(slot_names(1).0))?;
+        }
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -292,14 +331,22 @@ pub fn with_idle_slot_in<T>(
         .iter()
         .map(|dir| open_slot_in(dir))
         .collect::<io::Result<Vec<_>>>()?;
+    if fail_closed {
+        idle_leaf(&home.join("locks").join(slot_names(1).0))?;
+    }
     let legacy = open_slot_in(&home.join("locks"))?;
     if !files.iter().any(|file| file.receipt == legacy.receipt) {
         files.push(legacy);
     }
     for number in 2..=8 {
         for dir in &dirs {
+            if fail_closed {
+                idle_leaf(&dir.join(slot_names(number).0))?;
+            }
             if let Some(file) = existing_slot_in(dir, number)? {
                 files.push(file);
+            } else if fail_closed && !idle_receipt(&dir.join(slot_names(number).1))? {
+                return Ok(None);
             }
         }
     }
@@ -309,8 +356,12 @@ pub fn with_idle_slot_in<T>(
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        if matches!(read_slot_receipt(&file.receipt), SlotReceipt::Owner(owner) if !owner["child"].is_null() || !owner["descendantSlot"].is_null())
-        {
+        let settled = if fail_closed {
+            idle_receipt(&file.receipt)?
+        } else {
+            !matches!(read_slot_receipt(&file.receipt), SlotReceipt::Owner(owner) if !owner["child"].is_null() || !owner["descendantSlot"].is_null())
+        };
+        if !settled {
             return Ok(None);
         }
     }

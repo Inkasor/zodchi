@@ -137,7 +137,16 @@ impl CacheScan {
     }
 
     pub(crate) fn remove(&self, age: Duration, removed: &mut u64) -> Result<()> {
-        let cutoff = SystemTime::now()
+        self.remove_at(SystemTime::now(), age, removed)
+    }
+
+    pub(crate) fn remove_at(
+        &self,
+        now: SystemTime,
+        age: Duration,
+        removed: &mut u64,
+    ) -> Result<()> {
+        let cutoff = now
             .checked_sub(age)
             .ok_or_else(|| GatewayError("Invalid cache retention interval".into()))?;
         for (path, _, time) in &self.files {
