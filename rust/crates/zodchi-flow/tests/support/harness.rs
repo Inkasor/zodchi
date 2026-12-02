@@ -320,7 +320,11 @@ impl Drop for Scenario {
             if let Some(path) = self.root.to_str() {
                 let _ = writeln!(std::io::stderr(), "Scenario directory retained: {}", path);
             } else {
-                let _ = writeln!(std::io::stderr(), "Scenario directory retained: {:?}", self.root);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Scenario directory retained: {:?}",
+                    self.root
+                );
             }
             return;
         }
