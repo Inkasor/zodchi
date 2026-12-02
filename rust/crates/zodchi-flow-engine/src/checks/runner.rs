@@ -192,7 +192,10 @@ pub fn preflight() -> Result<()> {
         .output()
         .map_err(|error| GatewayError(format!("Git is required, but `git --version` could not run ({error}). Install Git 2.39 or newer.")))?;
     if !output.status.success() {
-        return fail(format!("Git is required, but `git --version` could not run ({}). Install Git 2.39 or newer.", output.status));
+        return fail(format!(
+            "Git is required, but `git --version` could not run ({}). Install Git 2.39 or newer.",
+            output.status
+        ));
     }
     git_version_supported(&String::from_utf8_lossy(&output.stdout))
 }
