@@ -866,6 +866,10 @@ impl Run {
     }
 }
 
+#[allow(dead_code, reason = "checked confirmation is not wired until slice 4H")]
+#[path = "review_repair_confirm.rs"]
+pub(in crate::code_package) mod review_repair_confirm;
+
 #[cfg(test)]
 #[path = "review_repair_commit_tests.rs"]
 mod tests;
