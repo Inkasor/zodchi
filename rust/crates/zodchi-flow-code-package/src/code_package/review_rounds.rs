@@ -1,3 +1,5 @@
+mod limit_question;
+
 use super::review_request::{
     blob_size, blob_text, gap_files_enabled, load_owner_context, owner_receipts, review_context,
     safe_context, valid_context_path, GapReviewTrigger, ReviewPromptInput,
@@ -910,40 +912,18 @@ impl Run {
                     && event["round"] == round
             })
             .cloned();
-        let (model, model_note) = if used {
-            (Value::Null, "The expert round was used.".to_string())
-        } else if let Some(waiting) = &prior {
-            (
-                waiting["expertModel"].clone(),
-                waiting["modelNote"].as_str().unwrap_or("").to_string(),
-            )
-        } else {
-            let run = self.journal.read_value("run.json").unwrap_or(Value::Null);
-            match expert_pick(&self.cfg, &run, None) {
-                Ok(pick) => (pick.to_json(), format!("Proposed expert: hardWriter {} {} {}.", pick.provider, pick.model, pick.effort)),
-                Err(why) => (Value::Null, format!("No proposed hardWriter model is available: {why}. Specify model in the answer.")),
-            }
-        };
-        let mut choices = String::new();
-        for option in round_limit_options(used, self.args.isolated) {
-            choices.push_str(option);
-            choices.push_str(if option == "accept" { " or " } else { ", " });
-        }
-        choices.push_str("the close command");
-        let question = if used {
-            let raw = self
-                .journal
-                .read_value(&format!("reviews/review-{}.json", self.review_number))
-                .unwrap_or(Value::Null);
-            format!("After {} ordinary rounds, {model_note} Expert review verdict: {}. Summary: {}. Not verified: {}. Open important findings and history: {}. Choose {choices}.", self.args.rounds, review["verdict"].as_str().unwrap_or(""), review["summary"].as_str().unwrap_or(""), raw["notVerified"], json!(open))
-        } else {
-            format!("After {} review rounds, open important findings and history: {}. {model_note} Choose {choices}.", self.args.rounds, json!(open))
-        };
-        if !self.journal.last_event().is_some_and(|event| {
+        let question = self.render_round_limit_question(review, used, prior.as_ref(), &open);
+        let (model, model_note, mut question) = self.infra(&step, question)?;
+        let active_wait = self.journal.last_event().filter(|event| {
             event["kind"] == "waiting"
                 && event["reason"] == REVIEW_ROUND_LIMIT
                 && event["round"] == round
-        }) {
+        });
+        if let Some(waiting) = active_wait {
+            if let Some(saved) = waiting["question"].as_str() {
+                question = saved.to_string();
+            }
+        } else {
             let attempt = self.attempt(&step);
             let record = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round,
                 "attempt": attempt, "reason": REVIEW_ROUND_LIMIT, "question": question,
