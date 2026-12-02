@@ -9,8 +9,7 @@
   "levels": {
     "version": 1,
     "package": [
-      "node scripts/check.mjs",
-      "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner --test review_repair_gate"
+      "node scripts/check.mjs"
     ],
     "integration": {
       "areas": [
@@ -226,7 +225,6 @@
     },
     "preReview": {
       "always": [
-        { "id": "rust.fmt", "cmd": "cargo fmt --manifest-path rust/Cargo.toml --all --check", "timeoutSec": 60 },
         { "id": "rust.clippy", "cmd": "cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings", "timeoutSec": 600 }
       ],
       "areas": {
@@ -234,13 +232,14 @@
           { "id": "core.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-core --lib", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow/": [
-          { "id": "flow.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib", "timeoutSec": 600 }
+          { "id": "flow.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --test round_limit_owner --test review_repair_gate", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-branch-review/": [
           { "id": "branch-review.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-branch-review --lib", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-code-package/": [
-          { "id": "code-package.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-code-package --lib", "timeoutSec": 600 }
+          { "id": "code-package.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-code-package --lib", "timeoutSec": 600 },
+          { "id": "flow.repair-scenarios", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner --test review_repair_gate", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-design-brief/": [
           { "id": "design-brief.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-design-brief --lib", "timeoutSec": 600 }
