@@ -10,7 +10,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use zodchi_core::util::{fail, GatewayError, Result};
+use zodchi_core::util::{fail, sha256_hex, GatewayError, Result};
 
 pub const ROLE: &str = "flow-work";
 pub const SCHEMA: &str = include_str!("../../../../roles/package-result.schema.json");
@@ -124,6 +124,25 @@ pub fn workspace(receipt: &Value) -> Result<PathBuf> {
                 "The saved writer workspace is missing. Its recorded model calls were kept.".into(),
             )
         })
+}
+
+/// Pin the state of the retained writer export, including the bytes of dirty
+/// files and its Git baseline. A resume must inspect the same proposal.
+pub fn writer_state(root: &Path, claimed: &[String]) -> Result<(Vec<String>, String)> {
+    let git = Git::new(root);
+    Git::with_preview(|| {
+        let paths = git.dirty()?;
+        let snapshot = workspace_snapshot(root, claimed)?;
+        let head = git.rev("HEAD")?;
+        let modes = git.run(&["diff", "HEAD", "--summary", "--no-renames"])?;
+        let digest = sha256_hex(
+            json!({
+                "head": head, "paths": paths, "snapshot": snapshot, "summary": modes,
+            })
+            .to_string(),
+        );
+        Ok((paths, digest))
+    })
 }
 
 /// Fingerprint the claimed files and any other paths the writer dirtied. Git's list excludes scratch

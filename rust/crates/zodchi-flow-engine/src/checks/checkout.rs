@@ -288,3 +288,7 @@ pub(super) fn ignored_cache(snapshot: &Git, entry: &str) -> Result<bool> {
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "short_lived_callers_tests.rs"]
+mod short_lived_callers_tests;

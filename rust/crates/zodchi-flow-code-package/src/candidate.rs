@@ -21,20 +21,7 @@ pub const BRANCH: &str = "refs/heads/flow-candidate";
 /// Pin the state of the retained writer export, including the bytes of dirty
 /// files and its Git baseline. A resume must inspect the same proposal.
 pub(crate) fn writer_state(root: &Path, claimed: &[String]) -> Result<(Vec<String>, String)> {
-    let git = Git::new(root);
-    Git::with_preview(|| {
-        let paths = git.dirty()?;
-        let snapshot = agent::workspace_snapshot(root, claimed)?;
-        let head = git.rev("HEAD")?;
-        let modes = git.run(&["diff", "HEAD", "--summary", "--no-renames"])?;
-        let digest = sha256_hex(
-            json!({
-                "head": head, "paths": paths, "snapshot": snapshot, "summary": modes,
-            })
-            .to_string(),
-        );
-        Ok((paths, digest))
-    })
+    agent::writer_state(root, claimed)
 }
 
 /// Read the same open claims used by admission. Display the run only if the
