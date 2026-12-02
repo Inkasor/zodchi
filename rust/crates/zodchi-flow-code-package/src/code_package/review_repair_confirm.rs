@@ -151,6 +151,9 @@ impl Run {
     }
 }
 
+#[path = "review_repair_confirm_exec.rs"]
+pub(in crate::code_package) mod exec;
+
 #[cfg(test)]
 #[path = "review_repair_confirm_tests.rs"]
 mod tests;

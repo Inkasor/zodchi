@@ -1422,3 +1422,7 @@ pub(super) mod review_repair_plan;
 )]
 #[path = "review_repair_review.rs"]
 pub(super) mod review_repair_review;
+
+#[allow(dead_code, reason = "repair outcomes are not wired until slice 4H")]
+#[path = "review_repair_ledger.rs"]
+pub(super) mod review_repair_ledger;
