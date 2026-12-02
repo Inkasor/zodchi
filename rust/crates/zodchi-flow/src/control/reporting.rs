@@ -3,9 +3,10 @@ use super::*;
 pub fn status(id: &str) -> Result<Exit> {
     let mut exit = journal::status(id, registry::status_hooks())?;
     crate::runs::discard_stale_receipt(id, &mut exit.result)?;
+    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    let events = journal.snapshot()?;
+    add_check_slot_skips(&events, &mut exit.result);
     if exit.result["status"] == "waiting" {
-        let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
-        let events = journal.snapshot()?;
         if let Some(event) = journal::last_state_event(&events)
             .filter(|event| event["kind"] == "waiting" && event["step"] == exit.result["step"])
         {
@@ -23,6 +24,20 @@ pub fn status(id: &str) -> Result<Exit> {
         }
     }
     Ok(exit)
+}
+
+fn add_check_slot_skips(events: &[Value], result: &mut Value) {
+    let skips: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "check slot skipped")
+        .map(|event| {
+            json!({ "step": event["step"], "attempt": event["attempt"],
+                "slot": event["slot"], "reason": event["reason"] })
+        })
+        .collect();
+    if !skips.is_empty() {
+        result["checkSlotSkips"] = json!(skips);
+    }
 }
 
 pub(super) fn latest_round(result: &Value) -> &Value {
@@ -90,6 +105,7 @@ pub(crate) fn describe_run(
     worker: Option<&Value>,
 ) {
     let event = journal::last_state_event(records).unwrap_or(&Value::Null);
+    add_check_slot_skips(records, row);
     if let Some(wait) = zodchi_flow_engine::external_wait::checkpoint(records) {
         row["providerWait"] = wait;
     }
@@ -188,7 +204,19 @@ pub(crate) fn run_line(row: &Value) -> String {
         |seconds| format!("{:02}m{:02}s", seconds / 60, seconds % 60),
     ));
     columns.push(format!("#{}", row["seq"].as_u64().unwrap_or(0)));
-    columns.join("  ")
+    let mut text = columns.join("  ");
+    if let Some(skips) = row["checkSlotSkips"].as_array() {
+        for skip in skips {
+            let _ = write!(
+                text,
+                "\n  check slot {} skipped: descendant still in use ({}, attempt {})",
+                skip["slot"].as_u64().unwrap_or_default(),
+                single_line(skip["step"].as_str().unwrap_or_default()),
+                skip["attempt"].as_u64().unwrap_or_default()
+            );
+        }
+    }
+    text
 }
 
 pub(super) fn render_stop(text: &mut String, stop: &Value) {

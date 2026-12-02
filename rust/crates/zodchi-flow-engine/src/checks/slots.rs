@@ -2,11 +2,59 @@ mod domain;
 mod queue;
 
 use super::slot_workspaces::{
-    candidate_slot_dirs, preferred_lanes, probe_slot_conflict, scan_other_slots, usable_slug,
+    aliases_stuck_workspace, candidate_slot_dirs, preferred_lanes, probe_slot_conflict,
+    probe_workspace_conflict, scan_numbered_other_slots, scan_other_slots, usable_slug,
     workspace_slot_dirs,
 };
 use super::*;
 use std::time::SystemTime;
+
+pub(super) struct StuckLane {
+    pub(super) number: usize,
+    pub(super) busy_dir: PathBuf,
+    pub(super) owners: Vec<Value>,
+}
+
+pub(super) enum NumberedSlotScan {
+    Clear,
+    Conflict(Option<Value>),
+    Stuck(StuckLane),
+}
+
+type HeldDescendants = Vec<(PathBuf, Option<File>, Option<Value>)>;
+
+pub(super) enum DescendantInspectionError {
+    Busy(PathBuf),
+    Fatal(GatewayError),
+}
+
+impl DescendantInspectionError {
+    pub(super) fn into_gateway_error(self) -> GatewayError {
+        match self {
+            Self::Busy(path) => descendant_busy_error(&path),
+            Self::Fatal(error) => error,
+        }
+    }
+}
+
+impl From<io::Error> for DescendantInspectionError {
+    fn from(error: io::Error) -> Self {
+        Self::Fatal(error.into())
+    }
+}
+
+impl From<GatewayError> for DescendantInspectionError {
+    fn from(error: GatewayError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+fn descendant_busy_error(path: &Path) -> GatewayError {
+    GatewayError(format!(
+        "The descendant check slot is still in use: {}",
+        path.display()
+    ))
+}
 
 impl Drop for CheckSlot {
     fn drop(&mut self) {
@@ -545,6 +593,7 @@ impl CheckSlot {
             "home": home.display().to_string(), "repoSlug": workspace.repo(), "step": step,
             "pid": pid, "start": process_start(pid), "child": null });
         let mut waiting = false;
+        let mut stuck_lanes: Vec<StuckLane> = Vec::new();
         loop {
             let mut admission = Vec::new();
             let mut gates = Vec::new();
@@ -585,8 +634,13 @@ impl CheckSlot {
                     Vec::new()
                 };
                 let candidates = preferred_lanes(&home, workspace, lanes);
-                let mut deferred = None;
-                'lanes: for (index, &number) in candidates.iter().enumerate() {
+                'lanes: for &number in &candidates {
+                    if stuck_lanes.iter().any(|stuck| {
+                        stuck.number == number
+                            || aliases_stuck_workspace(&home, number, workspace, stuck)
+                    }) {
+                        continue;
+                    }
                     let mut candidate = Vec::new();
                     let mut complete = true;
                     for dir in candidate_slot_dirs(dirs, legacy_dir, number) {
@@ -619,9 +673,18 @@ impl CheckSlot {
                     if !complete || candidate.is_empty() {
                         continue;
                     }
-                    let conflict =
-                        scan_other_slots(dirs, &home, legacy_dir, number, workspace, step)?;
-                    if let Some(holder) = conflict {
+                    let preliminary = if count == 1 {
+                        scan_other_slots(dirs, &home, legacy_dir, number, workspace, step)?
+                    } else {
+                        match probe_workspace_conflict(
+                            dirs, &home, legacy_dir, number, workspace, step,
+                        )? {
+                            NumberedSlotScan::Clear => None,
+                            NumberedSlotScan::Conflict(holder) => Some(holder),
+                            NumberedSlotScan::Stuck(_) => unreachable!(),
+                        }
+                    };
+                    if let Some(holder) = preliminary {
                         if holder.is_some() {
                             observed = holder;
                         }
@@ -649,6 +712,38 @@ impl CheckSlot {
                     if reserved {
                         yielded = true;
                         continue;
+                    }
+                    let conflict = loop {
+                        if count == 1 {
+                            break None;
+                        }
+                        let mask = stuck_lanes.iter().fold(0u8, |mask, stuck| {
+                            mask | (1 << (stuck.number - 1))
+                        });
+                        match scan_numbered_other_slots(
+                            dirs, &home, legacy_dir, number, workspace, step, mask,
+                        )? {
+                            NumberedSlotScan::Clear => break None,
+                            NumberedSlotScan::Conflict(holder) => break Some(holder),
+                            NumberedSlotScan::Stuck(stuck) => {
+                                record_slot_skip(journal, step, attempt, stuck.number)?;
+                                let aliases =
+                                    aliases_stuck_workspace(&home, number, workspace, &stuck);
+                                stuck_lanes.push(stuck);
+                                if aliases {
+                                    continue 'lanes;
+                                }
+                            }
+                        }
+                    };
+                    if let Some(holder) = conflict {
+                        if holder.is_some() {
+                            observed = holder;
+                        }
+                        if matches!(workspace, CheckWorkspace::PerSlot(_)) {
+                            continue;
+                        }
+                        break;
                     }
                     let mut owner = owner.clone();
                     if let Some(domain) = domain {
@@ -678,19 +773,25 @@ impl CheckSlot {
                         recover.push((files, previous));
                     }
                     let mut descendants = Vec::new();
-                    for (_, previous) in &recover {
-                        if let Err(error) = collect_descendant_dirs(previous, &mut descendants) {
-                            // Warmth only reorders attempts. Defer a busy descendant while a
-                            // lower lane is untried, keeping the first error if admission fails.
-                            if error
-                                .0
-                                .starts_with("The descendant check slot is still in use:")
-                                && candidates[index + 1..].iter().any(|&lane| lane < number)
-                            {
-                                deferred.get_or_insert(error);
+                    let inspection = recover.iter().find_map(|(_, previous)| {
+                        inspect_descendants(previous, &mut descendants).err()
+                    });
+                    if let Some(error) = inspection {
+                        match error {
+                            DescendantInspectionError::Busy(busy_dir) if count > 1 => {
+                                let owners =
+                                    recover.iter().map(|(_, owner)| owner.clone()).collect();
+                                drop(descendants);
+                                drop(recover);
+                                record_slot_skip(journal, step, attempt, number)?;
+                                stuck_lanes.push(StuckLane {
+                                    number,
+                                    busy_dir,
+                                    owners,
+                                });
                                 continue 'lanes;
                             }
-                            return Err(error);
+                            error => return Err(error.into_gateway_error()),
                         }
                     }
                     reclaim_descendant_dirs(&recover, descendants, step, |child, step| {
@@ -711,8 +812,15 @@ impl CheckSlot {
                     journal.append(event)?;
                     return Ok(slot);
                 }
-                if let Some(error) = deferred {
-                    return Err(error);
+                if !stuck_lanes.is_empty()
+                    && candidates.iter().all(|&number| {
+                        stuck_lanes.iter().any(|stuck| {
+                            stuck.number == number
+                                || aliases_stuck_workspace(&home, number, workspace, stuck)
+                        })
+                    })
+                {
+                    return Err(descendant_busy_error(&stuck_lanes[0].busy_dir));
                 }
             }
             drop(gates);
@@ -1259,10 +1367,10 @@ impl CheckSlot {
 }
 
 // With exclusive admission held, a receipt can survive interrupted cleanup of its lock.
-pub(super) fn inspect_descendant_slot(
+fn inspect_descendant_slot(
     dir: &Path,
     number: usize,
-) -> Result<(Option<File>, SlotReceipt)> {
+) -> std::result::Result<(Option<File>, SlotReceipt), DescendantInspectionError> {
     let (lock_name, receipt_name) = slot_names(number);
     let lock = match fs::symlink_metadata(dir.join(lock_name)) {
         Ok(meta) if ordinary_file(&meta) => existing_slot_in(dir, number)?.map(|files| files.lock),
@@ -1274,10 +1382,7 @@ pub(super) fn inspect_descendant_slot(
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                return fail(format!(
-                    "The descendant check slot is still in use: {}",
-                    dir.display()
-                ));
+                return Err(DescendantInspectionError::Busy(dir.to_path_buf()));
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -1294,8 +1399,15 @@ pub(super) fn inspect_descendant_slot(
 // Keep the locks and receipts until all reachable chains have been inspected.
 pub(super) fn collect_descendant_dirs(
     owner: &Value,
-    held: &mut Vec<(PathBuf, Option<File>, Option<Value>)>,
+    held: &mut HeldDescendants,
 ) -> Result<()> {
+    inspect_descendants(owner, held).map_err(DescendantInspectionError::into_gateway_error)
+}
+
+pub(super) fn inspect_descendants(
+    owner: &Value,
+    held: &mut HeldDescendants,
+) -> std::result::Result<(), DescendantInspectionError> {
     if owner["descendantSlot"].is_null() {
         return Ok(());
     }
@@ -1316,8 +1428,8 @@ pub(super) fn collect_descendant_dirs(
         home: &Path,
         root: &Path,
         depth: usize,
-        held: &mut Vec<(PathBuf, Option<File>, Option<Value>)>,
-    ) -> Result<()> {
+        held: &mut HeldDescendants,
+    ) -> std::result::Result<(), DescendantInspectionError> {
         if depth >= 256 || owner["home"].as_str().map(Path::new) != Some(home) {
             return Ok(());
         }
@@ -1347,10 +1459,7 @@ pub(super) fn collect_descendant_dirs(
         match admission.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                return fail(format!(
-                    "The descendant check slot is still in use: {}",
-                    path.display()
-                ))
+                return Err(DescendantInspectionError::Busy(path));
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -1419,6 +1528,11 @@ pub(super) fn reclaim_descendant_dirs(
         }
     }
     Ok(())
+}
+
+fn record_slot_skip(journal: &mut Journal, step: &str, attempt: u32, number: usize) -> Result<()> {
+    journal.append(json!({ "kind": "check slot skipped", "step": step, "attempt": attempt,
+        "slot": number, "reason": "descendant in use" }))
 }
 
 pub(super) fn record_slot_wait(

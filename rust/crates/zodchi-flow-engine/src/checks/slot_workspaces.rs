@@ -4,8 +4,9 @@ mod usage;
 pub(super) use usage::preferred_lanes;
 
 use super::slots::{
-    canonical_slot_dirs, collect_descendant_dirs, conflicts, existing_slot_in, is_current_holder,
-    read_slot_receipt, reclaim_descendant_dirs,
+    canonical_slot_dirs, conflicts, existing_slot_in, inspect_descendants, is_current_holder,
+    read_slot_receipt, reclaim_descendant_dirs, DescendantInspectionError, NumberedSlotScan,
+    StuckLane,
 };
 use super::*;
 
@@ -133,7 +134,61 @@ pub(super) fn scan_other_slots(
     workspace: CheckWorkspace<'_>,
     step: &str,
 ) -> Result<Option<Option<Value>>> {
-    scan_other_slots_mode(dirs, home, legacy_dir, number, workspace, step, true)
+    match scan_other_slots_mode(dirs, home, legacy_dir, number, workspace, step, true, 0)? {
+        NumberedSlotScan::Clear => Ok(None),
+        NumberedSlotScan::Conflict(holder) => Ok(Some(holder)),
+        NumberedSlotScan::Stuck(_) if matches!(workspace, CheckWorkspace::PerSlot(_)) => {
+            Ok(Some(None))
+        }
+        NumberedSlotScan::Stuck(stuck) => {
+            Err(DescendantInspectionError::Busy(stuck.busy_dir).into_gateway_error())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_numbered_other_slots(
+    dirs: &[PathBuf],
+    home: &Path,
+    legacy_dir: Option<&Path>,
+    number: usize,
+    workspace: CheckWorkspace<'_>,
+    step: &str,
+    skipped_mask: u8,
+) -> Result<NumberedSlotScan> {
+    scan_other_slots_mode(
+        dirs,
+        home,
+        legacy_dir,
+        number,
+        workspace,
+        step,
+        true,
+        skipped_mask,
+    )
+}
+
+pub(super) fn aliases_stuck_workspace(
+    _home: &Path,
+    number: usize,
+    workspace: CheckWorkspace<'_>,
+    stuck: &StuckLane,
+) -> bool {
+    stuck
+        .owners
+        .iter()
+        .any(|owner| !owner.is_null() && workspace.conflicts(owner, number, stuck.number))
+}
+
+pub(super) fn probe_workspace_conflict(
+    dirs: &[PathBuf],
+    home: &Path,
+    legacy_dir: Option<&Path>,
+    number: usize,
+    workspace: CheckWorkspace<'_>,
+    step: &str,
+) -> Result<NumberedSlotScan> {
+    scan_other_slots_mode(dirs, home, legacy_dir, number, workspace, step, false, 0)
 }
 
 pub(super) fn probe_slot_conflict(
@@ -144,7 +199,10 @@ pub(super) fn probe_slot_conflict(
     workspace: CheckWorkspace<'_>,
     step: &str,
 ) -> Result<bool> {
-    Ok(scan_other_slots_mode(dirs, home, legacy_dir, number, workspace, step, false)?.is_some())
+    Ok(!matches!(
+        scan_other_slots_mode(dirs, home, legacy_dir, number, workspace, step, false, 0)?,
+        NumberedSlotScan::Clear
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,7 +214,8 @@ fn scan_other_slots_mode(
     workspace: CheckWorkspace<'_>,
     step: &str,
     recover: bool,
-) -> Result<Option<Option<Value>>> {
+    skipped_mask: u8,
+) -> Result<NumberedSlotScan> {
     let mut unknown = false;
     for other in 1..=8 {
         if other == number {
@@ -200,16 +259,23 @@ fn scan_other_slots_mode(
             }
         }
         if let Some(owner) = blocker {
-            return Ok(Some(Some(owner)));
+            return Ok(NumberedSlotScan::Conflict(Some(owner)));
         }
         if recover_needed {
             if busy {
                 unknown = true;
                 continue;
             }
-            if !recover {
+            if !recover || skipped_mask & (1 << (other - 1)) != 0 {
                 continue;
             }
+            let owners = held
+                .iter()
+                .filter_map(|files| match read_slot_receipt(&files.receipt) {
+                    SlotReceipt::Owner(owner) => Some(owner),
+                    _ => None,
+                })
+                .collect();
             let recover: Vec<_> = held
                 .into_iter()
                 .map(|files| {
@@ -228,15 +294,17 @@ fn scan_other_slots_mode(
                 .collect();
             let mut descendants = Vec::new();
             for (_, owner) in &recover {
-                if let Err(error) = collect_descendant_dirs(owner, &mut descendants) {
-                    if matches!(workspace, CheckWorkspace::PerSlot(_))
-                        && error
-                            .0
-                            .starts_with("The descendant check slot is still in use:")
-                    {
-                        return Ok(Some(None));
-                    }
-                    return Err(error);
+                if let Err(error) = inspect_descendants(owner, &mut descendants) {
+                    return match error {
+                        DescendantInspectionError::Busy(busy_dir) => {
+                            Ok(NumberedSlotScan::Stuck(StuckLane {
+                                number: other,
+                                busy_dir,
+                                owners,
+                            }))
+                        }
+                        DescendantInspectionError::Fatal(error) => Err(error),
+                    };
                 }
             }
             reclaim_descendant_dirs(&recover, descendants, step, |child, step| {
@@ -249,5 +317,9 @@ fn scan_other_slots_mode(
             }
         }
     }
-    Ok(unknown.then_some(None))
+    Ok(if unknown {
+        NumberedSlotScan::Conflict(None)
+    } else {
+        NumberedSlotScan::Clear
+    })
 }
