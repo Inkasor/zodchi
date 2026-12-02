@@ -7,6 +7,7 @@
 //! call by polling its key), or runs. An outcome that none of them can settle stops the run with
 //! `stoppedAt: "unknown outcome at <step>"` and keeps the claim.
 
+mod check_failure;
 mod check_loop;
 mod launch;
 mod owner_io;
