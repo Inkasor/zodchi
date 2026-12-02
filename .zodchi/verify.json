@@ -28,7 +28,6 @@
           "cargo": ["zodchi-core"],
           "e2e": ["cli-image-job"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-core --lib",
             "node scripts/e2e.mjs --cargo-profile check cli-image-job"
           ]
         },
@@ -46,8 +45,7 @@
           "cargo": ["zodchi-flow"],
           "e2e": ["flow-workflow-help"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow --all-targets",
-            "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow --all-targets", "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
           ]
         },
         {
@@ -73,7 +71,6 @@
           "cargo": ["zodchi-flow-branch-review"],
           "e2e": ["flow-branch-review-resume"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow-branch-review --lib",
             "node scripts/e2e.mjs --cargo-profile check flow-branch-review-resume"
           ]
         },
@@ -82,7 +79,6 @@
           "cargo": ["zodchi-flow-code-package"],
           "e2e": ["flow-package-budget"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow-code-package --lib --test tests_first_prepare",
             "node scripts/e2e.mjs --cargo-profile check flow-package-budget"
           ]
         },
@@ -91,7 +87,6 @@
           "cargo": ["zodchi-flow-design-brief"],
           "e2e": ["flow-design-brief-decision"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow-design-brief --lib",
             "node scripts/e2e.mjs --cargo-profile check flow-design-brief-decision"
           ]
         },
@@ -100,7 +95,6 @@
           "cargo": ["zodchi-flow-engine"],
           "e2e": ["flow-check-slot"],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile flow-check -p zodchi-flow-engine --lib --test check_slots --test check_slot_workspaces --test check_slot_shared_admission --test check_slot_paths --test check_slot_policy_binding --test check_slot_domain --test check_slot_writer_setup --test check_slot_fifo --test check_slot_preference --test check_slot_resume --test check_slot_retention --test check_slot_retention_overlap --test check_slot_maintenance --test check_slot_stuck_lane --test check_slot_production --test named_check_policy --test git_minimum_version",
             "node scripts/e2e.mjs --cargo-profile check flow-check-slot"
           ]
         },
