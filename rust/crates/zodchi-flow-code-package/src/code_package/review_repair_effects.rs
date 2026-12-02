@@ -263,9 +263,6 @@ fn live_file(root: &Path, path: &str) -> Result<Option<(Vec<u8>, Option<u32>)>> 
 }
 
 fn safe_metadata(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -273,7 +270,7 @@ fn safe_metadata(meta: &fs::Metadata) -> bool {
             return false;
         }
     }
-    true
+    !meta.file_type().is_symlink()
 }
 
 fn expected_plan(git: &Git, input: &RrInput<'_>, proposal: &RepairPlan) -> Result<patch::Plan> {
