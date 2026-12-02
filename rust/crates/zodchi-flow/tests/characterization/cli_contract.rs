@@ -242,7 +242,21 @@ pub(super) fn cli_catalog_controls_and_invalid_calls() {
             "       zodchi flow verify <commit-or-ref> --release [--repo <dir>] [--detach]\n",
             "       zodchi flow <workflow> --resume",
         ))
-        .replace("--allow-files <file.json>\n", "--allow-files <file.json> [--file <text>]\n")
+        .replace(
+            "--allow-files <file.json>\n",
+            concat!(
+                "--allow-files <file.json> [--file <text>]\n",
+                "       zodchi flow reply <run-id> --file <text> [--context <path> ...]\n",
+            ),
+        )
+        .replace(
+            "\nPrints the result JSON.",
+            concat!(
+                "\nFor a code-package review-gap reply, --context requires ",
+                "an 'attach context or verification' decision in the answer file.\n",
+                "Prints the result JSON.",
+            ),
+        )
         .replace(
             "zodchi flow <workflow> --resume <run-id> [--args <file.json>] [--rerun <step>] [--detach]",
             "zodchi flow <workflow> --resume <run-id> [--args <file.json>] [--resume-approval <file.json>] [--rerun <step>] [--detach]",
@@ -393,6 +407,32 @@ pub(super) fn cli_catalog_controls_and_invalid_calls() {
     }
     let repo = w.repo.to_str().unwrap();
     assert_eq!(w.flow(&["list", "--repo", repo]).code(0).result, *list);
+    let review_gap_reply = [
+        "zodchi",
+        "flow",
+        "reply",
+        "<run-id>",
+        "--file",
+        "<answer-file>",
+        "--context",
+        "<path>",
+    ];
+    let review_gap_policy = concat!(
+        "For a review-gap reply, repeat --context for each exact path ",
+        "in the checked candidate. Record the reply, then resume with the same ID.",
+    );
+    let guide = w.flow(&["guide", "--repo", repo, "--json"]);
+    let recover = &guide.code(0).result["recover"];
+    assert_eq!(recover["reviewGapReply"], json!(review_gap_reply));
+    assert!(recover["policy"]
+        .as_str()
+        .unwrap()
+        .contains(review_gap_policy));
+    let guide = w.flow_text(&["guide", "--repo", repo]);
+    let text = &guide.code(0).out;
+    let review_gap_command = format!("  {}", review_gap_reply.join(" "));
+    assert!(text.lines().any(|line| line == review_gap_command.as_str()));
+    assert!(text.contains(review_gap_policy));
     w.write(
         "repo/.zodchi/workflows.json",
         &json!({"domains": ["video"]}),

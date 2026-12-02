@@ -263,6 +263,10 @@ fn cli_args(words: &[&str]) -> Vec<String> {
 
 #[test]
 fn control_help_uses_the_public_command_forms() {
+    let reply_note = concat!(
+        "\nFor a code-package review-gap reply, --context requires ",
+        "an 'attach context or verification' decision in the answer file.",
+    );
     for (name, required) in [
         ("status", &["--short [--json]", "--handoff [--text]"][..]),
         (
@@ -328,6 +332,7 @@ fn control_help_uses_the_public_command_forms() {
                 "--answered 1,2|all",
                 "--no-new-decisions",
                 "--allow-files",
+                "zodchi flow reply <run-id> --file <text> [--context <path> ...]",
             ],
         ),
         ("apply", &["<run-id>"]),
@@ -342,12 +347,28 @@ fn control_help_uses_the_public_command_forms() {
             assert!(!zodchi_flow::starts_run(&args));
             let usage = exit.result["usage"].as_str().unwrap();
             assert!(usage.starts_with(&format!("Usage: {prefix}")));
-            assert!(usage.lines().all(|line| line.contains(prefix.as_str())));
+            let forms = if name == "reply" {
+                usage.strip_suffix(reply_note).expect("reply context note")
+            } else {
+                usage
+            };
+            assert!(forms.lines().all(|line| line.contains(prefix.as_str())));
             for form in required {
-                assert!(usage.contains(*form), "{name} help is missing {form}");
+                assert!(forms.contains(*form), "{name} help is missing {form}");
             }
         }
     }
+    let usage = zodchi_flow::usage();
+    let reply = usage["subcommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "reply")
+        .unwrap();
+    assert!(reply["flags"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({ "name": "--context", "valueKind": "repo-path" })));
 }
 
 #[test]
