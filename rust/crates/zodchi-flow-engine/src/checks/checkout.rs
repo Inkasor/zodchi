@@ -308,5 +308,9 @@ pub(super) fn ignored_cache(snapshot: &Git, entry: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
+#[path = "checkout/move_cache_retry_tests.rs"]
+mod move_cache_retry_tests;
+
+#[cfg(test)]
 #[path = "short_lived_callers_tests.rs"]
 mod short_lived_callers_tests;
