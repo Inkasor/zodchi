@@ -1,5 +1,7 @@
 use super::*;
 
+const FIX_INSTRUCTION: &str = "Repair the candidate on the named tree using the attached evidence. Do not run builds or checks, change their policy, or alter protected or frozen scenarios. If the evidence points outside your writable scope, report it as blocked.";
+
 pub(super) fn check_fix_choices(action: CheckFixAction) -> Vec<Choice> {
     let (name, argument) = match action {
         CheckFixAction::WaitForFix { max } => ("fix", Some((1, max))),
@@ -191,82 +193,110 @@ pub(super) fn check_rules(args: &Args, plan: &verify::Plan) -> String {
     )
 }
 
+fn screened_shape<'a>(
+    result: &'a Value,
+    logs: &Path,
+    places: &[(String, &str)],
+    scrubber: &Scrubber,
+) -> Option<Vec<(&'a Value, &'a Value, String)>> {
+    check_failure::failure_shape(result, logs, places, |raw| {
+        let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
+        let redacted = Scrubber::redact_lines(raw, &withheld);
+        scrubber.text(&checks::sanitize(&redacted, places), places)
+    })
+}
+
 impl Run {
-    pub(super) fn check_fix_history(
+    fn check_packet(
         &self,
-        history: &[(Option<String>, Value)],
+        checkpoint: &str,
+        result: &Value,
+        round: u32,
+        privacy_cycle: u32,
+        fix_number: u32,
         direction: Option<&str>,
     ) -> Result<String> {
-        let scrubber = Scrubber::new(&self.cfg)?;
-        let logs = self.journal.file("logs");
-        let count: usize = history
+        if self.done(checkpoint).as_ref() != Some(result) {
+            return fail("Invalid check checkpoint.");
+        }
+        let tree = result["tree"].as_str().unwrap_or("");
+        let events = self.journal.events();
+        let plans: Vec<_> = events
             .iter()
-            .map(|(_, result)| result["evidence"].as_array().map_or(0, Vec::len))
-            .sum();
-        let budget = (24 * 1024 / count.max(1)).min(4096);
-        let mut lines = Vec::new();
-        for (step, result) in history {
-            let mut places = self.private_places();
-            if let Some(checkout) = result["checkout"].as_str() {
-                places.push((checkout.to_string(), "<candidate>"));
-            }
-            if let Some(step) = step {
-                lines.push(step.clone());
-                if let Some(summary) = self
-                    .done(step)
-                    .and_then(|done| done["summary"].as_str().map(str::to_owned))
-                {
-                    let summary = scrubber.text(&summary, &places);
-                    lines.push(
-                        summary
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .chars()
-                            .take(512)
-                            .collect(),
-                    );
-                }
-            } else {
-                lines.push("Initial failed checks:".into());
-            }
-            let evidence = result["evidence"].as_array().cloned().unwrap_or_default();
-            for (i, entry) in evidence
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry["exitCode"] != 0)
+            .filter(|event| event["step"] == checkpoint && event["kind"] == "integration plan")
+            .collect();
+        let (digest, verify_count) = if let Some(levels) = &self.levels {
+            if plans.len() != 1
+                || plans[0]["round"] != round
+                || plans[0]["plan"]["tree"] != tree
+                || plans[0]["digest"] != sha256_hex(plans[0]["plan"].to_string())
             {
-                let command: String = scrubber
-                    .text(entry["command"].as_str().unwrap_or(""), &places)
-                    .chars()
-                    .take(512)
-                    .collect();
-                let output = entry["log"]
-                    .as_str()
-                    .map(Path::new)
-                    .filter(|path| path.starts_with(&logs))
-                    .map(|path| {
-                        checks::review_output(path, budget, |text| scrubber.text(text, &places))
-                    })
-                    .unwrap_or_else(|| "[log unavailable]".into());
-                let exit = if entry["exitCode"].is_null() {
-                    "none".into()
-                } else {
-                    entry["exitCode"].to_string()
-                };
-                lines.push(format!(
-                    "{} exit {exit}\nCommand: {command}\n{output}",
-                    checks::name(&evidence, i)
-                ));
+                return fail("Invalid integration plan.");
             }
+            let commands = levels.replay(tree, &plans[0]["plan"])?;
+            (
+                plans[0]["digest"].clone(),
+                if self.args.wave { 0 } else { commands.len() },
+            )
+        } else {
+            if !plans.is_empty() {
+                return fail("Unexpected integration plan.");
+            }
+            (Value::Null, self.verify_plan.verify.len())
+        };
+        let selections: Vec<_> = events
+            .iter()
+            .filter(|event| event["step"] == checkpoint && event["kind"] == "pre-review plan")
+            .collect();
+        if selections.len() > 1 {
+            return fail("Invalid pre-review plan.");
         }
-        if let Some(direction) = direction {
-            lines.push(format!(
-                "Owner direction: {}",
-                scrubber.text(direction, &self.private_places())
-            ));
+        let ids = if let Some(selection) = selections.first() {
+            if selection["tree"] != tree || selection["round"] != round {
+                return fail("Invalid pre-review plan.");
+            }
+            selection["checkIds"]
+                .as_array()
+                .ok_or_else(|| GatewayError("Invalid pre-review plan.".into()))?
+                .clone()
+        } else {
+            Vec::new()
+        };
+        let plan_digest = sha256_hex(
+            json!([
+                "check-failure-plan-v1",
+                tree,
+                self.verify_plan.to_json(),
+                digest,
+                ids,
+                self.args.wave
+            ])
+            .to_string(),
+        );
+        let mut places = self.private_places();
+        if let Some(checkout) = result["checkout"].as_str() {
+            places.push((checkout.to_string(), "<candidate>"));
         }
-        Ok(lines.join("\n\n"))
+        let scrubber = Scrubber::new(&self.cfg)?;
+        let clean = |raw: &str| {
+            let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
+            let redacted = Scrubber::redact_lines(raw, &withheld);
+            scrubber.text(&checks::sanitize(&redacted, &places), &places)
+        };
+        check_failure::build_packet(
+            check_failure::PacketInput {
+                result,
+                logs_root: &self.journal.file("logs"),
+                places: &places,
+                round,
+                privacy_cycle,
+                fix_number,
+                plan_digest: &plan_digest,
+                planned_checks: self.verify_plan.checks.len() + ids.len() + verify_count,
+                direction,
+            },
+            clean,
+        )
     }
 
     /// The checks of round n, with the configured fixes and any additional owner grants.
@@ -289,7 +319,6 @@ impl Run {
             })
             .cloned()
             .collect();
-        let mut history = vec![(None, res.clone())];
         let mut used = 0u32;
         let mut granted = 0u32;
         while res["ok"] != true {
@@ -374,53 +403,34 @@ impl Run {
             {
                 break;
             }
-            // The writer sees each failed command by its source and number, and the end of its log without the
-            // private folders and without lines that may hold a credential; the raw logs stay in the journal.
-            let evidence = res["evidence"].as_array().cloned().unwrap_or_default();
-            let mut places = self.private_places();
-            if let Some(export) = res["checkout"].as_str() {
-                places.push((export.to_string(), "<tmp>"));
-            }
-            let failures: Vec<String> = evidence
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e["exitCode"] != json!(0))
-                .map(|(i, e)| {
-                    format!(
-                        "{} exit {}{}\n```\n{}\n```",
-                        checks::name(&evidence, i),
-                        if e["exitCode"].is_null() {
-                            "none".into()
-                        } else {
-                            e["exitCode"].to_string()
-                        },
-                        e["note"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| format!(" ({})", checks::sanitize(s, &places)))
-                            .unwrap_or_default(),
-                        checks::sanitize(
-                            &checks::tail(e["log"].as_str().unwrap_or(""), 8 * 1024),
-                            &places
-                        )
-                    )
-                })
-                .collect();
             let step = fix_name;
-            let direction = grant
-                .and_then(|event| event["fixDirection"].as_str())
-                .map(|text| format!("Owner direction: {text}"));
-            let mut failure_text = failures.join("\n\n");
-            if let Some(direction) = direction {
-                failure_text.push_str("\n\n");
-                failure_text.push_str(&direction);
-            }
+            let recorded = self.done(&step).is_some()
+                || !self
+                    .journal
+                    .all("intent", &step, self.attempt(&step))
+                    .is_empty();
+            let attachments = if recorded {
+                vec![]
+            } else {
+                let packet = self.check_packet(
+                    &checkpoint,
+                    &res,
+                    n,
+                    privacy_cycle,
+                    f,
+                    grant.and_then(|event| event["fixDirection"].as_str()),
+                );
+                vec![(
+                    "check-failure.json".into(),
+                    self.infra(&step, packet)?.into_bytes(),
+                )]
+            };
             let fix = self.writer_turn(
                 &step,
                 n,
                 FIX,
-                vec![("failures", failure_text)],
-                vec![],
+                vec![("failures", FIX_INSTRUCTION.into())],
+                attachments,
                 res["tree"].as_str(),
             )?;
             if fix.status != "done" {
@@ -429,38 +439,33 @@ impl Run {
             self.apply_step(&format!("apply {step}"), n, &fix)?;
             self.set_changed();
             let next = self.run_checks(&format!("{checks_step}.{f}"), n, None)?;
-            history.push((Some(step.clone()), next.clone()));
-            let failure_shape = |result: &Value| -> Vec<_> {
-                let mut places = places.clone();
-                if let Some(export) = result["checkout"].as_str() {
-                    places.push((export.to_string(), "<tmp>"));
-                }
-                result["evidence"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e["exitCode"] != 0)
-                    .map(|e| {
-                        (
-                            e["command"].clone(),
-                            e["exitCode"].clone(),
-                            checks::sanitize(
-                                &checks::tail(e["log"].as_str().unwrap_or(""), 8192),
-                                &places,
-                            ),
-                        )
-                    })
-                    .collect()
-            };
             if self.args.budget().is_some()
                 && next["ok"] == false
                 && next["tree"].is_string()
                 && next["tree"] == res["tree"]
-                && failure_shape(&next) == failure_shape(&res)
             {
-                res = next;
-                res["noProgress"] = json!(true);
-                break;
+                let scrubber = Scrubber::new(&self.cfg);
+                let scrubber = self.infra(&step, scrubber)?;
+                let mut old_places = self.private_places();
+                if let Some(checkout) = res["checkout"].as_str() {
+                    old_places.push((checkout.to_string(), "<candidate>"));
+                }
+                let mut next_places = self.private_places();
+                if let Some(checkout) = next["checkout"].as_str() {
+                    next_places.push((checkout.to_string(), "<candidate>"));
+                }
+                let old_shape =
+                    screened_shape(&res, &self.journal.file("logs"), &old_places, &scrubber);
+                let next_shape =
+                    screened_shape(&next, &self.journal.file("logs"), &next_places, &scrubber);
+                if next_shape
+                    .zip(old_shape)
+                    .is_some_and(|(next, previous)| next == previous)
+                {
+                    res = next;
+                    res["noProgress"] = json!(true);
+                    break;
+                }
             }
             res = next;
             if res["ok"] != true {
@@ -512,19 +517,28 @@ impl Run {
                     .iter()
                     .any(|event| event["kind"] == "intent" && event["step"] == expert_step)
                     || self.done(&expert_step).is_some();
-                let failure_text = if recorded {
-                    String::new()
+                let attachments = if recorded {
+                    vec![]
                 } else {
-                    let built =
-                        self.check_fix_history(&history, answer["expertDirection"].as_str());
-                    self.infra(&expert_step, built)?
+                    let packet = self.check_packet(
+                        &checkpoint,
+                        &res,
+                        n,
+                        privacy_cycle,
+                        used.saturating_add(1),
+                        answer["expertDirection"].as_str(),
+                    );
+                    vec![(
+                        "check-failure.json".into(),
+                        self.infra(&expert_step, packet)?.into_bytes(),
+                    )]
                 };
                 let expert = self.writer_turn_inner(
                     &expert_step,
                     n,
                     EXPERT_FIX,
-                    vec![("failures", failure_text)],
-                    vec![],
+                    vec![("failures", FIX_INSTRUCTION.into())],
+                    attachments,
                     res["tree"].as_str(),
                     Some(&answer),
                 )?;
@@ -842,7 +856,7 @@ impl Run {
             if let Some(stored) = dispatch {
                 cut(&format!("intent {step}"));
                 eprintln!(
-                    "{}: {step} · {}/{} {} · {key}",
+                    "{}: {step} Р’В· {}/{} {} Р’В· {key}",
                     self.id, pick.provider, pick.model, pick.effort
                 );
                 let created = exec.submit(&key, &stored).map_err(infra)?;

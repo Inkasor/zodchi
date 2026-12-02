@@ -175,12 +175,8 @@ pub(super) fn read_review_output(
     budget: usize,
     clean: impl FnOnce(&str) -> String,
 ) -> io::Result<String> {
-    const READ_LIMIT: u64 = 128 * 1024;
-    let mut bytes = Vec::new();
-    log.take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
-    let clipped = bytes.len() as u64 > READ_LIMIT;
+    let (mut bytes, clipped) = read_prefix(log)?;
     if clipped {
-        // Keep complete lines from the bounded read. Do not expose an incomplete value at its boundary.
         bytes.truncate(bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0));
     }
     let text = clean(&String::from_utf8_lossy(&bytes));
@@ -190,4 +186,136 @@ pub(super) fn read_review_output(
     } else {
         excerpt
     })
+}
+
+fn read_prefix(log: File) -> io::Result<(Vec<u8>, bool)> {
+    const READ_LIMIT: u64 = 128 * 1024;
+    let mut bytes = Vec::new();
+    log.take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
+    let clipped = bytes.len() as u64 > READ_LIMIT;
+    Ok((bytes, clipped))
+}
+
+impl CheckBatch<'_> {
+    pub fn read_failure_log(
+        logs_root: &Path,
+        log: &Path,
+        clean: impl FnOnce(&str) -> String,
+    ) -> Option<(String, bool)> {
+        use std::path::Component;
+        if !logs_root.is_absolute() || !log.is_absolute() {
+            return None;
+        }
+        let relative = log.strip_prefix(logs_root).ok()?;
+        let parts: Vec<_> = relative.components().collect();
+        let [Component::Normal(batch), Component::Normal(name)] = parts.as_slice() else {
+            return None;
+        };
+        let batch = batch.to_str()?;
+        let name = name.to_str()?;
+        let normal = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && s != "."
+                && s != ".."
+        };
+        if !normal(batch) || !normal(name) || !name.ends_with(".log") {
+            return None;
+        }
+        let batch_path = logs_root.join(batch);
+        for (path, directory) in [
+            (logs_root, true),
+            (batch_path.as_path(), true),
+            (log, false),
+        ] {
+            let meta = fs::symlink_metadata(path).ok()?;
+            if meta.file_type().is_symlink()
+                || (directory && !meta.is_dir())
+                || (!directory && !meta.is_file())
+            {
+                return None;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return None;
+                }
+            }
+        }
+        let root = fs::canonicalize(logs_root).ok()?;
+        if !fs::canonicalize(&batch_path).ok()?.starts_with(&root)
+            || !fs::canonicalize(log).ok()?.starts_with(&root)
+        {
+            return None;
+        }
+        let file = File::open(log).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || !single_link(&file, &meta) {
+            return None;
+        }
+        let (mut bytes, clipped) = read_prefix(file).ok()?;
+        if clipped {
+            bytes.truncate(128 * 1024);
+            bytes.truncate(
+                bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |i| i + 1),
+            );
+        }
+        let text = String::from_utf8(bytes).ok()?.replace("\r\n", "\n");
+        if text
+            .chars()
+            .any(|ch| ch == '\u{fffd}' || ch.is_control() && !matches!(ch, '\n' | '\t'))
+        {
+            return None;
+        }
+        Some((clean(&text), clipped))
+    }
+}
+
+#[cfg(unix)]
+fn single_link(_file: &File, meta: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
+}
+
+#[cfg(windows)]
+fn single_link(file: &File, meta: &Metadata) -> bool {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    #[repr(C)]
+    struct FileInformation {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            info: *mut FileInformation,
+        ) -> i32;
+    }
+    if meta.file_attributes() & 0x400 != 0 {
+        return false;
+    }
+    let mut info = std::mem::MaybeUninit::<FileInformation>::uninit();
+    unsafe {
+        GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) != 0
+            && info.assume_init().links == 1
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn single_link(_file: &File, _meta: &Metadata) -> bool {
+    false
 }
