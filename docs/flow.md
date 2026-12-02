@@ -304,36 +304,47 @@ response for guarded runs includes `writerToolDenials.count` and `writerToolDeni
 the invocation ID, run and turn coordinates, tool basename and time. Inherited PATH is applied only to the private
 gateway job, outside the saved Flow request and prompt.
 
-Engine-run setup, checks and verify commands use Shared admission in production.
-`ZODCHI_CHECK_SLOTS` accepts 1 through 8 and defaults to 1.
-Shared numbered admission uses its selected lock directories and the outer home slot-1 compatibility lock.
-Shared does not mirror lanes 2 through 8 into `<home>/locks`.
-Per-slot admission requires one common directory selection for all outer runs and cleanup of a home.
-If `ZODCHI_CHECK_SLOT_DIR` is used, use one common override for all of them and do not mix it with default selection.
-Per-slot admission checks only its selected directories and the home.
-It refuses a mismatch when a live, verifiable receipt records a different selection for the same home.
-A Shared holder in lanes 2 through 8 under another override can be invisible, including with the current Shared engine.
-No diagnostic proves that there is no mismatch.
-Drain runs using a different selection before switching, including runs pinned to an older engine.
+`ZODCHI_CHECK_SLOTS` accepts 1 through 8 and defaults to 1. With a count of 3, three eligible
+check batches from the same repository can run at once. The count is a cap, not a guarantee that
+a package reaches checks or that its policy permits a dedicated lane. An unset count or explicit 1
+keeps the previous admission, workspace, cache and wait behavior. Nested admission remains Shared.
+
+All outer runs and cleanup for a home must use the same effective directory selection, whether
+using defaults or an override. A caller probes only its selected directories and home. A verified
+same-home mismatch can be refused, but no diagnostic proves that no mismatch exists. A Shared holder
+using another override can be invisible, including an older Shared engine without higher mirrors.
+Drain incompatible selections, including pinned runs, before upgrading.
 On Windows every launch for an account takes the lock in `%LOCALAPPDATA%\zodchi\locks\` first and records its
 holder there. Launches that can write to `%ProgramData%\zodchi\locks\` then take the machine-wide lock and
 mirror the holder receipt there. This lets elevated and ordinary launches for one account share a slot.
 On Unix, all launches for a user share `/tmp/zodchi-<uid>/` with mode `0700`, whether or not they set
 `XDG_RUNTIME_DIR`.
-`ZODCHI_CHECK_SLOT_DIR` is a test and advanced override for the shared slot directory. Use the same override
-for runs and cleanup that share a slot.
+`ZODCHI_CHECK_SLOT_DIR` is a test and advanced override for the slot directory.
 Check batches pass a private descendant slot directory and a marker to their setup, check and verify commands, so
 nested runs share that directory with each other without waiting for their ancestor's slot. Each nested
-holder provides a fresh descendant directory to its own commands, even when its own slot was selected by an override;
-agent-mode writer setup does not receive this descendant slot.
-For runs outside another check, Shared admission also acquires the original slot-1 lock in `<home>/locks/` so a run
-resuming with an older pinned engine can share that compatibility lock.
-`zodchi flow status <run-id>` shows `waiting for the check slot` in `event` and the holder's run ID in
-`step`. The wait event also records the holder's home. Each command's time limit starts after the wait.
-Writer and reviewer turns can proceed while another run holds the slot. Checks use
-`<home>/flow-checks/<repo-slug>/checkout`, with a repository path slug
-as in package claims and a digest to distinguish similar paths. A resumed run takes the slot again for any
-pending setup or check step. On Windows the shell starts inside a job object. Flow settles any processes it
+holder provides a fresh descendant directory to its own commands, even when its own slot was selected by an override.
+Descendant recovery retains its recovery root and `KEEP` behavior.
+
+Older pinned runs continue or resume on their old engine with Shared rules and legacy storage. With a common
+selection the old and new locks remain compatible; older binaries do not necessarily participate in FIFO.
+For a new-engine resume, an absent `workspaceSlot` means legacy storage. A recorded dedicated lane must be
+available and its export must match for pending commands; the batch does not move the work to another lane.
+
+Slot 1 keeps `<home>/flow-checks/<repo-slug>/checkout` and `<home>/flow-cache/<repo-slug>`.
+Lanes 2–8 use `<home>/flow-checks-slots/<n>/<slug>/workspace/checkout` and
+`<home>/flow-cache-slots/<n>/<slug>`. Extra caches start cold. A free eligible lane with a recorded warm hint
+is preferred, followed by the lowest eligible free number; admission neither waits for a warm lane nor seeds
+one cache from another. The repository slug includes a digest to distinguish similar paths.
+
+After settlement and during explicit cleanup apply, extra lanes can be swept or retired even after the count
+is reduced or unset. Legacy maintenance is unchanged. The extra pass skips nested and busy cases and does not
+wait for a lock; synchronous I/O and the idle guard can still take time.
+
+`zodchi flow status <run-id>` records `waiting for the check slot` in `event`. The `step` is the check step,
+optionally followed by ` (held by <run-id>)` when the locked receipt identifies a verified process. The wait row
+records the holder's home when known; an unverified holder or ticket is not named. This is attribution at wait
+recording, not continuous revalidation. Command time limits begin after admission. Writer and reviewer turns can
+proceed while another run holds the slot. On Windows the shell starts inside a job object. Flow settles processes
 left running before recording the command result and releasing the slot.
 
 Check commands receive `LOG_DIR` for their artifacts and `ZODCHI_VERIFY_REPOSITORY` for locating declared inputs

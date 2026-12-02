@@ -4,6 +4,8 @@ use std::ffi::OsStr;
 
 use super::super::slot_workspaces::{usable_slug, workspace_dirs_for};
 
+type AdmissionSelection<'a> = (&'a [PathBuf], bool, Option<&'a OsStr>, Option<bool>);
+
 enum RecordedAttempt<'a> {
     Absent,
     Located {
@@ -103,6 +105,7 @@ impl CheckBatch<'_> {
         selection: (&[PathBuf], bool, Option<&OsStr>, bool),
         export: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
+        let (dirs, nested, setting, per_slot) = selection;
         self.run_admitted_inner(
             home,
             journal,
@@ -111,7 +114,35 @@ impl CheckBatch<'_> {
             plan,
             additional,
             selected,
-            Some(selection),
+            Some((dirs, nested, setting, Some(per_slot))),
+            export,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_admitted_production_in(
+        &self,
+        home: &Path,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        cache: &[String],
+        plan: Option<&Plan>,
+        additional: (&[String], &[String]),
+        selected: &[TimedCheck],
+        selection: (&[PathBuf], bool, Option<&OsStr>),
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
+        let (dirs, nested, setting) = selection;
+        self.run_admitted_inner(
+            home,
+            journal,
+            paths,
+            cache,
+            plan,
+            additional,
+            selected,
+            Some((dirs, nested, setting, None)),
             export,
         )
     }
@@ -126,7 +157,7 @@ impl CheckBatch<'_> {
         plan: Option<&Plan>,
         additional: (&[String], &[String]),
         selected: &[TimedCheck],
-        selection: Option<(&[PathBuf], bool, Option<&OsStr>, bool)>,
+        selection: Option<AdmissionSelection<'_>>,
         export: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
         let legacy_required = plan.is_some_and(Plan::requires_legacy_check_paths)
@@ -140,7 +171,18 @@ impl CheckBatch<'_> {
                 RecordedAttempt::Invalid(reason) => (Some(1), None, Some(reason), false),
             };
         let acquired = match selection {
-            Some((dirs, nested, setting, per_slot)) => CheckSlot::acquire_production_in_for(
+            Some((dirs, nested, setting, None)) => CheckSlot::acquire_production_selected_for(
+                home,
+                journal,
+                self.step,
+                self.attempt,
+                dirs,
+                nested,
+                setting,
+                paths,
+                request,
+            ),
+            Some((dirs, nested, setting, Some(per_slot))) => CheckSlot::acquire_production_in_for(
                 home,
                 journal,
                 self.step,

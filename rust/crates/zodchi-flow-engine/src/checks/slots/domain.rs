@@ -1,7 +1,11 @@
 use super::*;
 use std::ffi::OsStr;
 
-pub(super) const PRODUCTION_PER_SLOT: bool = false;
+pub(super) const PRODUCTION_PER_SLOT: bool = true;
+
+fn production_uses_per_slot(count: usize, nested: bool) -> bool {
+    PRODUCTION_PER_SLOT && !nested && count > 1
+}
 
 fn validate_lane(count: usize, effective_per_slot: bool, lane: Option<usize>) -> Result<()> {
     let max = if effective_per_slot { count } else { 1 };
@@ -107,9 +111,10 @@ impl CheckSlot {
         let setting = std::env::var_os("ZODCHI_CHECK_SLOTS");
         let nested = std::env::var_os(NESTED_CHECK_SLOT).as_deref() == Some(OsStr::new("1"))
             && slot_directory(CHECK_SLOT_DIR).is_some();
+        let count = slot_count(setting.as_deref())?;
         validate_lane(
-            slot_count(setting.as_deref())?,
-            PRODUCTION_PER_SLOT && !nested,
+            count,
+            production_uses_per_slot(count, nested),
             workspace_lane,
         )?;
         let opened = open_check_slot()?;
@@ -118,7 +123,7 @@ impl CheckSlot {
             .filter_map(|f| f.receipt.parent().map(Path::to_path_buf))
             .collect();
         drop(opened);
-        Self::acquire_production_in_for(
+        Self::acquire_production_selected_for(
             home,
             journal,
             step,
@@ -128,7 +133,32 @@ impl CheckSlot {
             setting.as_deref(),
             paths,
             workspace_lane,
-            PRODUCTION_PER_SLOT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::checks) fn acquire_production_selected_for(
+        home: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        slot_dirs: &[PathBuf],
+        nested: bool,
+        setting: Option<&OsStr>,
+        paths: &ProjectPaths,
+        workspace_lane: Option<usize>,
+    ) -> Result<Self> {
+        Self::acquire_production_in_for(
+            home,
+            journal,
+            step,
+            attempt,
+            slot_dirs,
+            nested,
+            setting,
+            paths,
+            workspace_lane,
+            production_uses_per_slot(slot_count(setting)?, nested),
         )
     }
 
