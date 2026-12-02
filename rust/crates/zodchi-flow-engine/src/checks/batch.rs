@@ -352,3 +352,7 @@ fn next_combined<'a>(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "batch/admitted_caller_tests.rs"]
+mod admitted_caller_tests;
