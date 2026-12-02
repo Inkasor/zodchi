@@ -84,10 +84,11 @@ impl Fixture {
         if dedicated {
             [
                 self.home
-                    .join("flow-checks-slots/2")
+                    .join("flow-checks-slots")
+                    .join("2")
                     .join(slug)
                     .join("workspace"),
-                self.home.join("flow-cache-slots/2").join(slug),
+                self.home.join("flow-cache-slots").join("2").join(slug),
             ]
         } else {
             [self.paths.check_root().join(slug), self.paths.cache.clone()]
