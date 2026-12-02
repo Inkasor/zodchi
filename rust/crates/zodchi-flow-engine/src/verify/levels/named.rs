@@ -9,6 +9,7 @@ pub enum NamedPhase<'a> {
     Loop,
     Gap(&'a [&'a str]),
     Land,
+    Prepare(&'a [&'a str]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +17,7 @@ enum Use {
     Loop,
     Gap,
     Land,
+    Prepare,
 }
 
 impl Use {
@@ -24,6 +26,7 @@ impl Use {
             "loop" => Some(Self::Loop),
             "gap" => Some(Self::Gap),
             "land" => Some(Self::Land),
+            "prepare" => Some(Self::Prepare),
             _ => None,
         }
     }
@@ -33,6 +36,7 @@ impl Use {
             Self::Loop => "loop",
             Self::Gap => "gap",
             Self::Land => "land",
+            Self::Prepare => "prepare",
         }
     }
 }
@@ -109,9 +113,17 @@ impl NamedPolicy {
                             &format!("unknown template {template:?}"),
                         )
                     })?;
+            let prepare_only = value["uses"].as_array().is_some_and(|uses| {
+                !uses.is_empty() && uses.iter().all(|usage| usage == "prepare")
+            });
             let target = value["target"]
                 .as_str()
-                .filter(|s| s.len() <= 64 && identifier(s))
+                .filter(|s| {
+                    s.len() <= 64
+                        && (identifier(s)
+                            || (prepare_only
+                                && s.split("::").all(crate::args::preparation_identifier)))
+                })
                 .ok_or_else(|| invalid(&format!("{field}.target"), "invalid target"))?;
             let timeout_sec = value["timeoutSec"]
                 .as_u64()
@@ -163,6 +175,20 @@ impl NamedPolicy {
         changed_paths: &[&str],
         loop_names: &[String],
     ) -> Result<Vec<TimedCheck>> {
+        if let NamedPhase::Prepare(names) = phase {
+            let mut seen = BTreeSet::new();
+            return names
+                .iter()
+                .map(|name| {
+                    if !valid_name(name) || !seen.insert(*name) {
+                        return Err(GatewayError("tests-first: invalid check ID".into()));
+                    }
+                    self.require(name, Use::Prepare)
+                        .cloned()
+                        .map_err(|reason| GatewayError(format!("tests-first checks: {reason}")))
+                })
+                .collect();
+        }
         if let NamedPhase::Gap(names) = phase {
             let mut seen = BTreeSet::new();
             for (i, name) in names.iter().enumerate() {
@@ -189,7 +215,7 @@ impl NamedPolicy {
         let usage = match phase {
             NamedPhase::Loop => Use::Loop,
             NamedPhase::Land => Use::Land,
-            NamedPhase::Gap(_) => unreachable!(),
+            NamedPhase::Gap(_) | NamedPhase::Prepare(_) => unreachable!(),
         };
         let mut seen = BTreeSet::new();
         let mut rows = Vec::new();

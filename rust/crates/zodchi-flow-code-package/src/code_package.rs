@@ -71,6 +71,7 @@ mod review_request;
 mod review_rounds;
 mod run_loop;
 mod step_io;
+pub mod tests_first;
 mod worktree;
 mod writer_agent;
 mod writer_dispatch;

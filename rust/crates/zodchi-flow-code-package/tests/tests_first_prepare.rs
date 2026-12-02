@@ -32,6 +32,12 @@ impl TempDir {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().canonicalize().unwrap();
+        // Windows canonical paths carry the long-path prefix; a check command run through Bash cannot use it.
+        #[cfg(windows)]
+        let root = PathBuf::from(
+            root.to_string_lossy()
+                .trim_start_matches([std::path::MAIN_SEPARATOR, '?']),
+        );
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]

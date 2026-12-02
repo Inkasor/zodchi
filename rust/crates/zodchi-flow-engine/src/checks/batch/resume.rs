@@ -15,6 +15,98 @@ enum RecordedAttempt<'a> {
     Invalid(&'static str),
 }
 
+impl CheckBatch<'_> {
+    pub fn run_preparation_admitted(
+        &self,
+        journal: &mut Journal,
+        lane: (&Path, &ProjectPaths, &Plan),
+        export: impl FnOnce(&Path) -> Result<()>,
+        capture: impl FnOnce(&Path, &[Value]) -> Result<Value>,
+    ) -> Result<Value> {
+        let (home, paths, plan) = lane;
+        if self.checks.1.len() + self.verify.1.len() != 1 {
+            return fail("tests-first: invalid manifest");
+        }
+        let previously_recorded = journal.events().iter().any(|event| event["step"] == self.step);
+        let request = plan.requires_legacy_check_paths().then_some(1);
+        let mut slot = CheckSlot::acquire_production_for(
+            home, journal, self.step, self.attempt, paths, request,
+        )?;
+        reap_unended(journal)?;
+        if !matches!(
+            recorded_attempt(journal, self.step, self.attempt, self.tree),
+            RecordedAttempt::Absent
+        ) || previously_recorded {
+            return fail("tests-first: preparation outcome unknown");
+        }
+        let bound = paths.bind_slot(&slot, None)?;
+        let workspace_lane = slot.workspace_lane();
+        let mut bound_env = if workspace_lane > 1 {
+            bound.bind_check_environment(plan)?
+        } else {
+            self.environment.extra.cloned().unwrap_or_default()
+        };
+        if !bound_env.keys().any(|name| {
+            name == "CARGO_TARGET_DIR"
+                || (cfg!(windows) && name.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
+        }) {
+            bound_env.insert(
+                "CARGO_TARGET_DIR".into(),
+                bound.cache().join("cargo-target").display().to_string(),
+            );
+        }
+        bound.create_env_cache(&bound_env)?;
+        let id = self.append_intent(journal, workspace_lane)?;
+        let checkout = bound.checkout(&[], |staging| {
+            export(staging)?;
+            write_json_atomic(
+                &staging.join(CHECK_WORKSPACE),
+                &json!({ "id": id, "tree": self.tree }),
+            )
+        })?;
+        let environment = CommandEnvironment {
+            repo: self.environment.repo,
+            extra: Some(&bound_env),
+        };
+        let commands = Vec::new();
+        let groups = self.command_groups(AdditionalChecks::default(), &commands);
+        let mut evidence = Vec::new();
+        self.run_pending(
+            &mut slot,
+            journal,
+            &checkout,
+            bound.check_root(),
+            &environment,
+            &groups,
+            &[],
+            &mut evidence,
+        )?;
+        if let Err(error) = slot.record_settled_use(&bound, None) {
+            let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": workspace_lane, "error": error.to_string() });
+            let _ = journal.write_value("check-workspace-usage-note.json", &note);
+        }
+        slot.annotate_damage(&mut evidence);
+        let result = capture(&checkout, &evidence);
+        let marker_path = checkout.join(CHECK_WORKSPACE);
+        if !super::super::workspace::directory_path(bound.storage_base()?, &checkout, false)?
+            || !fs::symlink_metadata(&marker_path)
+                .is_ok_and(|meta| super::super::slots::ordinary_file(&meta))
+            || read_stored(&marker_path) != Some(json!({ "id": id, "tree": self.tree }))
+        {
+            return fail("tests-first: preparation outcome unknown");
+        }
+        super::super::workspace::clear_export(&checkout)
+            .map_err(|_| GatewayError("tests-first: preparation outcome unknown".into()))?;
+        if !fs::symlink_metadata(&checkout)
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        {
+            return fail("tests-first: preparation outcome unknown");
+        }
+        slot.release_and_sweep(journal, paths);
+        result
+    }
+}
+
 fn recorded_attempt<'a>(
     journal: &'a Journal,
     step: &str,
