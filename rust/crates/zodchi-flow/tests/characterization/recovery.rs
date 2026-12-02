@@ -138,6 +138,7 @@ pub(super) fn worker_and_resume_reuse_the_interrupted_local_write() {
     schema.sort_all_objects();
     // 1.0.8: the review schema gained the `blocker` field of the findings ledger, so its hash is the 1.0.8 one,
     // recorded in the baseline in place of the 1.0.4 value.
+    // 1.0.11: a gap gained the optional `candidateFiles` field; the baseline holds the 1.0.11 hash.
     assert_eq!(
         sha256_hex(schema.to_string()),
         baseline()["codePackageReviewSchemaSha256"]
