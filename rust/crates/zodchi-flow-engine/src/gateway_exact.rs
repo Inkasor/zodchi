@@ -254,12 +254,7 @@ fn run_call_with_submit(
                 "executor": exec.name(), "pinSeq": request.pin_seq,
             }))
             .map_err(infra)?;
-        (
-            request.key.to_string(),
-            stored,
-            Value::Null,
-            true,
-        )
+        (request.key.to_string(), stored, Value::Null, true)
     } else if let Some(last) = intents.last() {
         let Some(key) = last["key"].as_str().filter(|key| is_key(key)) else {
             return Err(unknown(
@@ -292,11 +287,9 @@ fn run_call_with_submit(
         check_browser()?;
         let writer = package_writer
             .then(|| {
-                let run = journal
-                    .read_value("run.json")
-                    .ok_or_else(|| {
-                        GatewayError("Cannot read run.json for project-level guidance.".into())
-                    })?;
+                let run = journal.read_value("run.json").ok_or_else(|| {
+                    GatewayError("Cannot read run.json for project-level guidance.".into())
+                })?;
                 let variable = browser.and_then(|pin| pin["variable"].as_str());
                 WriterSettings::from_pin(&run["verificationPlan"], variable)
             })
@@ -685,9 +678,7 @@ fn project_level_prompt(
         return Ok(());
     };
     let stem = if role.to_ascii_lowercase().ends_with(".json") {
-        Path::new(role)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
+        Path::new(role).file_stem().and_then(|stem| stem.to_str())
     } else {
         Some(role)
     };
@@ -705,7 +696,11 @@ fn project_level_prompt(
     let text = match std::fs::read_to_string(dir.join(format!("{stem}.levels.md"))) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(stop("Project-level guidance is unavailable or invalid.".into())),
+        Err(_) => {
+            return Err(stop(
+                "Project-level guidance is unavailable or invalid.".into(),
+            ))
+        }
     };
     if let Some(paragraph) = level_paragraph(&text, level).map_err(|e| stop(e.0))? {
         prompt.push_str(&format!(

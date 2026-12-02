@@ -769,7 +769,10 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
 
 fn take_project_level(
     tail: &[String],
-) -> Result<(Vec<String>, Option<zodchi_flow_engine::journal::ProjectLevel>)> {
+) -> Result<(
+    Vec<String>,
+    Option<zodchi_flow_engine::journal::ProjectLevel>,
+)> {
     let mut rest = Vec::new();
     let mut level = None;
     let mut words = tail.iter();

@@ -61,7 +61,11 @@ fn waiting_writer(f: &Scenario) {
 }
 
 fn run_path(f: &Scenario, id: &str) -> std::path::PathBuf {
-    f.root().join("zodchi").join("flows").join(id).join("run.json")
+    f.root()
+        .join("zodchi")
+        .join("flows")
+        .join(id)
+        .join("run.json")
 }
 
 #[test]
