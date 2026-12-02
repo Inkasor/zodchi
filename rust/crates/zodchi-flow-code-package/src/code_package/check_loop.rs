@@ -1,6 +1,16 @@
 use super::*;
 use std::path::PathBuf;
 
+pub(super) mod named_loop;
+
+fn fix_evidence_name(evidence: &[Value], index: usize) -> String {
+    if evidence[index]["source"] == verify::levels::pre_review::NAMED_LOOP_SOURCE {
+        evidence[index]["checkId"].as_str().unwrap_or("").to_string()
+    } else {
+        checks::name(evidence, index)
+    }
+}
+
 const FIX_INSTRUCTION: &str = "Repair the candidate on the named tree using the evidence below and check-failure.json. Do not run builds or checks, change their policy, or alter protected or frozen scenarios. If the evidence points outside your writable scope, report it as blocked.";
 
 pub(super) fn check_fix_choices(action: CheckFixAction) -> Vec<Choice> {
@@ -280,7 +290,11 @@ impl Run {
         result: &Value,
         style: CheckOutputStyle,
     ) -> Result<Vec<(String, &'static str)>> {
-        attempt_output_places(
+        let alias = match style {
+            CheckOutputStyle::OrdinaryFix => "<tmp>",
+            CheckOutputStyle::Candidate => "<candidate>",
+        };
+        let mut places = attempt_output_places(
             self.journal.events(),
             check_step,
             result,
@@ -291,7 +305,9 @@ impl Run {
                 self.check_paths
                     .recorded_check_paths(&self.journal, step, attempt, tree)
             },
-        )
+        )?;
+        named_loop::extend_places(self, result, alias, &mut places)?;
+        Ok(places)
     }
 
     fn check_failure_prose(
@@ -312,12 +328,14 @@ impl Run {
             text
         };
         let evidence = result["evidence"].as_array().cloned().unwrap_or_default();
+        let default_logs = self.journal.file("logs");
+        let named_logs = named_loop::output_logs_root(self, result);
         evidence
             .iter()
             .enumerate()
             .filter(|(_, row)| row["exitCode"] != 0)
             .map(|(i, row)| {
-                let name = clean(&checks::name(&evidence, i));
+                let name = clean(&fix_evidence_name(&evidence, i));
                 let exit: String = if row["exitCode"].is_null() {
                     "none".into()
                 } else {
@@ -327,7 +345,11 @@ impl Run {
                     .as_str()
                     .and_then(|path| {
                         checks::CheckBatch::failure_excerpt(
-                            &self.journal.file("logs"),
+                            if row["source"] == verify::levels::pre_review::NAMED_LOOP_SOURCE {
+                                named_logs.as_deref().unwrap_or(&default_logs)
+                            } else {
+                                &default_logs
+                            },
                             Path::new(path),
                             budget,
                             expert,
@@ -464,19 +486,73 @@ impl Run {
         } else {
             Vec::new()
         };
+        let named = if let Some(levels) = &self.levels {
+            let selected = verify::levels::pre_review::select_named_loop(
+                levels,
+                checkpoint,
+                round,
+                &plans[0]["plan"],
+            )?;
+            verify::levels::pre_review::named_loop_pin_needed(
+                events,
+                checkpoint,
+                selected.as_ref().map(|selection| &selection.event),
+                false,
+            )?;
+            if let Some(selection) = &selected {
+                named_loop::validate_completed(
+                    self,
+                    checkpoint,
+                    selection,
+                    self.verify_plan.checks.len() + ids.len() + verify_count,
+                    result,
+                )?;
+            } else if !result["namedLoop"].is_null() {
+                return fail("The completed checks lack matching named loop receipts.");
+            }
+            selected
+        } else {
+            None
+        };
+        let planned_checks = if named.is_some() {
+            result["namedLoop"]["plannedChecks"]
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .ok_or_else(|| GatewayError("Invalid named loop check count.".into()))?
+        } else {
+            self.verify_plan.checks.len() + ids.len() + verify_count
+        };
         let plan_digest = sha256_hex(
-            json!([
-                "check-failure-plan-v1",
-                tree,
-                self.verify_plan.to_json(),
-                digest,
-                ids,
-                self.args.wave
-            ])
+            if let Some(selection) = &named {
+                json!([
+                    "check-failure-plan-v2",
+                    tree,
+                    self.verify_plan.to_json(),
+                    digest,
+                    ids,
+                    self.args.wave,
+                    sha256_hex(selection.event.to_string())
+                ])
+            } else {
+                json!([
+                    "check-failure-plan-v1",
+                    tree,
+                    self.verify_plan.to_json(),
+                    digest,
+                    ids,
+                    self.args.wave
+                ])
+            }
             .to_string(),
         );
         let places =
             self.check_result_output_places(Some(checkpoint), result, CheckOutputStyle::Candidate)?;
+        let logs_root = if result["namedLoop"]["status"] == "failed" {
+            named_loop::output_logs_root(self, result)
+                .ok_or_else(|| GatewayError("Invalid named loop log location.".into()))?
+        } else {
+            self.journal.file("logs")
+        };
         let scrubber = Scrubber::new(&self.cfg)?;
         let clean = |raw: &str| {
             let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
@@ -486,13 +562,13 @@ impl Run {
         check_failure::build_packet(
             check_failure::PacketInput {
                 result,
-                logs_root: &self.journal.file("logs"),
+                logs_root: &logs_root,
                 places: &places,
                 round,
                 privacy_cycle,
                 fix_number,
                 plan_digest: &plan_digest,
-                planned_checks: self.verify_plan.checks.len() + ids.len() + verify_count,
+                planned_checks,
                 direction,
             },
             clean,
@@ -820,7 +896,7 @@ impl Run {
                 .map(|(i, e)| {
                     format!(
                         "{} exit {}",
-                        checks::name(&evidence, i),
+                        fix_evidence_name(&evidence, i),
                         if e["exitCode"].is_null() {
                             "none".to_string()
                         } else {

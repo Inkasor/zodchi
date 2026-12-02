@@ -1,0 +1,715 @@
+use super::super::*;
+use verify::levels::pre_review::{self, NamedLoopSelection};
+
+pub(in crate::code_package) fn pin(
+    journal: &mut Journal,
+    step: &str,
+    selected: Option<&NamedLoopSelection>,
+    allow_append: bool,
+) -> Result<()> {
+    if pre_review::named_loop_pin_needed(
+        journal.events(),
+        step,
+        selected.map(|selection| &selection.event),
+        allow_append,
+    )? {
+        journal.append(selected.expect("selection required").event.clone())?;
+        cut(&format!("named loop plan {step}"));
+    }
+    Ok(())
+}
+
+fn receipt_error() -> GatewayError {
+    GatewayError("The saved named loop receipt is inconsistent.".into())
+}
+
+fn ordinary_path(path: &Path, directory: bool) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink()
+        || (directory && !metadata.is_dir())
+        || (!directory && !metadata.is_file())
+    {
+        return Err(std::io::Error::other("invalid log path"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("invalid log path"));
+        }
+    }
+    Ok(())
+}
+
+fn valid_workspace(intent: &Value) -> bool {
+    intent["workspaceId"].as_str().is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }) && intent.get("head") == Some(&Value::Null)
+        && intent
+            .get("workspaceSlot")
+            .is_none_or(|slot| slot.as_u64().is_some_and(|slot| (2..=8).contains(&slot)))
+}
+
+fn legacy_result_matches(raw: &Value, result: &Value) -> bool {
+    if raw == result {
+        return true;
+    }
+    let mut annotated = raw.clone();
+    let note = raw["note"].as_str().unwrap_or("");
+    let separator = if note.is_empty() { "" } else { "\n" };
+    annotated["note"] = json!(format!(
+        "{note}{separator}a damaged check slot receipt was replaced"
+    ));
+    &annotated == result
+}
+
+fn legacy_matches(
+    run: &Run,
+    step: &str,
+    selected: &NamedLoopSelection,
+    attempt: u32,
+    evidence: &[Value],
+) -> Result<bool> {
+    let plan = &run
+        .journal
+        .events()
+        .iter()
+        .find(|event| event["kind"] == "integration plan" && event["step"] == step)
+        .ok_or_else(receipt_error)?["plan"];
+    let policy = run.levels.as_ref().ok_or_else(receipt_error)?;
+    let paths = plan["changedPaths"]
+        .as_array()
+        .ok_or_else(receipt_error)?
+        .iter()
+        .map(|path| path.as_str().ok_or_else(receipt_error))
+        .collect::<Result<Vec<_>>>()?;
+    let pre_review = pre_review::select_pre_review(&paths, policy);
+    let mut expected: Vec<(&str, &str, Option<&checks::TimedCheck>)> = run
+        .verify_plan
+        .checks
+        .iter()
+        .map(|command| (run.verify_plan.check_source, command.as_str(), None))
+        .collect();
+    if let Some(selection) = &pre_review {
+        expected.extend(selection.checks.iter().map(|check| {
+            (checks::PRE_REVIEW_SOURCE, check.cmd.as_str(), Some(check))
+        }));
+    }
+    let gate_len = expected.len();
+    let integration = policy.replay(
+        selected.event["tree"].as_str().ok_or_else(receipt_error)?,
+        plan,
+    )?;
+    if !run.args.wave {
+        expected.extend(integration.iter().map(|command| {
+            (verify::levels::INTEGRATION_SOURCE, command.as_str(), None)
+        }));
+    }
+    if evidence.len() > expected.len()
+        || evidence.len() < gate_len
+        || (checks::passed(&evidence[..gate_len]) && evidence.len() != expected.len())
+        || (!checks::passed(&evidence[..gate_len]) && evidence.len() != gate_len)
+    {
+        return Ok(false);
+    }
+    let ends: Vec<_> = run
+        .journal
+        .events()
+        .iter()
+        .filter(|event| {
+            event["kind"] == "check ended"
+                && event["step"] == step
+                && event["attempt"] == attempt
+        })
+        .collect();
+    Ok(ends.len() == evidence.len()
+        && evidence.iter().zip(expected).zip(ends).enumerate().all(
+            |(index, ((row, (source, command, check)), event))| {
+                row["source"] == source
+                    && row["command"] == command
+                    && row.get("exitCode").is_some()
+                    && check.is_none_or(|check| {
+                        row["checkId"] == check.id && row["timeoutSec"] == check.timeout_sec
+                    })
+                    && event["commandIndex"] == index + 1
+                    && event["tree"] == selected.event["tree"]
+                    && legacy_result_matches(&event["result"], row)
+            },
+        ))
+}
+
+fn child_logs(run: &Run, step: &str, attempt: u32) -> PathBuf {
+    let prior = run
+        .journal
+        .events()
+        .iter()
+        .filter(|event| {
+            event["kind"] == "intent"
+                && event["step"] == step
+                && event["effect"] == "run checks"
+                && event["attempt"]
+                    .as_u64()
+                    .is_some_and(|n| n < u64::from(attempt))
+        })
+        .count();
+    let name = gateway::slug(step);
+    let name = if prior == 0 {
+        name
+    } else {
+        format!("{name}-retry-{}", prior + 1)
+    };
+    run.journal.file(&format!("logs/{name}")).join("named-loop")
+}
+
+pub(super) fn output_logs_root(run: &Run, result: &Value) -> Option<PathBuf> {
+    let named = &result["namedLoop"];
+    if !matches!(named["status"].as_str(), Some("passed" | "failed")) {
+        return None;
+    }
+    let step = named["step"].as_str()?.strip_suffix(" named loop")?;
+    let attempt = u32::try_from(named["attempt"].as_u64()?).ok()?;
+    child_logs(run, step, attempt).parent().map(Path::to_path_buf)
+}
+
+fn validate_pending(
+    run: &Run,
+    step: &str,
+    selected: &NamedLoopSelection,
+    attempt: u32,
+) -> Result<()> {
+    let child = format!("{step} named loop");
+    let rows: Vec<_> = run
+        .journal
+        .events()
+        .iter()
+        .filter(|event| {
+            event["step"] == child
+                && event["attempt"] == attempt
+                && matches!(
+                    event["kind"].as_str(),
+                    Some("intent" | "check started" | "check ended")
+                )
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let intent = rows[0];
+    let mut sequence = intent["seq"].as_u64().unwrap_or(0);
+    let parent_end = run
+        .journal
+        .events()
+        .iter()
+        .filter(|event| {
+            event["kind"] == "check ended"
+                && event["step"] == step
+                && event["attempt"] == attempt
+        })
+        .filter_map(|event| event["seq"].as_u64())
+        .max()
+        .ok_or_else(receipt_error)?;
+    if sequence <= parent_end
+        || intent["kind"] != "intent"
+        || intent["effect"] != "run checks"
+        || intent["tree"] != selected.event["tree"]
+        || intent["round"] != selected.event["round"]
+        || intent["digest"] != sha256_hex(selected.event["tree"].as_str().unwrap_or(""))
+        || !valid_workspace(intent)
+    {
+        return Err(receipt_error());
+    }
+    for event in rows.iter().skip(1) {
+        let next = event["seq"].as_u64().unwrap_or(0);
+        if next <= sequence || event["kind"] == "intent" {
+            return Err(receipt_error());
+        }
+        sequence = next;
+    }
+    Ok(())
+}
+
+fn raw_records(
+    run: &Run,
+    step: &str,
+    selected: &NamedLoopSelection,
+    attempt: u32,
+) -> Result<(Vec<Value>, u64)> {
+    let child = format!("{step} named loop");
+    let events = run.journal.events();
+    let rows: Vec<_> = events
+        .iter()
+        .filter(|event| event["step"] == child && event["attempt"] == attempt)
+        .collect();
+    let intents: Vec<_> = rows
+        .iter()
+        .filter(|event| event["kind"] == "intent")
+        .collect();
+    let tree = &selected.event["tree"];
+    let round = &selected.event["round"];
+    if intents.len() != 1 {
+        return Err(receipt_error());
+    }
+    let intent = intents[0];
+    let mut seq = intent["seq"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(receipt_error)?;
+    let parent_end = events
+        .iter()
+        .filter(|event| {
+            event["step"] == step
+                && event["attempt"] == attempt
+                && event["kind"] == "check ended"
+        })
+        .filter_map(|event| event["seq"].as_u64())
+        .max()
+        .ok_or_else(receipt_error)?;
+    if intent["effect"] != "run checks"
+        || intent["round"] != *round
+        || intent["tree"] != *tree
+        || intent["digest"] != sha256_hex(tree.as_str().unwrap_or(""))
+        || seq <= parent_end
+        || !valid_workspace(intent)
+    {
+        return Err(receipt_error());
+    }
+    let effects: Vec<_> = rows
+        .iter()
+        .filter(|event| {
+            matches!(
+                event["kind"].as_str(),
+                Some("check started" | "check ended")
+            )
+        })
+        .collect();
+    if effects.len() != selected.checks.len() * 2 {
+        return Err(receipt_error());
+    }
+    let mut raw = Vec::new();
+    let logs = child_logs(run, step, attempt);
+    for (index, check) in selected.checks.iter().enumerate() {
+        let start = effects[index * 2];
+        let end = effects[index * 2 + 1];
+        let start_seq = start["seq"].as_u64().unwrap_or(0);
+        let end_seq = end["seq"].as_u64().unwrap_or(0);
+        let log = logs.join(format!("project-levels-preReview-{}.log", index + 1));
+        let result = &end["result"];
+        if start["kind"] != "check started"
+            || end["kind"] != "check ended"
+            || start_seq <= seq
+            || end_seq <= start_seq
+            || start["pid"].as_u64().is_none_or(|pid| pid == 0)
+            || start["pid"] != end["pid"]
+            || start["tree"] != *tree
+            || end["tree"] != *tree
+            || start["commandIndex"] != index + 1
+            || end["commandIndex"] != index + 1
+            || result["source"] != checks::PRE_REVIEW_SOURCE
+            || result["command"] != check.cmd
+            || result["checkId"] != check.id
+            || result["timeoutSec"] != check.timeout_sec
+            || result["log"] != log.display().to_string()
+            || result.get("exitCode").is_none()
+        {
+            return Err(receipt_error());
+        }
+        seq = end_seq;
+        raw.push(result.clone());
+    }
+    Ok((raw, seq))
+}
+
+fn saved_receipt(
+    run: &Run,
+    step: &str,
+    selected: &NamedLoopSelection,
+    attempt: u32,
+) -> Result<Option<Vec<Value>>> {
+    let child = format!("{step} named loop");
+    let mut parent_attempt = None;
+    let mut seen = HashSet::new();
+    let mut current = None;
+    for event in run.journal.events() {
+        if event["kind"] == "intent" && event["effect"] == "run checks" && event["step"] != child {
+            parent_attempt = if event["step"] == step {
+                event["attempt"].as_u64()
+            } else {
+                None
+            };
+        }
+        if event["kind"] != "named loop receipt" {
+            continue;
+        }
+        // Either step name or the attempt bound to the preceding parent intent identifies
+        // a candidate. Reuse requires all three, a unique receipt, its raw digest and
+        // journal order. A conflicting candidate must stop replay before recovery.
+        let matches_child = event["step"] == child;
+        let matches_parent = event["parentStep"] == step;
+        let matches_attempt = parent_attempt.is_some_and(|n| event["attempt"] == n);
+        if !(matches_child || matches_parent || matches_attempt) {
+            continue;
+        }
+        if !(matches_child && matches_parent && matches_attempt) {
+            return Err(receipt_error());
+        }
+        let saved_attempt = event["attempt"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(receipt_error)?;
+        if !seen.insert(saved_attempt) {
+            return Err(receipt_error());
+        }
+        let evidence = validate_saved_receipt(run, step, selected, saved_attempt, event)?;
+        if saved_attempt == attempt {
+            current = Some(evidence.to_vec());
+        }
+    }
+    Ok(current)
+}
+
+fn validate_saved_receipt<'a>(
+    run: &Run,
+    step: &str,
+    selected: &NamedLoopSelection,
+    attempt: u32,
+    receipt: &'a Value,
+) -> Result<&'a [Value]> {
+    if receipt["round"] != selected.event["round"]
+        || receipt["tree"] != selected.event["tree"]
+        || receipt["planDigest"] != sha256_hex(selected.event.to_string())
+    {
+        return Err(receipt_error());
+    }
+    let (raw, seq) = raw_records(run, step, selected, attempt)?;
+    let receipt_seq = receipt["seq"].as_u64().unwrap_or(0);
+    if receipt_seq <= seq || receipt["rawDigest"] != sha256_hex(json!(raw).to_string()) {
+        return Err(receipt_error());
+    }
+    if run.journal.events().iter().any(|event| {
+        event["kind"] == "done"
+            && event["step"] == step
+            && event["attempt"] == attempt
+            && event["seq"].as_u64().unwrap_or(0) <= receipt_seq
+    }) {
+        return Err(receipt_error());
+    }
+    let evidence = receipt["evidence"].as_array().ok_or_else(receipt_error)?;
+    if evidence.len() != raw.len() {
+        return Err(receipt_error());
+    }
+    for (original, normalized) in raw.iter().zip(evidence) {
+        let mut expected = original.clone();
+        expected["source"] = json!(pre_review::NAMED_LOOP_SOURCE);
+        if *normalized != expected {
+            let mut words = original["command"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace();
+            if original["exitCode"] != 0
+                || !matches!(words.next(), Some("cargo" | "cargo.exe"))
+                || words.next() != Some("test")
+            {
+                return Err(receipt_error());
+            }
+            expected["exitCode"] = json!(1);
+            expected["processExitCode"] = json!(0);
+            expected["note"] = normalized["note"].clone();
+            if !matches!(
+                normalized["note"].as_str(),
+                Some("Named Cargo check ran zero passing tests in a suite."
+                    | "Named Cargo check has no complete libtest evidence.")
+            ) || *normalized != expected
+            {
+                return Err(receipt_error());
+            }
+        }
+    }
+    Ok(evidence)
+}
+
+pub(in crate::code_package) fn complete(
+    run: &mut Run,
+    selected: &NamedLoopSelection,
+    attempt: u32,
+    logs: &Path,
+    legacy_count: usize,
+    result: &mut Value,
+) -> Step<()> {
+    let step = selected.event["step"].as_str().unwrap_or("");
+    let child = format!("{step} named loop");
+    let tree = result["tree"].as_str().unwrap_or("").to_string();
+    let round = selected.event["round"].as_u64().unwrap_or(0) as u32;
+    let plan_digest = sha256_hex(selected.event.to_string());
+    let saved = saved_receipt(run, step, selected, attempt);
+    let saved = run.infra(step, saved)?;
+    let legacy = result["evidence"].as_array().cloned().unwrap_or_default();
+    let valid_legacy = legacy_matches(run, step, selected, attempt, &legacy);
+    if !run.infra(step, valid_legacy)? {
+        return run.infra(step, Err(receipt_error()));
+    }
+    if !checks::passed(&legacy) {
+        if saved.is_some()
+            || run.journal.events().iter().any(|event| {
+                event["step"] == child
+                    && event["attempt"] == attempt
+                    && matches!(
+                        event["kind"].as_str(),
+                        Some("intent" | "check started" | "check ended")
+                    )
+            })
+        {
+            return run.infra(step, Err(receipt_error()));
+        }
+        result["namedLoop"] = json!({ "status": "not_run", "plannedChecks": legacy_count + selected.checks.len(), "step": child, "attempt": attempt, "planDigest": plan_digest });
+        return Ok(());
+    }
+    if legacy.len() != legacy_count {
+        return run.infra(step, Err(receipt_error()));
+    }
+    let evidence = if let Some(saved) = saved {
+        saved
+    } else {
+        let pending = validate_pending(run, step, selected, attempt);
+        run.infra(step, pending)?;
+        let child_logs = logs.join("named-loop");
+        let batch = checks::CheckBatch {
+            step: &child,
+            round,
+            attempt,
+            tree: &tree,
+            head: None,
+            logs: &child_logs,
+            limit: Duration::from_secs_f64(run.args.check_timeout_min * 60.0),
+            environment: checks::CommandEnvironment {
+                repo: Some(Path::new(&run.args.repo)),
+                extra: Some(&run.verify_plan.project().env),
+            },
+            checks: ("", &[]),
+            verify: ("", &[]),
+        };
+        let outcome = batch.run_admitted(
+            &run.cfg.home,
+            &mut run.journal,
+            &run.check_paths,
+            &run.verify_plan.project().cache,
+            Some(&run.verify_plan),
+            (&[], &[]),
+            &selected.checks,
+            |staging| run.git.checkout_for_checks(&tree, staging),
+        );
+        let (outcome, _) = run.infra(step, outcome)?;
+        let returned = match outcome {
+            checks::CheckOutcome::Finished { evidence, .. } => evidence,
+            checks::CheckOutcome::Unknown(why) => {
+                run.halt_infra(step, format!("unknown outcome at {step}"), why);
+                return Err(Halt);
+            }
+        };
+        let recorded = raw_records(run, step, selected, attempt);
+        let (raw, _) = run.infra(step, recorded)?;
+        if returned.len() != raw.len() {
+            return run.infra(step, Err(receipt_error()));
+        }
+        let mut evidence = Vec::new();
+        for (index, row) in raw.iter().enumerate() {
+            let path = child_logs.join(format!("project-levels-preReview-{}.log", index + 1));
+            let check = &selected.checks[index];
+            if row["source"] != checks::PRE_REVIEW_SOURCE
+                || row["command"] != check.cmd
+                || row["checkId"] != check.id
+                || row["timeoutSec"] != check.timeout_sec
+                || row["log"] != path.display().to_string()
+                || row.get("exitCode").is_none()
+            {
+                return run.infra(step, Err(receipt_error()));
+            }
+            let logs_root = run.journal.file("logs");
+            let normalized = pre_review::named_loop_receipt(row, || {
+                for directory in [logs_root.as_path(), logs, child_logs.as_path()] {
+                    ordinary_path(directory, true)?;
+                }
+                if logs.canonicalize()?.parent() != Some(logs_root.canonicalize()?.as_path())
+                    || child_logs.canonicalize()?.parent() != Some(logs.canonicalize()?.as_path())
+                {
+                    return Err(std::io::Error::other("invalid log directory"));
+                }
+                ordinary_path(&path, false)?;
+                if path.canonicalize()?.parent() != Some(child_logs.canonicalize()?.as_path()) {
+                    return Err(std::io::Error::other("invalid log location"));
+                }
+                Ok(std::io::BufReader::new(std::fs::File::open(&path)?))
+            });
+            evidence.push(run.infra(step, normalized)?);
+        }
+        let saved = run.journal.append(json!({ "kind": "named loop receipt", "step": child, "parentStep": step, "round": round, "attempt": attempt, "tree": tree, "planDigest": plan_digest, "rawDigest": sha256_hex(json!(raw).to_string()), "evidence": evidence }));
+        run.infra(step, saved)?;
+        cut(&format!("named loop receipt {child}"));
+        let checked = saved_receipt(run, step, selected, attempt);
+        run.infra(step, checked)?.ok_or(Halt)?
+    };
+    let status = if checks::passed(&evidence) {
+        "passed"
+    } else {
+        "failed"
+    };
+    result["evidence"]
+        .as_array_mut()
+        .expect("evidence array")
+        .extend(evidence);
+    result["ok"] = json!(checks::passed(
+        result["evidence"].as_array().expect("evidence array")
+    ));
+    result["namedLoop"] = json!({ "status": status, "plannedChecks": legacy_count + selected.checks.len(), "step": child, "attempt": attempt, "planDigest": plan_digest });
+    Ok(())
+}
+
+pub(in crate::code_package) fn validate_completed(
+    run: &Run,
+    step: &str,
+    selected: &NamedLoopSelection,
+    legacy_count: usize,
+    result: &Value,
+) -> Result<()> {
+    let invalid = || GatewayError("The completed checks lack matching named loop receipts.".into());
+    let attempt = run.attempt(step);
+    let child = format!("{step} named loop");
+    let plan_digest = sha256_hex(selected.event.to_string());
+    let named = &result["namedLoop"];
+    let done: Vec<_> = run
+        .journal
+        .events()
+        .iter()
+        .filter(|event| {
+            event["kind"] == "done" && event["step"] == step && event["attempt"] == attempt
+        })
+        .collect();
+    if done.len() != 1
+        || done[0]["round"] != selected.event["round"]
+        || done[0]["result"] != *result
+        || done[0]["seq"].as_u64().is_none_or(|seq| seq == 0)
+    {
+        return Err(invalid());
+    }
+    if named["step"] != child
+        || named["attempt"] != attempt
+        || named["plannedChecks"] != legacy_count + selected.checks.len()
+        || named["planDigest"] != plan_digest
+        || result["tree"] != selected.event["tree"]
+    {
+        return Err(invalid());
+    }
+    let plans: Vec<_> = run
+        .journal
+        .events()
+        .iter()
+        .filter(|event| event["kind"] == "integration plan" && event["step"] == step)
+        .collect();
+    if plans.len() != 1
+        || plans[0]["plan"] != result["integration"]["plan"]
+        || plans[0]["digest"] != sha256_hex(plans[0]["plan"].to_string())
+        || selected.event["integrationDigest"] != plans[0]["digest"]
+    {
+        return Err(invalid());
+    }
+    let evidence = result["evidence"].as_array().ok_or_else(invalid)?;
+    let saved = saved_receipt(run, step, selected, attempt).map_err(|_| invalid())?;
+    let integration: Vec<_> = evidence
+        .iter()
+        .filter(|row| row["source"] == verify::levels::INTEGRATION_SOURCE)
+        .cloned()
+        .collect();
+    let commands = run
+        .levels
+        .as_ref()
+        .ok_or_else(invalid)?
+        .replay(
+            selected.event["tree"].as_str().ok_or_else(invalid)?,
+            &result["integration"]["plan"],
+        )
+        .map_err(|_| invalid())?;
+    let integration_status = if run.args.wave {
+        "deferred"
+    } else if integration.is_empty() {
+        "not_run"
+    } else if integration.len() == commands.len() && checks::passed(&integration) {
+        "passed"
+    } else {
+        "failed"
+    };
+    if result["integration"]["status"] != integration_status
+        || result["integration"]["evidence"] != json!(integration)
+        || (run.args.wave && !integration.is_empty())
+    {
+        return Err(invalid());
+    }
+    if named["status"] == "not_run" {
+        if saved.is_some()
+            || checks::passed(evidence)
+            || !legacy_matches(run, step, selected, attempt, evidence).map_err(|_| invalid())?
+            || run.journal.events().iter().any(|event| {
+                event["step"] == child
+                    && event["attempt"] == attempt
+                    && matches!(
+                        event["kind"].as_str(),
+                        Some("intent" | "check started" | "check ended")
+                    )
+            })
+        {
+            return Err(invalid());
+        }
+    } else {
+        let saved = saved.ok_or_else(invalid)?;
+        if evidence.len() != legacy_count + saved.len()
+            || !checks::passed(&evidence[..legacy_count])
+            || !legacy_matches(run, step, selected, attempt, &evidence[..legacy_count])
+                .map_err(|_| invalid())?
+            || evidence[legacy_count..] != saved
+            || named["status"]
+                != if checks::passed(&saved) {
+                    "passed"
+                } else {
+                    "failed"
+                }
+        {
+            return Err(invalid());
+        }
+    }
+    if result["ok"].as_bool() != Some(checks::passed(evidence)) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(super) fn extend_places(
+    run: &Run,
+    result: &Value,
+    alias: &'static str,
+    places: &mut Vec<(String, &'static str)>,
+) -> Result<()> {
+    let named = &result["namedLoop"];
+    if !matches!(named["status"].as_str(), Some("passed" | "failed")) {
+        return Ok(());
+    }
+    let step = named["step"].as_str().ok_or_else(receipt_error)?;
+    let attempt = named["attempt"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(receipt_error)?;
+    let tree = result["tree"].as_str().ok_or_else(receipt_error)?;
+    let [parent, cache] = run
+        .check_paths
+        .recorded_check_paths(&run.journal, step, attempt, tree)?;
+    places.splice(
+        0..0,
+        [
+            (parent.join("checkout").display().to_string(), alias),
+            (parent.display().to_string(), "<check-workspace>"),
+            (cache.display().to_string(), "<cache>"),
+        ],
+    );
+    Ok(())
+}

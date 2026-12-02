@@ -188,7 +188,7 @@ impl Run {
         if let Some(d) = self.done(step) {
             if self.levels.is_some() && d["refused"] != "protected" {
                 let selected = self.integration_plan(step, round, d["tree"].as_str().unwrap_or(""));
-                let (plan, _) = self.infra(step, selected)?;
+                let (plan, commands) = self.infra(step, selected)?;
                 if d["integration"]["plan"] != plan {
                     return self.infra(
                         step,
@@ -203,7 +203,8 @@ impl Run {
                         round,
                         &plan,
                     );
-                    if let Some(selection) = self.infra(step, pinned)? {
+                    let pre_review = self.infra(step, pinned)?;
+                    if let Some(selection) = &pre_review {
                         let receipts: Vec<_> = d["evidence"]
                             .as_array()
                             .into_iter()
@@ -230,6 +231,38 @@ impl Run {
                                 fail("The completed checks verdict disagrees with its evidence."),
                             );
                         }
+                    }
+                    let selected = verify::levels::pre_review::select_named_loop(
+                        self.levels.as_ref().expect("managed verification"),
+                        step,
+                        round,
+                        &plan,
+                    );
+                    let selected = self.infra(step, selected)?;
+                    let pinned = check_loop::named_loop::pin(
+                        &mut self.journal,
+                        step,
+                        selected.as_ref(),
+                        false,
+                    );
+                    self.infra(step, pinned)?;
+                    if let Some(selected) = &selected {
+                        let legacy_count = self.verify_plan.checks.len()
+                            + pre_review.as_ref().map_or(0, |p| p.checks.len())
+                            + if self.args.wave { 0 } else { commands.len() };
+                        let valid = check_loop::named_loop::validate_completed(
+                            self,
+                            step,
+                            selected,
+                            legacy_count,
+                            &d,
+                        );
+                        self.infra(step, valid)?;
+                    } else if !d["namedLoop"].is_null() {
+                        return self.infra(
+                            step,
+                            fail("The completed checks lack matching named loop receipts."),
+                        );
                     }
                 }
             }
@@ -337,6 +370,32 @@ impl Run {
                 commands.as_slice()
             }
         });
+        let named = if !full {
+            if let Some((plan, _)) = &integration {
+                let selected = verify::levels::pre_review::select_named_loop(
+                    self.levels.as_ref().expect("managed verification"),
+                    step,
+                    round,
+                    plan,
+                );
+                let selected = self.infra(step, selected)?;
+                let pinned = check_loop::named_loop::pin(
+                    &mut self.journal,
+                    step,
+                    selected.as_ref(),
+                    true,
+                );
+                self.infra(step, pinned)?;
+                selected
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let legacy_count = self.verify_plan.checks.len()
+            + pre_review.as_ref().map_or(0, |p| p.checks.len())
+            + integration_checks.map_or(0, |commands| commands.len());
         let has_commands = if full {
             !self.verify_plan.full_local.is_empty()
         } else {
@@ -447,6 +506,16 @@ impl Run {
                 "failed"
             };
             result["integration"] = json!({ "status": status, "plan": plan, "evidence": receipts });
+        }
+        if let Some(selected) = &named {
+            check_loop::named_loop::complete(
+                self,
+                selected,
+                attempt,
+                &logs,
+                legacy_count,
+                &mut result,
+            )?;
         }
         let r = self.record_done(step, round, result.clone());
         self.infra(step, r)?;
