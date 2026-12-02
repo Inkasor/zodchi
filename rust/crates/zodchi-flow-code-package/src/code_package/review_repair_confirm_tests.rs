@@ -315,7 +315,7 @@ fn isolated_request_keeps_the_explicit_checked_pair_after_head_and_checkout_drif
     assert_eq!(f.project.rev(BRANCH).unwrap(), other);
     assert_eq!(
         fs::read(f.stage.root.join(FILE)).unwrap(),
-        b"later-dirty-checkout"
+        b"later-dirty-checkout\n"
     );
 }
 

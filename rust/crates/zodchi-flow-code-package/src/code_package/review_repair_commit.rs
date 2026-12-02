@@ -8,6 +8,19 @@ pub(super) struct RrCommitted {
     pub(super) commit: String,
     pub(super) tree: String,
     pub(super) receipt: Value,
+    confirmation: RrConfirmBasis,
+}
+
+struct RrConfirmBasis {
+    destination: std::path::PathBuf,
+    journal_dir: std::path::PathBuf,
+    round: u32,
+    before_tree: String,
+    checked_tree: String,
+    commit: String,
+    checks: Value,
+    check: RrReceiptId,
+    publication: RrReceiptId,
 }
 
 struct RrCommitInput<'a> {
@@ -641,19 +654,45 @@ fn rr_commit_effect(
     }
     let receipt = json!({ "ref": reference, "commit": made, "parent": parent, "tree": tree,
         "unchanged": unchanged, "intentSeq": intent_seq, "intentDigest": digest });
-    if let Some(saved) = done {
+    let publication_seq = if let Some(saved) = done {
         if saved["result"] != receipt {
             return fail("Repair receipt differs.");
         }
+        seq(&saved)
     } else {
         cut(&step);
         let (_, _, journal) = port.parts();
         journal.append(json!({ "kind": "done", "step": step, "round": input.round, "attempt": 1, "result": receipt }))?;
+        journal.last_event().map(seq).unwrap_or(0)
+    };
+    if publication_seq == 0 {
+        return fail("Missing commit receipt sequence.");
     }
+    let (stage, project, journal) = port.parts();
+    let destination = if input.isolated {
+        project.unwrap()
+    } else {
+        stage
+    };
+    let confirmation = RrConfirmBasis {
+        destination: destination.root.clone(),
+        journal_dir: journal.dir.clone(),
+        round: input.round,
+        before_tree: episode.before_tree.clone(),
+        checked_tree: tree.clone(),
+        commit: made.clone(),
+        checks: checked.checks.clone(),
+        check: proof.check.clone(),
+        publication: RrReceiptId {
+            seq: publication_seq,
+            digest: sha256_hex(receipt.to_string()),
+        },
+    };
     Ok(RrCommitted {
         commit: made,
         tree: tree.clone(),
         receipt,
+        confirmation,
     })
 }
 
