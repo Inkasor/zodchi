@@ -5,7 +5,10 @@ pub(super) mod named_loop;
 
 fn fix_evidence_name(evidence: &[Value], index: usize) -> String {
     if evidence[index]["source"] == verify::levels::pre_review::NAMED_LOOP_SOURCE {
-        evidence[index]["checkId"].as_str().unwrap_or("").to_string()
+        evidence[index]["checkId"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
     } else {
         checks::name(evidence, index)
     }

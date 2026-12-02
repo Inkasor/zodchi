@@ -113,8 +113,8 @@ pub fn named_loop_receipt<R: std::io::BufRead>(
     {
         return Ok(result);
     }
-    let mut reader = open_log()
-        .map_err(|_| GatewayError("Cannot read named Cargo check evidence.".into()))?;
+    let mut reader =
+        open_log().map_err(|_| GatewayError("Cannot read named Cargo check evidence.".into()))?;
     let mut line = Vec::new();
     let mut scan = CargoEvidence::default();
     let mut overflow = false;

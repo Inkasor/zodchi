@@ -379,12 +379,8 @@ impl Run {
                     plan,
                 );
                 let selected = self.infra(step, selected)?;
-                let pinned = check_loop::named_loop::pin(
-                    &mut self.journal,
-                    step,
-                    selected.as_ref(),
-                    true,
-                );
+                let pinned =
+                    check_loop::named_loop::pin(&mut self.journal, step, selected.as_ref(), true);
                 self.infra(step, pinned)?;
                 selected
             } else {

@@ -94,9 +94,12 @@ fn legacy_matches(
         .map(|command| (run.verify_plan.check_source, command.as_str(), None))
         .collect();
     if let Some(selection) = &pre_review {
-        expected.extend(selection.checks.iter().map(|check| {
-            (checks::PRE_REVIEW_SOURCE, check.cmd.as_str(), Some(check))
-        }));
+        expected.extend(
+            selection
+                .checks
+                .iter()
+                .map(|check| (checks::PRE_REVIEW_SOURCE, check.cmd.as_str(), Some(check))),
+        );
     }
     let gate_len = expected.len();
     let integration = policy.replay(
@@ -104,9 +107,11 @@ fn legacy_matches(
         plan,
     )?;
     if !run.args.wave {
-        expected.extend(integration.iter().map(|command| {
-            (verify::levels::INTEGRATION_SOURCE, command.as_str(), None)
-        }));
+        expected.extend(
+            integration
+                .iter()
+                .map(|command| (verify::levels::INTEGRATION_SOURCE, command.as_str(), None)),
+        );
     }
     if evidence.len() > expected.len()
         || evidence.len() < gate_len
@@ -120,9 +125,7 @@ fn legacy_matches(
         .events()
         .iter()
         .filter(|event| {
-            event["kind"] == "check ended"
-                && event["step"] == step
-                && event["attempt"] == attempt
+            event["kind"] == "check ended" && event["step"] == step && event["attempt"] == attempt
         })
         .collect();
     Ok(ends.len() == evidence.len()
@@ -171,7 +174,9 @@ pub(super) fn output_logs_root(run: &Run, result: &Value) -> Option<PathBuf> {
     }
     let step = named["step"].as_str()?.strip_suffix(" named loop")?;
     let attempt = u32::try_from(named["attempt"].as_u64()?).ok()?;
-    child_logs(run, step, attempt).parent().map(Path::to_path_buf)
+    child_logs(run, step, attempt)
+        .parent()
+        .map(Path::to_path_buf)
 }
 
 fn validate_pending(
@@ -204,9 +209,7 @@ fn validate_pending(
         .events()
         .iter()
         .filter(|event| {
-            event["kind"] == "check ended"
-                && event["step"] == step
-                && event["attempt"] == attempt
+            event["kind"] == "check ended" && event["step"] == step && event["attempt"] == attempt
         })
         .filter_map(|event| event["seq"].as_u64())
         .max()
@@ -260,9 +263,7 @@ fn raw_records(
     let parent_end = events
         .iter()
         .filter(|event| {
-            event["step"] == step
-                && event["attempt"] == attempt
-                && event["kind"] == "check ended"
+            event["step"] == step && event["attempt"] == attempt && event["kind"] == "check ended"
         })
         .filter_map(|event| event["seq"].as_u64())
         .max()
@@ -420,8 +421,10 @@ fn validate_saved_receipt<'a>(
             expected["note"] = normalized["note"].clone();
             if !matches!(
                 normalized["note"].as_str(),
-                Some("Named Cargo check ran zero passing tests in a suite."
-                    | "Named Cargo check has no complete libtest evidence.")
+                Some(
+                    "Named Cargo check ran zero passing tests in a suite."
+                        | "Named Cargo check has no complete libtest evidence."
+                )
             ) || *normalized != expected
             {
                 return Err(receipt_error());
@@ -700,9 +703,9 @@ pub(super) fn extend_places(
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(receipt_error)?;
     let tree = result["tree"].as_str().ok_or_else(receipt_error)?;
-    let [parent, cache] = run
-        .check_paths
-        .recorded_check_paths(&run.journal, step, attempt, tree)?;
+    let [parent, cache] =
+        run.check_paths
+            .recorded_check_paths(&run.journal, step, attempt, tree)?;
     places.splice(
         0..0,
         [
