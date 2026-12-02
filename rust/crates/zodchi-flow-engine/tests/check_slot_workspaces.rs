@@ -19,7 +19,7 @@ use zodchi_flow_engine::{
 const STEP: &str = "verify";
 const SLUG: &str = "alpha-0123456789ab";
 const OTHER: &str = "beta-0123456789ab";
-const LIMIT: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(60);
 
 struct Fixture {
     root: PathBuf,

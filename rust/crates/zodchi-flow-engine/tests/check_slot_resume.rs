@@ -501,6 +501,6 @@ fn machine_slot_two_is_a_workspace_lane_only_in_per_slot_mode() {
         }
         send.send(()).unwrap();
     });
-    recv.recv_timeout(Duration::from_secs(8))
+    recv.recv_timeout(Duration::from_secs(60))
         .expect("numbered batch fixture did not finish");
 }

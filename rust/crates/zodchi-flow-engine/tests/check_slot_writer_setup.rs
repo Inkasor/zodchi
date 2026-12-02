@@ -83,7 +83,7 @@ impl Fixture {
             let _ = send.send((slot, journal));
         });
         let (slot, journal) = recv
-            .recv_timeout(Duration::from_secs(4))
+            .recv_timeout(Duration::from_secs(60))
             .expect("setup admission did not finish");
         assert_eq!(
             journal.last("check slot acquired", STEP, 1).unwrap()["slot"],

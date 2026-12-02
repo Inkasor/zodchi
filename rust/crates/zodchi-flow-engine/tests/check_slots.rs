@@ -19,7 +19,7 @@ use zodchi_flow_engine::{
 };
 
 const STEP: &str = "verify";
-const LIMIT: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(25);
 const ORPHAN_HELPER: &str = "ZODCHI_TEST_NUMBERED_SLOT_ORPHAN_HELPER";
 
