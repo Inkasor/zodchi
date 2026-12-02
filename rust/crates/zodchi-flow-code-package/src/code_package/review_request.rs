@@ -1,5 +1,5 @@
-use super::*;
 use super::review_rounds::gap_context_receipts;
+use super::*;
 
 #[path = "automatic_context.rs"]
 mod automatic_context;
@@ -77,7 +77,10 @@ fn check_gap_file_review(review: &Value, enabled: bool) -> std::result::Result<(
     let mut legacy = review.clone();
     if let Some(gaps) = legacy.get_mut("gaps").and_then(Value::as_array_mut) {
         for gap in gaps {
-            if let Some(files) = gap.as_object_mut().and_then(|fields| fields.remove("candidateFiles")) {
+            if let Some(files) = gap
+                .as_object_mut()
+                .and_then(|fields| fields.remove("candidateFiles"))
+            {
                 if !enabled {
                     return Err("a gap has unexpected fields".into());
                 }
@@ -86,7 +89,9 @@ fn check_gap_file_review(review: &Value, enabled: bool) -> std::result::Result<(
                         items.is_empty() || items.len() > 8 || items.iter().any(|v| !v.is_string())
                     })
                 {
-                    return Err("candidateFiles must be null or a list of one to eight paths".into());
+                    return Err(
+                        "candidateFiles must be null or a list of one to eight paths".into(),
+                    );
                 }
             }
         }
@@ -154,7 +159,12 @@ pub(super) fn valid_context_path(path: &str) -> bool {
             .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
-pub(super) fn safe_context(path: &str, text: &str, scrubber: &Scrubber, places: &[(String, &str)]) -> bool {
+pub(super) fn safe_context(
+    path: &str,
+    text: &str,
+    scrubber: &Scrubber,
+    places: &[(String, &str)],
+) -> bool {
     if !review_source::source_path(path)
         || scrubber.input_withholdings(path).next().is_some()
         || scrubber.text(path, places) != path
@@ -208,7 +218,10 @@ pub(super) fn blob_text(git: &Git, blob: &str, size: usize) -> Result<String> {
         .map_err(|_| GatewayError("Invalid owner review context blob.".into()))
 }
 
-pub(super) fn owner_receipts(events: &[Value], before: Option<u64>) -> Result<Vec<(String, String)>> {
+pub(super) fn owner_receipts(
+    events: &[Value],
+    before: Option<u64>,
+) -> Result<Vec<(String, String)>> {
     let mut receipts = Vec::new();
     let mut seen = HashSet::new();
     for event in events {
@@ -301,10 +314,13 @@ impl Run {
         validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
     ) -> std::result::Result<Value, gateway::CallError> {
         let attempt = self.attempt(step);
-        let run = self.journal.read_value("run.json").ok_or_else(|| gateway::CallError::Stop {
-            at: format!("infrastructure at {step}"),
-            reason: "Cannot read run.json for gap context eligibility.".into(),
-        })?;
+        let run = self
+            .journal
+            .read_value("run.json")
+            .ok_or_else(|| gateway::CallError::Stop {
+                at: format!("infrastructure at {step}"),
+                reason: "Cannot read run.json for gap context eligibility.".into(),
+            })?;
         let schema = gap_file_review_schema(pick, gap_files_enabled(&run));
         let (trigger_key, trigger_seq) = match trigger {
             GapReviewTrigger::Owner(reply) => ("gapReplySeq", reply.seq),
@@ -334,17 +350,21 @@ impl Run {
             let exec = executor::for_pick(&self.cfg, pick)
                 .map_err(|reason| stop("infrastructure", reason))?;
             let dispatch = if let Some(intent) = intent {
-                let other_key = if trigger_key == "gapReplySeq" { "gapContextSeq" } else { "gapReplySeq" };
-                if intent[trigger_key] != trigger_seq || !intent[other_key].is_null() || intent["key"] != key {
+                let other_key = if trigger_key == "gapReplySeq" {
+                    "gapContextSeq"
+                } else {
+                    "gapReplySeq"
+                };
+                if intent[trigger_key] != trigger_seq
+                    || !intent[other_key].is_null()
+                    || intent["key"] != key
+                {
                     let reason = if trigger_key == "gapReplySeq" {
                         format!("The saved review intent does not match gap reply {trigger_seq}.")
                     } else {
                         format!("The saved review intent does not match gap context {trigger_seq}.")
                     };
-                    return Err(stop(
-                        "unknown outcome",
-                        reason,
-                    ));
+                    return Err(stop("unknown outcome", reason));
                 }
                 // The server executor has its own account-bound recovery for an intent with a missing key.
                 // For a local executor, recover an absent key only inside the gateway's retention window
@@ -402,7 +422,14 @@ impl Run {
                     "effort": pick.effort, "executor": exec.name(),
                 });
                 intent[trigger_key] = json!(trigger_seq);
-                self.record_intent(step, round, "gateway job", &sha256_hex(stored.to_string()), intent).map_err(infra)?;
+                self.record_intent(
+                    step,
+                    round,
+                    "gateway job",
+                    &sha256_hex(stored.to_string()),
+                    intent,
+                )
+                .map_err(infra)?;
                 Some(stored)
             };
             if let Some(stored) = dispatch {
@@ -453,11 +480,22 @@ impl Run {
             String::new()
         } else {
             let built = match trigger {
-                GapReviewTrigger::Initial => self.review_prompt(round, step, previous_writer_review, None),
-                GapReviewTrigger::Owner(reply) => self.review_prompt(round, step, previous_writer_review, Some(reply)),
-                GapReviewTrigger::Automatic(_) => self.build_review_prompt(round, step, previous_writer_review, ReviewPromptInput {
-                    review_number: n, trigger, staged_gap_context: None,
-                }),
+                GapReviewTrigger::Initial => {
+                    self.review_prompt(round, step, previous_writer_review, None)
+                }
+                GapReviewTrigger::Owner(reply) => {
+                    self.review_prompt(round, step, previous_writer_review, Some(reply))
+                }
+                GapReviewTrigger::Automatic(_) => self.build_review_prompt(
+                    round,
+                    step,
+                    previous_writer_review,
+                    ReviewPromptInput {
+                        review_number: n,
+                        trigger,
+                        staged_gap_context: None,
+                    },
+                ),
             };
             match self.infra(step, built)? {
                 ScreenedPrompt::Prompt(prompt) => prompt,
@@ -505,16 +543,26 @@ impl Run {
         let normalize = |data: &mut Value| {
             check_gap_file_review(data, enabled)?;
             let mut paths = Vec::new();
-            let gaps = if enabled { data.get_mut("gaps").and_then(Value::as_array_mut) } else { None };
+            let gaps = if enabled {
+                data.get_mut("gaps").and_then(Value::as_array_mut)
+            } else {
+                None
+            };
             if let Some(gaps) = gaps {
                 for gap in gaps {
-                    paths.push(gap.as_object_mut().and_then(|fields| fields.remove("candidateFiles")));
+                    paths.push(
+                        gap.as_object_mut()
+                            .and_then(|fields| fields.remove("candidateFiles")),
+                    );
                 }
             }
             if let Some(scrubber) = &scrubber {
                 review_source::scrub_review(data, scrubber, &places, &approved);
             }
-            if paths.iter().any(|value| value.as_ref().is_some_and(Value::is_array)) {
+            if paths
+                .iter()
+                .any(|value| value.as_ref().is_some_and(Value::is_array))
+            {
                 let path_scrubber = Scrubber::new(&cfg).map_err(|error| error.0)?;
                 for value in paths.iter_mut().flatten() {
                     if let Some(items) = value.as_array_mut() {
@@ -727,11 +775,16 @@ impl Run {
         previous_writer_review: u32,
         reply: Option<&GapReply>,
     ) -> Result<ScreenedPrompt> {
-        self.build_review_prompt(round, step, previous_writer_review, ReviewPromptInput {
-            review_number: self.review_number,
-            trigger: reply.map_or(GapReviewTrigger::Initial, GapReviewTrigger::Owner),
-            staged_gap_context: None,
-        })
+        self.build_review_prompt(
+            round,
+            step,
+            previous_writer_review,
+            ReviewPromptInput {
+                review_number: self.review_number,
+                trigger: reply.map_or(GapReviewTrigger::Initial, GapReviewTrigger::Owner),
+                staged_gap_context: None,
+            },
+        )
     }
 
     pub(super) fn build_review_prompt(
@@ -829,7 +882,8 @@ impl Run {
         let review_template = if gap_files_enabled(&run) {
             REVIEW
         } else {
-            REVIEW.split_once("\n<!-- gap-file-context -->")
+            REVIEW
+                .split_once("\n<!-- gap-file-context -->")
                 .map_or(REVIEW, |(legacy, _)| legacy)
         };
         let automatic_template;
@@ -967,7 +1021,10 @@ impl Run {
         if let Some(staged) = input.staged_gap_context {
             let invalid = || GatewayError("Invalid staged automatic gap context.".into());
             for item in staged.as_array().ok_or_else(invalid)? {
-                let path = item["path"].as_str().filter(|p| valid_context_path(p)).ok_or_else(invalid)?;
+                let path = item["path"]
+                    .as_str()
+                    .filter(|p| valid_context_path(p))
+                    .ok_or_else(invalid)?;
                 let blob = item["blob"].as_str().ok_or_else(invalid)?;
                 gap_receipts.push((path.to_string(), blob.to_string()));
             }

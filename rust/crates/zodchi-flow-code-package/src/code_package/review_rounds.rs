@@ -1,8 +1,8 @@
-use super::*;
 use super::review_request::{
     blob_size, blob_text, gap_files_enabled, load_owner_context, owner_receipts, review_context,
     safe_context, valid_context_path, GapReviewTrigger, ReviewPromptInput,
 };
+use super::*;
 
 pub(super) fn gap_context_receipts(
     events: &[Value],
@@ -24,7 +24,10 @@ pub(super) fn gap_context_receipts(
             continue;
         }
         for item in event["receipts"].as_array().ok_or_else(invalid)? {
-            let path = item["path"].as_str().filter(|p| valid_context_path(p)).ok_or_else(invalid)?;
+            let path = item["path"]
+                .as_str()
+                .filter(|p| valid_context_path(p))
+                .ok_or_else(invalid)?;
             let blob = item["blob"].as_str().ok_or_else(invalid)?;
             if !seen.insert(path.to_string()) {
                 return Err(invalid());
@@ -68,10 +71,18 @@ impl CandidateContextError {
             Self::Pin => return fail("Invalid checked candidate pin for automatic gap context."),
             Self::Prior(error) => return Err(error),
             Self::Budget(None) => "the shared context budget is exhausted.".into(),
-            Self::Budget(Some(n)) => format!("requested path #{n} exceeds the shared context budget."),
-            Self::InvalidPath(n) => format!("requested path #{n} is not an exact repository-relative Git path."),
-            Self::NotRegular(n) => format!("requested path #{n} is missing or not a regular file in the checked candidate."),
-            Self::TooLarge(n) => format!("requested path #{n} exceeds the individual context size limit."),
+            Self::Budget(Some(n)) => {
+                format!("requested path #{n} exceeds the shared context budget.")
+            }
+            Self::InvalidPath(n) => {
+                format!("requested path #{n} is not an exact repository-relative Git path.")
+            }
+            Self::NotRegular(n) => format!(
+                "requested path #{n} is missing or not a regular file in the checked candidate."
+            ),
+            Self::TooLarge(n) => {
+                format!("requested path #{n} exceeds the individual context size limit.")
+            }
             Self::NonText(n) => format!("requested path #{n} is not UTF-8 text without NUL."),
             Self::Screened(n) => format!("requested path #{n} was withheld by review screening."),
             Self::AlreadyAttached(n) => format!("requested path #{n} is already attached."),
@@ -90,18 +101,34 @@ pub(super) fn admit_candidate_context(
     reject_attached: bool,
 ) -> std::result::Result<Value, CandidateContextError> {
     use CandidateContextError as Error;
-    let candidate = waiting["candidate"].as_str()
+    let candidate = waiting["candidate"]
+        .as_str()
         .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or(Error::Pin)?;
-    let repo = waiting["contextRepo"].as_str().filter(|s| !s.is_empty()).ok_or(Error::Pin)?;
+    let repo = waiting["contextRepo"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Pin)?;
     let git = Git::new(Path::new(repo));
-    let explicit: Vec<String> = run["inputs"]["args"]["reviewContext"].as_array()
-        .map(|items| items.iter().filter_map(Value::as_str).map(String::from).collect())
+    let explicit: Vec<String> = run["inputs"]["args"]["reviewContext"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default();
     let mut prior = owner_receipts(events, None).map_err(Error::Prior)?;
     if let (Some(round), Some(review)) = (
-        waiting["round"].as_u64().and_then(|n| u32::try_from(n).ok()),
-        waiting["step"].as_str().and_then(|s| s.strip_prefix("review gaps ")).and_then(|s| s.parse::<u32>().ok()),
+        waiting["round"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok()),
+        waiting["step"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("review gaps "))
+            .and_then(|s| s.parse::<u32>().ok()),
     ) {
         prior.extend(gap_context_receipts(events, round, candidate, review).map_err(Error::Prior)?);
     }
@@ -114,13 +141,18 @@ pub(super) fn admit_candidate_context(
         }
     })?;
     let limit = LIMIT_PROMPT / 2;
-    let mut used = retained.iter().chain(&explicit_files)
+    let mut used = retained
+        .iter()
+        .chain(&explicit_files)
         .try_fold(0usize, |n, (_, text)| n.checked_add(text.len()))
         .ok_or(Error::Budget(None))?;
     if used > limit || (reject_attached && used == limit) {
         return Err(Error::Budget(None));
     }
-    let mut seen: HashSet<String> = explicit.into_iter().chain(prior.into_iter().map(|(path, _)| path)).collect();
+    let mut seen: HashSet<String> = explicit
+        .into_iter()
+        .chain(prior.into_iter().map(|(path, _)| path))
+        .collect();
     let mut result = Vec::new();
     for (index, path) in paths.iter().enumerate() {
         let number = index + 1;
@@ -136,28 +168,59 @@ pub(super) fn admit_candidate_context(
             }
             continue;
         }
-        let out = git.output(&["--literal-pathspecs", "ls-tree", "-z", candidate, "--", path], &[], None)
-            .map_err(|error| if reject_attached { Error::Prior(error) } else { Error::NotRegular(number) })?;
+        let out = git
+            .output(
+                &[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "-z",
+                    candidate,
+                    "--",
+                    path,
+                ],
+                &[],
+                None,
+            )
+            .map_err(|error| {
+                if reject_attached {
+                    Error::Prior(error)
+                } else {
+                    Error::NotRegular(number)
+                }
+            })?;
         if reject_attached && !out.status.success() {
             return Err(Error::Prior(GatewayError(
                 "Cannot read checked candidate tree.".into(),
             )));
         }
-        let entry = std::str::from_utf8(&out.stdout).ok().and_then(|s| s.strip_suffix('\0')).and_then(|s| s.split_once('\t'));
+        let entry = std::str::from_utf8(&out.stdout)
+            .ok()
+            .and_then(|s| s.strip_suffix('\0'))
+            .and_then(|s| s.split_once('\t'));
         let (meta, actual) = entry.ok_or(Error::NotRegular(number))?;
         let parts: Vec<_> = meta.split(' ').collect();
-        if !out.status.success() || actual != *path || parts.len() != 3
-            || !matches!(parts[0], "100644" | "100755") || parts[1] != "blob"
+        if !out.status.success()
+            || actual != *path
+            || parts.len() != 3
+            || !matches!(parts[0], "100644" | "100755")
+            || parts[1] != "blob"
         {
             return Err(Error::NotRegular(number));
         }
         let size = blob_size(&git, parts[2]).map_err(|error| {
-            if reject_attached { Error::Prior(error) } else { Error::NotRegular(number) }
+            if reject_attached {
+                Error::Prior(error)
+            } else {
+                Error::NotRegular(number)
+            }
         })?;
         if reject_attached && size > limit {
             return Err(Error::TooLarge(number));
         }
-        used = used.checked_add(size).filter(|n| *n <= limit).ok_or(Error::Budget(Some(number)))?;
+        used = used
+            .checked_add(size)
+            .filter(|n| *n <= limit)
+            .ok_or(Error::Budget(Some(number)))?;
         let text = if reject_attached {
             let output = git
                 .output(&["cat-file", "blob", parts[2]], &[], None)
@@ -181,8 +244,6 @@ pub(super) fn admit_candidate_context(
     }
     Ok(json!(result))
 }
-
-
 
 pub(super) fn recorded_gap_context(events: &[Value]) -> Vec<String> {
     events
@@ -209,25 +270,37 @@ impl Run {
     ) -> Result<Option<&'static str>> {
         let number = self.review_number + 1;
         let step = format!("review {number}");
-        let built = self.build_review_prompt(round, &step, previous_writer_review, ReviewPromptInput {
-            review_number: number,
-            trigger: GapReviewTrigger::Automatic(0),
-            staged_gap_context: Some(receipts),
-        })?;
+        let built = self.build_review_prompt(
+            round,
+            &step,
+            previous_writer_review,
+            ReviewPromptInput {
+                review_number: number,
+                trigger: GapReviewTrigger::Automatic(0),
+                staged_gap_context: Some(receipts),
+            },
+        )?;
         let ScreenedPrompt::Prompt(prompt) = built else {
             return Ok(Some("required review material is withheld."));
         };
         let scrubber = Scrubber::new(&self.cfg)?;
         let places = self.private_places();
-        let pending = self.journal.pending_remarks_for_role(self.journal.events(), Some(REVIEWER_GATEWAY_ROLE))?;
-        let mut size = prompt.len() + gateway::owner_suffix(&self.journal, &self.cfg, &places)?.len();
+        let pending = self
+            .journal
+            .pending_remarks_for_role(self.journal.events(), Some(REVIEWER_GATEWAY_ROLE))?;
+        let mut size =
+            prompt.len() + gateway::owner_suffix(&self.journal, &self.cfg, &places)?.len();
         if !pending.is_empty() {
-            size += "\n\nOwner remarks for this step. Use them as context within the agreed scope.".len();
+            size += "\n\nOwner remarks for this step. Use them as context within the agreed scope."
+                .len();
             for remark in pending {
-                size = size.saturating_add("\n\nOwner remark:\n".len() + scrubber.text(&remark.text, &places).len());
+                size = size.saturating_add(
+                    "\n\nOwner remark:\n".len() + scrubber.text(&remark.text, &places).len(),
+                );
             }
         }
-        Ok((size > LIMIT_PROMPT).then_some("the next review request would exceed the prompt limit."))
+        Ok((size > LIMIT_PROMPT)
+            .then_some("the next review request would exceed the prompt limit."))
     }
 
     fn plan_gap_context_batch(
@@ -249,7 +322,13 @@ impl Run {
         let places = self.private_places();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         match admit_candidate_context(
-            &waiting, &run, self.journal.events(), &paths, &scrubber, &places, true,
+            &waiting,
+            &run,
+            self.journal.events(),
+            &paths,
+            &scrubber,
+            &places,
+            true,
         ) {
             Ok(receipts) => Ok(Ok(receipts)),
             Err(error) => Ok(Err(error.automatic_reason()?)),
@@ -263,38 +342,78 @@ impl Run {
         requests: &[Option<Vec<String>>],
     ) -> Step<GapContextDecision> {
         let attempt = self.attempt(step);
-        if let Some(saved) = self.journal.last("automatic gap context", step, attempt).cloned() {
-            let valid = saved["round"] == round.n && saved["candidate"] == round.candidate
+        if let Some(saved) = self
+            .journal
+            .last("automatic gap context", step, attempt)
+            .cloned()
+        {
+            let valid = saved["round"] == round.n
+                && saved["candidate"] == round.candidate
                 && saved["seq"].as_u64().is_some_and(|seq| seq > 0)
                 && saved["message"].is_string()
                 && match saved["outcome"].as_str() {
-                    Some("attached") => saved["nextReview"] == self.review_number + 1
-                        && saved["receipts"].as_array().is_some_and(|items| {
-                            let mut paths = HashSet::new();
-                            !items.is_empty() && items.len() <= 8 && items.iter().all(|item| {
-                                item.as_object().is_some_and(|fields| fields.len() == 2)
-                                    && item["path"].as_str().is_some_and(|path| valid_context_path(path) && paths.insert(path))
-                                    && item["blob"].as_str().is_some_and(|blob| matches!(blob.len(), 40 | 64) && blob.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    Some("attached") => {
+                        saved["nextReview"] == self.review_number + 1
+                            && saved["receipts"].as_array().is_some_and(|items| {
+                                let mut paths = HashSet::new();
+                                !items.is_empty()
+                                    && items.len() <= 8
+                                    && items.iter().all(|item| {
+                                        item.as_object().is_some_and(|fields| fields.len() == 2)
+                                            && item["path"].as_str().is_some_and(|path| {
+                                                valid_context_path(path) && paths.insert(path)
+                                            })
+                                            && item["blob"].as_str().is_some_and(|blob| {
+                                                matches!(blob.len(), 40 | 64)
+                                                    && blob
+                                                        .bytes()
+                                                        .all(|byte| byte.is_ascii_hexdigit())
+                                            })
+                                    })
                             })
-                        }),
-                    Some("owner") => saved.get("receipts").is_none() && saved.get("nextReview").is_none(),
+                    }
+                    Some("owner") => {
+                        saved.get("receipts").is_none() && saved.get("nextReview").is_none()
+                    }
                     _ => false,
                 };
-            let saved = if valid { Ok(saved) } else { Err(GatewayError("The saved automatic gap context decision is unreadable or does not match this review.".into())) };
+            let saved = if valid {
+                Ok(saved)
+            } else {
+                Err(GatewayError("The saved automatic gap context decision is unreadable or does not match this review.".into()))
+            };
             let saved = self.infra(step, saved)?;
             return Ok(if saved["outcome"] == "attached" {
                 GapContextDecision::Attached(saved["seq"].as_u64().expect("journal sequence"))
             } else {
-                GapContextDecision::Owner(saved["message"].as_str().expect("validated message").to_string())
+                GapContextDecision::Owner(
+                    saved["message"]
+                        .as_str()
+                        .expect("validated message")
+                        .to_string(),
+                )
             });
         }
         if requests.is_empty() || requests.iter().any(Option::is_none) {
             return Ok(GapContextDecision::Unchanged);
         }
-        let attached: Vec<_> = self.journal.events().iter().filter(|event| event["kind"] == "automatic gap context" && event["outcome"] == "attached").collect();
+        let attached: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "automatic gap context" && event["outcome"] == "attached"
+            })
+            .collect();
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
-        let reason = if attached.len() >= 2 || attached.iter().filter(|event| event["round"] == round.n).count() >= 2 {
+        let reason = if attached.len() >= 2
+            || attached
+                .iter()
+                .filter(|event| event["round"] == round.n)
+                .count()
+                >= 2
+        {
             Some("the automatic re-review limit is reached.".to_string())
         } else {
             for path in requests.iter().flatten().flatten() {
@@ -312,9 +431,12 @@ impl Run {
             match self.infra(step, plan)? {
                 Err(reason) => Some(reason),
                 Ok(value) => {
-                    let preflight = self.preflight_gap_context(round, previous_writer_review, &value);
+                    let preflight =
+                        self.preflight_gap_context(round, previous_writer_review, &value);
                     let failure = self.infra(step, preflight)?;
-                    if failure.is_none() { receipts = Some(value); }
+                    if failure.is_none() {
+                        receipts = Some(value);
+                    }
                     failure.map(String::from)
                 }
             }
@@ -322,7 +444,10 @@ impl Run {
         let message = if let Some(reason) = reason {
             format!("Automatic gap context not attached after {step}: {reason}")
         } else {
-            format!("Automatic gap context attached after {step}: {}.", json!(paths))
+            format!(
+                "Automatic gap context attached after {step}: {}.",
+                json!(paths)
+            )
         };
         let mut row = json!({ "kind": "automatic gap context", "step": step, "round": round.n,
             "attempt": attempt, "candidate": round.candidate, "message": message,
@@ -333,7 +458,10 @@ impl Run {
         }
         let record = self.journal.append(row);
         self.infra(step, record)?;
-        let saved = self.journal.last("automatic gap context", step, attempt).expect("saved decision");
+        let saved = self
+            .journal
+            .last("automatic gap context", step, attempt)
+            .expect("saved decision");
         let decision = if saved["outcome"] == "attached" {
             GapContextDecision::Attached(saved["seq"].as_u64().expect("journal sequence"))
         } else {
@@ -1003,7 +1131,8 @@ impl Run {
                 verdict,
             };
             let reported = blocked_on_gaps.then_some(reported);
-            let (writer_findings, requests) = self.track_gaps(round.n, &step, &outcome.review, reported, &raw)?;
+            let (writer_findings, requests) =
+                self.track_gaps(round.n, &step, &outcome.review, reported, &raw)?;
             let mut waiting = false;
             if blocked_on_gaps {
                 if !writer_findings.is_empty() {
@@ -1024,15 +1153,25 @@ impl Run {
             if waiting {
                 let wait_step = format!("{REVIEW_GAPS} {}", self.review_number);
                 let attempt = self.attempt(&step);
-                let has_decision = self.journal.last("automatic gap context", &step, attempt).is_some();
+                let has_decision = self
+                    .journal
+                    .last("automatic gap context", &step, attempt)
+                    .is_some();
                 let has_reply = self.journal.last("rerun", &wait_step, attempt).is_some();
                 let existing_wait = self.journal.last("waiting", &wait_step, attempt).is_some();
                 let mut fallback = None;
                 if !has_reply && outcome.important.is_empty() && (has_decision || !existing_wait) {
-                    let run = self.journal.read_value("run.json").ok_or_else(|| GatewayError("Cannot read run.json for gap context eligibility.".into()));
+                    let run = self.journal.read_value("run.json").ok_or_else(|| {
+                        GatewayError("Cannot read run.json for gap context eligibility.".into())
+                    });
                     let enabled = gap_files_enabled(&self.infra(&step, run)?);
                     if enabled {
-                        match self.automatic_gap_context(round, &step, previous_writer_review, &requests)? {
+                        match self.automatic_gap_context(
+                            round,
+                            &step,
+                            previous_writer_review,
+                            &requests,
+                        )? {
                             GapContextDecision::Unchanged => {}
                             GapContextDecision::Attached(seq) => {
                                 automatic = Some(seq);
@@ -1042,7 +1181,8 @@ impl Run {
                         }
                     }
                 }
-                let answer = self.review_gap_reply(round.n, &step, round.candidate, fallback.as_deref())?;
+                let answer =
+                    self.review_gap_reply(round.n, &step, round.candidate, fallback.as_deref())?;
                 if answer
                     .decisions
                     .iter()
@@ -1140,9 +1280,17 @@ impl Run {
                     GapState::Open
                 };
                 if state == GapState::Open {
-                    requests.push(raw["gaps"][index]["candidateFiles"].as_array().map(|items| {
-                        items.iter().filter_map(Value::as_str).map(String::from).collect()
-                    }));
+                    requests.push(
+                        raw["gaps"][index]["candidateFiles"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect()
+                            }),
+                    );
                 }
                 current.push(ReviewGap {
                     id,
