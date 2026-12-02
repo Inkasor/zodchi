@@ -173,6 +173,33 @@ pub(super) enum BoundStorage {
 }
 
 impl BoundProjectPaths<'_> {
+    #[doc(hidden)]
+    pub fn bind_check_environment(
+        &self,
+        plan: &crate::verify::Plan,
+    ) -> Result<BTreeMap<String, String>> {
+        plan.bind_check_environment(self.cache(), matches!(self.storage, BoundStorage::Legacy))
+    }
+
+    #[doc(hidden)]
+    pub fn bind_setup_environment(
+        &self,
+        plan: &crate::verify::Plan,
+    ) -> Result<BTreeMap<String, String>> {
+        plan.bind_setup_environment(self.cache(), matches!(self.storage, BoundStorage::Legacy))
+    }
+
+    #[doc(hidden)]
+    pub fn private_places(&self) -> [(String, &'static str); 2] {
+        [
+            (
+                self.checkout_parent().display().to_string(),
+                "<check-workspace>",
+            ),
+            (self.cache().display().to_string(), "<cache>"),
+        ]
+    }
+
     pub fn checkout_parent(&self) -> &Path {
         &self.parent
     }

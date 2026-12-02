@@ -13,6 +13,7 @@ use zodchi_core::{
 };
 
 pub mod levels;
+mod policy;
 pub mod release;
 
 pub const CONFIG: &str = ".zodchi/verify.json";
@@ -52,12 +53,7 @@ pub struct ProjectSettings {
 impl ProjectSettings {
     fn configured(value: &Value, cache: &Path) -> Result<Self> {
         let mut settings = Self::from_json(value)?;
-        expand_environment(
-            &mut settings.env,
-            "env",
-            "{cache}",
-            &cache.to_string_lossy(),
-        )?;
+        policy::expand_check_environment(&mut settings.env, cache)?;
         Ok(settings)
     }
 
@@ -183,6 +179,7 @@ pub struct Plan {
     pub checks: Vec<String>,
     pub verify: Vec<String>,
     project: ProjectSettings,
+    check_env_template: Option<BTreeMap<String, String>>,
     writer: WriterSettings,
     pub check_source: &'static str,
     pub verify_source: &'static str,
@@ -212,6 +209,7 @@ impl Plan {
             checks,
             verify,
             project: ProjectSettings::default(),
+            check_env_template: None,
             writer: WriterSettings::default(),
             check_source: "checks",
             verify_source: "args.verify",
@@ -225,7 +223,8 @@ impl Plan {
         Self::legacy(args).configure(git, base, paths, Some(args), None, Selection::All)
     }
 
-    fn for_commit(
+    #[doc(hidden)]
+    pub fn for_commit(
         git: &Git,
         commit: &str,
         paths: &ProjectPaths,
@@ -289,7 +288,9 @@ impl Plan {
         let setup = commands(value.get("setup"), "setup")?;
         let checks = commands(value.get("checks"), "checks")?;
         let verify = commands(value.get("verify"), "verify")?;
-        self.project = ProjectSettings::configured(&value, &paths.cache)?;
+        self.project = ProjectSettings::from_json(&value)?;
+        self.check_env_template = Some(self.project.env.clone());
+        policy::expand_check_environment(&mut self.project.env, &paths.cache)?;
         let browser = package
             .and_then(|args| args.browser.as_ref())
             .map(|(name, _)| name.as_str());
@@ -367,18 +368,14 @@ impl Plan {
 
     #[doc(hidden)]
     pub fn setup_environment(&self) -> BTreeMap<String, String> {
-        let mut env = self.project.env.clone();
-        for (name, value) in &self.writer.env {
-            if cfg!(windows) {
-                env.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
-            }
-            env.insert(name.clone(), value.clone());
-        }
-        env
+        self.merge_setup_environment(self.project.env.clone())
     }
 
     pub fn to_json(&self) -> Value {
         let mut plan = self.project.to_json();
+        if let Some(template) = &self.check_env_template {
+            plan["checkEnvTemplate"] = json!(template);
+        }
         if !self.writer.env.is_empty() {
             plan["writerEnv"] = json!(self.writer.env);
         }
@@ -406,7 +403,8 @@ impl Plan {
         Self::from_pin(plan, args.browser.as_ref().map(|(name, _)| name.as_str()))
     }
 
-    fn from_pin(plan: &Value, browser: Option<&str>) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn from_pin(plan: &Value, browser: Option<&str>) -> Result<Self> {
         let commands = |key| {
             let list = plan.get(key).and_then(Value::as_array).ok_or_else(|| {
                 GatewayError(format!("The pinned verification plan has no {key} list."))
@@ -456,6 +454,10 @@ impl Plan {
             checks: commands("checks")?,
             verify: commands("verify")?,
             project: ProjectSettings::from_json(plan)?,
+            check_env_template: plan
+                .get("checkEnvTemplate")
+                .map(|value| environment(Some(value), "checkEnvTemplate", None))
+                .transpose()?,
             check_source,
             verify_source,
             writer: WriterSettings::from_pin(plan, browser)?,
