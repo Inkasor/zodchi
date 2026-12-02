@@ -84,34 +84,42 @@ pub(super) fn candidate_slot_dirs<'a>(
     )
 }
 
+pub(super) fn workspace_dirs_for(home: &Path, slug: &str, lane: usize) -> (PathBuf, PathBuf) {
+    if lane == 1 {
+        (
+            home.join("flow-checks").join(slug),
+            home.join("flow-cache").join(slug),
+        )
+    } else {
+        let lane = lane.to_string();
+        (
+            home.join("flow-checks-slots")
+                .join(&lane)
+                .join(slug)
+                .join("workspace"),
+            home.join("flow-cache-slots").join(lane).join(slug),
+        )
+    }
+}
+
 impl CheckSlot {
+    pub(super) fn workspace_lane(&self) -> usize {
+        self.owner["workspaceSlot"]
+            .as_u64()
+            .filter(|n| (2..=8).contains(n))
+            .map_or(1, |n| n as usize)
+    }
+
     #[doc(hidden)]
     pub fn workspace_dirs(&self) -> Option<(PathBuf, PathBuf)> {
         let slug = self.owner["repoSlug"]
             .as_str()
             .filter(|slug| usable_slug(slug))?;
-        if let Some(number) = self.owner["workspaceSlot"]
-            .as_u64()
-            .filter(|n| (2..=8).contains(n))
-        {
-            let lane = number.to_string();
-            Some((
-                self.workspace_home
-                    .join("flow-checks-slots")
-                    .join(&lane)
-                    .join(slug)
-                    .join("workspace"),
-                self.workspace_home
-                    .join("flow-cache-slots")
-                    .join(lane)
-                    .join(slug),
-            ))
-        } else {
-            Some((
-                self.workspace_home.join("flow-checks").join(slug),
-                self.workspace_home.join("flow-cache").join(slug),
-            ))
-        }
+        Some(workspace_dirs_for(
+            &self.workspace_home,
+            slug,
+            self.workspace_lane(),
+        ))
     }
 }
 

@@ -994,6 +994,15 @@ impl CheckSlot {
     }
 
     pub(super) fn release_and_sweep(&mut self, journal: &mut Journal, paths: &ProjectPaths) {
+        self.release_and_sweep_selected(journal, paths, None);
+    }
+
+    pub(super) fn release_and_sweep_selected(
+        &mut self,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        selection: Option<(&[PathBuf], bool)>,
+    ) {
         if !self.owner["child"].is_null() {
             return;
         }
@@ -1015,7 +1024,7 @@ impl CheckSlot {
             .filter(|n| n.is_finite() && *n >= 0.0)
             .unwrap_or(8.0);
         let limit = (limit * 1024.0 * 1024.0 * 1024.0) as u64;
-        let result = with_idle_slot(&home, || {
+        let work = || {
             for root in [paths.parent.join("checkout"), paths.cache.join("writer")] {
                 let mut before = None;
                 let mut removed = 0u64;
@@ -1042,7 +1051,12 @@ impl CheckSlot {
                 }
             }
             Ok(())
-        });
+        };
+        let result = match selection {
+            None => with_idle_slot(&home, work),
+            Some((_, true)) => Ok(None),
+            Some((dirs, false)) => with_idle_slot_in(&home, dirs, work),
+        };
         match result {
             Ok(Some(())) => {}
             Ok(None) => {

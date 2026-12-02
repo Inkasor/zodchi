@@ -7,14 +7,7 @@ impl ProjectPaths {
         if !directory_path(self.check_root(), &dot_git, false)? {
             return Ok(false);
         }
-        if read_stored(&checkout.join(CHECK_WORKSPACE)).as_ref()
-            != Some(&json!({ "id": workspace_id, "tree": tree }))
-        {
-            return Ok(false);
-        }
-        Ok(Git::new(&checkout)
-            .rev_once("HEAD^{tree}")
-            .is_ok_and(|head| head == tree))
+        Ok(checkout_matches(&checkout, workspace_id, tree))
     }
 
     /// Stage the exact tree first. Carry over only real directories that are still ignored by that tree and
@@ -114,7 +107,32 @@ impl ProjectPaths {
     }
 }
 
+fn checkout_matches(checkout: &Path, workspace_id: &str, tree: &str) -> bool {
+    read_stored(&checkout.join(CHECK_WORKSPACE)).as_ref()
+        == Some(&json!({ "id": workspace_id, "tree": tree }))
+        && Git::new(checkout)
+            .rev_once("HEAD^{tree}")
+            .is_ok_and(|head| head == tree)
+}
+
 impl BoundProjectPaths<'_> {
+    pub(super) fn resume_checkout(&self, workspace_id: &str, tree: &str) -> Result<bool> {
+        if matches!(self.storage, BoundStorage::Legacy) {
+            return self.original.resume_checkout(workspace_id, tree);
+        }
+        let checkout = self.parent.join("checkout");
+        if !directory_path(self.storage_base()?, &checkout.join(".git"), false)? {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(checkout.join(CHECK_WORKSPACE)) {
+            Ok(meta) if super::slots::ordinary_file(&meta) => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(checkout_matches(&checkout, workspace_id, tree))
+    }
+
     pub fn checkout(
         &self,
         cache: &[String],

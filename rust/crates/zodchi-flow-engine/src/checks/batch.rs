@@ -1,3 +1,5 @@
+mod resume;
+
 use super::*;
 
 pub const PRE_REVIEW_SOURCE: &str = "project.levels.preReview";
@@ -72,15 +74,7 @@ impl CheckBatch<'_> {
         export: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<CheckOutcome> {
         let fast_commands: Vec<String> = selected.iter().map(|c| c.cmd.clone()).collect();
-        let mut groups: Vec<CommandGroup<'_>> = vec![
-            ("setup", additional.setup, true),
-            (self.checks.0, self.checks.1, false),
-        ];
-        if !selected.is_empty() {
-            groups.push((PRE_REVIEW_SOURCE, &fast_commands, false));
-        }
-        groups.push((self.verify.0, self.verify.1, false));
-        groups.push(("project.full", additional.full, false));
+        let groups = self.command_groups(additional, &fast_commands);
         slot.set_repository(paths)?;
         let step = self.step;
         let attempt = self.attempt;
@@ -105,24 +99,10 @@ impl CheckBatch<'_> {
             if evidence.is_empty() {
                 let workspace = match intent.and_then(|event| event["workspaceId"].as_str()) {
                     Some(id) => id.to_string(),
-                    None => {
-                        let id = format!("{:032x}", rand::random::<u128>());
-                        journal.append(json!({ "kind": "intent", "step": step, "round": self.round, "attempt": attempt,
-                            "effect": "run checks", "digest": sha256_hex(tree), "tree": tree, "head": self.head, "workspaceId": id }))?;
-                        id
-                    }
+                    None => self.append_intent(journal, 1)?,
                 };
                 checkout = paths.checkout(cache, |staging| {
-                    export(staging)?;
-                    if Git::new(staging).rev("HEAD^{tree}")? != tree {
-                        return fail(
-                            "The verification checkout does not match the pinned candidate tree.",
-                        );
-                    }
-                    write_json_atomic(
-                        &staging.join(CHECK_WORKSPACE),
-                        &json!({ "id": workspace, "tree": tree }),
-                    )
+                    self.export_pinned(staging, &workspace, export)
                 })?;
             } else {
                 let workspace = intent
@@ -135,44 +115,116 @@ impl CheckBatch<'_> {
             if let Some(env) = self.environment.extra {
                 paths.create_env_cache(env)?;
             }
-            let bash = find_bash();
-            let _ = fs::create_dir_all(self.logs);
-            let descendant_dir = slot.descendant_dir(paths.check_root())?.to_path_buf();
-            while let Some((source, cmd, number)) = next_combined(&groups, &evidence) {
-                let log = command_log(self.logs, source, number);
-                let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
-                let exit = run_one(
-                    &bash,
-                    cmd,
-                    &checkout,
-                    &log,
-                    if source == PRE_REVIEW_SOURCE {
-                        Duration::from_secs(selected[number - 1].timeout_sec)
-                    } else {
-                        self.limit
-                    },
-                    &self.environment,
-                    Some(&descendant_dir),
-                    |pid, job| slot.record_start(journal, event.clone(), pid, job),
-                )?;
-                let mut result = exit.evidence(cmd, source, &log);
-                if source == PRE_REVIEW_SOURCE {
-                    result["checkId"] = json!(selected[number - 1].id);
-                    result["timeoutSec"] = json!(selected[number - 1].timeout_sec);
-                }
-                if evidence.is_empty() {
-                    slot.annotate_damage(std::slice::from_mut(&mut result));
-                }
-                event["pid"] = json!(exit.pid);
-                event["result"] = result.clone();
-                slot.record_end(journal, event)?;
-                crate::boundary::cut(&format!("{step} {source} #{number}"));
-                evidence.push(result);
-            }
+            self.run_pending(
+                slot,
+                journal,
+                &checkout,
+                paths.check_root(),
+                &self.environment,
+                &groups,
+                selected,
+                &mut evidence,
+            )?;
         }
         slot.annotate_damage(&mut evidence);
         slot.release_and_sweep(journal, paths);
         Ok(CheckOutcome::Finished { checkout, evidence })
+    }
+
+    fn command_groups<'a>(
+        &'a self,
+        additional: AdditionalChecks<'a>,
+        selected_commands: &'a [String],
+    ) -> Vec<CommandGroup<'a>> {
+        let mut groups = vec![
+            ("setup", additional.setup, true),
+            (self.checks.0, self.checks.1, false),
+        ];
+        if !selected_commands.is_empty() {
+            groups.push((PRE_REVIEW_SOURCE, selected_commands, false));
+        }
+        groups.push((self.verify.0, self.verify.1, false));
+        groups.push(("project.full", additional.full, false));
+        groups
+    }
+
+    fn append_intent(&self, journal: &mut Journal, lane: usize) -> Result<String> {
+        let id = format!("{:032x}", rand::random::<u128>());
+        let mut event = json!({ "kind": "intent", "step": self.step, "round": self.round, "attempt": self.attempt,
+            "effect": "run checks", "digest": sha256_hex(self.tree), "tree": self.tree, "head": self.head, "workspaceId": id });
+        if lane > 1 {
+            event["workspaceSlot"] = json!(lane);
+        }
+        journal.append(event)?;
+        Ok(id)
+    }
+
+    fn export_pinned(
+        &self,
+        staging: &Path,
+        workspace_id: &str,
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        export(staging)?;
+        if Git::new(staging).rev("HEAD^{tree}")? != self.tree {
+            return fail("The verification checkout does not match the pinned candidate tree.");
+        }
+        write_json_atomic(
+            &staging.join(CHECK_WORKSPACE),
+            &json!({ "id": workspace_id, "tree": self.tree }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pending(
+        &self,
+        slot: &mut CheckSlot,
+        journal: &mut Journal,
+        checkout: &Path,
+        check_root: &Path,
+        environment: &CommandEnvironment<'_>,
+        groups: &[CommandGroup<'_>],
+        selected: &[TimedCheck],
+        evidence: &mut Vec<Value>,
+    ) -> Result<()> {
+        let step = self.step;
+        let attempt = self.attempt;
+        let tree = self.tree;
+        let bash = find_bash();
+        let _ = fs::create_dir_all(self.logs);
+        let descendant_dir = slot.descendant_dir(check_root)?.to_path_buf();
+        while let Some((source, cmd, number)) = next_combined(groups, evidence) {
+            let log = command_log(self.logs, source, number);
+            let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
+            let exit = run_one(
+                &bash,
+                cmd,
+                checkout,
+                &log,
+                if source == PRE_REVIEW_SOURCE {
+                    Duration::from_secs(selected[number - 1].timeout_sec)
+                } else {
+                    self.limit
+                },
+                environment,
+                Some(&descendant_dir),
+                |pid, job| slot.record_start(journal, event.clone(), pid, job),
+            )?;
+            let mut result = exit.evidence(cmd, source, &log);
+            if source == PRE_REVIEW_SOURCE {
+                result["checkId"] = json!(selected[number - 1].id);
+                result["timeoutSec"] = json!(selected[number - 1].timeout_sec);
+            }
+            if evidence.is_empty() {
+                slot.annotate_damage(std::slice::from_mut(&mut result));
+            }
+            event["pid"] = json!(exit.pid);
+            event["result"] = result.clone();
+            slot.record_end(journal, event)?;
+            crate::boundary::cut(&format!("{step} {source} #{number}"));
+            evidence.push(result);
+        }
+        Ok(())
     }
 
     /// A start without a result is ambiguous even after reaping. Only replay a complete prefix of receipts.
@@ -222,7 +274,7 @@ impl CheckBatch<'_> {
                 if pid != started
                     || result["command"] != cmd
                     || result["source"] != source
-                    || result["log"] != log.display().to_string()
+                    || result["log"].as_str().map(Path::new) != Some(log.as_path())
                     || result.get("exitCode").is_none()
                     || (source == PRE_REVIEW_SOURCE
                         && (result["checkId"] != selected[number - 1].id
