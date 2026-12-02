@@ -116,9 +116,7 @@ pub(super) fn normalized(path: &str) -> String {
 pub(super) fn overlaps(left: &str, right: &str) -> bool {
     let left = normalized(left);
     let right = normalized(right);
-    left == right
-        || left.starts_with(&(right.clone() + "/"))
-        || right.starts_with(&(left + "/"))
+    left == right || left.starts_with(&(right.clone() + "/")) || right.starts_with(&(left + "/"))
 }
 
 pub(super) fn frozen_paths(pin: &Value) -> Vec<String> {
@@ -162,8 +160,7 @@ pub(super) fn host_valid(pin: &Value, path: &str, source: &str, baseline: &str) 
             return false;
         };
         for entry in entries {
-            let (Some(anchor), Some(module)) =
-                (entry["anchor"].as_str(), entry["module"].as_str())
+            let (Some(anchor), Some(module)) = (entry["anchor"].as_str(), entry["module"].as_str())
             else {
                 return false;
             };
@@ -299,11 +296,7 @@ pub(super) fn tests_first_context(journal: &Journal, run: &Value, git: &Git) -> 
 }
 
 impl Run {
-    pub(super) fn check_tests_first_patch_impl(
-        &mut self,
-        step: &str,
-        patch: &Patch,
-    ) -> Step<()> {
+    pub(super) fn check_tests_first_patch_impl(&mut self, step: &str, patch: &Patch) -> Step<()> {
         let pin = manifest(&self.journal);
         let Some(pin) = self.infra(step, pin)? else {
             return Ok(());
@@ -345,7 +338,10 @@ impl Run {
             return Ok(());
         };
         for candidate in plan.after.keys() {
-            if let Some(path) = frozen_paths(&pin).iter().find(|path| overlaps(path, candidate)) {
+            if let Some(path) = frozen_paths(&pin)
+                .iter()
+                .find(|path| overlaps(path, candidate))
+            {
                 return self.stop_tests_first_freeze(
                     step,
                     format!("tests-first: frozen path changed: {path}"),
@@ -436,7 +432,9 @@ impl Run {
             Ok(plan) => self.check_tests_first_plan(step, &plan),
             Err(_) => self.infra(
                 step,
-                Err(GatewayError("tests-first: inline proposal cannot be verified".into())),
+                Err(GatewayError(
+                    "tests-first: inline proposal cannot be verified".into(),
+                )),
             ),
         }
     }
@@ -452,7 +450,10 @@ impl Run {
         };
         let dirty = Git::with_preview(|| Git::new(root).dirty());
         for changed in self.infra(step, dirty)? {
-            if let Some(path) = frozen_paths(&pin).iter().find(|path| overlaps(path, &changed)) {
+            if let Some(path) = frozen_paths(&pin)
+                .iter()
+                .find(|path| overlaps(path, &changed))
+            {
                 return self.stop_tests_first_freeze(
                     step,
                     format!("tests-first: frozen path changed: {path}"),
@@ -516,8 +517,8 @@ impl Run {
                     format!("tests-first: pinned registration changed: {path}"),
                 );
             }
-            let baseline = red_blob(&self.git, &self.seed, path)
-                .and_then(|bytes| bytes.ok_or_else(red_error));
+            let baseline =
+                red_blob(&self.git, &self.seed, path).and_then(|bytes| bytes.ok_or_else(red_error));
             let baseline = self.infra(step, baseline)?;
             let entry = red_entry(&self.git, &self.seed, path)
                 .and_then(|entry| entry.ok_or_else(red_error));
@@ -587,7 +588,9 @@ impl Run {
                 return Err(red_error());
             }
             if baseline != red_entry(git, tree, &path)? {
-                return Err(GatewayError(format!("tests-first: frozen path changed: {path}")));
+                return Err(GatewayError(format!(
+                    "tests-first: frozen path changed: {path}"
+                )));
             }
         }
         for host in inline_hosts(&pin) {

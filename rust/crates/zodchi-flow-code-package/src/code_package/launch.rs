@@ -369,7 +369,9 @@ pub(crate) fn start_run(
             .as_str()
             .unwrap_or("");
         if !scrubber.input_matches(interface).is_empty()
-            || !interface.lines().eq(scrubber.text(interface, &places).split('\n'))
+            || !interface
+                .lines()
+                .eq(scrubber.text(interface, &places).split('\n'))
             || input_attachment(interface, &places) != interface.as_bytes()
         {
             return Ok(refused(
@@ -428,8 +430,9 @@ pub(crate) fn start_run(
         if let Err(error) = restore_child_context(&journal, &pending, &git, &id) {
             let mut exit = refused(&label, Some(args.mode()), error.0);
             exit.result["runId"] = json!(id);
-            exit.result["next"] =
-                json!(format!("Resume with zodchi flow code-package --resume {id}."));
+            exit.result["next"] = json!(format!(
+                "Resume with zodchi flow code-package --resume {id}."
+            ));
             return Ok(exit);
         }
         if let StartMode::Detached(launch) = mode {
@@ -440,24 +443,26 @@ pub(crate) fn start_run(
         let saved = journal.read_value("run.json").ok_or_else(|| {
             GatewayError("tests-first: red evidence is missing or inconsistent".into())
         })?;
-        let run = match tests_first_lifecycle::activate(&git, &cfg.home, &mut journal, &saved, &args)
-        {
-            Ok(run) => run,
-            Err(error) => {
-                let mut exit = refused(&label, Some(args.mode()), error.0);
-                exit.result["runId"] = json!(id);
-                exit.result["next"] =
-                    json!(format!("Resume with zodchi flow code-package --resume {id}."));
-                return Ok(exit);
-            }
-        };
+        let run =
+            match tests_first_lifecycle::activate(&git, &cfg.home, &mut journal, &saved, &args) {
+                Ok(run) => run,
+                Err(error) => {
+                    let mut exit = refused(&label, Some(args.mode()), error.0);
+                    exit.result["runId"] = json!(id);
+                    exit.result["next"] = json!(format!(
+                        "Resume with zodchi flow code-package --resume {id}."
+                    ));
+                    return Ok(exit);
+                }
+            };
         let verified = tests_first_lifecycle::verify_ready(&git, &journal, &run)
             .and_then(|()| restore_child_context(&journal, &run, &git, &id));
         if let Err(error) = verified {
             let mut exit = refused(&label, Some(args.mode()), error.0);
             exit.result["runId"] = json!(id);
-            exit.result["next"] =
-                json!(format!("Resume with zodchi flow code-package --resume {id}."));
+            exit.result["next"] = json!(format!(
+                "Resume with zodchi flow code-package --resume {id}."
+            ));
             return Ok(exit);
         }
         let active_args = args::parse(&run["inputs"]["args"]).map_err(GatewayError)?;
@@ -768,8 +773,9 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                 "tests-first: red evidence is missing or inconsistent".into(),
             );
             exit.result["runId"] = json!(id);
-            exit.result["next"] =
-                json!(format!("Resume with zodchi flow code-package --resume {id}."));
+            exit.result["next"] = json!(format!(
+                "Resume with zodchi flow code-package --resume {id}."
+            ));
             return Ok(exit);
         }
         if given.is_some_and(|value| !args_match(&run["inputs"], value)) {
@@ -802,8 +808,9 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                         error.0,
                     );
                     exit.result["runId"] = json!(id);
-                    exit.result["next"] =
-                        json!(format!("Resume with zodchi flow code-package --resume {id}."));
+                    exit.result["next"] = json!(format!(
+                        "Resume with zodchi flow code-package --resume {id}."
+                    ));
                     return Ok(exit);
                 }
             };
@@ -817,8 +824,9 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
                 error.0,
             );
             exit.result["runId"] = json!(id);
-            exit.result["next"] =
-                json!(format!("Resume with zodchi flow code-package --resume {id}."));
+            exit.result["next"] = json!(format!(
+                "Resume with zodchi flow code-package --resume {id}."
+            ));
             return Ok(exit);
         }
     }
@@ -1004,7 +1012,10 @@ pub(super) mod tests_first_lifecycle {
     };
 
     pub(in crate::code_package) const INTERFACE_NAME: &str = "tests-first-interface.txt";
-    #[allow(dead_code, reason = "the lifecycle interface defines the legacy refusal")]
+    #[allow(
+        dead_code,
+        reason = "the lifecycle interface defines the legacy refusal"
+    )]
     pub(in crate::code_package) const LEGACY_REFUSAL: &str =
         "tests-first: legacy apply does not accept a tests-first run";
 

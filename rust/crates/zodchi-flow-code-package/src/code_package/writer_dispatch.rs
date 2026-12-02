@@ -220,8 +220,7 @@ pub(super) fn verify_tests_first_ready(git: &Git, journal: &Journal, run: &Value
     let args = args::parse(&run["inputs"]["args"]).map_err(GatewayError)?;
     let paths = checks::ProjectPaths::new(&home, git)?;
     let red = run["base"].as_str().ok_or_else(red_error)?;
-    verify::levels::Policy::from_run(git, red, red, run, &args, &paths)?
-        .ok_or_else(red_error)?;
+    verify::levels::Policy::from_run(git, red, red, run, &args, &paths)?.ok_or_else(red_error)?;
     Ok(())
 }
 
@@ -346,9 +345,7 @@ fn skip_rust_text(text: &str, start: usize) -> std::result::Result<Option<usize>
     }
     let raw = if bytes.get(start) == Some(&b'r') {
         Some(start + 1)
-    } else if matches!(bytes.get(start), Some(b'b' | b'c'))
-        && bytes.get(start + 1) == Some(&b'r')
-    {
+    } else if matches!(bytes.get(start), Some(b'b' | b'c')) && bytes.get(start + 1) == Some(&b'r') {
         Some(start + 2)
     } else {
         None
@@ -566,8 +563,14 @@ pub(super) fn red_paths(git: &Git, tree: &str) -> Result<Vec<String>> {
         None,
     )?;
     let mut paths = Vec::new();
-    for row in output.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
-        let separator = row.iter().position(|byte| *byte == b'\t').ok_or_else(red_error)?;
+    for row in output
+        .split(|byte| *byte == 0)
+        .filter(|row| !row.is_empty())
+    {
+        let separator = row
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or_else(red_error)?;
         if let Ok(path) = std::str::from_utf8(&row[separator + 1..]) {
             paths.push(path.to_string());
         }
@@ -591,7 +594,9 @@ fn red_value(journal: &Journal, name: &str, digest: &Value) -> Result<Value> {
     if !metadata.is_file() || !args::preparation_ordinary_metadata(&metadata) {
         return Err(red_error());
     }
-    let text = journal.read_verified(name, digest).map_err(|_| red_error())?;
+    let text = journal
+        .read_verified(name, digest)
+        .map_err(|_| red_error())?;
     serde_json::from_str(&text).map_err(|_| red_error())
 }
 
@@ -694,7 +699,10 @@ fn red_projection(
         None,
         None,
     )?;
-    for path in diff.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+    for path in diff
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
         let path = std::str::from_utf8(path).map_err(|_| red_error())?;
         if !changes.contains_key(path) {
             return Err(red_error());
@@ -731,7 +739,9 @@ pub(super) fn tests_first_red(
     let marker = &run["testsFirstReceipt"];
     let parent = marker["parent"].as_str().ok_or_else(red_error)?;
     if !matches!(parent.len(), 40 | 64)
-        || !parent.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || !parent
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
         return Err(red_error());
     }
@@ -836,7 +846,10 @@ pub(super) fn tests_first_red(
         .collect();
     if rows.len() < 3
         || rows.len() > kinds.len()
-        || rows.iter().zip(kinds).any(|(row, kind)| row["kind"] != kind)
+        || rows
+            .iter()
+            .zip(kinds)
+            .any(|(row, kind)| row["kind"] != kind)
         || rows[0]["pinSha256"] != rows[1]["pinSha256"]
         || rows[0]["pinSha256"] != rows[2]["pinSha256"]
         || rows[0].get("receiptSha256").is_some()
@@ -845,7 +858,11 @@ pub(super) fn tests_first_red(
         return Err(red_error());
     }
     let pin = red_value(journal, "tests-first-pin.json", &rows[0]["pinSha256"])?;
-    let receipt = red_value(journal, "tests-first-receipt.json", &rows[2]["receiptSha256"])?;
+    let receipt = red_value(
+        journal,
+        "tests-first-receipt.json",
+        &rows[2]["receiptSha256"],
+    )?;
     let input_digest = args_digest(raw);
     let parent_tree = red_text(
         git,
@@ -890,7 +907,10 @@ pub(super) fn tests_first_red(
     for item in pin["manifest"]["frozen"].as_array().ok_or_else(red_error)? {
         expected.insert(item["path"].as_str().ok_or_else(red_error)?.to_string());
     }
-    for item in pin["manifest"]["registrations"].as_array().ok_or_else(red_error)? {
+    for item in pin["manifest"]["registrations"]
+        .as_array()
+        .ok_or_else(red_error)?
+    {
         expected.insert(item["path"].as_str().ok_or_else(red_error)?.to_string());
     }
     if expected
@@ -972,7 +992,9 @@ pub(super) fn tests_first_red(
         || lines[0] != format!("tree {tree}")
         || lines[1] != format!("parent {parent}")
         || !lines[2].strip_prefix("author ").is_some_and(red_identity)
-        || !lines[3].strip_prefix("committer ").is_some_and(red_identity)
+        || !lines[3]
+            .strip_prefix("committer ")
+            .is_some_and(red_identity)
         || !lines[4].is_empty()
         || lines[5] != format!("zodchi tests-first red {id}")
         || !payload.ends_with('\n')
@@ -995,13 +1017,8 @@ pub(super) fn tests_first_red(
         return Err(red_error());
     }
     let ready_exists = rows.len() == 5;
-    let current_ref = red_ref(git, &reference).map_err(|error| {
-        if ready_exists {
-            red_error()
-        } else {
-            error
-        }
-    })?;
+    let current_ref =
+        red_ref(git, &reference).map_err(|error| if ready_exists { red_error() } else { error })?;
     if current_ref.as_deref().is_some_and(|value| value != oid) {
         return if ready_exists {
             Err(red_error())
@@ -1120,7 +1137,9 @@ pub(super) fn tests_first_red(
         return Err(red_error());
     }
     let projection = red_projection(git, parent, tree, changes, &pin)?;
-    let red_policy = red_entry(git, oid, verify::CONFIG)?.ok_or_else(red_error)?.2;
+    let red_policy = red_entry(git, oid, verify::CONFIG)?
+        .ok_or_else(red_error)?
+        .2;
     let ready = if ready_exists {
         let ready = rows[4].clone();
         if ready["intentSeq"] != intent["seq"]
