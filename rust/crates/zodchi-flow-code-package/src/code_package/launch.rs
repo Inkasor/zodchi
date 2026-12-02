@@ -416,7 +416,7 @@ pub(crate) fn start_run(
     let mut run = json!({
         "runId": id, "workflow": WORKFLOW, "version": VERSION, "mode": args.mode(), "patchSchema": 2,
         "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
-        "repo": args.repo, "base": base, "automaticReviewContextVersion": 1, "automaticReviewContext": automatic_context, "branch": branch, "isolated": args.isolated,
+        "repo": args.repo, "base": base, "automaticReviewContextVersion": 1, "reviewGapContextVersion": 1, "automaticReviewContext": automatic_context, "branch": branch, "isolated": args.isolated,
         "seed": seed, "history": history, "priorWriters": prior_writers,
         "screening": screening,
         "branchAdmission": admission,
