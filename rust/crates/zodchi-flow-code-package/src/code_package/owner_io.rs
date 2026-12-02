@@ -371,14 +371,30 @@ fn handle_reply_inner(
         id, config, run, ..
     } = reply;
     let events = journal.snapshot()?;
-    let wait = journal::last_state_event(&events).filter(|event| event["kind"] == "waiting");
-    if let Some(waiting) =
-        wait.filter(|event| super::review_repair_replies::rr_is_reply_stop(event))
-    {
-        (input.check_reply_open)(journal, id)?;
-        return super::review_repair_replies::rr_handle_reply(
-            journal, &reply, input, context, waiting,
-        );
+    let last = journal::last_state_event(&events);
+    let wait = last.filter(|event| event["kind"] == "waiting");
+    let boundary = reply_boundary(run, &events, last);
+    if !matches!(boundary, ReplyBoundary::Legacy) {
+        check_repair_reply_open(journal, id, input)?;
+    }
+    match boundary {
+        ReplyBoundary::RepairWait(waiting) => {
+            return super::review_repair_replies::rr_handle_reply(
+                journal, &reply, input, context, waiting,
+            );
+        }
+        ReplyBoundary::RepairStop => {
+            return fail(format!(
+                "Run {id} is stopped at a repair step and is not accepting an owner answer."
+            ));
+        }
+        ReplyBoundary::UnsupportedRepairWait => {
+            return fail(format!("Run {id} is waiting at an unsupported repair boundary and is not accepting an owner answer."));
+        }
+        ReplyBoundary::NoRepairWait => {
+            return fail(format!("Run {id} has no current repair owner question."));
+        }
+        ReplyBoundary::Legacy | ReplyBoundary::LegacyInRepair => {}
     }
     if !context.is_empty() && reply.file.is_none() {
         return fail("Reply needs --file <answer.txt> when using --context.");
@@ -389,7 +405,9 @@ fn handle_reply_inner(
     }
     let word_options = wait.and_then(|event| word_reply_options(run, event));
     let protected_wait = wait.filter(|event| event["reason"] == "protected change");
-    (input.check_reply_open)(journal, id)?;
+    if matches!(boundary, ReplyBoundary::Legacy) {
+        (input.check_reply_open)(journal, id)?;
+    }
     if let Some(waiting) = wait.filter(|event| is_apply_refusal(event)) {
         let reason = waiting["reason"]
             .as_str()
@@ -698,6 +716,69 @@ fn handle_reply_inner(
     journal.load()?;
     let approval = approval(journal);
     record_standard_reply(journal, file, approval)
+}
+
+#[derive(Clone, Copy)]
+enum ReplyBoundary<'a> {
+    Legacy,
+    LegacyInRepair,
+    RepairWait(&'a Value),
+    RepairStop,
+    UnsupportedRepairWait,
+    NoRepairWait,
+}
+
+fn repair_marker(event: &Value) -> bool {
+    [
+        "kind",
+        "step",
+        "writerStep",
+        "checkStep",
+        "reason",
+        "stoppedAt",
+    ]
+    .iter()
+    .any(|field| {
+        event[*field]
+            .as_str()
+            .is_some_and(|value| value.starts_with("rr "))
+    })
+}
+
+fn reply_boundary<'a>(
+    run: &Value,
+    events: &'a [Value],
+    last: Option<&'a Value>,
+) -> ReplyBoundary<'a> {
+    if let Some(event) = last.filter(|event| repair_marker(event)) {
+        return match event["kind"].as_str() {
+            Some("waiting") if super::review_repair_replies::rr_is_reply_stop(event) => {
+                ReplyBoundary::RepairWait(event)
+            }
+            Some("waiting") => ReplyBoundary::UnsupportedRepairWait,
+            Some("stop") => ReplyBoundary::RepairStop,
+            _ => ReplyBoundary::NoRepairWait,
+        };
+    }
+    let repair = run["inputs"]["args"]["reviewRepair"] == true
+        || events.iter().any(|event| {
+            !last.is_some_and(|selected| std::ptr::eq(selected, event)) && repair_marker(event)
+        });
+    if !repair {
+        ReplyBoundary::Legacy
+    } else if last.is_some_and(|event| event["kind"] == "waiting" || event["kind"] == "stop") {
+        ReplyBoundary::LegacyInRepair
+    } else {
+        ReplyBoundary::NoRepairWait
+    }
+}
+
+fn check_repair_reply_open(journal: &Journal, id: &str, input: &ReplyHooks) -> Result<()> {
+    (input.check_reply_open)(journal, id)?;
+    if journal.file(journal::SHUTDOWN_REQUEST).try_exists()? {
+        return fail("This run is being closed. Finish closing it before working on it.");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
