@@ -31,7 +31,7 @@ pub(super) struct RrWriterBinding<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RrWriterGate {
+pub(super) enum RrWriterGate {
     Fresh,
     Bound,
     RecordedApply,
@@ -157,7 +157,10 @@ pub(super) fn rr_writer_binding<'a>(
     })
 }
 
-fn rr_writer_gate(journal: &Journal, binding: &RrWriterBinding<'_>) -> Result<RrWriterGate> {
+pub(super) fn rr_writer_gate(
+    journal: &Journal,
+    binding: &RrWriterBinding<'_>,
+) -> Result<RrWriterGate> {
     let mut bound = None;
     let mut applied = false;
     for event in journal.events() {

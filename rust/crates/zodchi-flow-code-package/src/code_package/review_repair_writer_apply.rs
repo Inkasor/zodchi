@@ -35,7 +35,7 @@ enum RrWriterApplyState {
     Refused(GatewayError),
 }
 
-trait RrWriterApplyPort {
+pub(super) trait RrWriterApplyPort {
     fn parts(&mut self) -> (&Git, &mut Journal);
     fn owns(&mut self, binding: &RrWriterBinding<'_>, paths: &[String]) -> Result<()>;
     fn plan(&mut self, binding: &RrWriterBinding<'_>) -> Result<patch::Plan>;
@@ -328,7 +328,7 @@ fn result_body(binding: &RrWriterBinding<'_>, saved: &RrWriterApplyPlan, tree: &
         "intentSeq": saved.intent.seq, "intentDigest": saved.intent.digest })
 }
 
-fn rr_apply_writer_effect(
+pub(super) fn rr_apply_writer_effect(
     port: &mut impl RrWriterApplyPort,
     binding: &RrWriterBinding<'_>,
     offered: Option<&RrWriterReceipt>,

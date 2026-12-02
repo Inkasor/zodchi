@@ -447,6 +447,12 @@ pub(super) fn rr_test_checked(
     )
 }
 
+#[path = "review_repair_fix.rs"]
+mod review_repair_fix;
+
+#[path = "review_repair_episode_run.rs"]
+mod review_repair_episode_run;
+
 #[cfg(test)]
 #[path = "review_repair_episode_tests.rs"]
 mod tests;
