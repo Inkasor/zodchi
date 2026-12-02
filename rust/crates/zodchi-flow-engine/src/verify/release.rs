@@ -1,14 +1,14 @@
 //! The release gate runs a committed policy against an exact commit. A caller
 //! can select the commit to check and can name a run when consuming its evidence.
 use super::levels::{oid, GithubPolicy, Policy, ReleasePolicy};
-use super::{finish, new_run, repository, NAME, STEP, VERSION};
-use crate::checks::{self, CheckBatch, CheckOutcome, CheckSlot, CommandEnvironment, ProjectPaths};
+use super::{finish, new_run, repository, Plan, ProjectSettings, NAME, STEP, VERSION};
+use crate::checks::{self, CheckBatch, CheckOutcome, CommandEnvironment, ProjectPaths};
 use crate::git::Git;
 use crate::journal::{self, Journal};
 use crate::{input_common, Exit};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zodchi_core::{
     config::Config,
@@ -409,55 +409,24 @@ pub(super) fn resume(
 
     let attempt = journal.attempt(STEP);
     let paths = ProjectPaths::new(home, &target.git)?;
-    let mut project = super::ProjectSettings::configured(&target.config, &paths.cache)?;
-    project.select_tools(
+    let plan = local_check_plan(
+        &target.git,
+        &target.commit,
+        &paths,
         &target.config,
-        std::env::consts::OS,
-        commands.iter().map(String::as_str),
-        |env| super::rust_host(&target.git, &target.commit, &paths, env),
+        commands,
+    )?;
+    let checked = run_local_checks(
+        journal,
+        home,
+        &target.git,
+        &target.commit,
+        &target.tree,
+        &paths,
+        &plan,
+        attempt,
     );
-    let run_checks = |journal: &mut Journal| {
-        checks::preflight()?;
-        checks::preflight_tools(&project.tools)?;
-        let mut slot = CheckSlot::acquire_for(home, journal, STEP, attempt, &paths)?;
-        checks::reap_unended(journal)?;
-        let logs = journal.file(&format!("logs/release-{attempt}"));
-        let batch = CheckBatch {
-            step: STEP,
-            round: 1,
-            attempt,
-            tree: &target.tree,
-            head: Some(&target.commit),
-            logs: &logs,
-            limit: Duration::from_secs(3600),
-            environment: CommandEnvironment {
-                repo: Some(&target.git.root),
-                extra: Some(&project.env),
-            },
-            checks: (SOURCE, commands),
-            verify: ("verify", &[]),
-        };
-        batch.run(&mut slot, journal, &paths, &project.cache, |staging| {
-            let snapshot = target.git.init_snapshot(staging)?;
-            snapshot.run(&[
-                "--no-replace-objects",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                "--detach",
-                "--quiet",
-                "--no-recurse-submodules",
-                &target.commit,
-            ])?;
-            if resolve(&snapshot, "HEAD", "commit")? != target.commit {
-                return fail("The release verification checkout does not match the pinned commit.");
-            }
-            Ok(())
-        })
-    };
-    let checked = run_checks(journal);
     let mut places = input_common::places(cfg, &[json!({ "root": target.git.root })]);
-    places.extend(paths.private_places());
     let scrubber = input_common::Scrubber::new(cfg)?;
     let evidence = || {
         journal
@@ -467,7 +436,7 @@ pub(super) fn resume(
             .collect::<Vec<_>>()
     };
     match checked {
-        Ok(CheckOutcome::Finished { evidence, .. })
+        Ok((CheckOutcome::Finished { evidence, .. }, _))
             if evidence.len() == commands.len()
                 && evidence.iter().all(|row| row["exitCode"].is_i64()) =>
         {
@@ -485,13 +454,106 @@ pub(super) fn resume(
         }
         outcome => {
             result["commands"] = json!(evidence());
+            super::extend_check_places(
+                &mut places,
+                &paths,
+                outcome.as_ref().ok().and_then(|(_, used)| used.as_ref()),
+            );
             let why = match outcome {
-                Ok(CheckOutcome::Unknown(why)) | Err(GatewayError(why)) => why,
-                Ok(CheckOutcome::Finished { .. }) => "A release command has no known exit code. Inspect the journal and command logs before explicitly retrying.".into(),
+                Ok((CheckOutcome::Unknown(why), _)) | Err(GatewayError(why)) => why,
+                Ok((CheckOutcome::Finished { .. }, _)) => "A release command has no known exit code. Inspect the journal and command logs before explicitly retrying.".into(),
             };
             stop(journal, result, "stopped", &scrubber.text(&why, &places))
         }
     }
+}
+
+pub(crate) fn local_check_plan(
+    git: &Git,
+    commit: &str,
+    paths: &ProjectPaths,
+    config: &Value,
+    commands: &[String],
+) -> Result<Plan> {
+    let mut plan = Plan::from_commands(Vec::new(), commands.to_vec(), Vec::new());
+    plan.project = ProjectSettings::from_json(config)?;
+    plan.check_env_template = Some(plan.project.env.clone());
+    super::policy::expand_check_environment(&mut plan.project.env, &paths.cache)?;
+    plan.project.select_tools(
+        config,
+        std::env::consts::OS,
+        commands.iter().map(String::as_str),
+        |env| super::rust_host(git, commit, paths, env),
+    );
+    Ok(plan)
+}
+
+pub(crate) fn local_check_batch<'a>(
+    git: &'a Git,
+    commit: &'a str,
+    tree: &'a str,
+    logs: &'a Path,
+    plan: &'a Plan,
+    attempt: u32,
+) -> CheckBatch<'a> {
+    CheckBatch {
+        step: STEP,
+        round: 1,
+        attempt,
+        tree,
+        head: Some(commit),
+        logs,
+        limit: Duration::from_secs(3600),
+        environment: CommandEnvironment {
+            repo: Some(&git.root),
+            extra: Some(&plan.project.env),
+        },
+        checks: (SOURCE, &plan.checks),
+        verify: ("verify", &[]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local_checks(
+    journal: &mut Journal,
+    home: &Path,
+    git: &Git,
+    commit: &str,
+    tree: &str,
+    paths: &ProjectPaths,
+    plan: &Plan,
+    attempt: u32,
+) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
+    checks::preflight()?;
+    checks::preflight_tools(&plan.project.tools)?;
+    let logs = journal.file(&format!("logs/release-{attempt}"));
+    let batch = local_check_batch(git, commit, tree, &logs, plan, attempt);
+    batch.run_admitted(
+        home,
+        journal,
+        paths,
+        &plan.project.cache,
+        Some(plan),
+        (&[], &[]),
+        &[],
+        |staging| {
+            let snapshot = git.init_snapshot(staging)?;
+            snapshot.run(&[
+                "--no-replace-objects",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "checkout",
+                "--detach",
+                "--quiet",
+                "--no-recurse-submodules",
+                commit,
+            ])?;
+            if resolve(&snapshot, "HEAD", "commit")? != commit {
+                return fail("The release verification checkout does not match the pinned commit.");
+            }
+            Ok(())
+        },
+    )
 }
 
 fn resume_github(

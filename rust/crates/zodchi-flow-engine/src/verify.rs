@@ -1,5 +1,5 @@
 use crate::args::{self, Args};
-use crate::checks::{self, CheckBatch, CheckOutcome, CheckSlot, CommandEnvironment, ProjectPaths};
+use crate::checks::{self, CheckBatch, CheckOutcome, CommandEnvironment, ProjectPaths};
 use crate::git::Git;
 use crate::journal::{self, Journal};
 use crate::{input_common, Exit};
@@ -561,7 +561,6 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
     let plan = Plan::from_pin(&run["verificationPlan"], None)?;
     let paths = ProjectPaths::new(&home, &git)?;
     let mut places = input_common::places(&cfg, &[json!({ "root": git.root })]);
-    places.extend(paths.private_places());
     let scrubber = input_common::Scrubber::new(&cfg)?;
     let attempt = journal.attempt(STEP);
     let outcome = run_checks(
@@ -574,9 +573,14 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
         &plan,
         attempt,
     );
+    extend_check_places(
+        &mut places,
+        &paths,
+        outcome.as_ref().ok().and_then(|(_, used)| used.as_ref()),
+    );
     let (evidence, stop) = match outcome {
-        Ok(CheckOutcome::Finished { evidence, .. }) => (evidence, None),
-        Ok(CheckOutcome::Unknown(why)) | Err(GatewayError(why)) => {
+        Ok((CheckOutcome::Finished { evidence, .. }, _)) => (evidence, None),
+        Ok((CheckOutcome::Unknown(why), _)) | Err(GatewayError(why)) => {
             let evidence = journal
                 .all("check ended", STEP, attempt)
                 .into_iter()
@@ -623,36 +627,19 @@ fn run_checks(
     paths: &ProjectPaths,
     plan: &Plan,
     attempt: u32,
-) -> Result<CheckOutcome> {
+) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
     checks::preflight()?;
     checks::preflight_tools(&plan.project.tools)?;
-    let mut slot = CheckSlot::acquire_for(home, journal, STEP, attempt, paths)?;
-    checks::reap_unended(journal)?;
     let logs = journal.file(&format!("logs/verify-{attempt}"));
-    let batch = CheckBatch {
-        step: STEP,
-        round: 1,
-        attempt,
-        tree,
-        head: Some(commit),
-        logs: &logs,
-        limit: Duration::from_secs(3600),
-        environment: CommandEnvironment {
-            repo: Some(&git.root),
-            extra: Some(&plan.project.env),
-        },
-        checks: ("checks", &plan.checks),
-        verify: ("verify", &plan.verify),
-    };
-    batch.run_prepared(
-        &mut slot,
+    let batch = check_batch(git, commit, tree, &logs, plan, attempt);
+    batch.run_admitted(
+        home,
         journal,
         paths,
         &plan.project.cache,
-        checks::AdditionalChecks {
-            setup: &plan.setup,
-            full: &plan.full_local,
-        },
+        Some(plan),
+        (&plan.setup, &plan.full_local),
+        &[],
         |staging| {
             let snapshot = git.init_snapshot(staging)?;
             snapshot.run(&[
@@ -665,6 +652,44 @@ fn run_checks(
             Ok(())
         },
     )
+}
+
+pub(crate) fn check_batch<'a>(
+    git: &'a Git,
+    commit: &'a str,
+    tree: &'a str,
+    logs: &'a Path,
+    plan: &'a Plan,
+    attempt: u32,
+) -> CheckBatch<'a> {
+    CheckBatch {
+        step: STEP,
+        round: 1,
+        attempt,
+        tree,
+        head: Some(commit),
+        logs,
+        limit: Duration::from_secs(3600),
+        environment: CommandEnvironment {
+            repo: Some(&git.root),
+            extra: Some(&plan.project.env),
+        },
+        checks: ("checks", &plan.checks),
+        verify: ("verify", &plan.verify),
+    }
+}
+
+fn extend_check_places(
+    places: &mut Vec<(String, &'static str)>,
+    paths: &ProjectPaths,
+    used: Option<&[PathBuf; 2]>,
+) {
+    if let Some([parent, cache]) = used {
+        places.push((parent.display().to_string(), "<check-workspace>"));
+        places.push((cache.display().to_string(), "<cache>"));
+    } else {
+        places.extend(paths.private_places());
+    }
 }
 
 fn finish(journal: &mut Journal, result: Value, saved: bool) -> Result<Exit> {
