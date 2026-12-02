@@ -119,7 +119,7 @@ impl Fixture {
                 "tree": self.tree, "commandIndex": 1, "pid": 42,
                 "result": {
                     "command": command, "source": "checks", "exitCode": 0,
-                    "log": self.root.join("logs/checks-1.log").display().to_string(),
+                    "log": self.root.join("logs").join("checks-1.log").display().to_string(),
                     "ms": 0, "note": "",
                 },
             }))
