@@ -13,7 +13,7 @@ impl ProjectPaths {
             return Ok(false);
         }
         Ok(Git::new(&checkout)
-            .rev("HEAD^{tree}")
+            .rev_once("HEAD^{tree}")
             .is_ok_and(|head| head == tree))
     }
 

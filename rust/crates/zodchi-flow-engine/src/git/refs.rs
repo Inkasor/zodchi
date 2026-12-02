@@ -56,6 +56,11 @@ impl Git {
                 return Ok(id);
             }
         }
+        self.rev_once(what)
+    }
+
+    #[track_caller]
+    pub(crate) fn rev_once(&self, what: &str) -> Result<String> {
         Ok(self
             .run(&["rev-parse", "--verify", "--quiet", "--end-of-options", what])?
             .trim()

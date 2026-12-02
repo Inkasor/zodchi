@@ -132,8 +132,8 @@ pub fn writer_state(root: &Path, claimed: &[String]) -> Result<(Vec<String>, Str
     let git = Git::new(root);
     Git::with_preview(|| {
         let paths = git.dirty()?;
-        let snapshot = workspace_snapshot(root, claimed)?;
-        let head = git.rev("HEAD")?;
+        let snapshot = workspace_snapshot_with_dirty(root, claimed, &paths)?;
+        let head = git.rev_once("HEAD")?;
         let modes = git.run(&["diff", "HEAD", "--summary", "--no-renames"])?;
         let digest = sha256_hex(
             json!({
@@ -149,7 +149,11 @@ pub fn writer_state(root: &Path, claimed: &[String]) -> Result<(Vec<String>, Str
 /// and installed dependencies. Hash the working bytes so repeated writes of the same content compare equal.
 pub fn workspace_snapshot(root: &Path, files: &[String]) -> Result<Value> {
     let dirty = Git::new(root).dirty()?;
-    let paths: BTreeSet<_> = files.iter().chain(&dirty).collect();
+    workspace_snapshot_with_dirty(root, files, &dirty)
+}
+
+fn workspace_snapshot_with_dirty(root: &Path, files: &[String], dirty: &[String]) -> Result<Value> {
+    let paths: BTreeSet<_> = files.iter().chain(dirty).collect();
     let mut snapshot = BTreeMap::new();
     for path in paths {
         let signature = if !patch::no_links(root, path) {
