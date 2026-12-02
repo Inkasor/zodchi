@@ -267,7 +267,7 @@ fn local_release_reexports_an_intent_with_no_result_using_the_legacy_environment
     );
     assert!(f.paths.cache.is_dir());
     let marker: Value = serde_json::from_slice(
-        &fs::read(checkout.join(".git/zodchi-check-workspace.json")).unwrap(),
+        &fs::read(checkout.join(".git").join("zodchi-check-workspace.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(marker, json!({ "id": WORKSPACE_ID, "tree": f.tree }));
