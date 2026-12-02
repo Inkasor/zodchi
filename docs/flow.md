@@ -304,7 +304,17 @@ response for guarded runs includes `writerToolDenials.count` and `writerToolDeni
 the invocation ID, run and turn coordinates, tool basename and time. Inherited PATH is applied only to the private
 gateway job, outside the saved Flow request and prompt.
 
-Engine-run setup, checks and verify commands share one slot across repositories and `ZODCHI_HOME` values.
+Engine-run setup, checks and verify commands use Shared admission in production.
+`ZODCHI_CHECK_SLOTS` accepts 1 through 8 and defaults to 1.
+Shared numbered admission uses its selected lock directories and the outer home slot-1 compatibility lock.
+Shared does not mirror lanes 2 through 8 into `<home>/locks`.
+Per-slot admission requires one common directory selection for all outer runs and cleanup of a home.
+If `ZODCHI_CHECK_SLOT_DIR` is used, use one common override for all of them and do not mix it with default selection.
+Per-slot admission checks only its selected directories and the home.
+It refuses a mismatch when a live, verifiable receipt records a different selection for the same home.
+A Shared holder in lanes 2 through 8 under another override can be invisible, including with the current Shared engine.
+No diagnostic proves that there is no mismatch.
+Drain runs using a different selection before switching, including runs pinned to an older engine.
 On Windows every launch for an account takes the lock in `%LOCALAPPDATA%\zodchi\locks\` first and records its
 holder there. Launches that can write to `%ProgramData%\zodchi\locks\` then take the machine-wide lock and
 mirror the holder receipt there. This lets elevated and ordinary launches for one account share a slot.
@@ -316,8 +326,8 @@ Check batches pass a private descendant slot directory and a marker to their set
 nested runs share that directory with each other without waiting for their ancestor's slot. Each nested
 holder provides a fresh descendant directory to its own commands, even when its own slot was selected by an override;
 agent-mode writer setup does not receive this descendant slot.
-For runs outside another check, Flow also acquires the original lock in `<home>/locks/` and mirrors the holder receipt there so a run
-resuming with an older pinned engine still shares the slot with new runs in that home.
+For runs outside another check, Shared admission also acquires the original slot-1 lock in `<home>/locks/` so a run
+resuming with an older pinned engine can share that compatibility lock.
 `zodchi flow status <run-id>` shows `waiting for the check slot` in `event` and the holder's run ID in
 `step`. The wait event also records the holder's home. Each command's time limit starts after the wait.
 Writer and reviewer turns can proceed while another run holds the slot. Checks use

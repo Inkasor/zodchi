@@ -1,3 +1,5 @@
+mod domain;
+
 use super::slot_workspaces::{
     candidate_slot_dirs, scan_other_slots, usable_slug, workspace_slot_dirs,
 };
@@ -440,6 +442,23 @@ impl CheckSlot {
         count: usize,
         workspace: CheckWorkspace<'_>,
     ) -> Result<Self> {
+        Self::acquire_numbered_with_domain(
+            home, journal, step, attempt, dirs, nested, count, workspace, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_numbered_with_domain(
+        home: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        dirs: &[PathBuf],
+        nested: bool,
+        count: usize,
+        workspace: CheckWorkspace<'_>,
+        domain: Option<&domain::NumberedDomain>,
+    ) -> Result<Self> {
         let home = std::path::absolute(home)?;
         let legacy_dirs = if nested {
             Vec::new()
@@ -482,7 +501,13 @@ impl CheckSlot {
             }
             let mut observed = None;
             if !blocked {
+                if let Some(domain) = domain {
+                    domain.reject_mismatch(dirs)?;
+                }
                 for number in 1..=count {
+                    if domain.is_some_and(|domain| !domain.allows(number)) {
+                        continue;
+                    }
                     let mut candidate = Vec::new();
                     let mut complete = true;
                     for dir in candidate_slot_dirs(dirs, legacy_dir, number) {
@@ -527,6 +552,9 @@ impl CheckSlot {
                         break;
                     }
                     let mut owner = owner.clone();
+                    if let Some(domain) = domain {
+                        domain.stamp_owner(&mut owner);
+                    }
                     if number > 1 && matches!(workspace, CheckWorkspace::PerSlot(_)) {
                         owner["workspaceSlot"] = json!(number);
                     }
@@ -783,7 +811,7 @@ impl CheckSlot {
         }
     }
 
-    pub(super) fn set_repository(&mut self, paths: &ProjectPaths) -> Result<()> {
+    pub(super) fn set_repository(&self, paths: &ProjectPaths) -> Result<()> {
         let repo = paths
             .parent
             .file_name()
