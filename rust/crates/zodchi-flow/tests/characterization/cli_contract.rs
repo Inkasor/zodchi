@@ -234,6 +234,11 @@ pub(super) fn cli_catalog_controls_and_invalid_calls() {
     assert_eq!(help["catalog"], *list);
     let recorded = baseline();
     let usage = recorded["usage"].as_str().unwrap()
+        .replacen(
+            "zodchi flow <workflow> --args <file.json> [--detach]\n",
+            "zodchi flow <workflow> --args <file.json> [--detach] [--level <name>]\n",
+            1,
+        )
         .replace("       zodchi flow <workflow> --resume", concat!(
             "       zodchi flow branch-review --args <file.json> --dry-run\n",
             "       zodchi flow repo-audit --args <file.json> --dry-run\n",
