@@ -216,7 +216,10 @@ impl Run {
     ) -> String {
         let mut places = self.private_places();
         if let Some(checkout) = result["checkout"].as_str() {
-            places.push((checkout.to_string(), "<candidate>"));
+            places.push((
+                checkout.to_string(),
+                if expert { "<candidate>" } else { "<tmp>" },
+            ));
         }
         let clean = |raw: &str| {
             let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
