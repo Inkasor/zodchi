@@ -699,3 +699,7 @@ fn handle_reply_inner(
     let approval = approval(journal);
     record_standard_reply(journal, file, approval)
 }
+
+#[cfg(test)]
+#[path = "owner_io_repair_boundary_tests.rs"]
+mod repair_boundary_tests;
