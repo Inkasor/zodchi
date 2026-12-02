@@ -1,3 +1,4 @@
+use super::review_repair_episode::RrReceiptId;
 use super::*;
 
 pub(super) const RR_CHECKS: &str = "rr checks";
@@ -111,29 +112,7 @@ pub(super) fn rr_check_effect(
     key: &RrCheckKey<'_>,
     log: &mut impl RrCheckLog,
 ) -> RrCheckResult<Value> {
-    let fix_valid = match (key.fixes_used, key.last_fix) {
-        (0, None) => true,
-        (1..=3, Some((seq, digest))) => seq > key.apply_seq && valid_hex(digest, &[64]),
-        _ => false,
-    };
-    if key.round == 0
-        || key.apply_seq == 0
-        || !fix_valid
-        || !valid_hex(key.parent, &[40, 64])
-        || !valid_hex(key.tree, &[40, 64])
-        || !valid_hex(key.apply_digest, &[64])
-    {
-        return Err(GatewayError("Invalid repair check binding.".into()).into());
-    }
-    let binding = json!({
-        "step": rr_checks_step(key.round, key.fixes_used),
-        "round": key.round,
-        "fixesUsed": key.fixes_used,
-        "parent": key.parent,
-        "tree": key.tree,
-        "apply": { "seq": key.apply_seq, "digest": key.apply_digest },
-        "fix": key.last_fix.map(|(seq, digest)| json!({ "seq": seq, "digest": digest })),
-    });
+    let binding = check_binding(key)?;
     let saved = log.load()?;
     if saved
         .binding
@@ -166,6 +145,291 @@ pub(super) fn rr_check_effect(
     let completed = log.load()?;
     validate_result(&result, key.tree, completed.started)?;
     Ok(result)
+}
+
+fn check_binding(key: &RrCheckKey<'_>) -> Result<Value> {
+    let fix_valid = match (key.fixes_used, key.last_fix) {
+        (0, None) => true,
+        (1..=3, Some((seq, digest))) => seq > key.apply_seq && valid_hex(digest, &[64]),
+        _ => false,
+    };
+    if key.round == 0
+        || key.apply_seq == 0
+        || !fix_valid
+        || !valid_hex(key.parent, &[40, 64])
+        || !valid_hex(key.tree, &[40, 64])
+        || !valid_hex(key.apply_digest, &[64])
+    {
+        return fail("Invalid repair check binding.");
+    }
+    Ok(json!({
+        "step": rr_checks_step(key.round, key.fixes_used),
+        "round": key.round,
+        "fixesUsed": key.fixes_used,
+        "parent": key.parent,
+        "tree": key.tree,
+        "apply": { "seq": key.apply_seq, "digest": key.apply_digest },
+        "fix": key.last_fix.map(|(seq, digest)| json!({ "seq": seq, "digest": digest })),
+    }))
+}
+
+pub(super) struct RrCheckBinding {
+    pub(super) round: u32,
+    pub(super) fixes_used: u32,
+    pub(super) parent: String,
+    pub(super) tree: String,
+    pub(super) apply: RrReceiptId,
+    pub(super) last_fix: Option<RrReceiptId>,
+    pub(super) bound_seq: u64,
+}
+
+pub(super) struct RrCheckReceipt<'a> {
+    journal: &'a Journal,
+    binding: RrCheckBinding,
+    intent_seq: Option<u64>,
+    done: RrReceiptId,
+    result: &'a Value,
+}
+
+impl<'a> RrCheckReceipt<'a> {
+    pub(super) fn binding(&self) -> &RrCheckBinding {
+        &self.binding
+    }
+
+    pub(super) fn intent_seq(&self) -> Option<u64> {
+        self.intent_seq
+    }
+
+    pub(super) fn done(&self) -> &RrReceiptId {
+        &self.done
+    }
+
+    pub(super) fn result(&self) -> &'a Value {
+        self.result
+    }
+
+    pub(super) fn belongs_to(&self, journal: &Journal) -> bool {
+        std::ptr::eq(self.journal, journal)
+    }
+}
+
+pub(super) enum RrCheckChain<'a> {
+    Missing,
+    Bound(RrCheckBinding),
+    Started {
+        binding: RrCheckBinding,
+        intent_seq: u64,
+    },
+    Complete(RrCheckReceipt<'a>),
+    Conflict(GatewayError),
+}
+
+struct RrCheckRecords<'a> {
+    bound: Option<&'a Value>,
+    intent: Option<&'a Value>,
+    done: Option<&'a Value>,
+}
+
+fn read_check_records<'a>(
+    journal: &'a Journal,
+    step: &str,
+    round: u32,
+    attempt: u32,
+    tree: Option<&str>,
+) -> Result<RrCheckRecords<'a>> {
+    let mut records = RrCheckRecords {
+        bound: None,
+        intent: None,
+        done: None,
+    };
+    for event in journal
+        .events()
+        .iter()
+        .filter(|event| event["step"] == step)
+    {
+        let kind = event["kind"].as_str().unwrap_or("");
+        if !matches!(kind, "rr check bound" | "intent" | "done") {
+            continue;
+        }
+        if event["seq"].as_u64().unwrap_or(0) == 0 {
+            return fail("Invalid repair check sequence.");
+        }
+        if event["round"] != round || event["attempt"] != attempt {
+            return fail("Repair check belongs to another round or attempt.");
+        }
+        match kind {
+            "rr check bound" => {
+                if records.bound.replace(event).is_some()
+                    || event["digest"] != sha256_hex(event["binding"].to_string())
+                {
+                    return fail("Invalid repair check binding record.");
+                }
+            }
+            "intent" => {
+                if records.intent.replace(event).is_some()
+                    || event["effect"] != "run checks"
+                    || tree.is_some_and(|tree| {
+                        event["tree"] != tree || event["digest"] != sha256_hex(tree)
+                    })
+                {
+                    return fail("Invalid repair check intent.");
+                }
+            }
+            "done" => {
+                if records.done.replace(event).is_some() {
+                    return fail("Duplicate repair check receipt.");
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    let seq = |row: Option<&Value>| row.and_then(|row| row["seq"].as_u64());
+    let bound = seq(records.bound);
+    let intent = seq(records.intent);
+    let done = seq(records.done);
+    if (intent.is_some() || done.is_some()) && bound.is_none()
+        || intent.zip(bound).is_some_and(|(a, b)| a <= b)
+        || done.zip(bound).is_some_and(|(a, b)| a <= b)
+        || done.zip(intent).is_some_and(|(a, b)| a <= b)
+    {
+        return fail("Invalid repair check record order.");
+    }
+    Ok(records)
+}
+
+fn verify_check_sources(
+    git: &Git,
+    journal: &Journal,
+    key: &RrCheckKey<'_>,
+    bound_seq: Option<u64>,
+    strict: bool,
+) -> Result<()> {
+    let source = |step: &str, seq: u64, digest: &str| {
+        let rows: Vec<_> = journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "done"
+                    && event["step"] == step
+                    && (strict
+                        || (event["seq"] == seq
+                            && event["round"] == key.round
+                            && sha256_hex(event["result"].to_string()) == digest))
+            })
+            .collect();
+        rows.len() == 1
+            && rows[0]["seq"] == seq
+            && rows[0]["round"] == key.round
+            && (!strict || rows[0]["attempt"] == 1)
+            && sha256_hex(rows[0]["result"].to_string()) == digest
+            && bound_seq.is_none_or(|bound| seq < bound)
+    };
+    if !source(
+        &review_repair_effects::rr_apply_step(key.round),
+        key.apply_seq,
+        key.apply_digest,
+    ) || key.last_fix.is_some_and(|(seq, digest)| {
+        !source(&rr_apply_fix_step(key.round, key.fixes_used), seq, digest)
+    })
+    {
+        return fail("Repair check source receipt is missing or changed.");
+    }
+    if git.rev(&format!("{}^{{commit}}", key.parent))? != key.parent
+        || git.rev(&format!("{}^{{tree}}", key.tree))? != key.tree
+    {
+        return fail("Repair check objects differ.");
+    }
+    Ok(())
+}
+
+pub(super) fn rr_read_check_chain<'a>(
+    git: &Git,
+    journal: &'a Journal,
+    round: u32,
+    fixes_used: u32,
+    parent: &str,
+) -> RrCheckChain<'a> {
+    let inspect = || -> Result<RrCheckChain<'a>> {
+        let step = rr_checks_step(round, fixes_used);
+        if round == 0
+            || fixes_used > 3
+            || !valid_hex(parent, &[40, 64])
+            || journal.attempt(&step) != 1
+        {
+            return fail("Invalid repair check binding.");
+        }
+        let records = read_check_records(journal, &step, round, 1, None)?;
+        let Some(bound) = records.bound else {
+            return Ok(RrCheckChain::Missing);
+        };
+        let body = &bound["binding"];
+        let invalid = || GatewayError("Invalid repair check binding.".into());
+        let tree = body["tree"].as_str().ok_or_else(invalid)?;
+        let decode = |value: &Value| -> Result<RrReceiptId> {
+            Ok(RrReceiptId {
+                seq: value["seq"].as_u64().ok_or_else(invalid)?,
+                digest: value["digest"].as_str().ok_or_else(invalid)?.to_string(),
+            })
+        };
+        let apply = decode(&body["apply"])?;
+        let last_fix = if body["fix"].is_null() {
+            None
+        } else {
+            Some(decode(&body["fix"])?)
+        };
+        let key = RrCheckKey {
+            round,
+            fixes_used,
+            parent,
+            tree,
+            apply_seq: apply.seq,
+            apply_digest: &apply.digest,
+            last_fix: last_fix.as_ref().map(|id| (id.seq, id.digest.as_str())),
+        };
+        if *body != check_binding(&key)? {
+            return fail("Repair check binding conflicts with saved evidence.");
+        }
+        if records
+            .intent
+            .is_some_and(|row| row["tree"] != tree || row["digest"] != sha256_hex(tree))
+        {
+            return fail("Invalid repair check intent.");
+        }
+        let bound_seq = bound["seq"].as_u64().unwrap_or(0);
+        verify_check_sources(git, journal, &key, Some(bound_seq), true)?;
+        let binding = RrCheckBinding {
+            round,
+            fixes_used,
+            parent: parent.to_string(),
+            tree: tree.to_string(),
+            apply,
+            last_fix,
+            bound_seq,
+        };
+        let intent_seq = records.intent.and_then(|row| row["seq"].as_u64());
+        if let Some(done) = records.done {
+            let result = &done["result"];
+            validate_result(result, tree, intent_seq.is_some())?;
+            return Ok(RrCheckChain::Complete(RrCheckReceipt {
+                journal,
+                binding,
+                intent_seq,
+                done: RrReceiptId {
+                    seq: done["seq"].as_u64().unwrap_or(0),
+                    digest: sha256_hex(result.to_string()),
+                },
+                result,
+            }));
+        }
+        Ok(match intent_seq {
+            Some(intent_seq) => RrCheckChain::Started {
+                binding,
+                intent_seq,
+            },
+            None => RrCheckChain::Bound(binding),
+        })
+    };
+    inspect().unwrap_or_else(RrCheckChain::Conflict)
 }
 
 pub(super) enum CheckTarget<'a> {
@@ -530,109 +794,22 @@ struct RunCheckLog<'a> {
 
 impl RrCheckLog for RunCheckLog<'_> {
     fn load(&self) -> Result<RrCheckSaved> {
-        let events = self.run.journal.events();
         let attempt = self.run.attempt(&self.step);
-        let mut binding = None;
-        let mut binding_seq = None;
-        let mut intent_seq = None;
-        let mut done_seq = None;
-        let mut done = None;
-        for event in events.iter().filter(|event| event["step"] == self.step) {
-            let kind = event["kind"].as_str().unwrap_or("");
-            if !matches!(kind, "rr check bound" | "intent" | "done") {
-                continue;
-            }
-            let seq = event["seq"]
-                .as_u64()
-                .filter(|seq| *seq > 0)
-                .ok_or_else(|| GatewayError("Invalid repair check sequence.".into()))?;
-            if event["round"] != self.key.round || event["attempt"] != attempt {
-                return fail("Repair check belongs to another round or attempt.");
-            }
-            match kind {
-                "rr check bound" => {
-                    if binding.is_some()
-                        || event["digest"] != sha256_hex(event["binding"].to_string())
-                    {
-                        return fail("Invalid repair check binding record.");
-                    }
-                    binding = Some(event["binding"].clone());
-                    binding_seq = Some(seq);
-                }
-                "intent" => {
-                    if event["effect"] != "run checks"
-                        || event["tree"] != self.key.tree
-                        || event["digest"] != sha256_hex(self.key.tree)
-                        || intent_seq.replace(seq).is_some()
-                    {
-                        return fail("Invalid repair check intent.");
-                    }
-                }
-                "done" => {
-                    if done_seq.replace(seq).is_some() {
-                        return fail("Duplicate repair check receipt.");
-                    }
-                    done = Some(event["result"].clone());
-                }
-                _ => unreachable!(),
-            }
-        }
-        if (intent_seq.is_some() || done_seq.is_some()) && binding_seq.is_none()
-            || intent_seq
-                .zip(binding_seq)
-                .is_some_and(|(intent, bound)| intent <= bound)
-            || done_seq
-                .zip(binding_seq)
-                .is_some_and(|(done, bound)| done <= bound)
-            || done_seq
-                .zip(intent_seq)
-                .is_some_and(|(done, intent)| done <= intent)
-        {
-            return fail("Invalid repair check record order.");
-        }
-        let source = |step: &str, seq: u64, digest: &str| {
-            events
-                .iter()
-                .filter(|event| {
-                    event["kind"] == "done"
-                        && event["step"] == step
-                        && event["seq"] == seq
-                        && event["round"] == self.key.round
-                        && sha256_hex(event["result"].to_string()) == digest
-                })
-                .count()
-                == 1
-                && binding_seq.is_none_or(|bound| seq < bound)
-        };
-        if !source(
-            &review_repair_effects::rr_apply_step(self.key.round),
-            self.key.apply_seq,
-            self.key.apply_digest,
-        ) || self.key.last_fix.is_some_and(|(seq, digest)| {
-            !source(
-                &rr_apply_fix_step(self.key.round, self.key.fixes_used),
-                seq,
-                digest,
-            )
-        }) {
-            return fail("Repair check source receipt is missing or changed.");
-        }
-        if self
-            .run
-            .git
-            .rev(&format!("{}^{{commit}}", self.key.parent))?
-            != self.key.parent
-            || self.run.git.rev(&format!("{}^{{tree}}", self.key.tree))? != self.key.tree
-        {
-            return fail("Repair check objects differ.");
-        }
+        let records = read_check_records(
+            &self.run.journal,
+            &self.step,
+            self.key.round,
+            attempt,
+            Some(self.key.tree),
+        )?;
+        let bound_seq = records.bound.and_then(|row| row["seq"].as_u64());
+        verify_check_sources(&self.run.git, &self.run.journal, self.key, bound_seq, false)?;
         Ok(RrCheckSaved {
-            binding,
-            started: intent_seq.is_some(),
-            done,
+            binding: records.bound.map(|row| row["binding"].clone()),
+            started: records.intent.is_some(),
+            done: records.done.map(|row| row["result"].clone()),
         })
     }
-
     fn save_binding(&mut self, binding: Value) -> Result<()> {
         let digest = sha256_hex(binding.to_string());
         let attempt = self.run.attempt(&self.step);

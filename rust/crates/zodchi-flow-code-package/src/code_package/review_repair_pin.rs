@@ -1,3 +1,5 @@
+use super::review_repair_commit::review_repair_inspect::{RrPublication, RrPublicationProof};
+use super::review_repair_episode::RrReceiptId;
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,13 +125,34 @@ fn verify_commit(git: &Git, commit: &str, parent: &str, tree: &str, unchanged: b
     Ok(())
 }
 
-pub(super) fn rr_pin(
-    project: &Git,
-    stage: &Git,
-    journal: &mut Journal,
-    key: &RrPinKey<'_>,
-    message: &str,
-) -> Result<Value> {
+struct RrPinSaved {
+    step: String,
+    reference: String,
+    project_root: String,
+    unchanged: bool,
+    current: Option<String>,
+    intent: Option<Value>,
+    done: Option<Value>,
+}
+
+impl RrPinSaved {
+    fn binding(&self, key: &RrPinKey<'_>, commit: &str, message: &str) -> Value {
+        json!({
+            "projectRoot": self.project_root, "ref": self.reference, "old": null, "parent": key.parent,
+            "tree": key.tree, "commit": commit, "fixesUsed": key.fixes_used, "message": message,
+            "check": { "seq": key.check_seq, "digest": key.check_digest },
+        })
+    }
+
+    fn result(&self, key: &RrPinKey<'_>, commit: &str, intent: &RrReceiptId) -> Value {
+        json!({
+            "ref": self.reference, "commit": commit, "tree": key.tree, "parent": key.parent,
+            "round": key.round, "intentSeq": intent.seq, "intentDigest": intent.digest,
+        })
+    }
+}
+
+fn load_pin_saved(project: &Git, journal: &Journal, key: &RrPinKey<'_>) -> Result<RrPinSaved> {
     let id = journal
         .dir
         .file_name()
@@ -166,7 +189,8 @@ pub(super) fn rr_pin(
     let root = std::fs::canonicalize(&project.root)?;
     let root = root
         .to_str()
-        .ok_or_else(|| GatewayError("Invalid project root.".into()))?;
+        .ok_or_else(|| GatewayError("Invalid project root.".into()))?
+        .to_string();
     let check_step = review_repair_checks::rr_checks_step(key.round, key.fixes_used);
     if journal.attempt(&check_step) != 1 || journal.attempt(&step) != 1 {
         return fail("Invalid repair pin attempt.");
@@ -232,121 +256,196 @@ pub(super) fn rr_pin(
         return fail("Isolated repair pin is unchanged.");
     }
     let current = direct_ref(project, &reference)?;
-    let binding = |commit: &str| {
-        json!({
-            "projectRoot": root, "ref": reference, "old": null, "parent": key.parent,
-            "tree": key.tree, "commit": commit, "fixesUsed": key.fixes_used, "message": message,
-            "check": { "seq": key.check_seq, "digest": key.check_digest },
-        })
-    };
-    let (commit, intent_seq, digest) = if let Some(saved) = intent {
-        let commit = saved["binding"]["commit"]
-            .as_str()
-            .ok_or_else(|| GatewayError("Missing pin commit.".into()))?
-            .to_string();
-        let expected = binding(&commit);
-        let digest = sha256_hex(expected.to_string());
-        let seq = saved["seq"]
-            .as_u64()
-            .filter(|seq| *seq > key.check_seq)
-            .ok_or_else(|| GatewayError("Invalid pin intent sequence.".into()))?;
-        if saved["effect"] != "rr pin" || saved["binding"] != expected || saved["digest"] != digest
-        {
-            return fail("Repair pin intent differs.");
-        }
-        verify_commit(project, &commit, key.parent, key.tree, unchanged)?;
-        (commit, seq, digest)
-    } else {
-        if current.is_some() {
+    Ok(RrPinSaved {
+        step,
+        reference,
+        project_root: root,
+        unchanged,
+        current,
+        intent,
+        done,
+    })
+}
+
+fn classify_pin_saved(
+    project: &Git,
+    journal: &Journal,
+    key: &RrPinKey<'_>,
+    saved: &RrPinSaved,
+    message: Option<&str>,
+) -> Result<RrPublication> {
+    let Some(row) = &saved.intent else {
+        if saved.current.is_some() {
             return fail("Unrecorded repair pin ref exists.");
         }
         if key.check_seq > journal.events().len() as u64 {
             return fail("Repair check sequence follows the pin intent.");
         }
-        let commit = if unchanged {
-            key.parent.to_string()
-        } else {
-            object_type(stage, key.parent, "commit")?;
-            object_type(stage, key.tree, "tree")?;
-            let made = stage.run_env(
-                &[
-                    "--no-replace-objects",
-                    "commit-tree",
-                    key.tree,
-                    "-p",
-                    key.parent,
-                    "--no-gpg-sign",
-                    "-F",
-                    "-",
-                ],
-                &[],
-                Some(message.as_bytes()),
-            )?;
-            let made = made.trim().to_string();
-            if !hex_id(&made, &[40, 64]) {
-                return fail("Invalid created pin commit.");
-            }
-            if std::fs::canonicalize(&stage.root)? != std::fs::canonicalize(&project.root)? {
-                let revisions = format!("{made}\n^{}\n", key.parent);
-                let pack = stage.output(
-                    &["--no-replace-objects", "pack-objects", "--stdout", "--revs"],
-                    &[],
-                    Some(revisions.as_bytes()),
-                )?;
-                if !pack.status.success() || pack.stdout.is_empty() {
-                    return fail("Cannot prepare repair pin pack.");
-                }
-                project.run_env(
-                    &["--no-replace-objects", "index-pack", "--stdin", "--strict"],
-                    &[],
-                    Some(&pack.stdout),
-                )?;
-            }
-            made
-        };
-        verify_commit(project, &commit, key.parent, key.tree, unchanged)?;
-        let bound = binding(&commit);
-        let digest = sha256_hex(bound.to_string());
-        cut(&format!("before intent {step}"));
-        journal.append(json!({
-            "kind": "intent", "effect": "rr pin", "step": step, "round": key.round,
-            "attempt": 1, "digest": digest, "binding": bound,
-        }))?;
-        cut(&format!("intent {step}"));
-        let seq = journal
-            .events()
-            .last()
-            .and_then(|e| e["seq"].as_u64())
-            .ok_or_else(|| GatewayError("Missing pin intent sequence.".into()))?;
-        (commit, seq, digest)
+        return Ok(RrPublication::Missing);
     };
-    let result = json!({
-        "ref": reference, "commit": commit, "tree": key.tree, "parent": key.parent,
-        "round": key.round, "intentSeq": intent_seq, "intentDigest": digest,
-    });
-    if let Some(saved) = done {
-        if saved["seq"].as_u64().is_none_or(|seq| seq <= intent_seq)
-            || saved["result"] != result
-            || current.as_deref() != Some(commit.as_str())
+    let commit = row["binding"]["commit"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Missing pin commit.".into()))?;
+    let saved_message = row["binding"]["message"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Repair pin intent differs.".into()))?;
+    let expected = saved.binding(key, commit, message.unwrap_or(saved_message));
+    let digest = sha256_hex(expected.to_string());
+    let seq = row["seq"]
+        .as_u64()
+        .filter(|seq| *seq > key.check_seq)
+        .ok_or_else(|| GatewayError("Invalid pin intent sequence.".into()))?;
+    if row["effect"] != "rr pin" || row["binding"] != expected || row["digest"] != digest {
+        return fail("Repair pin intent differs.");
+    }
+    verify_commit(project, commit, key.parent, key.tree, saved.unchanged)?;
+    let intent = RrReceiptId { seq, digest };
+    let receipt = saved.result(key, commit, &intent);
+    if let Some(done) = &saved.done {
+        if done["seq"].as_u64().is_none_or(|seq| seq <= intent.seq)
+            || done["result"] != receipt
+            || saved.current.as_deref() != Some(commit)
         {
             return fail("Completed repair pin differs.");
         }
-        return Ok(result);
+        return Ok(RrPublication::Complete {
+            publication: RrPublicationProof {
+                intent,
+                receipt: receipt.clone(),
+            },
+            done: RrReceiptId {
+                seq: done["seq"].as_u64().unwrap_or(0),
+                digest: sha256_hex(receipt.to_string()),
+            },
+        });
     }
-    match current.as_deref() {
+    match saved.current.as_deref() {
+        Some(value) if value == commit => {
+            Ok(RrPublication::Published(RrPublicationProof { intent, receipt }))
+        }
+        Some(_) => fail("Repair pin ref conflicts."),
+        None => Ok(RrPublication::IntentOnly {
+            intent,
+            index_planned: false,
+            expected: Some(receipt),
+        }),
+    }
+}
+
+pub(super) fn rr_inspect_pin(
+    project: &Git,
+    journal: &Journal,
+    key: &RrPinKey<'_>,
+    message: Option<&str>,
+) -> RrPublication {
+    load_pin_saved(project, journal, key)
+        .and_then(|saved| classify_pin_saved(project, journal, key, &saved, message))
+        .unwrap_or_else(RrPublication::Conflict)
+}
+
+pub(super) fn rr_pin(
+    project: &Git,
+    stage: &Git,
+    journal: &mut Journal,
+    key: &RrPinKey<'_>,
+    message: &str,
+) -> Result<Value> {
+    let saved = load_pin_saved(project, journal, key)?;
+    let classified = classify_pin_saved(project, journal, key, &saved, Some(message))?;
+    let step = &saved.step;
+    let reference = &saved.reference;
+    let (commit, intent) = match classified {
+        RrPublication::Complete { publication, .. } => return Ok(publication.receipt),
+        RrPublication::Published(publication) => {
+            let result = publication.receipt;
+            journal.append(json!({
+                "kind": "done", "step": step, "round": key.round, "attempt": 1, "result": result,
+            }))?;
+            return Ok(result);
+        }
+        RrPublication::IntentOnly {
+            intent,
+            expected: Some(result),
+            ..
+        } => {
+            (result["commit"].as_str().unwrap_or("").to_string(), intent)
+        }
+        RrPublication::Missing => {
+            let commit = if saved.unchanged {
+                key.parent.to_string()
+            } else {
+                object_type(stage, key.parent, "commit")?;
+                object_type(stage, key.tree, "tree")?;
+                let made = stage.run_env(
+                    &[
+                        "--no-replace-objects",
+                        "commit-tree",
+                        key.tree,
+                        "-p",
+                        key.parent,
+                        "--no-gpg-sign",
+                        "-F",
+                        "-",
+                    ],
+                    &[],
+                    Some(message.as_bytes()),
+                )?;
+                let made = made.trim().to_string();
+                if !hex_id(&made, &[40, 64]) {
+                    return fail("Invalid created pin commit.");
+                }
+                if std::fs::canonicalize(&stage.root)? != std::fs::canonicalize(&project.root)? {
+                    let revisions = format!("{made}\n^{}\n", key.parent);
+                    let pack = stage.output(
+                        &["--no-replace-objects", "pack-objects", "--stdout", "--revs"],
+                        &[],
+                        Some(revisions.as_bytes()),
+                    )?;
+                    if !pack.status.success() || pack.stdout.is_empty() {
+                        return fail("Cannot prepare repair pin pack.");
+                    }
+                    project.run_env(
+                        &["--no-replace-objects", "index-pack", "--stdin", "--strict"],
+                        &[],
+                        Some(&pack.stdout),
+                    )?;
+                }
+                made
+            };
+            verify_commit(project, &commit, key.parent, key.tree, saved.unchanged)?;
+            let bound = saved.binding(key, &commit, message);
+            let digest = sha256_hex(bound.to_string());
+            cut(&format!("before intent {step}"));
+            journal.append(json!({
+                "kind": "intent", "effect": "rr pin", "step": step, "round": key.round,
+                "attempt": 1, "digest": digest, "binding": bound,
+            }))?;
+            cut(&format!("intent {step}"));
+            let seq = journal
+                .events()
+                .last()
+                .and_then(|e| e["seq"].as_u64())
+                .ok_or_else(|| GatewayError("Missing pin intent sequence.".into()))?;
+            (commit, RrReceiptId { seq, digest })
+        }
+        RrPublication::IntentOnly { .. } => unreachable!(),
+        RrPublication::Conflict(error) => return Err(error),
+    };
+    let result = saved.result(key, &commit, &intent);
+    match saved.current.as_deref() {
         Some(value) if value == commit => {}
         Some(_) => return fail("Repair pin ref conflicts."),
         None => {
             let zero = "0".repeat(commit.len());
-            let update = project.run(&["update-ref", "--no-deref", &reference, &commit, &zero]);
-            let actual = direct_ref(project, &reference)?;
+            let update = project.run(&["update-ref", "--no-deref", reference, &commit, &zero]);
+            let actual = direct_ref(project, reference)?;
             if actual.as_deref() != Some(commit.as_str()) {
                 return match update {
                     Err(error) => Err(error),
                     Ok(_) => fail("Repair pin ref did not settle."),
                 };
             }
-            cut(&step);
+            cut(step);
         }
     }
     journal.append(json!({

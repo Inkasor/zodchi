@@ -1,7 +1,10 @@
-use super::review_repair_checks::{rr_apply_fix_step, rr_checks_step, rr_commit_step};
+use self::review_repair_inspect::{RrPublication, RrPublicationProof};
+use super::review_repair_checks::{
+    rr_apply_fix_step, rr_checks_step, rr_commit_step, RrCheckReceipt,
+};
 use super::review_repair_effects::rr_apply_step;
-use super::review_repair_episode::{RrApplyKind, RrChecked, RrReceiptId};
-use super::review_repair_pin::{rr_pin, RrPinKey, RrPinKind};
+use super::review_repair_episode::{RrApplyKind, RrChecked, RrEpisodeId, RrReceiptId};
+use super::review_repair_pin::{rr_inspect_pin, rr_pin, RrPinKey, RrPinKind};
 use super::*;
 
 pub(super) struct RrCommitted {
@@ -392,62 +395,15 @@ fn rr_commit_effect(
         } else {
             stage
         };
-        object_type(destination, parent, "commit")?;
-        let parent_tree = destination.run(&[
-            "--no-replace-objects",
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{parent}^{{tree}}"),
-        ])?;
-        if parent_tree.trim() != episode.before_tree {
-            return fail("Repair parent tree differs.");
-        }
-        let root = std::fs::canonicalize(&destination.root)?;
-        let root = root
-            .to_str()
-            .ok_or_else(|| GatewayError("Invalid destination root.".into()))?
-            .to_string();
-        let run_id = journal
-            .dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
-            .ok_or_else(|| GatewayError("Invalid journal id.".into()))?
-            .to_string();
-        let pin_ref = format!("refs/zodchi/rr/isolated/{run_id}/{}", input.round);
-        let mut intent = None;
-        let mut plan = None;
-        let mut done = None;
-        if journal.attempt(&step) != 1 {
-            return fail("Invalid commit attempt.");
-        }
-        for event in journal
-            .events()
-            .iter()
-            .filter(|event| event["step"] == step)
-        {
-            let slot = match event["kind"].as_str().unwrap_or("") {
-                "intent" => &mut intent,
-                "index planned" => &mut plan,
-                "done" => &mut done,
-                _ => continue,
-            };
-            if event["round"] != input.round
-                || event["attempt"] != 1
-                || seq(event) == 0
-                || slot.replace(event.clone()).is_some()
-            {
-                return fail("Invalid repair commit records.");
-            }
-        }
-        if intent.is_none() && (plan.is_some() || done.is_some()) {
-            return fail("Orphan repair commit record.");
-        }
+        let (root, run_id, pin_ref) = commit_destination(
+            destination,
+            journal,
+            parent,
+            &episode.before_tree,
+            input.round,
+        )?;
+        let RrCommitRecords { intent, plan, done } =
+            read_commit_records(journal, &step, input.round)?;
         (intent, plan, done, root, run_id, pin_ref)
     };
     let unchanged = *tree == episode.before_tree;
@@ -469,23 +425,20 @@ fn rr_commit_effect(
     } else {
         Some(parent.as_str())
     };
-    let kind = match episode.kind {
-        RrApplyKind::Reviewer => "reviewer",
-        RrApplyKind::WriterFallback => "writerFallback",
-    };
-    let binding = |commit: Option<&str>| {
-        json!({
-            "root": root, "mode": if input.isolated { "isolated" } else { "branch" },
-            "branch": input.branch, "ref": reference, "old": old, "commit": commit,
-            "tree": tree, "message": input.message, "paths": paths, "exec": exec,
-            "episode": { "kind": kind, "round": episode.round, "parent": parent,
-                "beforeTree": episode.before_tree, "repoNorm": episode.repo_norm, "claimed": episode.claimed,
-                "source": { "step": episode.source_step, "seq": episode.source_seq },
-                "intent": id(&episode.intent), "apply": id(&episode.apply) },
-            "check": { "step": proof.check_step, "attempt": proof.check_attempt,
-                "seq": proof.check.seq, "digest": proof.check.digest, "fix": proof.last_fix.as_ref().map(id),
-                "fixesUsed": proof.fixes_used },
-        })
+    let binding = RrCommitBinding {
+        root: &root,
+        branch: input.branch,
+        reference,
+        old,
+        isolated: input.isolated,
+        message: input.message,
+        claimed: &paths,
+        exec: &exec,
+        episode,
+        tree,
+        check: &proof.check,
+        last_fix: proof.last_fix.as_ref(),
+        fixes_used: proof.fixes_used,
     };
     let (current, pin_published, pin_exists) = {
         let (stage, project, journal) = port.parts();
@@ -520,13 +473,7 @@ fn rr_commit_effect(
             .map(str::to_string)
     };
     if let Some(saved) = &intent {
-        if saved["effect"] != "rr commit"
-            || saved["binding"] != binding(made.as_deref())
-            || saved["digest"] != sha256_hex(saved["binding"].to_string())
-            || seq(saved) <= proof.check.seq
-        {
-            return fail("Repair commit intent differs.");
-        }
+        binding.verify_intent(saved, made.as_deref())?;
     }
     if !input.isolated && !unchanged {
         if let Some(commit) = &made {
@@ -576,7 +523,7 @@ fn rr_commit_effect(
     let intent = if let Some(saved) = intent {
         saved
     } else {
-        let bound = binding(made.as_deref());
+        let bound = binding.body(made.as_deref());
         let digest = sha256_hex(bound.to_string());
         cut(&format!("before intent {step}"));
         let (_, _, journal) = port.parts();
@@ -590,15 +537,15 @@ fn rr_commit_effect(
     };
     let intent_seq = seq(&intent);
     let digest = intent["digest"].as_str().unwrap_or("");
-    let invalid_plan = plan.as_ref().is_some_and(|p| {
-        seq(p) <= intent_seq || p["intentSeq"] != intent_seq || p["intentDigest"] != digest
-    });
-    let invalid_done = done
-        .as_ref()
-        .is_some_and(|d| seq(d) <= intent_seq || plan.as_ref().is_some_and(|p| seq(d) <= seq(p)));
-    if invalid_plan || invalid_done || (unchanged || input.isolated) && plan.is_some() {
-        return fail("Invalid commit record order.");
-    }
+    verify_commit_order(
+        &RrCommitRecords {
+            intent: Some(intent.clone()),
+            plan: plan.clone(),
+            done: done.clone(),
+        },
+        &intent,
+        !unchanged && !input.isolated,
+    )?;
     if input.isolated && !unchanged {
         let (stage, project, journal) = port.parts();
         let pin_step = format!("rr pin isolated {}", input.round);
@@ -652,12 +599,9 @@ fn rr_commit_effect(
             &run_id,
         )?;
     }
-    let receipt = json!({ "ref": reference, "commit": made, "parent": parent, "tree": tree,
-        "unchanged": unchanged, "intentSeq": intent_seq, "intentDigest": digest });
+    let receipt = binding.receipt(&made, &intent);
     let publication_seq = if let Some(saved) = done {
-        if saved["result"] != receipt {
-            return fail("Repair receipt differs.");
-        }
+        verify_commit_receipt(&saved, &receipt)?;
         seq(&saved)
     } else {
         cut(&step);
@@ -712,36 +656,24 @@ fn branch_publish(
     let marker = format!("zodchi rr {run_id} {intent_seq} {digest}");
     if let Some(saved) = plan {
         let all_paths = port.index_paths(parent, made)?;
-        let paths = saved["paths"]
-            .as_array()
-            .ok_or_else(|| GatewayError("Invalid index plan.".into()))?;
-        let paths: Vec<String> = paths
-            .iter()
-            .map(|p| p.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or_else(|| GatewayError("Invalid planned path.".into()))?;
-        let mut sorted = paths.clone();
-        sorted.sort();
-        sorted.dedup();
-        if sorted != paths || paths.iter().any(|p| !all_paths.contains(p)) {
-            return fail("Invalid index plan paths.");
-        }
+        read_index_plan(saved, &all_paths)?;
     }
-    let (tip, witnessed) = {
+    {
         let (git, _, _) = port.parts();
-        (
-            direct_ref(git, input.branch)?,
-            transition(git, input.branch, parent, made, &marker)?,
-        )
-    };
-    if tip.as_deref() == Some(made) {
-        if !witnessed || plan.is_none() {
-            return fail("Unproved repair transition.");
+        if matches!(
+            classify_branch_witness(
+                git,
+                input.branch,
+                parent,
+                made,
+                &marker,
+                plan.is_some(),
+                completed,
+            )?,
+            RrBranchWitness::Published
+        ) {
+            return Ok(());
         }
-        return Ok(());
-    }
-    if tip.as_deref() != Some(parent) || witnessed || completed {
-        return fail("Repair branch transition differs.");
     }
     let mut all_paths = port.index_paths(parent, made)?;
     all_paths.sort();
@@ -759,21 +691,7 @@ fn branch_publish(
         return fail("Conflicting staged work.");
     }
     let planned = if let Some(saved) = plan {
-        let paths = saved["paths"]
-            .as_array()
-            .ok_or_else(|| GatewayError("Invalid index plan.".into()))?;
-        let paths: Vec<String> = paths
-            .iter()
-            .map(|p| p.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or_else(|| GatewayError("Invalid planned path.".into()))?;
-        let mut sorted = paths.clone();
-        sorted.sort();
-        sorted.dedup();
-        if sorted != paths || paths.iter().any(|p| !all_paths.contains(p)) {
-            return fail("Invalid index plan paths.");
-        }
-        paths
+        read_index_plan(saved, &all_paths)?
     } else {
         let (_, _, journal) = port.parts();
         journal.append(
@@ -903,6 +821,469 @@ impl Run {
             }
         }
     }
+}
+
+pub(super) struct RrSavedCommitInput<'a> {
+    pub(super) branch: &'a str,
+    pub(super) episode: &'a RrEpisodeId,
+    pub(super) claimed: &'a [String],
+    pub(super) exec: &'a [String],
+    pub(super) isolated: bool,
+}
+
+struct RrCommitRecords {
+    intent: Option<Value>,
+    plan: Option<Value>,
+    done: Option<Value>,
+}
+
+struct RrCommitBinding<'a> {
+    root: &'a str,
+    branch: &'a str,
+    reference: Option<&'a str>,
+    old: Option<&'a str>,
+    isolated: bool,
+    message: &'a str,
+    claimed: &'a [String],
+    exec: &'a [String],
+    episode: &'a RrEpisodeId,
+    tree: &'a str,
+    check: &'a RrReceiptId,
+    last_fix: Option<&'a RrReceiptId>,
+    fixes_used: u32,
+}
+
+impl RrCommitBinding<'_> {
+    fn body(&self, commit: Option<&str>) -> Value {
+        let episode = self.episode;
+        let kind = match episode.kind {
+            RrApplyKind::Reviewer => "reviewer",
+            RrApplyKind::WriterFallback => "writerFallback",
+        };
+        json!({
+            "root": self.root, "mode": if self.isolated { "isolated" } else { "branch" },
+            "branch": self.branch, "ref": self.reference, "old": self.old, "commit": commit,
+            "tree": self.tree, "message": self.message, "paths": self.claimed, "exec": self.exec,
+            "episode": { "kind": kind, "round": episode.round, "parent": episode.parent,
+                "beforeTree": episode.before_tree, "repoNorm": episode.repo_norm, "claimed": episode.claimed,
+                "source": { "step": episode.source_step, "seq": episode.source_seq },
+                "intent": id(&episode.intent), "apply": id(&episode.apply) },
+            "check": { "step": rr_checks_step(episode.round, self.fixes_used), "attempt": 1,
+                "seq": self.check.seq, "digest": self.check.digest, "fix": self.last_fix.map(id),
+                "fixesUsed": self.fixes_used },
+        })
+    }
+
+    fn verify_intent(&self, saved: &Value, made: Option<&str>) -> Result<()> {
+        if saved["effect"] != "rr commit"
+            || saved["binding"] != self.body(made)
+            || saved["digest"] != sha256_hex(saved["binding"].to_string())
+            || seq(saved) <= self.check.seq
+        {
+            return fail("Repair commit intent differs.");
+        }
+        Ok(())
+    }
+
+    fn receipt(&self, made: &str, intent: &Value) -> Value {
+        json!({ "ref": self.reference, "commit": made, "parent": self.episode.parent, "tree": self.tree,
+            "unchanged": self.tree == self.episode.before_tree, "intentSeq": seq(intent), "intentDigest": intent["digest"] })
+    }
+}
+
+fn commit_destination(
+    git: &Git,
+    journal: &Journal,
+    parent: &str,
+    before_tree: &str,
+    round: u32,
+) -> Result<(String, String, String)> {
+    object_type(git, parent, "commit")?;
+    let tree = git.run(&[
+        "--no-replace-objects",
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{parent}^{{tree}}"),
+    ])?;
+    if tree.trim() != before_tree {
+        return fail("Repair parent tree differs.");
+    }
+    let root = std::fs::canonicalize(&git.root)?;
+    let root = root
+        .to_str()
+        .ok_or_else(|| GatewayError("Invalid destination root.".into()))?
+        .to_string();
+    let run_id = journal
+        .dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .ok_or_else(|| GatewayError("Invalid journal id.".into()))?
+        .to_string();
+    let reference = format!("refs/zodchi/rr/isolated/{run_id}/{round}");
+    Ok((root, run_id, reference))
+}
+
+fn read_commit_records(journal: &Journal, step: &str, round: u32) -> Result<RrCommitRecords> {
+    let mut records = RrCommitRecords {
+        intent: None,
+        plan: None,
+        done: None,
+    };
+    if journal.attempt(step) != 1 {
+        return fail("Invalid commit attempt.");
+    }
+    for event in journal
+        .events()
+        .iter()
+        .filter(|event| event["step"] == step)
+    {
+        let slot = match event["kind"].as_str().unwrap_or("") {
+            "intent" => &mut records.intent,
+            "index planned" => &mut records.plan,
+            "done" => &mut records.done,
+            _ => continue,
+        };
+        if event["round"] != round
+            || event["attempt"] != 1
+            || seq(event) == 0
+            || slot.replace(event.clone()).is_some()
+        {
+            return fail("Invalid repair commit records.");
+        }
+    }
+    if records.intent.is_none() && (records.plan.is_some() || records.done.is_some()) {
+        return fail("Orphan repair commit record.");
+    }
+    Ok(records)
+}
+
+fn verify_commit_order(records: &RrCommitRecords, intent: &Value, permits_plan: bool) -> Result<()> {
+    let intent_seq = seq(intent);
+    let digest = &intent["digest"];
+    let invalid_plan = records.plan.as_ref().is_some_and(|p| {
+        seq(p) <= intent_seq || p["intentSeq"] != intent_seq || p["intentDigest"] != *digest
+    });
+    let invalid_done = records.done.as_ref().is_some_and(|d| {
+        seq(d) <= intent_seq || records.plan.as_ref().is_some_and(|p| seq(d) <= seq(p))
+    });
+    if invalid_plan || invalid_done || (!permits_plan && records.plan.is_some()) {
+        return fail("Invalid commit record order.");
+    }
+    Ok(())
+}
+
+fn verify_commit_receipt(done: &Value, receipt: &Value) -> Result<()> {
+    if done["result"] != *receipt {
+        return fail("Repair receipt differs.");
+    }
+    Ok(())
+}
+
+fn read_index_plan(saved: &Value, all_paths: &[String]) -> Result<Vec<String>> {
+    let paths = saved["paths"]
+        .as_array()
+        .ok_or_else(|| GatewayError("Invalid index plan.".into()))?;
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|p| p.as_str().map(str::to_string))
+        .collect::<Option<_>>()
+        .ok_or_else(|| GatewayError("Invalid planned path.".into()))?;
+    let mut sorted = paths.clone();
+    sorted.sort();
+    sorted.dedup();
+    if sorted != paths || paths.iter().any(|p| !all_paths.contains(p)) {
+        return fail("Invalid index plan paths.");
+    }
+    Ok(paths)
+}
+
+enum RrBranchWitness {
+    AtParent,
+    Published,
+}
+
+fn classify_branch_witness(
+    git: &Git,
+    branch: &str,
+    parent: &str,
+    made: &str,
+    marker: &str,
+    has_plan: bool,
+    completed: bool,
+) -> Result<RrBranchWitness> {
+    let tip = direct_ref(git, branch)?;
+    let witnessed = transition(git, branch, parent, made, marker)?;
+    if tip.as_deref() == Some(made) {
+        if !witnessed || !has_plan {
+            return fail("Unproved repair transition.");
+        }
+        return Ok(RrBranchWitness::Published);
+    }
+    if tip.as_deref() != Some(parent) || witnessed || completed {
+        return fail("Repair branch transition differs.");
+    }
+    Ok(RrBranchWitness::AtParent)
+}
+
+pub(super) fn rr_inspect_saved_commit(
+    stage: &Git,
+    project: Option<&Git>,
+    journal: &Journal,
+    input: &RrSavedCommitInput<'_>,
+    check: &RrCheckReceipt<'_>,
+    index_paths: impl FnOnce(&Git, &[String], &str, &str) -> Result<Vec<String>>,
+) -> RrPublication {
+    let inspect = || -> Result<RrPublication> {
+        let episode = input.episode;
+        let checked = check.binding();
+        if !check.belongs_to(journal)
+            || !input.branch.starts_with("refs/heads/")
+            || checked.round != episode.round
+            || checked.parent != episode.parent
+            || checked.apply != episode.apply
+            || check.result()["ok"] != true
+            || check.result().get("refused").is_some()
+        {
+            return fail("Invalid checked repair proof.");
+        }
+        let destination = if input.isolated {
+            project.ok_or_else(|| GatewayError("Missing isolated destination.".into()))?
+        } else {
+            stage
+        };
+        let (root, run_id, pin_ref) = commit_destination(
+            destination,
+            journal,
+            &episode.parent,
+            &episode.before_tree,
+            episode.round,
+        )?;
+        let step = rr_commit_step(episode.round);
+        let records = read_commit_records(journal, &step, episode.round)?;
+        let unchanged = checked.tree == episode.before_tree;
+        if unchanged || records.intent.is_none() {
+            let stage_tip = direct_ref(stage, input.branch)?;
+            let pin = direct_ref(destination, &pin_ref)?;
+            let pin_step = format!("rr pin isolated {}", episode.round);
+            let pin_records = journal.events().iter().any(|e| {
+                e["step"] == pin_step && (e["kind"] == "intent" || e["kind"] == "done")
+            });
+            if stage_tip.as_deref() != Some(episode.parent.as_str())
+                || pin.is_some()
+                || pin_records
+            {
+                return fail("Unrecorded repair publication.");
+            }
+        }
+        let Some(intent) = &records.intent else {
+            return Ok(RrPublication::Missing);
+        };
+        let message = intent["binding"]["message"]
+            .as_str()
+            .ok_or_else(|| GatewayError("Repair commit intent differs.".into()))?;
+        let mut claimed = input.claimed.to_vec();
+        claimed.sort();
+        claimed.dedup();
+        let mut exec = input.exec.to_vec();
+        exec.sort();
+        exec.dedup();
+        let reference = if unchanged {
+            None
+        } else if input.isolated {
+            Some(pin_ref.as_str())
+        } else {
+            Some(input.branch)
+        };
+        let old = if input.isolated && !unchanged {
+            None
+        } else {
+            Some(episode.parent.as_str())
+        };
+        let binding = RrCommitBinding {
+            root: &root,
+            branch: input.branch,
+            reference,
+            old,
+            isolated: input.isolated,
+            message,
+            claimed: &claimed,
+            exec: &exec,
+            episode,
+            tree: &checked.tree,
+            check: check.done(),
+            last_fix: checked.last_fix.as_ref(),
+            fixes_used: checked.fixes_used,
+        };
+        let made = if unchanged {
+            Some(episode.parent.as_str())
+        } else if input.isolated {
+            None
+        } else {
+            intent["binding"]["commit"].as_str()
+        };
+        binding.verify_intent(intent, made)?;
+        verify_commit_order(&records, intent, !unchanged && !input.isolated)?;
+        let intent_id = RrReceiptId {
+            seq: seq(intent),
+            digest: intent["digest"].as_str().unwrap_or("").to_string(),
+        };
+        if unchanged {
+            let receipt = binding.receipt(&episode.parent, intent);
+            if let Some(done) = &records.done {
+                verify_commit_receipt(done, &receipt)?;
+                return Ok(RrPublication::Complete {
+                    publication: RrPublicationProof {
+                        intent: intent_id,
+                        receipt: receipt.clone(),
+                    },
+                    done: RrReceiptId {
+                        seq: seq(done),
+                        digest: sha256_hex(receipt.to_string()),
+                    },
+                });
+            }
+            return Ok(RrPublication::IntentOnly {
+                intent: intent_id,
+                index_planned: false,
+                expected: Some(receipt),
+            });
+        }
+        if input.isolated {
+            if direct_ref(stage, input.branch)?.is_none() {
+                return fail("Unrecorded repair publication.");
+            }
+            let key = RrPinKey {
+                kind: RrPinKind::Isolated,
+                round: episode.round,
+                fixes_used: checked.fixes_used,
+                parent: &episode.parent,
+                tree: &checked.tree,
+                check_seq: check.done().seq,
+                check_digest: &check.done().digest,
+            };
+            let nested = rr_inspect_pin(destination, journal, &key, Some(message));
+            let (proof, nested_done) = match nested {
+                RrPublication::Missing => (None, None),
+                RrPublication::IntentOnly {
+                    intent: nested_intent,
+                    expected,
+                    ..
+                } => {
+                    if nested_intent.seq <= intent_id.seq {
+                        return fail("Invalid pin order.");
+                    }
+                    if records.done.is_some() {
+                        return fail("Missing completed pin.");
+                    }
+                    let receipt = expected.and_then(|value| {
+                        value["commit"]
+                            .as_str()
+                            .map(|made| binding.receipt(made, intent))
+                    });
+                    return Ok(RrPublication::IntentOnly {
+                        intent: intent_id,
+                        index_planned: false,
+                        expected: receipt,
+                    });
+                }
+                RrPublication::Published(proof) => (Some(proof), None),
+                RrPublication::Complete { publication, done } => (Some(publication), Some(done)),
+                RrPublication::Conflict(error) => return Err(error),
+            };
+            let Some(proof) = proof else {
+                if records.done.is_some() {
+                    return fail("Missing completed pin.");
+                }
+                return Ok(RrPublication::IntentOnly {
+                    intent: intent_id,
+                    index_planned: false,
+                    expected: None,
+                });
+            };
+            if proof.intent.seq <= intent_id.seq {
+                return fail("Invalid pin order.");
+            }
+            if proof.receipt["ref"] != pin_ref || proof.receipt["tree"] != checked.tree {
+                return fail("Repair pin differs.");
+            }
+            let made = proof.receipt["commit"]
+                .as_str()
+                .ok_or_else(|| GatewayError("Missing repair commit.".into()))?;
+            let receipt = binding.receipt(made, intent);
+            if let Some(done) = &records.done {
+                let nested_done = nested_done.ok_or_else(|| GatewayError("Missing completed pin.".into()))?;
+                if nested_done.seq >= seq(done) {
+                    return fail("Invalid completed pin order.");
+                }
+                verify_commit_receipt(done, &receipt)?;
+                return Ok(RrPublication::Complete {
+                    publication: RrPublicationProof {
+                        intent: intent_id,
+                        receipt: receipt.clone(),
+                    },
+                    done: RrReceiptId {
+                        seq: seq(done),
+                        digest: sha256_hex(receipt.to_string()),
+                    },
+                });
+            }
+            return Ok(RrPublication::Published(RrPublicationProof {
+                intent: intent_id,
+                receipt,
+            }));
+        }
+        let made = made.ok_or_else(|| GatewayError("Missing recorded commit.".into()))?;
+        verify_commit(stage, made, &episode.parent, &checked.tree)?;
+        if let Some(plan) = &records.plan {
+            let paths = index_paths(stage, input.claimed, &episode.parent, made)?;
+            read_index_plan(plan, &paths)?;
+        }
+        let marker = format!("zodchi rr {run_id} {} {}", intent_id.seq, intent_id.digest);
+        let witness = classify_branch_witness(
+            stage,
+            input.branch,
+            &episode.parent,
+            made,
+            &marker,
+            records.plan.is_some(),
+            records.done.is_some(),
+        )?;
+        let receipt = binding.receipt(made, intent);
+        match witness {
+            RrBranchWitness::AtParent => Ok(RrPublication::IntentOnly {
+                intent: intent_id,
+                index_planned: records.plan.is_some(),
+                expected: Some(receipt),
+            }),
+            RrBranchWitness::Published => {
+                if let Some(done) = &records.done {
+                    verify_commit_receipt(done, &receipt)?;
+                    Ok(RrPublication::Complete {
+                        publication: RrPublicationProof {
+                            intent: intent_id,
+                            receipt: receipt.clone(),
+                        },
+                        done: RrReceiptId {
+                            seq: seq(done),
+                            digest: sha256_hex(receipt.to_string()),
+                        },
+                    })
+                } else {
+                    Ok(RrPublication::Published(RrPublicationProof {
+                        intent: intent_id,
+                        receipt,
+                    }))
+                }
+            }
+        }
+    };
+    inspect().unwrap_or_else(RrPublication::Conflict)
 }
 
 #[allow(dead_code, reason = "checked confirmation is not wired until slice 4H")]

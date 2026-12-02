@@ -26,6 +26,47 @@ pub(super) struct RrWriterApplied {
     result: Value,
 }
 
+impl RrWriterApplied {
+    pub(super) fn intent(&self) -> &RrReceiptId {
+        &self.intent
+    }
+
+    pub(super) fn writer_source(&self) -> (&str, u64) {
+        (&self.writer_step, self.writer_seq)
+    }
+}
+
+pub(super) enum RrWriterApplyChain {
+    Missing,
+    Pending {
+        intent: RrReceiptId,
+        writer_step: String,
+        writer_seq: u64,
+        paths: Vec<String>,
+    },
+    Complete(RrWriterApplied),
+    Conflict(GatewayError),
+}
+
+pub(super) fn rr_read_writer_apply(
+    git: &Git,
+    journal: &Journal,
+    binding: &RrWriterBinding<'_>,
+) -> RrWriterApplyChain {
+    match classify_rr_writer_apply(git, journal, Some(binding)) {
+        RrWriterApplyState::Fresh => RrWriterApplyChain::Missing,
+        RrWriterApplyState::Pending(saved) => RrWriterApplyChain::Pending {
+            intent: saved.intent,
+            writer_step: saved.writer_step,
+            writer_seq: saved.writer_seq,
+            paths: saved.plan.after.keys().cloned().collect(),
+        },
+        RrWriterApplyState::Complete(saved) => RrWriterApplyChain::Complete(saved),
+        RrWriterApplyState::Refused(error) => RrWriterApplyChain::Conflict(error),
+        RrWriterApplyState::Reserved => unreachable!(),
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum RrWriterApplyState {
     Fresh,
