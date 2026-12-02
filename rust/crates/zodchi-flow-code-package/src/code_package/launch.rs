@@ -519,6 +519,52 @@ pub(super) fn restore_child_context(
     Ok(())
 }
 
+enum ManualRerun<'a> {
+    Append,
+    RepairRun,
+    WrongStop(Option<&'a str>),
+    ExpertAlreadyRequested,
+}
+
+fn classify_manual_rerun<'a>(journal: &'a Journal, run: &Value, step: &str) -> ManualRerun<'a> {
+    if run["inputs"]["args"]["reviewRepair"] == true
+        || journal.events().iter().any(|event| {
+            ["kind", "step", "writerStep"].iter().any(|field| {
+                event[*field]
+                    .as_str()
+                    .is_some_and(|value| value.starts_with("rr "))
+            })
+        })
+    {
+        return ManualRerun::RepairRun;
+    }
+    let last = journal.last_event();
+    if !last.is_some_and(|event| event["kind"] == "stop" && event["step"] == step) {
+        return ManualRerun::WrongStop(last.and_then(|event| event["step"].as_str()));
+    }
+    if journal.events().iter().any(|event| {
+        event["kind"] == "intent" && event["step"] == step && event["expertAnswerSeq"].is_number()
+    }) {
+        return ManualRerun::ExpertAlreadyRequested;
+    }
+    ManualRerun::Append
+}
+
+fn record_manual_rerun(journal: &mut Journal, run: &Value, step: &str) -> Result<()> {
+    match classify_manual_rerun(journal, run, step) {
+        ManualRerun::Append => {
+            journal.append(json!({ "kind": "rerun", "step": step }))?;
+            Ok(())
+        }
+        ManualRerun::RepairRun => Err(GatewayError("--rerun is not supported for reviewer-repair runs. Resume without --rerun to reconcile the saved state, or close the run.".into())),
+        ManualRerun::WrongStop(last) => Err(GatewayError(format!(
+            "--rerun names the step the run stopped at ({}); {step:?} is not it.",
+            last.unwrap_or("none: the run did not stop at a step")
+        ))),
+        ManualRerun::ExpertAlreadyRequested => Err(GatewayError(format!("An expert request already exists for {step}; resume without --rerun to reconcile it."))),
+    }
+}
+
 /// Resumes a run from its journal. `args`, when given, must be the arguments the run started with; `rerun` names the
 /// step the run stopped at, to run it again under a new key.
 pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Exit> {
@@ -561,23 +607,7 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
         return automatic_branch::finish(&home, &run, id, exit?);
     }
     if let Some(step) = rerun {
-        let last = journal.last_event().cloned().unwrap_or(Value::Null);
-        if last["kind"] != json!("stop") || last["step"] != json!(step) {
-            return Err(GatewayError(format!(
-                "--rerun names the step the run stopped at ({}); {step:?} is not it.",
-                last["step"]
-                    .as_str()
-                    .unwrap_or("none: the run did not stop at a step")
-            )));
-        }
-        if journal.events().iter().any(|event| {
-            event["kind"] == "intent"
-                && event["step"] == step
-                && event["expertAnswerSeq"].is_number()
-        }) {
-            return Err(GatewayError(format!("An expert request already exists for {step}; resume without --rerun to reconcile it.")));
-        }
-        journal.append(json!({ "kind": "rerun", "step": step }))?;
+        record_manual_rerun(&mut journal, &run, step)?;
     }
     let repo = PathBuf::from(&args.repo);
     let cfg = Config::new(Some(&repo))?;
