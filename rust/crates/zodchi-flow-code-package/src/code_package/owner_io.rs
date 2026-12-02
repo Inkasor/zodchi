@@ -252,6 +252,11 @@ pub(super) fn answer_form(
     max_chars: usize,
     max_bytes: usize,
 ) -> Option<Value> {
+    if let Some(form) =
+        super::review_repair_replies::rr_answer_form(id, waiting, max_chars, max_bytes)
+    {
+        return Some(form);
+    }
     if is_apply_refusal(waiting) {
         return Some(json!({
             "kind": "resolve-and-resume", "command": resume_command(id),
@@ -349,9 +354,6 @@ impl ReplyInput<'_> {
         input: &ReplyHooks,
         context: &[&str],
     ) -> Result<Exit> {
-        if !context.is_empty() && self.file.is_none() {
-            return fail("Reply needs --file <answer.txt> when using --context.");
-        }
         handle_reply_inner(journal, self, input, context, |_, _, _| {
             fail("Reply needs --context at a review-gap wait.")
         })
@@ -370,6 +372,17 @@ fn handle_reply_inner(
     } = reply;
     let events = journal.snapshot()?;
     let wait = journal::last_state_event(&events).filter(|event| event["kind"] == "waiting");
+    if let Some(waiting) =
+        wait.filter(|event| super::review_repair_replies::rr_is_reply_stop(event))
+    {
+        (input.check_reply_open)(journal, id)?;
+        return super::review_repair_replies::rr_handle_reply(
+            journal, &reply, input, context, waiting,
+        );
+    }
+    if !context.is_empty() && reply.file.is_none() {
+        return fail("Reply needs --file <answer.txt> when using --context.");
+    }
     let gap_wait = wait.filter(|event| event["reason"] == REVIEW_GAPS);
     if !context.is_empty() && gap_wait.is_none() {
         return fail("Reply needs --context at a review-gap wait.");

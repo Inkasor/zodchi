@@ -294,6 +294,14 @@ pub(super) fn rr_writer_approved(
     journal: &Journal,
     binding: &RrWriterBinding<'_>,
 ) -> Result<Vec<String>> {
+    rr_writer_approved_with(journal, binding, None)
+}
+
+fn rr_writer_approved_with(
+    journal: &Journal,
+    binding: &RrWriterBinding<'_>,
+    prospective: Option<&Value>,
+) -> Result<Vec<String>> {
     if rr_writer_gate(journal, binding)? == RrWriterGate::Fresh {
         return fail("Missing repair writer binding.");
     }
@@ -306,7 +314,7 @@ pub(super) fn rr_writer_approved(
     let mut waits = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut paths = Vec::new();
-    for event in journal.events().iter().filter(|event| {
+    for event in journal.events().iter().chain(prospective).filter(|event| {
         event["kind"] == "rr writer scope approved" && event["bindingDigest"] == binding.digest
     }) {
         let seq = event["waitingSeq"].as_u64().unwrap_or(0);
@@ -348,6 +356,64 @@ pub(super) fn rr_writer_approved(
         }
     }
     Ok(paths)
+}
+
+pub(super) fn rr_scope_reply(journal: &Journal, waiting: &Value, files: &Value) -> Result<Value> {
+    if journal.last_event() != Some(waiting) || *files != waiting["scope"] {
+        return fail("Repair scope wait differs.");
+    }
+    let rows: Vec<_> = journal
+        .events()
+        .iter()
+        .filter(|event| {
+            event["kind"] == "rr writer bound" && event["step"] == waiting["writerStep"]
+        })
+        .collect();
+    if rows.len() != 1 {
+        return fail("Invalid repair writer binding.");
+    }
+    let row = rows[0];
+    let data = &row["binding"];
+    let string = |name: &str| -> Result<&str> {
+        data[name]
+            .as_str()
+            .ok_or_else(|| GatewayError("Invalid repair writer binding.".into()))
+    };
+    let claimed: BTreeMap<String, bool> = serde_json::from_value(data["claimed"].clone())
+        .map_err(|_| GatewayError("Invalid repair writer claims.".into()))?;
+    let round = data["round"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| GatewayError("Invalid repair writer round.".into()))?;
+    let digest = sha256_hex(data.to_string());
+    let binding = RrWriterBinding {
+        step: string("step")?.to_string(),
+        apply_step: string("applyStep")?.to_string(),
+        round,
+        parent: string("parent")?,
+        tree: string("tree")?,
+        repo_norm: string("repoNorm")?,
+        claimed: &claimed,
+        data: data.clone(),
+        digest,
+    };
+    let turn = waiting["turn"].as_str().unwrap_or("");
+    if row["digest"] != binding.digest
+        || waiting["bindingDigest"] != binding.digest
+        || rr_writer_gate(journal, &binding)? != RrWriterGate::Bound
+        || journal.attempt(&binding.apply_step) != 1
+        || waiting["writerAttempt"] != journal.attempt(turn)
+    {
+        return fail("Invalid repair scope binding.");
+    }
+    let receipt = json!({ "kind": "rr writer scope approved", "step": binding.apply_step,
+        "round": binding.round, "attempt": 1, "bindingDigest": binding.digest,
+        "waitingSeq": waiting["seq"], "files": files });
+    let mut prospective = receipt.clone();
+    prospective["seq"] = json!(journal.events().len() + 1);
+    rr_writer_approved_with(journal, &binding, Some(&prospective))?;
+    Ok(receipt)
 }
 
 pub(super) fn rr_writer_receipt(
