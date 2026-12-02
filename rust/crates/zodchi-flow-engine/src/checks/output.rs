@@ -177,7 +177,12 @@ pub(super) fn read_review_output(
 ) -> io::Result<String> {
     let (mut bytes, clipped) = read_prefix(log)?;
     if clipped {
-        bytes.truncate(bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0));
+        bytes.truncate(
+            bytes
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |i| i + 1),
+        );
     }
     let text = clean(&String::from_utf8_lossy(&bytes));
     let excerpt = tail_text(&text, budget);
@@ -202,6 +207,49 @@ impl CheckBatch<'_> {
         log: &Path,
         clean: impl FnOnce(&str) -> String,
     ) -> Option<(String, bool)> {
+        let file = Self::open_failure_log(logs_root, log)?;
+        let (mut bytes, clipped) = read_prefix(file).ok()?;
+        if clipped {
+            bytes.truncate(128 * 1024);
+            bytes.truncate(
+                bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |i| i + 1),
+            );
+        }
+        let text = valid_failure_text(bytes)?;
+        Some((clean(&text), clipped))
+    }
+
+    pub fn failure_excerpt(
+        logs_root: &Path,
+        log: &Path,
+        budget: usize,
+        review: bool,
+        clean: impl FnOnce(&str) -> String,
+    ) -> Option<String> {
+        let file = Self::open_failure_log(logs_root, log)?;
+        if review {
+            let mut valid = false;
+            let excerpt = read_review_output(file, budget, |raw| {
+                let Some(text) = valid_failure_text(raw.as_bytes().to_vec()) else {
+                    return String::new();
+                };
+                valid = true;
+                clean(&text)
+            })
+            .ok()?;
+            return valid.then_some(excerpt);
+        }
+        let mut bytes = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut bytes).ok()?;
+        let text = valid_failure_text(bytes)?;
+        Some(tail_text(&clean(&text), budget))
+    }
+
+    fn open_failure_log(logs_root: &Path, log: &Path) -> Option<File> {
         use std::path::Component;
         if !logs_root.is_absolute() || !log.is_absolute() {
             return None;
@@ -255,25 +303,19 @@ impl CheckBatch<'_> {
         if !meta.is_file() || !single_link(&file, &meta) {
             return None;
         }
-        let (mut bytes, clipped) = read_prefix(file).ok()?;
-        if clipped {
-            bytes.truncate(128 * 1024);
-            bytes.truncate(
-                bytes
-                    .iter()
-                    .rposition(|byte| *byte == b'\n')
-                    .map_or(0, |i| i + 1),
-            );
-        }
-        let text = String::from_utf8(bytes).ok()?.replace("\r\n", "\n");
-        if text
-            .chars()
-            .any(|ch| ch == '\u{fffd}' || ch.is_control() && !matches!(ch, '\n' | '\t'))
-        {
-            return None;
-        }
-        Some((clean(&text), clipped))
+        Some(file)
     }
+}
+
+fn valid_failure_text(bytes: Vec<u8>) -> Option<String> {
+    let text = String::from_utf8(bytes).ok()?.replace("\r\n", "\n");
+    if text
+        .chars()
+        .any(|ch| ch == '\u{fffd}' || ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return None;
+    }
+    Some(text)
 }
 
 #[cfg(unix)]

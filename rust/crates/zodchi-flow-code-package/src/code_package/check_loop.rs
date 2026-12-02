@@ -1,6 +1,6 @@
 use super::*;
 
-const FIX_INSTRUCTION: &str = "Repair the candidate on the named tree using the attached evidence. Do not run builds or checks, change their policy, or alter protected or frozen scenarios. If the evidence points outside your writable scope, report it as blocked.";
+const FIX_INSTRUCTION: &str = "Repair the candidate on the named tree using the evidence below and check-failure.json. Do not run builds or checks, change their policy, or alter protected or frozen scenarios. If the evidence points outside your writable scope, report it as blocked.";
 
 pub(super) fn check_fix_choices(action: CheckFixAction) -> Vec<Choice> {
     let (name, argument) = match action {
@@ -207,6 +207,130 @@ fn screened_shape<'a>(
 }
 
 impl Run {
+    fn check_failure_prose(
+        &self,
+        result: &Value,
+        scrubber: &Scrubber,
+        budget: usize,
+        expert: bool,
+    ) -> String {
+        let mut places = self.private_places();
+        if let Some(checkout) = result["checkout"].as_str() {
+            places.push((checkout.to_string(), "<candidate>"));
+        }
+        let clean = |raw: &str| {
+            let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
+            let redacted = Scrubber::redact_lines(raw, &withheld);
+            let mut text = scrubber.text(&checks::sanitize(&redacted, &places), &places);
+            if raw.ends_with('\n') && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text
+        };
+        let evidence = result["evidence"].as_array().cloned().unwrap_or_default();
+        evidence
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row["exitCode"] != 0)
+            .map(|(i, row)| {
+                let name = clean(&checks::name(&evidence, i));
+                let exit: String = if row["exitCode"].is_null() {
+                    "none".into()
+                } else {
+                    row["exitCode"].to_string()
+                };
+                let output = row["log"]
+                    .as_str()
+                    .and_then(|path| {
+                        checks::CheckBatch::failure_excerpt(
+                            &self.journal.file("logs"),
+                            Path::new(path),
+                            budget,
+                            expert,
+                            clean,
+                        )
+                    })
+                    .unwrap_or_else(|| "[log unavailable]".into());
+                if expert {
+                    let command: String = clean(row["command"].as_str().unwrap_or(""))
+                        .chars()
+                        .take(512)
+                        .collect();
+                    format!("{name} exit {exit}\nCommand: {command}\n{output}")
+                } else {
+                    let note = row["note"]
+                        .as_str()
+                        .filter(|note| !note.is_empty())
+                        .map(|note| format!(" ({})", clean(note)))
+                        .unwrap_or_default();
+                    format!("{name} exit {exit}{note}\n```\n{output}\n```")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    fn check_fix_history(
+        &self,
+        history: &[(Option<String>, Value)],
+        direction: Option<&str>,
+    ) -> Result<String> {
+        let scrubber = Scrubber::new(&self.cfg)?;
+        let count: usize = history
+            .iter()
+            .map(|(_, result)| result["evidence"].as_array().map_or(0, Vec::len))
+            .sum();
+        let budget = (24 * 1024 / count.max(1)).min(4096);
+        let mut lines = Vec::new();
+        for (step, result) in history {
+            let mut places = self.private_places();
+            if let Some(checkout) = result["checkout"].as_str() {
+                places.push((checkout.to_string(), "<candidate>"));
+            }
+            let clean = |raw: &str| {
+                let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
+                let redacted = Scrubber::redact_lines(raw, &withheld);
+                scrubber.text(&checks::sanitize(&redacted, &places), &places)
+            };
+            if let Some(step) = step {
+                lines.push(clean(step));
+                if let Some(summary) = self
+                    .done(step)
+                    .and_then(|done| done["summary"].as_str().map(str::to_owned))
+                {
+                    lines.push(
+                        clean(&summary)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(512)
+                            .collect(),
+                    );
+                }
+            } else {
+                lines.push("Initial failed checks:".into());
+            }
+            lines.push(self.check_failure_prose(result, &scrubber, budget, true));
+        }
+        if let Some(direction) = direction {
+            let mut places = self.private_places();
+            if let Some(checkout) = history
+                .last()
+                .and_then(|(_, result)| result["checkout"].as_str())
+            {
+                places.push((checkout.to_string(), "<candidate>"));
+            }
+            let withheld: Vec<_> = scrubber.input_withholdings(direction).collect();
+            let redacted = Scrubber::redact_lines(direction, &withheld);
+            lines.push(format!(
+                "Owner direction: {}",
+                scrubber.text(&checks::sanitize(&redacted, &places), &places)
+            ));
+        }
+        Ok(lines.join("\n\n"))
+    }
+
     fn check_packet(
         &self,
         checkpoint: &str,
@@ -319,6 +443,7 @@ impl Run {
             })
             .cloned()
             .collect();
+        let mut history = vec![(None, res.clone())];
         let mut used = 0u32;
         let mut granted = 0u32;
         while res["ok"] != true {
@@ -409,9 +534,28 @@ impl Run {
                     .journal
                     .all("intent", &step, self.attempt(&step))
                     .is_empty();
+            let mut failure_text = String::new();
             let attachments = if recorded {
                 vec![]
             } else {
+                let scrubber = Scrubber::new(&self.cfg);
+                let scrubber = self.infra(&step, scrubber)?;
+                failure_text = format!(
+                    "{FIX_INSTRUCTION}\n\n{}",
+                    self.check_failure_prose(&res, &scrubber, 8 * 1024, false)
+                );
+                if let Some(direction) = grant.and_then(|event| event["fixDirection"].as_str()) {
+                    let mut places = self.private_places();
+                    if let Some(checkout) = res["checkout"].as_str() {
+                        places.push((checkout.to_string(), "<candidate>"));
+                    }
+                    let withheld: Vec<_> = scrubber.input_withholdings(direction).collect();
+                    let redacted = Scrubber::redact_lines(direction, &withheld);
+                    failure_text.push_str(&format!(
+                        "\n\nOwner direction: {}",
+                        scrubber.text(&checks::sanitize(&redacted, &places), &places)
+                    ));
+                }
                 let packet = self.check_packet(
                     &checkpoint,
                     &res,
@@ -429,7 +573,7 @@ impl Run {
                 &step,
                 n,
                 FIX,
-                vec![("failures", FIX_INSTRUCTION.into())],
+                vec![("failures", failure_text)],
                 attachments,
                 res["tree"].as_str(),
             )?;
@@ -439,6 +583,9 @@ impl Run {
             self.apply_step(&format!("apply {step}"), n, &fix)?;
             self.set_changed();
             let next = self.run_checks(&format!("{checks_step}.{f}"), n, None)?;
+            if next["ok"] != true {
+                history.push((Some(step.clone()), next.clone()));
+            }
             if self.args.budget().is_some()
                 && next["ok"] == false
                 && next["tree"].is_string()
@@ -517,9 +664,14 @@ impl Run {
                     .iter()
                     .any(|event| event["kind"] == "intent" && event["step"] == expert_step)
                     || self.done(&expert_step).is_some();
+                let mut failure_text = String::new();
                 let attachments = if recorded {
                     vec![]
                 } else {
+                    let built =
+                        self.check_fix_history(&history, answer["expertDirection"].as_str());
+                    failure_text =
+                        format!("{FIX_INSTRUCTION}\n\n{}", self.infra(&expert_step, built)?);
                     let packet = self.check_packet(
                         &checkpoint,
                         &res,
@@ -537,7 +689,7 @@ impl Run {
                     &expert_step,
                     n,
                     EXPERT_FIX,
-                    vec![("failures", FIX_INSTRUCTION.into())],
+                    vec![("failures", failure_text)],
                     attachments,
                     res["tree"].as_str(),
                     Some(&answer),
