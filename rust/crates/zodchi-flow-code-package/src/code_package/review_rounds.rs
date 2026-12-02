@@ -882,3 +882,10 @@ impl Run {
 )]
 #[path = "review_repair_plan.rs"]
 pub(super) mod review_repair_plan;
+
+#[allow(
+    dead_code,
+    reason = "the repair review record has no production caller until the opt-in round is wired"
+)]
+#[path = "review_repair_review.rs"]
+pub(super) mod review_repair_review;
