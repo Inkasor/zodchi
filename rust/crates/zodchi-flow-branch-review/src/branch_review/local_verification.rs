@@ -1,13 +1,44 @@
 use super::VERIFY_STEP;
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use zodchi_core::{
     config::Config,
     util::{fail, GatewayError, Result},
 };
 use zodchi_flow_engine::{
-    args, checks, git::Git, input_common, journal::Journal, verify::ProjectSettings,
+    checks::{self, CheckBatch, CheckOutcome, CommandEnvironment, ProjectPaths},
+    git::Git,
+    input_common,
+    journal::Journal,
+    verify::{self, Plan, ProjectSettings},
 };
+
+pub(super) fn prepare_pin(
+    git: &Git,
+    base: &str,
+    head: &str,
+    paths: &ProjectPaths,
+    checks: &[String],
+    verify: &[String],
+    dry_run: bool,
+) -> Result<Value> {
+    let unresolved_target = dry_run.then(|| "--target".to_string());
+    let commands = checks.iter().chain(verify).chain(&unresolved_target);
+    let (project, template) =
+        ProjectSettings::load_with_check_template(git, base, head, paths, commands)?;
+    if !dry_run {
+        checks::preflight()?;
+        checks::preflight_tools(&project.tools)?;
+    }
+    let mut pin = project.to_json();
+    pin["checks"] = json!(checks);
+    pin["verify"] = json!(verify);
+    pin["checkEnvTemplate"] = json!(template);
+    Ok(pin)
+}
 
 pub(super) fn verify_candidate(
     journal: &mut Journal,
@@ -31,57 +62,22 @@ pub(super) fn verify_candidate(
             .as_deref()
             .ok_or_else(|| GatewayError("The review has no repository.".into()))?,
     );
-    let plan = &run["localVerification"];
-    let fast = args::commands(plan.get("checks"), "checks").map_err(GatewayError)?;
-    let verify = args::commands(plan.get("verify"), "verify").map_err(GatewayError)?;
-    let project = ProjectSettings::from_json(plan)?;
-    let paths = checks::ProjectPaths::new(&cfg.home, &git)?;
-    let mut slot = checks::CheckSlot::acquire_for(&cfg.home, journal, step, attempt, &paths)?;
-    checks::reap_unended(journal)?;
+    let plan = Plan::from_branch_review_pin(&run["localVerification"])?;
+    let paths = ProjectPaths::new(&cfg.home, &git)?;
     let logs = journal.file(&format!("logs/verify-{attempt}"));
-    let batch = checks::CheckBatch {
-        step,
-        round: 1,
-        attempt,
-        tree,
-        head: Some(head),
-        logs: &logs,
-        limit: Duration::from_secs(3600),
-        environment: checks::CommandEnvironment {
-            repo: Some(&git.root),
-            extra: Some(&project.env),
-        },
-        checks: ("args.checks", &fast),
-        verify: ("args.verify", &verify),
-    };
-    let outcome = batch.run(&mut slot, journal, &paths, &project.cache, |staging| {
-        let snapshot = git.init_snapshot(staging)?;
-        snapshot.run(&[
-            "reset",
-            "--hard",
-            "--quiet",
-            "--no-recurse-submodules",
-            head,
-        ])?;
-        Ok(())
-    })?;
-    let (checkout, evidence) = match outcome {
-        checks::CheckOutcome::Finished { checkout, evidence } => (checkout, evidence),
-        checks::CheckOutcome::Unknown(why) => {
-            return fail(format!(
-                "{why}. Inspect the attempt before explicitly rerunning verify."
-            ))
-        }
-    };
-    let mut places = vec![
-        (
-            checkout.to_string_lossy().into_owned(),
-            "<verification-checkout>",
-        ),
-        (git.root.to_string_lossy().into_owned(), "<repo>"),
-        (cfg.home.to_string_lossy().into_owned(), "<zodchi-home>"),
-    ];
-    places.extend(paths.private_places());
+    let batch = candidate_batch(&git, head, tree, &logs, &plan, attempt);
+    let (outcome, used) = batch.run_admitted(
+        &cfg.home,
+        journal,
+        &paths,
+        &plan.project().cache,
+        Some(&plan),
+        (&[], &[]),
+        &[],
+        |staging| export_candidate(&git, head, staging),
+    )?;
+    let (checkout, evidence) = completed_checks(outcome)?;
+    let places = verification_places(&checkout, &git.root, &cfg.home, &paths, used.as_ref());
     let allowed: Vec<_> = run["reviewPolicy"]["forkWords"]
         .as_array()
         .into_iter()
@@ -108,6 +104,71 @@ pub(super) fn verify_candidate(
     journal
         .append(json!({ "kind": "done", "step": step, "attempt": attempt, "result": result }))?;
     Ok(result)
+}
+
+fn candidate_batch<'a>(
+    git: &'a Git,
+    head: &'a str,
+    tree: &'a str,
+    logs: &'a Path,
+    plan: &'a Plan,
+    attempt: u32,
+) -> CheckBatch<'a> {
+    CheckBatch {
+        step: VERIFY_STEP,
+        round: 1,
+        attempt,
+        tree,
+        head: Some(head),
+        logs,
+        limit: Duration::from_secs(3600),
+        environment: CommandEnvironment {
+            repo: Some(&git.root),
+            extra: Some(&plan.project().env),
+        },
+        checks: ("args.checks", &plan.checks),
+        verify: ("args.verify", &plan.verify),
+    }
+}
+
+fn export_candidate(git: &Git, head: &str, staging: &Path) -> Result<()> {
+    let snapshot = git.init_snapshot(staging)?;
+    snapshot.run(&[
+        "reset",
+        "--hard",
+        "--quiet",
+        "--no-recurse-submodules",
+        head,
+    ])?;
+    Ok(())
+}
+
+fn completed_checks(outcome: CheckOutcome) -> Result<(PathBuf, Vec<Value>)> {
+    match outcome {
+        CheckOutcome::Finished { checkout, evidence } => Ok((checkout, evidence)),
+        CheckOutcome::Unknown(why) => fail(format!(
+            "{why}. Inspect the attempt before explicitly rerunning verify."
+        )),
+    }
+}
+
+fn verification_places(
+    checkout: &Path,
+    repo: &Path,
+    home: &Path,
+    paths: &ProjectPaths,
+    used: Option<&[PathBuf; 2]>,
+) -> Vec<(String, &'static str)> {
+    let mut places = vec![
+        (
+            checkout.to_string_lossy().into_owned(),
+            "<verification-checkout>",
+        ),
+        (repo.to_string_lossy().into_owned(), "<repo>"),
+        (home.to_string_lossy().into_owned(), "<zodchi-home>"),
+    ];
+    verify::extend_check_places(&mut places, paths, used);
+    places
 }
 
 #[cfg(test)]

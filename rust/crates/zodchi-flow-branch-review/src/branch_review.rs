@@ -24,7 +24,7 @@ use zodchi_flow_engine::{
     package_source::Source,
     patch, review_contract,
     review_source::{self, DIFF_ARGS},
-    verify::{self, ProjectSettings},
+    verify,
     Exit,
 };
 
@@ -584,19 +584,9 @@ fn prepare(raw: &Value, require_workflow: ProjectGate, dry_run: bool) -> Result<
     let verify = args::commands(raw.get("verify"), "verify").map_err(GatewayError)?;
     let local_verification = if !checks.is_empty() || !verify.is_empty() {
         let paths = checks::ProjectPaths::new(&cfg.home, &git)?;
-        // An unresolved target keeps the conservative Windows tool list and skips the rustc
-        // host probe. The preview validates the committed settings without launching a toolchain.
-        let unresolved_target = dry_run.then(|| "--target".to_string());
-        let commands = checks.iter().chain(&verify).chain(&unresolved_target);
-        let project = ProjectSettings::load(&git, &base, &head, &paths, commands)?;
-        if !dry_run {
-            checks::preflight()?;
-            checks::preflight_tools(&project.tools)?;
-        }
-        let mut plan = project.to_json();
-        plan["checks"] = json!(checks);
-        plan["verify"] = json!(verify);
-        Some(plan)
+        Some(local_verification::prepare_pin(
+            &git, &base, &head, &paths, &checks, &verify, dry_run,
+        )?)
     } else {
         None
     };

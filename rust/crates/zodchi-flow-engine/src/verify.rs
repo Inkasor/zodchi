@@ -52,7 +52,18 @@ pub struct ProjectSettings {
 
 impl ProjectSettings {
     fn configured(value: &Value, cache: &Path) -> Result<Self> {
+        Self::configured_retaining(value, cache, None)
+    }
+
+    fn configured_retaining(
+        value: &Value,
+        cache: &Path,
+        template: Option<&mut BTreeMap<String, String>>,
+    ) -> Result<Self> {
         let mut settings = Self::from_json(value)?;
+        if let Some(template) = template {
+            *template = settings.env.clone();
+        }
         policy::expand_check_environment(&mut settings.env, cache)?;
         Ok(settings)
     }
@@ -89,9 +100,38 @@ impl ProjectSettings {
         paths: &ProjectPaths,
         commands: impl Iterator<Item = &'a String>,
     ) -> Result<Self> {
+        Self::load_retaining(git, base, head, paths, commands, None)
+    }
+
+    #[doc(hidden)]
+    pub fn load_with_check_template<'a>(
+        git: &Git,
+        base: &str,
+        head: &str,
+        paths: &ProjectPaths,
+        commands: impl Iterator<Item = &'a String>,
+    ) -> Result<(Self, BTreeMap<String, String>)> {
+        let mut template = BTreeMap::new();
+        let settings = Self::load_retaining(git, base, head, paths, commands, Some(&mut template))?;
+        Ok((settings, template))
+    }
+
+    fn load_retaining<'a>(
+        git: &Git,
+        base: &str,
+        head: &str,
+        paths: &ProjectPaths,
+        commands: impl Iterator<Item = &'a String>,
+        template: Option<&mut BTreeMap<String, String>>,
+    ) -> Result<Self> {
         match config_at(git, base)? {
             Some(value) => {
-                let mut settings = Self::configured(&value, &paths.cache)?;
+                let mut settings = match template {
+                    Some(template) => {
+                        Self::configured_retaining(&value, &paths.cache, Some(template))?
+                    }
+                    None => Self::configured(&value, &paths.cache)?,
+                };
                 settings.select_tools(
                     &value,
                     std::env::consts::OS,
@@ -188,6 +228,19 @@ pub struct Plan {
 }
 
 impl Plan {
+    #[doc(hidden)]
+    pub fn from_branch_review_pin(pin: &Value) -> Result<Self> {
+        let checks = args::commands(pin.get("checks"), "checks").map_err(GatewayError)?;
+        let verify = args::commands(pin.get("verify"), "verify").map_err(GatewayError)?;
+        let mut plan = Self::from_commands(Vec::new(), checks, verify);
+        plan.project = ProjectSettings::from_json(pin)?;
+        plan.check_env_template = pin
+            .get("checkEnvTemplate")
+            .map(|value| environment(Some(value), "checkEnvTemplate", None))
+            .transpose()?;
+        Ok(plan)
+    }
+
     #[doc(hidden)]
     pub fn project(&self) -> &ProjectSettings {
         &self.project
@@ -679,7 +732,8 @@ pub(crate) fn check_batch<'a>(
     }
 }
 
-fn extend_check_places(
+#[doc(hidden)]
+pub fn extend_check_places(
     places: &mut Vec<(String, &'static str)>,
     paths: &ProjectPaths,
     used: Option<&[PathBuf; 2]>,
