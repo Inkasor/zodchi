@@ -141,6 +141,1012 @@ pub(super) fn writer_worktree_path(git: &Git, head: &str, path: &str) -> Result<
     Ok(git.root.join(path))
 }
 
+pub(super) fn activate_tests_first(
+    git: &Git,
+    home: &Path,
+    journal: &mut Journal,
+    pending: &Value,
+    _args: &Args,
+) -> Result<Value> {
+    let ready = tests_first_red(git, home, journal, pending, true)?;
+    let red = ready["commit"].as_str().ok_or_else(red_error)?;
+    let mut run = pending.clone();
+    run["base"] = json!(red);
+    run["seed"] = json!(red);
+    run["isolated"] = json!(true);
+    run["inputs"]["args"]["base"] = json!(red);
+    run["inputs"]["args"]["isolated"] = json!(true);
+    let args = args::parse(&run["inputs"]["args"]).map_err(GatewayError)?;
+    let paths = checks::ProjectPaths::new(home, git)?;
+    let (policy, plan) = verify::levels::Policy::admit(git, red, red, &args, &paths)?
+        .ok_or_else(|| GatewayError("tests-first: managed verification is required".into()))?;
+    if !plan.setup.is_empty()
+        || !plan.checks.is_empty()
+        || !plan.verify.is_empty()
+        || !plan.full_local.is_empty()
+    {
+        checks::preflight()?;
+    }
+    checks::preflight_tools(&plan.project().tools)?;
+    run["verificationMode"] = json!(verify::levels::MODE);
+    run["verificationPlan"] = plan.to_json();
+    run["verificationPolicy"] = policy.pin();
+    run["testsFirstReceipt"]["state"] = json!("ready");
+    run["testsFirstReceipt"]["tree"] = ready["tree"].clone();
+    run["testsFirstReceipt"]["commit"] = ready["commit"].clone();
+    run["testsFirstReceipt"]["ref"] = ready["ref"].clone();
+    run["testsFirstReceipt"]["policyBlob"] = ready["policyBlob"].clone();
+    run["testsFirstReceipt"]["preparationSha256"] = ready["receiptSha256"].clone();
+    let staging = journal.file(&format!(".run-{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)?;
+    use std::io::Write;
+    file.write_all(
+        &serde_json::to_vec_pretty(&run).map_err(|error| GatewayError(error.to_string()))?,
+    )?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&staging, journal.file("run.json"))?;
+    let installed = journal.read_value("run.json").ok_or_else(red_error)?;
+    if installed != run {
+        return Err(red_error());
+    }
+    cut("tests-first activated");
+    Ok(run)
+}
+
+pub(super) fn verify_tests_first_ready(git: &Git, journal: &Journal, run: &Value) -> Result<()> {
+    let home = Config::new(None)?.home;
+    let id = run["runId"].as_str().ok_or_else(red_error)?;
+    let (mut copy, _) = Journal::open(&home, id)?;
+    copy.load_for_shutdown()?;
+    let ready = tests_first_red(git, &home, &mut copy, run, false)?;
+    let marker = &run["testsFirstReceipt"];
+    if marker["state"] != "ready"
+        || run["base"] != ready["commit"]
+        || run["seed"] != ready["commit"]
+        || marker["tree"] != ready["tree"]
+        || marker["commit"] != ready["commit"]
+        || marker["ref"] != ready["ref"]
+        || marker["policyBlob"] != ready["policyBlob"]
+        || marker["preparationSha256"] != ready["receiptSha256"]
+        || super::launch::tests_first_lifecycle::binding(journal)?.is_none()
+    {
+        return Err(red_error());
+    }
+    let args = args::parse(&run["inputs"]["args"]).map_err(GatewayError)?;
+    let paths = checks::ProjectPaths::new(&home, git)?;
+    let red = run["base"].as_str().ok_or_else(red_error)?;
+    verify::levels::Policy::from_run(git, red, red, run, &args, &paths)?
+        .ok_or_else(red_error)?;
+    Ok(())
+}
+
+pub(super) fn ordinary_mode(root: &Path, path: &str, expected: &str) -> Result<bool> {
+    let metadata = match std::fs::symlink_metadata(root.join(path)) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file()
+        || !args::preparation_ordinary_metadata(&metadata)
+        || !patch::no_links(root, path)
+    {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = metadata.permissions().mode() & 0o111 != 0;
+        Ok(executable == (expected == "100755"))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(matches!(expected, "100644" | "100755"))
+    }
+}
+
+pub(super) fn workspace_bytes(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(root.join(path)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn workspace_alias(root: &Path, path: &str) -> Result<bool> {
+    let mut directory = root.to_path_buf();
+    for part in path.split('/') {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let folded = part.to_lowercase();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name != part && name.to_lowercase() == folded {
+                return Ok(true);
+            }
+        }
+        directory.push(part);
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) if !args::preparation_ordinary_metadata(&metadata) => return Ok(true),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn skip_rust_text(text: &str, start: usize) -> std::result::Result<Option<usize>, ()> {
+    let bytes = text.as_bytes();
+    if bytes.get(start..start + 2) == Some(b"//") {
+        return Ok(Some(
+            start
+                + bytes[start..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .unwrap_or(bytes.len() - start),
+        ));
+    }
+    if bytes.get(start..start + 2) == Some(b"/*") {
+        let (mut depth, mut index) = (1usize, start + 2);
+        while index < bytes.len() {
+            if bytes.get(index..index + 2) == Some(b"/*") {
+                depth += 1;
+                index += 2;
+            } else if bytes.get(index..index + 2) == Some(b"*/") {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return Ok(Some(index));
+                }
+            } else {
+                index += 1;
+            }
+        }
+        return Err(());
+    }
+    let raw = if bytes.get(start) == Some(&b'r') {
+        Some(start + 1)
+    } else if matches!(bytes.get(start), Some(b'b' | b'c'))
+        && bytes.get(start + 1) == Some(&b'r')
+    {
+        Some(start + 2)
+    } else {
+        None
+    };
+    if let Some(mut end) = raw {
+        let hashes_start = end;
+        while bytes.get(end) == Some(&b'#') {
+            end += 1;
+        }
+        if bytes.get(end) == Some(&b'"') {
+            let hashes = end - hashes_start;
+            end += 1;
+            while end < bytes.len() {
+                if bytes[end] == b'"'
+                    && bytes
+                        .get(end + 1..end + 1 + hashes)
+                        .is_some_and(|suffix| suffix.iter().all(|byte| *byte == b'#'))
+                {
+                    return Ok(Some(end + 1 + hashes));
+                }
+                end += 1;
+            }
+            return Err(());
+        }
+    }
+    if bytes.get(start) == Some(&b'"') {
+        let mut index = start + 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => return Ok(Some(index + 1)),
+                _ => index += 1,
+            }
+        }
+        return Err(());
+    }
+    if bytes.get(start) == Some(&b'\'') {
+        let tail = text.get(start + 1..).ok_or(())?;
+        if let Some(ch) = tail.chars().next() {
+            let end = start + 1 + ch.len_utf8();
+            if bytes.get(end) == Some(&b'\'') {
+                return Ok(Some(end + 1));
+            }
+            if ch == '\\' {
+                let mut index = end + 1;
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    if bytes[index] == b'\'' {
+                        return Ok(Some(index + 1));
+                    }
+                    index += 1;
+                }
+                return Err(());
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn rust_trivia(text: &str, mut index: usize) -> std::result::Result<usize, ()> {
+    let bytes = text.as_bytes();
+    while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+        } else if bytes.get(index..index + 2) == Some(b"//")
+            || bytes.get(index..index + 2) == Some(b"/*")
+        {
+            index = skip_rust_text(text, index)?.ok_or(())?;
+        } else {
+            break;
+        }
+    }
+    Ok(index)
+}
+
+pub(super) fn inner_attributes(text: &str) -> Option<Vec<String>> {
+    let bytes = text.as_bytes();
+    let mut attributes = Vec::new();
+    let mut stack = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(next) = skip_rust_text(text, index).ok()? {
+            index = next;
+            continue;
+        }
+        if stack.is_empty() && bytes[index] == b'#' {
+            let bang = rust_trivia(text, index + 1).ok()?;
+            if bytes.get(bang) == Some(&b'!') {
+                let opening = rust_trivia(text, bang + 1).ok()?;
+                if bytes.get(opening) == Some(&b'[') {
+                    let mut nested = 1usize;
+                    let mut end = opening + 1;
+                    while end < bytes.len() && nested > 0 {
+                        if let Some(next) = skip_rust_text(text, end).ok()? {
+                            end = next;
+                        } else {
+                            match bytes[end] {
+                                b'[' => nested += 1,
+                                b']' => nested -= 1,
+                                _ => {}
+                            }
+                            end += 1;
+                        }
+                    }
+                    if nested != 0 {
+                        return None;
+                    }
+                    attributes.push(text.get(index..end)?.to_string());
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        match bytes[index] {
+            b'{' => stack.push(b'}'),
+            b'(' => stack.push(b')'),
+            b'[' => stack.push(b']'),
+            b'}' | b')' | b']' if stack.pop() != Some(bytes[index]) => return None,
+            _ => {}
+        }
+        index += 1;
+    }
+    stack.is_empty().then_some(attributes)
+}
+
+pub(super) fn red_error() -> GatewayError {
+    GatewayError("tests-first: red evidence is missing or inconsistent".into())
+}
+
+fn red_output(
+    git: &Git,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<&[u8]>,
+) -> Result<std::process::Output> {
+    let mut env = vec![
+        ("GIT_NO_REPLACE_OBJECTS", "1".into()),
+        ("GIT_NO_LAZY_FETCH", "1".into()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "".into()),
+        ("GIT_NAMESPACE", "".into()),
+        ("GIT_CONFIG_COUNT", "0".into()),
+        ("GIT_CONFIG_PARAMETERS", "".into()),
+        ("GIT_CONFIG_NOSYSTEM", "1".into()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
+        ("GIT_CONFIG_SYSTEM", "/dev/null".into()),
+    ];
+    if let Some(index) = index {
+        env.push(("GIT_INDEX_FILE", index.as_os_str().to_owned()));
+    }
+    git.output(args, &env, input).map_err(|_| red_error())
+}
+
+fn red_git(
+    git: &Git,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let output = red_output(git, args, index, input)?;
+    if !output.status.success() {
+        return Err(red_error());
+    }
+    Ok(output.stdout)
+}
+
+pub(super) fn red_entry(
+    git: &Git,
+    tree: &str,
+    path: &str,
+) -> Result<Option<(String, String, String)>> {
+    let bytes = red_git(
+        git,
+        &["--no-replace-objects", "ls-tree", "-z", tree, "--", path],
+        None,
+        None,
+    )?;
+    let mut found = None;
+    for row in bytes.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
+        let row = std::str::from_utf8(row).map_err(|_| red_error())?;
+        let (metadata, name) = row.split_once('\t').ok_or_else(red_error)?;
+        if name == path {
+            let fields: Vec<_> = metadata.split(' ').collect();
+            if fields.len() != 3 || found.is_some() {
+                return Err(red_error());
+            }
+            found = Some((
+                fields[0].to_string(),
+                fields[1].to_string(),
+                fields[2].to_string(),
+            ));
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn red_blob(git: &Git, tree: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let Some((mode, kind, oid)) = red_entry(git, tree, path)? else {
+        return Ok(None);
+    };
+    if kind != "blob" || !matches!(mode.as_str(), "100644" | "100755") {
+        return Err(red_error());
+    }
+    Ok(Some(red_git(
+        git,
+        &["--no-replace-objects", "cat-file", "blob", &oid],
+        None,
+        None,
+    )?))
+}
+
+pub(super) fn red_paths(git: &Git, tree: &str) -> Result<Vec<String>> {
+    let output = red_git(
+        git,
+        &["--no-replace-objects", "ls-tree", "-r", "-z", tree],
+        None,
+        None,
+    )?;
+    let mut paths = Vec::new();
+    for row in output.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
+        let separator = row.iter().position(|byte| *byte == b'\t').ok_or_else(red_error)?;
+        if let Ok(path) = std::str::from_utf8(&row[separator + 1..]) {
+            paths.push(path.to_string());
+        }
+    }
+    Ok(paths)
+}
+
+fn red_text(
+    git: &Git,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<&[u8]>,
+) -> Result<String> {
+    let bytes = red_git(git, args, index, input)?;
+    let text = String::from_utf8(bytes).map_err(|_| red_error())?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn red_value(journal: &Journal, name: &str, digest: &Value) -> Result<Value> {
+    let metadata = std::fs::symlink_metadata(journal.file(name)).map_err(|_| red_error())?;
+    if !metadata.is_file() || !args::preparation_ordinary_metadata(&metadata) {
+        return Err(red_error());
+    }
+    let text = journal.read_verified(name, digest).map_err(|_| red_error())?;
+    serde_json::from_str(&text).map_err(|_| red_error())
+}
+
+fn red_ref(git: &Git, reference: &str) -> Result<Option<String>> {
+    let symbolic = red_output(git, &["symbolic-ref", "-q", reference], None, None)?;
+    match symbolic.status.code() {
+        Some(0) => return fail("tests-first: red ref conflicts with its intent"),
+        Some(1) => {}
+        _ => return Err(red_error()),
+    }
+    let output = red_output(
+        git,
+        &["show-ref", "--verify", "--quiet", reference],
+        None,
+        None,
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(Some(red_text(
+            git,
+            &["show-ref", "--verify", "--hash", reference],
+            None,
+            None,
+        )?)),
+        Some(1) => {
+            let path = red_text(git, &["rev-parse", "--git-path", reference], None, None)?;
+            let path = Path::new(&path);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                git.root.join(path)
+            };
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(red_error()),
+            }
+        }
+        _ => Err(red_error()),
+    }
+}
+
+fn red_identity(line: &str) -> bool {
+    let Some((name, tail)) = line.rsplit_once('>') else {
+        return false;
+    };
+    let Some((name, address)) = name.split_once('<') else {
+        return false;
+    };
+    let fields: Vec<_> = tail.split_whitespace().collect();
+    !name.trim().is_empty()
+        && !address.is_empty()
+        && !line.chars().any(char::is_control)
+        && fields.len() == 2
+        && fields[0].bytes().all(|byte| byte.is_ascii_digit())
+        && fields[1].len() == 5
+        && matches!(fields[1].as_bytes()[0], b'+' | b'-')
+        && fields[1].as_bytes()[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn red_ident(git: &Git, variable: &str) -> Result<String> {
+    let env = [
+        ("GIT_NO_REPLACE_OBJECTS", "1".into()),
+        ("GIT_NO_LAZY_FETCH", "1".into()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "".into()),
+        ("GIT_NAMESPACE", "".into()),
+    ];
+    let output = git.output(&["var", variable], &env, None)?;
+    if !output.status.success() {
+        return Err(red_error());
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| red_error())?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn red_projection(
+    git: &Git,
+    parent: &str,
+    tree: &str,
+    changes: &Map<String, Value>,
+    pin: &Value,
+) -> Result<Value> {
+    for (path, image) in changes {
+        let entry = red_entry(git, tree, path)?.ok_or_else(red_error)?;
+        if entry.1 != "blob" || image["mode"] != entry.0 || image["blob"] != entry.2 {
+            return Err(red_error());
+        }
+    }
+    let diff = red_git(
+        git,
+        &[
+            "--no-replace-objects",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-r",
+            "-z",
+            parent,
+            tree,
+        ],
+        None,
+        None,
+    )?;
+    for path in diff.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+        let path = std::str::from_utf8(path).map_err(|_| red_error())?;
+        if !changes.contains_key(path) {
+            return Err(red_error());
+        }
+    }
+    for host in inline_hosts(&pin["manifest"]) {
+        let path = host["path"].as_str().ok_or_else(red_error)?;
+        let original = red_blob(git, parent, path)?.ok_or_else(red_error)?;
+        let updated = red_blob(git, tree, path)?.ok_or_else(red_error)?;
+        let original = std::str::from_utf8(&original).map_err(|_| red_error())?;
+        let updated = std::str::from_utf8(&updated).map_err(|_| red_error())?;
+        if !host_valid(&pin["manifest"], path, updated, original) {
+            return Err(red_error());
+        }
+    }
+    let mut frozen = Map::new();
+    for path in frozen_paths(&pin["manifest"]) {
+        let (mode, kind, blob) = red_entry(git, tree, &path)?.ok_or_else(red_error)?;
+        if kind != "blob" || !matches!(mode.as_str(), "100644" | "100755") {
+            return Err(red_error());
+        }
+        frozen.insert(path, json!({"mode": mode, "kind": kind, "blob": blob}));
+    }
+    Ok(json!({"frozen": frozen, "registrations": pin["manifest"]["registrations"]}))
+}
+
+pub(super) fn tests_first_red(
+    git: &Git,
+    home: &Path,
+    journal: &mut Journal,
+    run: &Value,
+    effects: bool,
+) -> Result<Value> {
+    let marker = &run["testsFirstReceipt"];
+    let parent = marker["parent"].as_str().ok_or_else(red_error)?;
+    if !matches!(parent.len(), 40 | 64)
+        || !parent.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(red_error());
+    }
+    let raw = &marker["preparationInput"];
+    let artifacts = marker["artifacts"]
+        .as_str()
+        .map(Path::new)
+        .ok_or_else(red_error)?;
+    let brief = raw["brief"].as_str().map(Path::new).ok_or_else(red_error)?;
+    let expected_artifacts = brief.parent().ok_or_else(red_error)?.join("artifacts");
+    if marker["version"] != 1
+        || run["isolated"] != true
+        || !raw["repo"]
+            .as_str()
+            .zip(run["repo"].as_str())
+            .is_some_and(|(input, saved)| Path::new(input) == Path::new(saved))
+        || raw["brief"] != run["inputs"]["brief"]
+        || raw["isolated"] != true
+        || !brief.is_absolute()
+        || !artifacts.is_absolute()
+        || artifacts != expected_artifacts.as_path()
+    {
+        return Err(red_error());
+    }
+    let mut effective = raw.clone();
+    effective
+        .as_object_mut()
+        .ok_or_else(red_error)?
+        .remove("testsFirst");
+    if marker["state"] == "ready" {
+        effective["base"] = marker["commit"].clone();
+    }
+    if effective != run["inputs"]["args"] {
+        return Err(red_error());
+    }
+    let mut bootstrap = run.clone();
+    let object = bootstrap.as_object_mut().ok_or_else(red_error)?;
+    for field in [
+        "base",
+        "seed",
+        "verificationMode",
+        "verificationPlan",
+        "verificationPolicy",
+    ] {
+        object.remove(field);
+    }
+    bootstrap["inputs"]["args"] = raw.clone();
+    bootstrap["inputs"]["args"]
+        .as_object_mut()
+        .ok_or_else(red_error)?
+        .remove("testsFirst");
+    bootstrap["testsFirstReceipt"]["state"] = json!("pending");
+    let saved_marker = bootstrap["testsFirstReceipt"]
+        .as_object_mut()
+        .ok_or_else(red_error)?;
+    for field in ["tree", "commit", "ref", "policyBlob", "preparationSha256"] {
+        saved_marker.remove(field);
+    }
+    let bootstrap_digest = sha256_hex(bootstrap.to_string());
+    let prepared_before = journal
+        .events()
+        .iter()
+        .any(|event| event["kind"] == "tests-first prepared");
+    if !prepared_before {
+        if journal.events().iter().any(|event| {
+            matches!(
+                event["kind"].as_str(),
+                Some("tests-first red intent" | "tests-first red ready")
+            )
+        }) {
+            return Err(red_error());
+        }
+        if !effects {
+            return Err(red_error());
+        }
+        let request = tests_first::Preparation {
+            raw,
+            git,
+            parent,
+            artifacts,
+            home,
+        };
+        tests_first::prepare(&request, journal)?;
+        cut("tests-first prepared");
+    }
+    let kinds = [
+        "tests-first admitted",
+        "tests-first execution intent",
+        "tests-first prepared",
+        "tests-first red intent",
+        "tests-first red ready",
+    ];
+    let rows: Vec<Value> = journal
+        .events()
+        .iter()
+        .filter(|event| {
+            event["kind"]
+                .as_str()
+                .is_some_and(|kind| kinds.contains(&kind))
+        })
+        .cloned()
+        .collect();
+    if rows.len() < 3
+        || rows.len() > kinds.len()
+        || rows.iter().zip(kinds).any(|(row, kind)| row["kind"] != kind)
+        || rows[0]["pinSha256"] != rows[1]["pinSha256"]
+        || rows[0]["pinSha256"] != rows[2]["pinSha256"]
+        || rows[0].get("receiptSha256").is_some()
+        || rows[1].get("receiptSha256").is_some()
+    {
+        return Err(red_error());
+    }
+    let pin = red_value(journal, "tests-first-pin.json", &rows[0]["pinSha256"])?;
+    let receipt = red_value(journal, "tests-first-receipt.json", &rows[2]["receiptSha256"])?;
+    let input_digest = args_digest(raw);
+    let parent_tree = red_text(
+        git,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            &format!("{parent}^{{tree}}"),
+        ],
+        None,
+        None,
+    )?;
+    let policy = red_entry(git, parent, verify::CONFIG)?.ok_or_else(red_error)?;
+    if policy.1 != "blob" || !matches!(policy.0.as_str(), "100644" | "100755") {
+        return Err(red_error());
+    }
+    if pin["version"] != 1
+        || pin["parent"] != parent
+        || pin["parentTree"] != parent_tree
+        || marker["parentTree"] != parent_tree
+        || pin["argsSha256"] != input_digest
+        || receipt["argsSha256"] != input_digest
+        || pin["manifest"] != raw["testsFirst"]
+        || receipt["status"] != "prepared"
+        || receipt["parent"] != parent
+        || receipt["parentTree"] != parent_tree
+        || receipt["pinSha256"] != rows[0]["pinSha256"]
+        || pin["policyBlob"] != policy.2
+        || receipt["policyBlob"] != policy.2
+        || receipt["interface"] != pin["manifest"]["interface"]["text"]
+        || !receipt["checks"].as_array().is_some_and(|checks| {
+            let static_rows: Vec<_> = checks
+                .iter()
+                .filter(|check| check["role"] == "static")
+                .collect();
+            static_rows.len() == 1 && static_rows[0]["inputTree"] == receipt["tree"]
+        })
+    {
+        return Err(red_error());
+    }
+    let changes = receipt["changes"].as_object().ok_or_else(red_error)?;
+    let mut expected = std::collections::BTreeSet::new();
+    for item in pin["manifest"]["frozen"].as_array().ok_or_else(red_error)? {
+        expected.insert(item["path"].as_str().ok_or_else(red_error)?.to_string());
+    }
+    for item in pin["manifest"]["registrations"].as_array().ok_or_else(red_error)? {
+        expected.insert(item["path"].as_str().ok_or_else(red_error)?.to_string());
+    }
+    if expected
+        != changes
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    {
+        return Err(red_error());
+    }
+    for (path, image) in changes {
+        if !image.as_object().is_some_and(|object| {
+            object.len() == 4
+                && ["prior", "blob", "mode", "text"]
+                    .iter()
+                    .all(|key| object.contains_key(*key))
+        }) {
+            return Err(red_error());
+        }
+        let prior = red_entry(git, parent, path)?;
+        let previous = prior.as_ref().map_or("absent", |entry| entry.2.as_str());
+        let mode = prior.as_ref().map_or("100644", |entry| entry.0.as_str());
+        let text = image["text"].as_str().ok_or_else(red_error)?;
+        let hash = red_text(
+            git,
+            &["hash-object", "--no-filters", "--stdin"],
+            None,
+            Some(text.as_bytes()),
+        )?;
+        if image["prior"] != previous
+            || image["mode"] != mode
+            || image["blob"] != hash
+            || !matches!(mode, "100644" | "100755")
+            || prior.as_ref().is_some_and(|entry| entry.1 != "blob")
+        {
+            return Err(red_error());
+        }
+    }
+    let id = run["runId"].as_str().ok_or_else(red_error)?;
+    if journal.dir.file_name().and_then(|name| name.to_str()) != Some(id) {
+        return Err(red_error());
+    }
+    let tree = receipt["tree"].as_str().ok_or_else(red_error)?;
+    let reference = format!("refs/zodchi/tests-first/{id}/red");
+    let intent = if let Some(intent) = rows.get(3) {
+        intent.clone()
+    } else {
+        if !effects {
+            return Err(red_error());
+        }
+        let author = red_ident(git, "GIT_AUTHOR_IDENT")?;
+        let committer = red_ident(git, "GIT_COMMITTER_IDENT")?;
+        if !red_identity(&author) || !red_identity(&committer) {
+            return Err(red_error());
+        }
+        let payload = format!("tree {tree}\nparent {parent}\nauthor {author}\ncommitter {committer}\n\nzodchi tests-first red {id}\n");
+        let oid = red_text(
+            git,
+            &["hash-object", "-t", "commit", "--stdin"],
+            None,
+            Some(payload.as_bytes()),
+        )?;
+        let intent = json!({"kind": "tests-first red intent", "runId": id, "receiptSha256": rows[2]["receiptSha256"], "bootstrapSha256": bootstrap_digest, "parent": parent, "tree": tree, "ref": reference, "payload": payload, "commit": oid});
+        journal.append(intent)?;
+        cut("tests-first red intent");
+        journal.events().last().cloned().ok_or_else(red_error)?
+    };
+    let payload = intent["payload"].as_str().ok_or_else(red_error)?;
+    let oid = intent["commit"].as_str().ok_or_else(red_error)?;
+    if oid.len() != parent.len()
+        || !oid
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(red_error());
+    }
+    let lines: Vec<_> = payload.lines().collect();
+    if lines.len() != 6
+        || lines[0] != format!("tree {tree}")
+        || lines[1] != format!("parent {parent}")
+        || !lines[2].strip_prefix("author ").is_some_and(red_identity)
+        || !lines[3].strip_prefix("committer ").is_some_and(red_identity)
+        || !lines[4].is_empty()
+        || lines[5] != format!("zodchi tests-first red {id}")
+        || !payload.ends_with('\n')
+    {
+        return Err(red_error());
+    }
+    if intent["runId"] != id
+        || intent["receiptSha256"] != rows[2]["receiptSha256"]
+        || intent["bootstrapSha256"] != bootstrap_digest
+        || intent["parent"] != parent
+        || intent["tree"] != tree
+        || intent["ref"] != reference
+        || red_text(
+            git,
+            &["hash-object", "-t", "commit", "--stdin"],
+            None,
+            Some(payload.as_bytes()),
+        )? != oid
+    {
+        return Err(red_error());
+    }
+    let ready_exists = rows.len() == 5;
+    let current_ref = red_ref(git, &reference).map_err(|error| {
+        if ready_exists {
+            red_error()
+        } else {
+            error
+        }
+    })?;
+    if current_ref.as_deref().is_some_and(|value| value != oid) {
+        return if ready_exists {
+            Err(red_error())
+        } else {
+            fail("tests-first: red ref conflicts with its intent")
+        };
+    }
+    if ready_exists && current_ref.is_none() {
+        return Err(red_error());
+    }
+    if !ready_exists && effects && current_ref.is_none() {
+        let mut attempt = 0u64;
+        let index = loop {
+            let directory =
+                journal.file(&format!("tests-first-red-{}-{attempt}", std::process::id()));
+            match std::fs::create_dir(&directory) {
+                Ok(()) => break directory.join("index"),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt = attempt.checked_add(1).ok_or_else(red_error)?;
+                }
+                Err(_) => return Err(red_error()),
+            }
+        };
+        red_git(git, &["read-tree", parent], Some(&index), None)?;
+        for (path, image) in changes {
+            let text = image["text"].as_str().ok_or_else(red_error)?;
+            let blob = red_text(
+                git,
+                &["hash-object", "-w", "--no-filters", "--stdin"],
+                None,
+                Some(text.as_bytes()),
+            )?;
+            if image["blob"] != blob {
+                return Err(red_error());
+            }
+            red_git(
+                git,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    image["mode"].as_str().ok_or_else(red_error)?,
+                    &blob,
+                    path,
+                ],
+                Some(&index),
+                None,
+            )?;
+        }
+        if red_text(git, &["write-tree"], Some(&index), None)? != tree {
+            return Err(red_error());
+        }
+        red_projection(git, parent, tree, changes, &pin)?;
+        let exists = red_output(
+            git,
+            &["--no-replace-objects", "cat-file", "-e", oid],
+            None,
+            None,
+        )?
+        .status
+        .success();
+        if exists {
+            if red_git(
+                git,
+                &["--no-replace-objects", "cat-file", "commit", oid],
+                None,
+                None,
+            )? != payload.as_bytes()
+            {
+                return Err(red_error());
+            }
+        } else {
+            if red_text(
+                git,
+                &["hash-object", "-w", "-t", "commit", "--stdin"],
+                None,
+                Some(payload.as_bytes()),
+            )? != oid
+            {
+                return Err(red_error());
+            }
+            cut("tests-first red object");
+        }
+        let zero = "0".repeat(oid.len());
+        let update = red_output(
+            git,
+            &["update-ref", "--no-deref", &reference, oid, &zero],
+            None,
+            None,
+        )?;
+        if !update.status.success() && red_ref(git, &reference)?.as_deref() != Some(oid) {
+            return fail("tests-first: red ref conflicts with its intent");
+        }
+        if update.status.success() {
+            cut("tests-first red ref");
+        }
+    }
+    if red_ref(git, &reference)?.as_deref() != Some(oid)
+        || red_git(
+            git,
+            &["--no-replace-objects", "cat-file", "commit", oid],
+            None,
+            None,
+        )? != payload.as_bytes()
+        || red_text(
+            git,
+            &[
+                "--no-replace-objects",
+                "rev-parse",
+                &format!("{oid}^{{tree}}"),
+            ],
+            None,
+            None,
+        )? != tree
+    {
+        return Err(red_error());
+    }
+    let projection = red_projection(git, parent, tree, changes, &pin)?;
+    let red_policy = red_entry(git, oid, verify::CONFIG)?.ok_or_else(red_error)?.2;
+    let ready = if ready_exists {
+        let ready = rows[4].clone();
+        if ready["intentSeq"] != intent["seq"]
+            || ready["receiptSha256"] != rows[2]["receiptSha256"]
+            || ready["parent"] != parent
+            || ready["commit"] != oid
+            || ready["tree"] != tree
+            || ready["ref"] != reference
+            || ready["policyBlob"] != red_policy
+            || ready["projection"] != projection
+        {
+            return Err(red_error());
+        }
+        ready
+    } else {
+        if !effects {
+            return Err(red_error());
+        }
+        let ready = json!({"kind": "tests-first red ready", "intentSeq": intent["seq"], "receiptSha256": rows[2]["receiptSha256"], "parent": parent, "commit": oid, "tree": tree, "ref": reference, "policyBlob": red_policy, "projection": projection});
+        journal.append(ready)?;
+        cut("tests-first red ready");
+        journal.events().last().cloned().ok_or_else(red_error)?
+    };
+    Ok(ready)
+}
+
 impl Run {
     pub(super) fn stop_blocked<T>(&mut self, step: &str, round: u32, patch: &Patch) -> Step<T> {
         self.out.insert(
@@ -292,6 +1298,13 @@ impl Run {
             extra.push((
                 "previous-package.json".into(),
                 self.history.to_string().into_bytes(),
+            ));
+        }
+        let binding = super::launch::tests_first_lifecycle::binding(&self.journal);
+        if let Some(binding) = self.infra(step, binding)? {
+            extra.push((
+                super::launch::tests_first_lifecycle::INTERFACE_NAME.into(),
+                binding.interface.into_bytes(),
             ));
         }
         if self.args.agent && expert.is_none() && !step.starts_with("privacy revise ") {

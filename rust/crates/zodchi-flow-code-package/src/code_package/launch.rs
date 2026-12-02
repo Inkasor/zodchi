@@ -40,6 +40,51 @@ pub(crate) fn start_run(
     let allowances = package_args
         .as_object_mut()
         .and_then(|args| args.remove("allowInputLines"));
+    let tests_first = package_args.get("testsFirst").is_some();
+    if tests_first {
+        if package_args.get("isolated").is_none() {
+            package_args["isolated"] = json!(true);
+        }
+        let (preparation_args, _) = match args::parse_for_preparation(&package_args) {
+            Ok(parsed) => parsed,
+            Err(why) => return Ok(refused(&label, None, why)),
+        };
+        if !preparation_args.isolated {
+            return Ok(refused(
+                &label,
+                Some(preparation_args.mode()),
+                "tests-first: isolated mode is required".into(),
+            ));
+        }
+        if preparation_args.wave
+            || package_args.get("sourceRun").is_some()
+            || matches!(mode, StartMode::Child(_))
+        {
+            return Ok(refused(
+                &label,
+                Some(preparation_args.mode()),
+                "tests-first: source runs and waves are not supported".into(),
+            ));
+        }
+        if dry_run {
+            return Ok(refused(
+                &label,
+                Some(preparation_args.mode()),
+                "tests-first: dry run does not prepare a red tree".into(),
+            ));
+        }
+        let repo = std::path::absolute(&preparation_args.repo)?;
+        let brief = std::path::absolute(&preparation_args.brief)?;
+        package_args["repo"] = json!(claims::norm(&repo.display().to_string())?);
+        package_args["brief"] = json!(claims::norm(&brief.display().to_string())?);
+    }
+    let preparation_input = tests_first.then(|| package_args.clone());
+    if tests_first {
+        package_args
+            .as_object_mut()
+            .expect("parsed args")
+            .remove("testsFirst");
+    }
     let mut args = match args::parse(&package_args) {
         Ok(a) => a,
         Err(why) => return Ok(refused(&label, None, why)),
@@ -103,6 +148,13 @@ pub(crate) fn start_run(
         },
         None => target_tip.clone(),
     };
+    if tests_first && base != target_tip {
+        return Ok(refused(
+            &label,
+            Some(args.mode()),
+            "tests-first: base must be the admitted branch tip".into(),
+        ));
+    }
     if let Err(error) = require_workflow(&git, &base, WORKFLOW) {
         return Ok(refused(&label, Some(args.mode()), error.0));
     }
@@ -169,7 +221,11 @@ pub(crate) fn start_run(
         Some(1) => return Ok(refused(&label, Some(args.mode()), format!("{} does not ignore .agent-tmp/, so the gateway would refuse this package's calls. Add \".agent-tmp/\" to its .gitignore and commit it first.", args.repo))),
         _ => return Ok(refused(&label, Some(args.mode()), "Git could not check the ignore rules of the repository.".into())),
     }
-    let dirty = git.dirty()?;
+    let dirty = if tests_first {
+        Git::with_preview(|| git.dirty())?
+    } else {
+        git.dirty()?
+    };
     let overlap: Vec<String> = dirty
         .iter()
         .filter(|d| {
@@ -300,6 +356,116 @@ pub(crate) fn start_run(
     };
     let screening = json!({ "brief": "screened", "files": "screened", "agentWorkspace": args.agent.then_some("not screened") });
     let is_child = matches!(mode, StartMode::Child(_));
+    if let Some(preparation_input) = preparation_input {
+        let check_paths = checks::ProjectPaths::new(&cfg.home, &git)?;
+        let places = private_places(
+            &cfg,
+            &args,
+            &journal::flows_dir(&cfg.home).join(&id),
+            &check_paths,
+            &browser,
+        );
+        let interface = preparation_input["testsFirst"]["interface"]["text"]
+            .as_str()
+            .unwrap_or("");
+        if !scrubber.input_matches(interface).is_empty()
+            || !interface.lines().eq(scrubber.text(interface, &places).split('\n'))
+            || input_attachment(interface, &places) != interface.as_bytes()
+        {
+            return Ok(refused(
+                &label,
+                Some(args.mode()),
+                "tests-first: interface cannot be delivered unchanged".into(),
+            ));
+        }
+        let artifacts = Path::new(&args.brief)
+            .parent()
+            .ok_or_else(|| GatewayError("tests-first: invalid manifest".into()))?
+            .join("artifacts");
+        let request = tests_first::Preparation {
+            raw: &preparation_input,
+            git: &git,
+            parent: &base,
+            artifacts: &artifacts,
+            home: &cfg.home,
+        };
+        if let Err(error) = tests_first::admit(&request) {
+            return Ok(refused(&label, Some(args.mode()), error.0));
+        }
+        let parent_tree = git.rev(&format!("{base}^{{tree}}"))?;
+        let mut inputs = json!({
+            "args": package_args, "argsSha256": args_digest(raw), "brief": args.brief,
+            "briefSha256": sha256_hex(&brief), "reviewMd": review_md.is_some(),
+        });
+        if let Some(receipts) = allowances {
+            inputs["allowInputLines"] = json!(receipts);
+        }
+        let pending = json!({
+            "runId": id, "workflow": WORKFLOW, "version": VERSION, "mode": args.mode(),
+            "patchSchema": 2, "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
+            "repo": args.repo, "branch": branch, "isolated": true,
+            "history": history, "priorWriters": prior_writers, "screening": screening,
+            "automaticReviewContextVersion": 1, "reviewGapContextVersion": 1,
+            "automaticReviewContext": automatic_context, "inputs": inputs,
+            "pair": { (args.writer_role()): writer.to_json(), "reviewer": reviewer.to_json(), "skipped": skipped },
+            "reviewContext": args.review_context, "browser": browser,
+            "policy": { "rounds": args.rounds, "fixes": args.fixes, "protected": args::BUILTIN_PROTECTED,
+                "protect": args.protect, "allowCheckChanges": args.allow_check_changes,
+                "extendClaim": args.extend_claim, "checkTimeoutMin": args.check_timeout_min,
+                "continuations": args.continuations, "executors": executors,
+                "checksEnvironment": "exported candidate tree, reduced environment" },
+            "testsFirstReceipt": { "version": 1, "state": "pending", "parent": base,
+                "parentTree": parent_tree, "preparationInput": preparation_input,
+                "artifacts": artifacts },
+        });
+        let mut journal = Journal::create(&cfg.home, &id, &pending)?;
+        cut("tests-first bootstrap");
+        journal.write_text("brief.md", &brief)?;
+        if let Some(text) = &review_md {
+            journal.write_text("REVIEW.base.md", text)?;
+        }
+        journal.write_text("initialized", "1\n")?;
+        if let Err(error) = restore_child_context(&journal, &pending, &git, &id) {
+            let mut exit = refused(&label, Some(args.mode()), error.0);
+            exit.result["runId"] = json!(id);
+            exit.result["next"] =
+                json!(format!("Resume with zodchi flow code-package --resume {id}."));
+            return Ok(exit);
+        }
+        if let StartMode::Detached(launch) = mode {
+            return launch(&journal, &id);
+        }
+        let lock = journal.lock()?;
+        journal.load()?;
+        let saved = journal.read_value("run.json").ok_or_else(|| {
+            GatewayError("tests-first: red evidence is missing or inconsistent".into())
+        })?;
+        let run = match tests_first_lifecycle::activate(&git, &cfg.home, &mut journal, &saved, &args)
+        {
+            Ok(run) => run,
+            Err(error) => {
+                let mut exit = refused(&label, Some(args.mode()), error.0);
+                exit.result["runId"] = json!(id);
+                exit.result["next"] =
+                    json!(format!("Resume with zodchi flow code-package --resume {id}."));
+                return Ok(exit);
+            }
+        };
+        let verified = tests_first_lifecycle::verify_ready(&git, &journal, &run)
+            .and_then(|()| restore_child_context(&journal, &run, &git, &id));
+        if let Err(error) = verified {
+            let mut exit = refused(&label, Some(args.mode()), error.0);
+            exit.result["runId"] = json!(id);
+            exit.result["next"] =
+                json!(format!("Resume with zodchi flow code-package --resume {id}."));
+            return Ok(exit);
+        }
+        let active_args = args::parse(&run["inputs"]["args"]).map_err(GatewayError)?;
+        let machine = Run::new(id, active_args, cfg, git, journal, &run, brief, review_md)?;
+        let exit = machine.machine();
+        drop(lock);
+        return exit;
+    }
     let explicit = if dry_run {
         None
     } else {
@@ -476,6 +642,9 @@ pub(super) fn restore_child_context(
     id: &str,
 ) -> Result<()> {
     let inputs = &run["inputs"];
+    if run.get("testsFirstReceipt").is_some() {
+        return super::worktree::tests_first_context(journal, run, git);
+    }
     let brief_path = inputs["brief"]
         .as_str()
         .ok_or_else(|| GatewayError(format!("Run {id} has no brief path in its run.json.")))?;
@@ -569,21 +738,91 @@ fn record_manual_rerun(journal: &mut Journal, run: &Value, step: &str) -> Result
 /// step the run stopped at, to run it again under a new key.
 pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Exit> {
     let home = Config::new(None).map(|c| c.home)?;
-    let (mut journal, run) = Journal::open(&home, id)?;
+    let (mut journal, mut run) = Journal::open(&home, id)?;
     if run["workflow"] != json!(WORKFLOW) || run["version"] != json!(VERSION) {
         return Err(GatewayError(format!(
             "Run {id} is {} v{}; this engine runs {WORKFLOW} v{VERSION}.",
             run["workflow"], run["version"]
         )));
     }
-    let raw = run["inputs"]["args"].clone();
-    if let Some(g) = given {
-        if !args_match(&run["inputs"], g) {
-            return Err(GatewayError(format!("The args differ from those run {id} started with; resume without --args, or start a new run.")));
-        }
+    if run.get("testsFirstReceipt").is_none()
+        && given.is_some_and(|value| !args_match(&run["inputs"], value))
+    {
+        return Err(GatewayError(format!("The args differ from those run {id} started with; resume without --args, or start a new run.")));
     }
     let lock = journal.lock()?;
     journal.load()?;
+    let lifecycle = journal.events().iter().any(|event| {
+        event["kind"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("tests-first "))
+    });
+    if run.get("testsFirstReceipt").is_some() || lifecycle {
+        run = journal.read_value("run.json").ok_or_else(|| {
+            GatewayError("tests-first: red evidence is missing or inconsistent".into())
+        })?;
+        if run.get("testsFirstReceipt").is_none() {
+            let mut exit = refused(
+                run["inputs"]["args"]["label"].as_str().unwrap_or(""),
+                run["mode"].as_str(),
+                "tests-first: red evidence is missing or inconsistent".into(),
+            );
+            exit.result["runId"] = json!(id);
+            exit.result["next"] =
+                json!(format!("Resume with zodchi flow code-package --resume {id}."));
+            return Ok(exit);
+        }
+        if given.is_some_and(|value| !args_match(&run["inputs"], value)) {
+            return Err(GatewayError(format!("The args differ from those run {id} started with; resume without --args, or start a new run.")));
+        }
+        let repo = run["repo"]
+            .as_str()
+            .filter(|repo| Path::new(repo).is_absolute())
+            .ok_or_else(|| {
+                GatewayError("tests-first: red evidence is missing or inconsistent".into())
+            })?;
+        let git = Git::new(Path::new(repo));
+        if run["testsFirstReceipt"]["state"] == "pending" {
+            if rerun.is_some() {
+                return Err(GatewayError(
+                    "tests-first: resume red activation without --rerun".into(),
+                ));
+            }
+            let outcome = (|| -> Result<Value> {
+                restore_child_context(&journal, &run, &git, id)?;
+                let args = args::parse(&run["inputs"]["args"]).map_err(GatewayError)?;
+                tests_first_lifecycle::activate(&git, &home, &mut journal, &run, &args)
+            })();
+            run = match outcome {
+                Ok(run) => run,
+                Err(error) => {
+                    let mut exit = refused(
+                        run["inputs"]["args"]["label"].as_str().unwrap_or(""),
+                        run["mode"].as_str(),
+                        error.0,
+                    );
+                    exit.result["runId"] = json!(id);
+                    exit.result["next"] =
+                        json!(format!("Resume with zodchi flow code-package --resume {id}."));
+                    return Ok(exit);
+                }
+            };
+        }
+        let verified = tests_first_lifecycle::verify_ready(&git, &journal, &run)
+            .and_then(|()| restore_child_context(&journal, &run, &git, id));
+        if let Err(error) = verified {
+            let mut exit = refused(
+                run["inputs"]["args"]["label"].as_str().unwrap_or(""),
+                run["mode"].as_str(),
+                error.0,
+            );
+            exit.result["runId"] = json!(id);
+            exit.result["next"] =
+                json!(format!("Resume with zodchi flow code-package --resume {id}."));
+            return Ok(exit);
+        }
+    }
+    let raw = run["inputs"]["args"].clone();
     // The repository is the one the run pinned (an absolute path), whatever folder the resume is started from.
     let mut pinned = raw.clone();
     let Some(repo) = run["repo"]
@@ -604,7 +843,11 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
         }
         let exit = finish_result(&mut journal, &args, id, done);
         drop(lock);
-        return automatic_branch::finish(&home, &run, id, exit?);
+        return if run.get("testsFirstReceipt").is_some() {
+            exit
+        } else {
+            automatic_branch::finish(&home, &run, id, exit?)
+        };
     }
     if let Some(step) = rerun {
         record_manual_rerun(&mut journal, &run, step)?;
@@ -646,7 +889,11 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     )?;
     let exit = r.machine();
     drop(lock);
-    automatic_branch::finish(&home, &run, id, exit?)
+    if run.get("testsFirstReceipt").is_some() {
+        exit
+    } else {
+        automatic_branch::finish(&home, &run, id, exit?)
+    }
 }
 
 impl Run {
@@ -748,6 +995,247 @@ impl Run {
             exec: vec![],
             step: "gate".into(),
         })
+    }
+}
+
+pub(super) mod tests_first_lifecycle {
+    use super::super::{
+        json, patch, Args, GatewayError, Git, Halt, Journal, Patch, Path, Result, Run, Step, Value,
+    };
+
+    pub(in crate::code_package) const INTERFACE_NAME: &str = "tests-first-interface.txt";
+    #[allow(dead_code, reason = "the lifecycle interface defines the legacy refusal")]
+    pub(in crate::code_package) const LEGACY_REFUSAL: &str =
+        "tests-first: legacy apply does not accept a tests-first run";
+
+    pub(in crate::code_package) struct RedBinding {
+        pub(in crate::code_package) ready: Value,
+        pub(in crate::code_package) interface: String,
+    }
+
+    pub(super) fn activate(
+        git: &Git,
+        home: &Path,
+        journal: &mut Journal,
+        pending: &Value,
+        args: &Args,
+    ) -> Result<Value> {
+        super::super::writer_dispatch::activate_tests_first(git, home, journal, pending, args)
+    }
+
+    pub(super) fn verify_ready(git: &Git, journal: &Journal, run: &Value) -> Result<()> {
+        super::super::writer_dispatch::verify_tests_first_ready(git, journal, run)
+    }
+
+    pub(in crate::code_package) fn binding(journal: &Journal) -> Result<Option<RedBinding>> {
+        let kinds = [
+            "tests-first admitted",
+            "tests-first execution intent",
+            "tests-first prepared",
+            "tests-first red intent",
+            "tests-first red ready",
+        ];
+        let rows: Vec<_> = journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kinds.contains(&kind))
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let inconsistent =
+            || GatewayError("tests-first: red evidence is missing or inconsistent".into());
+        if rows.len() != kinds.len()
+            || rows
+                .iter()
+                .zip(kinds)
+                .any(|(row, kind)| row["kind"] != kind)
+            || rows[0]["pinSha256"] != rows[1]["pinSha256"]
+            || rows[0]["pinSha256"] != rows[2]["pinSha256"]
+        {
+            return Err(inconsistent());
+        }
+        let pin_text = journal
+            .read_verified("tests-first-pin.json", &rows[0]["pinSha256"])
+            .map_err(|_| inconsistent())?;
+        let receipt_text = journal
+            .read_verified("tests-first-receipt.json", &rows[2]["receiptSha256"])
+            .map_err(|_| inconsistent())?;
+        let pin: Value = serde_json::from_str(&pin_text).map_err(|_| inconsistent())?;
+        let receipt: Value = serde_json::from_str(&receipt_text).map_err(|_| inconsistent())?;
+        let interface = receipt["interface"].as_str().ok_or_else(inconsistent)?;
+        if receipt["status"] != "prepared"
+            || receipt["pinSha256"] != rows[0]["pinSha256"]
+            || receipt["interface"] != pin["manifest"]["interface"]["text"]
+        {
+            return Err(inconsistent());
+        }
+        Ok(Some(RedBinding {
+            ready: (*rows[4]).clone(),
+            interface: interface.to_string(),
+        }))
+    }
+
+    pub(in crate::code_package) fn manifest(journal: &Journal) -> Result<Option<Value>> {
+        if binding(journal)?.is_none() {
+            return Ok(None);
+        }
+        let admitted = journal
+            .events()
+            .iter()
+            .find(|event| event["kind"] == "tests-first admitted")
+            .ok_or_else(|| {
+                GatewayError("tests-first: red evidence is missing or inconsistent".into())
+            })?;
+        let text = journal.read_verified("tests-first-pin.json", &admitted["pinSha256"])?;
+        let pin: Value = serde_json::from_str(&text).map_err(|_| {
+            GatewayError("tests-first: red evidence is missing or inconsistent".into())
+        })?;
+        Ok(Some(pin["manifest"].clone()))
+    }
+
+    impl Run {
+        pub(in crate::code_package) fn stop_tests_first_freeze<T>(
+            &mut self,
+            step: &str,
+            reason: String,
+        ) -> Step<T> {
+            let attempt = self.attempt(step);
+            let red = binding(&self.journal).and_then(|value| {
+                value.ok_or_else(|| {
+                    GatewayError("tests-first: red evidence is missing or inconsistent".into())
+                })
+            });
+            let red = self.infra(step, red)?;
+            let ready_seq = red.ready["seq"].clone();
+            let rows: Vec<_> = self
+                .journal
+                .events()
+                .iter()
+                .filter(|row| {
+                    row["kind"] == "tests-first freeze refused"
+                        && row["step"] == step
+                        && row["attempt"] == attempt
+                })
+                .cloned()
+                .collect();
+            if rows.len() > 1
+                || rows.first().is_some_and(|row| {
+                    row["red"] != self.seed
+                        || row["readySeq"] != ready_seq
+                        || row["reason"] != reason
+                })
+            {
+                return self.infra(
+                    step,
+                    Err(GatewayError(
+                        "tests-first: red evidence is missing or inconsistent".into(),
+                    )),
+                );
+            }
+            if rows.is_empty() {
+                let recorded = self.journal.append(json!({
+                    "kind": "tests-first freeze refused", "step": step,
+                    "attempt": attempt, "red": self.seed, "readySeq": ready_seq, "reason": reason,
+                }));
+                self.infra(step, recorded)?;
+            }
+            self.out.remove("candidate");
+            self.out
+                .insert("stoppedAt".into(), json!("tests-first freeze"));
+            self.out.insert("refused".into(), json!(reason));
+            Err(Halt)
+        }
+
+        pub(in crate::code_package) fn check_tests_first_patch(
+            &mut self,
+            step: &str,
+            patch: &Patch,
+        ) -> Step<()> {
+            self.check_tests_first_patch_impl(step, patch)
+        }
+
+        pub(in crate::code_package) fn check_tests_first_plan(
+            &mut self,
+            step: &str,
+            plan: &patch::Plan,
+        ) -> Step<()> {
+            self.check_tests_first_plan_impl(step, plan)
+        }
+
+        pub(in crate::code_package) fn check_tests_first_writer_workspace(
+            &mut self,
+            step: &str,
+            root: &Path,
+        ) -> Step<()> {
+            self.check_tests_first_writer_workspace_impl(step, root)
+        }
+
+        pub(in crate::code_package) fn guard_tests_first_candidate(
+            &self,
+            git: &Git,
+            tree: &str,
+        ) -> Result<()> {
+            self.guard_tests_first_candidate_impl(git, tree)
+        }
+
+        pub(in crate::code_package) fn check_tests_first_tree(
+            &mut self,
+            step: &str,
+            tree: Option<&str>,
+        ) -> Step<()> {
+            let pin = manifest(&self.journal);
+            if self.infra(step, pin)?.is_none() {
+                return Ok(());
+            }
+            let result = match tree {
+                Some(tree) if !tree.is_empty() => self.guard_tests_first_candidate(&self.git, tree),
+                _ => Err(GatewayError(
+                    "tests-first: red evidence is missing or inconsistent".into(),
+                )),
+            };
+            match result {
+                Err(error)
+                    if error.0.starts_with("tests-first: frozen path changed:")
+                        || error
+                            .0
+                            .starts_with("tests-first: pinned registration changed:") =>
+                {
+                    self.stop_tests_first_freeze(step, error.0)
+                }
+                other => self.infra(step, other),
+            }
+        }
+
+        pub(in crate::code_package) fn check_tests_first_commit(
+            &mut self,
+            step: &str,
+            commit: Option<&str>,
+            tree: &str,
+        ) -> Step<()> {
+            let pin = manifest(&self.journal);
+            if self.infra(step, pin)?.is_none() {
+                return Ok(());
+            }
+            self.check_tests_first_tree(step, Some(tree))?;
+            if let Some(commit) = commit {
+                let actual = self.git.rev(&format!("{commit}^{{tree}}"));
+                let actual = self.infra(step, actual)?;
+                if actual != tree {
+                    return self.infra(
+                        step,
+                        Err(GatewayError(
+                            "tests-first: commit tree does not match the checked tree".into(),
+                        )),
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 

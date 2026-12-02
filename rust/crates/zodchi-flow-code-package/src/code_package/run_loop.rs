@@ -540,7 +540,12 @@ impl Run {
                         .get("branchAdmission")
                         .is_none_or(|pin| pin["mode"] != "grouped")
                 {
-                    self.out.insert("application".into(), json!({ "status": "pending", "command": format!("zodchi flow apply {}", self.id) }));
+                    let binding = super::launch::tests_first_lifecycle::binding(&self.journal);
+                    if self.infra("application", binding)?.is_some() {
+                        self.out.insert("application".into(), json!({ "status": "pending", "message": "This tests-first candidate requires a receipt-aware package landing command." }));
+                    } else {
+                        self.out.insert("application".into(), json!({ "status": "pending", "command": format!("zodchi flow apply {}", self.id) }));
+                    }
                 }
                 return Ok(());
             }

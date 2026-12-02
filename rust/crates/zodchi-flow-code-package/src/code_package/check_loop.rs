@@ -1003,14 +1003,17 @@ impl Run {
         round: u32,
         full_tree: Option<&str>,
     ) -> Step<Value> {
-        self.run_checks_inner(
+        let result = self.run_checks_inner(
             step,
             round,
             review_repair_checks::CheckTarget::Legacy(full_tree),
-        )
+        )?;
+        self.check_tests_first_tree(step, result["tree"].as_str())?;
+        Ok(result)
     }
 
     pub(super) fn run_draft_checks(&mut self, step: &str, round: u32, tree: &str) -> Step<Value> {
+        self.check_tests_first_tree(step, Some(tree))?;
         self.run_checks_inner(step, round, review_repair_checks::CheckTarget::Draft(tree))
     }
 

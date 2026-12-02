@@ -73,9 +73,23 @@ fn command(repo: &Path, program: &Path) -> Command {
         "ProgramFiles",
         "ProgramFiles(x86)",
         "ProgramW6432",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_HOME",
     ] {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);
+        }
+    }
+    // A scenario whose checks start the real rustfmt or cargo finds the toolchain through the caller's
+    // Rust installation, not through the private home below.
+    if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+        let home = Path::new(&home);
+        if env::var_os("RUSTUP_HOME").is_none() {
+            command.env("RUSTUP_HOME", home.join(".rustup"));
+        }
+        if env::var_os("CARGO_HOME").is_none() {
+            command.env("CARGO_HOME", home.join(".cargo"));
         }
     }
     // The engine appends every Git start of the scenario to this file.

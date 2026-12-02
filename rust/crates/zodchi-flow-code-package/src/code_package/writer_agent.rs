@@ -837,6 +837,7 @@ impl Run {
                         }
                     }));
                     if !(same_turn && prior["result"]["status"] == "done") {
+                        self.check_tests_first_writer_workspace(&turn, &root)?;
                         match Git::with_preview(|| {
                             agent::changes(&root, &self.git, &snapshot, &scope)
                         }) {
@@ -920,7 +921,19 @@ impl Run {
                     None
                 };
                 if let Some(prompt) = continuation_prompt {
-                    prompt
+                    let interface: Vec<_> = extra
+                        .iter()
+                        .filter(|(name, _)| {
+                            name == super::launch::tests_first_lifecycle::INTERFACE_NAME
+                        })
+                        .cloned()
+                        .collect();
+                    if interface.is_empty() {
+                        prompt
+                    } else {
+                        let composed = compose_prompt(&prompt, &interface);
+                        self.infra(&turn, composed)?
+                    }
                 } else {
                     if attempt > 1 {
                         if let Some(summary) = self
@@ -982,6 +995,9 @@ impl Run {
                 Some(&root),
                 agent::validate,
             )?;
+            if !planned {
+                self.check_tests_first_writer_workspace(&turn, &root)?;
+            }
             let questions: Vec<String> = data["questions"]
                 .as_array()
                 .into_iter()

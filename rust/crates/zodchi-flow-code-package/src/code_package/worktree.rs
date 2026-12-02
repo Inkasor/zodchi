@@ -1,3 +1,4 @@
+use super::launch::tests_first_lifecycle::manifest;
 use super::*;
 
 pub(super) fn scope_template(paths: &Value) -> String {
@@ -95,6 +96,527 @@ pub(super) fn claim_keys(files: &[String]) -> Vec<String> {
 
 pub(super) fn claim_refusal(dir: &Path, conflicts: &[String]) -> String {
     format!("Open packages claim the same files: {}. Finish them, or close a stale one (status \"closed\" in {}).", conflicts.join("; "), dir.display())
+}
+
+pub(super) fn normalized(path: &str) -> String {
+    let mut parts = Vec::new();
+    let path = path.replace('\\', "/").to_lowercase();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+pub(super) fn overlaps(left: &str, right: &str) -> bool {
+    let left = normalized(left);
+    let right = normalized(right);
+    left == right
+        || left.starts_with(&(right.clone() + "/"))
+        || right.starts_with(&(left + "/"))
+}
+
+pub(super) fn frozen_paths(pin: &Value) -> Vec<String> {
+    let mut frozen = vec![".zodchi/verify.json".to_string()];
+    if let Some(items) = pin["frozen"].as_array() {
+        for item in items {
+            for path in [item["path"].as_str(), item["target"]["manifest"].as_str()]
+                .into_iter()
+                .flatten()
+            {
+                frozen.push(path.to_string());
+            }
+        }
+    }
+    frozen
+}
+
+pub(super) fn inline_hosts(pin: &Value) -> Vec<&Value> {
+    pin["registrations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|registration| registration["kind"] == "inline")
+        .collect()
+}
+
+pub(super) fn host_valid(pin: &Value, path: &str, source: &str, baseline: &str) -> bool {
+    let (Some(current), Some(original)) = (inner_attributes(source), inner_attributes(baseline))
+    else {
+        return false;
+    };
+    if current != original {
+        return false;
+    }
+    let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for host in inline_hosts(pin)
+        .into_iter()
+        .filter(|host| host["path"] == path)
+    {
+        let Some(entries) = host["entries"].as_array() else {
+            return false;
+        };
+        for entry in entries {
+            let (Some(anchor), Some(module)) =
+                (entry["anchor"].as_str(), entry["module"].as_str())
+            else {
+                return false;
+            };
+            groups
+                .entry(anchor.to_string())
+                .or_default()
+                .push(module.to_string());
+        }
+    }
+    let mut projected = source.to_string();
+    let mut probes = Vec::new();
+    for (index, (anchor, modules)) in groups.iter().enumerate() {
+        if source
+            .match_indices(anchor)
+            .filter(|(offset, _)| {
+                let rest = &source[*offset + anchor.len()..];
+                (*offset == 0 || source.as_bytes().get(offset - 1) == Some(&b'\n'))
+                    && (anchor.ends_with('\n')
+                        || rest.is_empty()
+                        || rest.starts_with('\n')
+                        || rest.starts_with("\r\n"))
+            })
+            .count()
+            != 1
+        {
+            return false;
+        }
+        let mut suffix = String::new();
+        for module in modules {
+            if !anchor.ends_with('\n') {
+                suffix.push('\n');
+            }
+            suffix.push_str(&format!("#[cfg(test)]\nmod {module};\n"));
+        }
+        let sequence = format!("{anchor}{suffix}");
+        let matches: Vec<_> = projected
+            .match_indices(&sequence)
+            .filter(|(offset, _)| {
+                *offset == 0 || projected.as_bytes().get(offset - 1) == Some(&b'\n')
+            })
+            .map(|(offset, _)| offset)
+            .collect();
+        if matches.len() != 1 {
+            return false;
+        }
+        let start = matches[0] + anchor.len();
+        let probe = format!("// zodchi registration probe {index}\n");
+        if projected.contains(&probe) {
+            return false;
+        }
+        let separator = if anchor.ends_with('\n') { "" } else { "\n" };
+        projected.replace_range(start..start + suffix.len(), &format!("{separator}{probe}"));
+        probes.push((probe, modules));
+    }
+    probes.into_iter().all(|(probe, modules)| {
+        projected.find(&probe).is_some_and(|offset| {
+            modules
+                .iter()
+                .all(|module| args::preparation_item_anchor(&projected, offset, &probe, module))
+        })
+    })
+}
+
+pub(super) fn tests_first_context(journal: &Journal, run: &Value, git: &Git) -> Result<()> {
+    let inputs = &run["inputs"];
+    let may_restore = !journal.events().iter().any(|event| {
+        matches!(
+            event["kind"].as_str(),
+            Some("tests-first admitted" | "tests-first execution intent" | "tests-first prepared")
+        )
+    });
+    let parent = run["testsFirstReceipt"]["parent"]
+        .as_str()
+        .ok_or_else(red_error)?;
+    let brief_path = inputs["brief"].as_str().ok_or_else(red_error)?;
+    let brief_file = journal.file("brief.md");
+    let brief = match std::fs::symlink_metadata(&brief_file) {
+        Ok(metadata) if metadata.is_file() && args::preparation_ordinary_metadata(&metadata) => {
+            std::fs::read(&brief_file)?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && may_restore => {
+            let bytes = std::fs::read(brief_path)?;
+            if inputs["briefSha256"] != sha256_hex(&bytes) {
+                return Err(red_error());
+            }
+            journal.write_bytes("brief.md", &bytes)?;
+            bytes
+        }
+        _ => return Err(red_error()),
+    };
+    if inputs["briefSha256"] != sha256_hex(&brief) {
+        return Err(red_error());
+    }
+    let review = match red_entry(git, parent, "REVIEW.md")? {
+        Some((mode, kind, _)) if kind == "blob" && matches!(mode.as_str(), "100644" | "100755") => {
+            red_blob(git, parent, "REVIEW.md")?
+        }
+        _ => None,
+    };
+    if inputs["reviewMd"] != json!(review.is_some()) {
+        return Err(red_error());
+    }
+    match (
+        std::fs::symlink_metadata(journal.file("REVIEW.base.md")),
+        review,
+    ) {
+        (Ok(metadata), Some(bytes))
+            if metadata.is_file() && args::preparation_ordinary_metadata(&metadata) =>
+        {
+            if std::fs::read(journal.file("REVIEW.base.md"))? != bytes {
+                return Err(red_error());
+            }
+        }
+        (Err(error), Some(bytes))
+            if error.kind() == std::io::ErrorKind::NotFound && may_restore =>
+        {
+            journal.write_bytes("REVIEW.base.md", &bytes)?;
+        }
+        (Err(error), None) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(red_error()),
+    }
+    match std::fs::symlink_metadata(journal.file("initialized")) {
+        Ok(metadata)
+            if metadata.is_file()
+                && args::preparation_ordinary_metadata(&metadata)
+                && std::fs::read(journal.file("initialized"))? == b"1\n" => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && may_restore => {
+            journal.write_text("initialized", "1\n")?;
+        }
+        _ => return Err(red_error()),
+    }
+    Ok(())
+}
+
+impl Run {
+    pub(super) fn check_tests_first_patch_impl(
+        &mut self,
+        step: &str,
+        patch: &Patch,
+    ) -> Step<()> {
+        let pin = manifest(&self.journal);
+        let Some(pin) = self.infra(step, pin)? else {
+            return Ok(());
+        };
+        let frozen = frozen_paths(&pin);
+        for change in &patch.changes {
+            for candidate in std::iter::once(change.path.as_str()).chain(change.from.as_deref()) {
+                if let Some(path) = frozen.iter().find(|path| overlaps(path, candidate)) {
+                    return self.stop_tests_first_freeze(
+                        step,
+                        format!("tests-first: frozen path changed: {path}"),
+                    );
+                }
+                for host in inline_hosts(&pin) {
+                    if let Some(path) = host["path"].as_str().filter(|path| {
+                        overlaps(path, candidate)
+                            && (candidate != *path
+                                || change.op != "modify"
+                                || change.from.is_some())
+                    }) {
+                        return self.stop_tests_first_freeze(
+                            step,
+                            format!("tests-first: pinned registration changed: {path}"),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_tests_first_plan_impl(
+        &mut self,
+        step: &str,
+        plan: &patch::Plan,
+    ) -> Step<()> {
+        let pin = manifest(&self.journal);
+        let Some(pin) = self.infra(step, pin)? else {
+            return Ok(());
+        };
+        for candidate in plan.after.keys() {
+            if let Some(path) = frozen_paths(&pin).iter().find(|path| overlaps(path, candidate)) {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: frozen path changed: {path}"),
+                );
+            }
+        }
+        for host in inline_hosts(&pin) {
+            let Some(path) = host["path"].as_str() else {
+                return self.infra(step, Err(red_error()));
+            };
+            if plan
+                .after
+                .keys()
+                .any(|candidate| overlaps(path, candidate) && candidate != path)
+            {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: pinned registration changed: {path}"),
+                );
+            }
+            if plan.after.contains_key(path) && !plan.writes.contains_key(path) {
+                return self.infra(step, Err(red_error()));
+            }
+            if let Some(image) = plan.writes.get(path) {
+                let original = red_blob(&self.git, &self.seed, path)
+                    .and_then(|bytes| bytes.ok_or_else(red_error));
+                let original = self.infra(step, original)?;
+                let entry = red_entry(&self.git, &self.seed, path)
+                    .and_then(|entry| entry.ok_or_else(red_error));
+                let entry = self.infra(step, entry)?;
+                let original = std::str::from_utf8(&original).map_err(|_| red_error());
+                let original = self.infra(step, original)?;
+                let valid = image
+                    .as_deref()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .is_some_and(|source| {
+                        entry.1 == "blob"
+                            && (entry.0 == "100755") == plan.exec.iter().any(|item| item == path)
+                            && host_valid(&pin, path, source, original)
+                    });
+                if !valid {
+                    return self.stop_tests_first_freeze(
+                        step,
+                        format!("tests-first: pinned registration changed: {path}"),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_tests_first_preview(&mut self, step: &str, proposal: &Patch) -> Step<()> {
+        let pin = manifest(&self.journal);
+        let Some(pin) = self.infra(step, pin)? else {
+            return Ok(());
+        };
+        let touches_host = proposal.changes.iter().any(|change| {
+            inline_hosts(&pin).iter().any(|host| {
+                host["path"].as_str().is_some_and(|path| {
+                    overlaps(path, &change.path)
+                        || change
+                            .from
+                            .as_deref()
+                            .is_some_and(|from| overlaps(path, from))
+                })
+            })
+        });
+        if !touches_host {
+            return Ok(());
+        }
+        let mut claims = self.claimed.clone();
+        claims.extend(patch::outside(proposal, &claims));
+        let mut preview_args = self.args.clone();
+        preview_args.protect.clear();
+        for change in &proposal.changes {
+            preview_args
+                .allow_check_changes
+                .push(change.path.to_lowercase());
+            if let Some(from) = &change.from {
+                preview_args.allow_check_changes.push(from.to_lowercase());
+            }
+        }
+        let preview = Git::with_preview(|| {
+            patch::plan(&self.git, &preview_args, &self.seed, proposal, &claims)
+        });
+        let preview = self.infra(step, preview)?;
+        match preview {
+            Ok(plan) => self.check_tests_first_plan(step, &plan),
+            Err(_) => self.infra(
+                step,
+                Err(GatewayError("tests-first: inline proposal cannot be verified".into())),
+            ),
+        }
+    }
+
+    pub(super) fn check_tests_first_writer_workspace_impl(
+        &mut self,
+        step: &str,
+        root: &Path,
+    ) -> Step<()> {
+        let pin = manifest(&self.journal);
+        let Some(pin) = self.infra(step, pin)? else {
+            return Ok(());
+        };
+        let dirty = Git::with_preview(|| Git::new(root).dirty());
+        for changed in self.infra(step, dirty)? {
+            if let Some(path) = frozen_paths(&pin).iter().find(|path| overlaps(path, &changed)) {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: frozen path changed: {path}"),
+                );
+            }
+            for host in inline_hosts(&pin) {
+                if let Some(path) = host["path"]
+                    .as_str()
+                    .filter(|path| overlaps(path, &changed) && changed != *path)
+                {
+                    return self.stop_tests_first_freeze(
+                        step,
+                        format!("tests-first: pinned registration changed: {path}"),
+                    );
+                }
+            }
+        }
+        for path in frozen_paths(&pin) {
+            let alias = workspace_alias(root, &path);
+            if self.infra(step, alias)? {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: frozen path changed: {path}"),
+                );
+            }
+            let baseline = red_blob(&self.git, &self.seed, &path)
+                .and_then(|bytes| bytes.ok_or_else(red_error));
+            let baseline = self.infra(step, baseline)?;
+            let entry = red_entry(&self.git, &self.seed, &path)
+                .and_then(|entry| entry.ok_or_else(red_error));
+            let entry = self.infra(step, entry)?;
+            let mode_ok = if entry.1 == "blob" {
+                ordinary_mode(root, &path, &entry.0)
+            } else {
+                Err(red_error())
+            };
+            let mode_ok = self.infra(step, mode_ok)?;
+            if !mode_ok {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: frozen path changed: {path}"),
+                );
+            }
+            let actual = workspace_bytes(root, &path);
+            let actual = self.infra(step, actual)?;
+            if actual.as_deref() != Some(baseline.as_slice()) {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: frozen path changed: {path}"),
+                );
+            }
+        }
+        for host in inline_hosts(&pin) {
+            let Some(path) = host["path"].as_str() else {
+                return self.infra(step, Err(red_error()));
+            };
+            let alias = workspace_alias(root, path);
+            if self.infra(step, alias)? {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: pinned registration changed: {path}"),
+                );
+            }
+            let baseline = red_blob(&self.git, &self.seed, path)
+                .and_then(|bytes| bytes.ok_or_else(red_error));
+            let baseline = self.infra(step, baseline)?;
+            let entry = red_entry(&self.git, &self.seed, path)
+                .and_then(|entry| entry.ok_or_else(red_error));
+            let entry = self.infra(step, entry)?;
+            let index_mode = Git::with_preview(|| Git::new(root).index_mode(path));
+            let index_mode = self.infra(step, index_mode)?;
+            let mode_ok = if entry.1 == "blob" {
+                ordinary_mode(root, path, &entry.0)
+            } else {
+                Err(red_error())
+            };
+            let mode_ok = self.infra(step, mode_ok)?;
+            if !mode_ok || index_mode.as_deref() != Some(entry.0.as_str()) {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: pinned registration changed: {path}"),
+                );
+            }
+            let actual = workspace_bytes(root, path);
+            let actual = self.infra(step, actual)?;
+            let baseline = std::str::from_utf8(&baseline).map_err(|_| red_error());
+            let baseline = self.infra(step, baseline)?;
+            let valid = actual
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .is_some_and(|source| host_valid(&pin, path, source, baseline));
+            if !valid {
+                return self.stop_tests_first_freeze(
+                    step,
+                    format!("tests-first: pinned registration changed: {path}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn guard_tests_first_candidate_impl(&self, git: &Git, tree: &str) -> Result<()> {
+        let Some(pin) = manifest(&self.journal)? else {
+            return Ok(());
+        };
+        let frozen = frozen_paths(&pin);
+        for candidate in red_paths(git, tree)? {
+            if let Some(path) = frozen
+                .iter()
+                .find(|path| candidate.as_str() != path.as_str() && overlaps(path, &candidate))
+            {
+                return Err(GatewayError(format!(
+                    "tests-first: frozen path changed: {path}"
+                )));
+            }
+            for host in inline_hosts(&pin) {
+                if let Some(path) = host["path"]
+                    .as_str()
+                    .filter(|path| candidate != *path && overlaps(path, &candidate))
+                {
+                    return Err(GatewayError(format!(
+                        "tests-first: pinned registration changed: {path}"
+                    )));
+                }
+            }
+        }
+        for path in frozen {
+            let baseline = red_entry(git, &self.seed, &path)?;
+            if !baseline.as_ref().is_some_and(|(mode, kind, _)| {
+                kind == "blob" && matches!(mode.as_str(), "100644" | "100755")
+            }) {
+                return Err(red_error());
+            }
+            if baseline != red_entry(git, tree, &path)? {
+                return Err(GatewayError(format!("tests-first: frozen path changed: {path}")));
+            }
+        }
+        for host in inline_hosts(&pin) {
+            let path = host["path"].as_str().ok_or_else(red_error)?;
+            let original_entry = red_entry(git, &self.seed, path)?;
+            let candidate_entry = red_entry(git, tree, path)?;
+            if original_entry.as_ref().map(|entry| (&entry.0, &entry.1))
+                != candidate_entry.as_ref().map(|entry| (&entry.0, &entry.1))
+            {
+                return Err(GatewayError(format!(
+                    "tests-first: pinned registration changed: {path}"
+                )));
+            }
+            let original = red_blob(git, &self.seed, path)?.ok_or_else(red_error)?;
+            let candidate = red_blob(git, tree, path)?.ok_or_else(|| {
+                GatewayError(format!("tests-first: pinned registration changed: {path}"))
+            })?;
+            let baseline = std::str::from_utf8(&original).map_err(|_| red_error())?;
+            let source = std::str::from_utf8(&candidate).map_err(|_| {
+                GatewayError(format!("tests-first: pinned registration changed: {path}"))
+            })?;
+            if !host_valid(&pin, path, source, baseline) {
+                return Err(GatewayError(format!(
+                    "tests-first: pinned registration changed: {path}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Run {
@@ -312,6 +834,7 @@ impl Run {
                 self.halt_infra(step, format!("unknown outcome at {step}"), format!("the saved plan {file} of the interrupted apply is missing or does not match the digest of its intent"));
                 return Err(Halt);
             };
+            self.check_tests_first_plan(step, &plan)?;
             for k in strings(&intent["claimAdded"]) {
                 if patch::claimed_as(&self.claimed, &k).is_none() {
                     self.claimed.push(k);
@@ -335,6 +858,8 @@ impl Run {
             self.infra(step, r)?;
             return self.replay_apply(step, &result);
         }
+        self.check_tests_first_patch(step, p)?;
+        self.check_tests_first_preview(step, p)?;
         self.owns(step)?;
         // Outside the claim: refused, or the claim is extended under its lock before anything is written.
         let outside = patch::outside(p, &self.claimed);
@@ -448,6 +973,7 @@ impl Run {
                 return self.wait_apply_refusal(step, round, reason, &detail, None);
             }
         };
+        self.check_tests_first_plan(step, &plan)?;
         let file = format!("plans/{}.json", gateway::slug(step));
         let w = self.journal.write_value(&file, &plan.to_json());
         self.infra(step, w)?;
@@ -589,7 +1115,13 @@ impl Run {
             format!("privacy {n}.{privacy_cycle} commit")
         };
         self.step = step.clone();
+        self.check_tests_first_tree(&step, checks["tree"].as_str())?;
         if let Some(done) = self.done(&step) {
+            self.check_tests_first_commit(
+                &step,
+                done["commit"].as_str(),
+                checks["tree"].as_str().unwrap_or(""),
+            )?;
             if let Some(c) = done["commit"].as_str() {
                 self.head = c.to_string();
             }
@@ -829,6 +1361,7 @@ impl Run {
         commit: &str,
         tree: &str,
     ) -> Step<Value> {
+        self.check_tests_first_commit(step, Some(commit), tree)?;
         let keys: Vec<String> = self.claimed.iter().map(|c| c.to_lowercase()).collect();
         if !claims::holds(&self.claims_dir, &self.args.label, &self.id, &keys) {
             self.out.insert(

@@ -6,6 +6,7 @@ use zodchi_core::util::sha256_hex;
 use zodchi_flow_code_package::CUT_EXIT;
 use zodchi_flow_engine::{args, verify::CONFIG};
 
+#[allow(dead_code, clippy::duplicate_mod)]
 #[path = "support/fixture_binaries.rs"]
 mod fixture_binaries;
 #[path = "support/harness.rs"]
@@ -56,7 +57,7 @@ fn seed(repo: &Path, inline: bool) {
     )
     .unwrap();
     fs::write(
-        repo.join("scripts/check.mjs"),
+        repo.join("scripts").join("check.mjs"),
         "import fs from 'node:fs';\n\
          if (fs.readFileSync('src/lib.rs', 'utf8').includes('pub fn answer')) \
          process.exit(1);\n",
@@ -196,9 +197,23 @@ fn start_with_cut(f: &Scenario, raw: &Value, point: &str) -> String {
         "ProgramFiles",
         "ProgramFiles(x86)",
         "ProgramW6432",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_HOME",
     ] {
         if let Some(value) = env::var_os(key) {
             cli.env(key, value);
+        }
+    }
+    // The preparation phases start the real rustfmt and cargo: they find their toolchain through the
+    // caller's Rust installation, not through the private home below.
+    if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+        let home = Path::new(&home);
+        if env::var_os("RUSTUP_HOME").is_none() {
+            cli.env("RUSTUP_HOME", home.join(".rustup"));
+        }
+        if env::var_os("CARGO_HOME").is_none() {
+            cli.env("CARGO_HOME", home.join(".cargo"));
         }
     }
     for key in [
@@ -232,7 +247,7 @@ fn start_with_cut(f: &Scenario, raw: &Value, point: &str) -> String {
         .unwrap();
     Out::from(out).expect_code(CUT_EXIT);
 
-    let mut runs = fs::read_dir(f.root().join("zodchi/flows")).unwrap();
+    let mut runs = fs::read_dir(f.root().join("zodchi").join("flows")).unwrap();
     let id = runs.next().unwrap().unwrap().file_name();
     assert!(runs.next().is_none());
     id.into_string().unwrap()
@@ -243,12 +258,17 @@ fn red_ref(id: &str) -> String {
 }
 
 fn manifest(f: &Scenario, id: &str) -> Value {
-    let path = f.root().join("zodchi/flows").join(id).join("run.json");
+    let path = f
+        .root()
+        .join("zodchi")
+        .join("flows")
+        .join(id)
+        .join("run.json");
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
 fn assert_no_writer(f: &Scenario) {
-    assert!(!f.root().join("codex/fake-turns.jsonl").exists());
+    assert!(!f.root().join("codex").join("fake-turns.jsonl").exists());
 }
 
 fn assert_interface(turn: &Value) {
@@ -276,7 +296,7 @@ fn adopts_the_published_red_commit_and_dispatches_only_after_activation() {
     let (f, raw) = fixture(false, false);
     let parent = f.git(&["rev-parse", "HEAD"]);
     let old_policy = f.git(&["rev-parse", &format!("{parent}:{CONFIG}")]);
-    let index_path = f.repo().join(".git/index");
+    let index_path = f.repo().join(".git").join("index");
     let index = fs::read(&index_path).unwrap();
 
     let id = start_with_cut(&f, &raw, "tests-first red ref");
@@ -313,7 +333,7 @@ fn adopts_the_published_red_commit_and_dispatches_only_after_activation() {
         ANCHOR.trim_end()
     );
 
-    fs::remove_file(f.root().join("artifacts/contract.rs")).unwrap();
+    fs::remove_file(f.root().join("artifacts").join("contract.rs")).unwrap();
     writer_patch(&f, &red, SOURCE, IMPLEMENTATION);
     f.review(1, true);
     let result = f.resume(&id).expect_code(0).json();
