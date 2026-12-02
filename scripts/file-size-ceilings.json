@@ -10,7 +10,7 @@
     "rust/crates/zodchi-e2e/src/scenarios/port_flow_worker_01.rs": 96754,
     "rust/crates/zodchi-e2e/src/scenarios/port_oracle_compare_01.rs": 89998,
     "rust/crates/zodchi-flow-branch-review/src/branch_review.rs": 63444,
-    "rust/crates/zodchi-flow-code-package/src/wave/run.rs": 182271,
+    "rust/crates/zodchi-flow-code-package/src/wave/run.rs": 102518,
     "rust/crates/zodchi-flow-design-brief/src/design_brief.rs": 85939,
     "rust/crates/zodchi-flow-engine/src/checks.rs": 85125,
     "rust/crates/zodchi-flow-engine/src/cleanup.rs": 69616,

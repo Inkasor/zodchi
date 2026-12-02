@@ -793,6 +793,7 @@ mod tests {
         plan::{Node, Plan},
         state::{self, Attempt, NodeFacts},
     };
+    use super::*;
     use super::{
         execution::{
             amendment_reason, decisions_section, dispatch_resumes, integration_section, next_delay,
@@ -804,7 +805,6 @@ mod tests {
             resume_not_dispatched, PackageFact, Projection,
         },
     };
-    use super::*;
     use std::collections::HashMap;
     use zodchi_flow_engine::journal;
 

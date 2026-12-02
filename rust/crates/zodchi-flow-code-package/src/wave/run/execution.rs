@@ -3,8 +3,8 @@ use super::super::{
     state::{NodeState, Outcome},
 };
 use super::{
-    final_events, final_reference, final_view, finish_owner_acceptance, finished_result, generation,
-    in_generation, integration_ref, landed,
+    final_events, final_reference, final_view, finish_owner_acceptance, finished_result,
+    generation, in_generation, integration_ref, landed,
     projection::{package_fact, pending_resume, project_wave, report, resume_marker, Projection},
     review_allowed_or_stop, Hooks,
 };
@@ -931,7 +931,10 @@ pub(super) fn integration_section(events: &[Value], tip: &str) -> String {
 }
 
 /// Package journals must belong to the currently integrated attempts only.
-pub(super) fn decisions_section(wave_events: &[Value], packages: &[(String, Vec<Value>)]) -> String {
+pub(super) fn decisions_section(
+    wave_events: &[Value],
+    packages: &[(String, Vec<Value>)],
+) -> String {
     let mut body = String::new();
     for (node, events) in packages {
         let mut entries = String::new();
@@ -1161,4 +1164,3 @@ pub fn prepare_resume(id: &str) -> Result<bool> {
         Some(result) => retarget(id, &mut journal, &run["inputs"], &result),
     }
 }
-
