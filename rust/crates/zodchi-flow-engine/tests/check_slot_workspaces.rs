@@ -285,16 +285,15 @@ fn numbered_recovery_preserves_a_busy_descendant_then_reclaims_it() {
         None
     );
 
-    let _first = f.start("first-again", 0, "2", workspace).acquired(1);
-    let error = f
-        .start("blocked", 0, "2", workspace)
-        .result()
-        .err()
-        .expect("a busy descendant did not block recovery");
-    assert!(error.to_string().contains("still in use"), "{error}");
+    let first = f.start("first-again", 0, "2", workspace).acquired(1);
+    let blocked = f.start("blocked", 0, "2", workspace);
+    blocked.waiting();
     assert!(descendant.is_dir());
     assert_eq!(fs::read(f.receipt(2)).unwrap(), bytes);
     assert_eq!(fs::read(f.home_receipt(2)).unwrap(), bytes);
+
+    drop(first);
+    let _first = blocked.acquired(1);
 
     drop(nested_lock);
     let _next = f.start("next", 0, "2", workspace).acquired(2);
