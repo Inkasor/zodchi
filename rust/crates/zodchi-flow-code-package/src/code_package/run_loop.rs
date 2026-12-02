@@ -1,5 +1,12 @@
 use super::*;
 
+#[allow(
+    dead_code,
+    reason = "repair shutdown dispatch is not wired in this package"
+)]
+#[path = "review_repair_shutdown.rs"]
+mod review_repair_shutdown;
+
 pub(super) fn exit_of(result: Value) -> Exit {
     let code = if result["approved"] == json!(true) {
         0
