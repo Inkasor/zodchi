@@ -6,7 +6,7 @@ use zodchi_flow_engine::args;
 use zodchi_flow_engine::checks::ProjectPaths;
 use zodchi_flow_engine::git::Git;
 use zodchi_flow_engine::verify::levels::{NamedPhase, Policy, MODE};
-use zodchi_flow_engine::verify::CONFIG;
+use zodchi_flow_engine::verify::{Plan, CONFIG};
 
 const FLOW_TEST: &str =
     "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test";
@@ -623,4 +623,27 @@ fn committed_named_objects_reject_escaped_duplicate_fields() {
         error.0,
         format!(r#"{CONFIG}: duplicate field "flow-test" in the committed policy."#)
     );
+}
+
+#[test]
+fn a_levels_plan_pins_its_environment_template_and_may_use_any_check_lane() {
+    let template = json!({"LANE_TARGET": "{cache}/target", "LANE_FIXED": "fixed"});
+    let config = json!({"levels": levels(), "env": template}).to_string();
+    let fixture = Fixture::new(Some(&config));
+    let trust = fixture.git.rev("HEAD").unwrap();
+    let args = args::parse(&fixture.input()).unwrap();
+    let (_, plan) = Policy::admit(&fixture.git, &trust, &trust, &args, &fixture.paths)
+        .unwrap()
+        .unwrap();
+
+    // Without the pinned template a check batch must ask for the first lane and its legacy paths.
+    assert!(!plan.requires_legacy_check_paths());
+    let pin = plan.to_json();
+    assert_eq!(pin["checkEnvTemplate"], template);
+    assert_eq!(pin["env"]["LANE_FIXED"], "fixed");
+    assert_ne!(pin["env"]["LANE_TARGET"], template["LANE_TARGET"]);
+
+    let resumed = Plan::from_pin(&pin, None).unwrap();
+    assert!(!resumed.requires_legacy_check_paths());
+    assert_eq!(resumed.to_json(), pin);
 }
