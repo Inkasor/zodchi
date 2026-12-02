@@ -1,4 +1,69 @@
+use super::workspace::BoundStorage;
 use super::*;
+
+#[doc(hidden)]
+pub struct WriterSetupEnvironment {
+    extra: BTreeMap<String, String>,
+    descendant_root: Option<PathBuf>,
+}
+
+impl CheckSlot {
+    #[doc(hidden)]
+    pub fn prepare_writer_setup(
+        &self,
+        paths: &ProjectPaths,
+        plan: &crate::verify::Plan,
+    ) -> Result<WriterSetupEnvironment> {
+        let bound = paths.bind_slot(self, None)?;
+        let check_env = bound.bind_check_environment(plan)?;
+        let extra = bound.bind_setup_environment(plan)?;
+        bound.create_env_cache(&check_env)?;
+        let descendant_root =
+            matches!(bound.storage, BoundStorage::Lane).then(|| bound.check_root().to_path_buf());
+        Ok(WriterSetupEnvironment {
+            extra,
+            descendant_root,
+        })
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_writer_setup_commands(
+        &mut self,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        plan: &crate::verify::Plan,
+        cwd: &Path,
+        logs: &Path,
+        limit: Duration,
+        prepared: &WriterSetupEnvironment,
+    ) -> Result<(Vec<Value>, bool)> {
+        let descendant = prepared
+            .descendant_root
+            .as_deref()
+            .map(|root| self.descendant_dir(root).map(Path::to_path_buf))
+            .transpose()?;
+        let environment = CommandEnvironment {
+            repo: None,
+            extra: Some(&prepared.extra),
+        };
+        let mut on = |phase: Phase, pid: u32, job: Option<&str>| {
+            self.record(journal, step, attempt, phase, pid, job)
+        };
+        Ok(run_commands_with_descendant(
+            &plan.setup,
+            plan.setup_source,
+            cwd,
+            logs,
+            limit,
+            &environment,
+            descendant.as_deref(),
+            true,
+            &mut on,
+        ))
+    }
+}
 
 /// A browser override must leave inherited check variables and the frame output directory available.
 pub fn valid_browser_variable(variable: &str) -> bool {
@@ -439,6 +504,31 @@ pub fn run_commands(
     stop_on_failure: bool,
     on: &mut ProcessObserver<'_>,
 ) -> (Vec<Value>, bool) {
+    run_commands_with_descendant(
+        cmds,
+        source,
+        cwd,
+        logs,
+        limit,
+        environment,
+        None,
+        stop_on_failure,
+        on,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_commands_with_descendant(
+    cmds: &[String],
+    source: &str,
+    cwd: &Path,
+    logs: &Path,
+    limit: Duration,
+    environment: &CommandEnvironment<'_>,
+    descendant_dir: Option<&Path>,
+    stop_on_failure: bool,
+    on: &mut ProcessObserver<'_>,
+) -> (Vec<Value>, bool) {
     let bash = find_bash();
     let _ = fs::create_dir_all(logs);
     let mut out = Vec::new();
@@ -451,7 +541,7 @@ pub fn run_commands(
             &log,
             limit,
             environment,
-            None,
+            descendant_dir,
             |pid, job| on(Phase::Started, pid, job),
         );
         let exit = match exit {

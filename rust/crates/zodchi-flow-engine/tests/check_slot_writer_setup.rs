@@ -46,6 +46,7 @@ impl Fixture {
     fn plan(&self, shadow_check_cache: bool) -> Plan {
         let mut pin = json!({
             "setup": [OBSERVE, "exit 7", "exit 99"],
+            "setupSource": "args.setup",
             "checks": [],
             "checkSource": "checks",
             "verify": [],

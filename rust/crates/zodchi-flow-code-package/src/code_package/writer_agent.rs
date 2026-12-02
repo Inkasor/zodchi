@@ -276,19 +276,11 @@ impl Run {
         let git = Git::new(workspace);
         let baseline = self.infra(step, git.rev("HEAD"))?;
         let attempt = self.attempt(step);
-        let slot = checks::CheckSlot::acquire_for(
-            &self.cfg.home,
-            &mut self.journal,
-            step,
-            attempt,
-            &self.check_paths,
-        );
+        let slot = self.acquire_writer_setup_slot(step, attempt);
         let mut slot = self.infra(step, slot)?;
         self.reap_checks(step)?;
-        let env_cache = self
-            .check_paths
-            .create_env_cache(&self.verify_plan.project().env);
-        self.infra(step, env_cache)?;
+        let prepared = slot.prepare_writer_setup(&self.check_paths, &self.verify_plan);
+        let prepared = self.infra(step, prepared)?;
         let writer_cache = agent::create_writer_cache(self.verify_plan.writer());
         self.infra(step, writer_cache)?;
         let start = self
@@ -310,24 +302,17 @@ impl Run {
         );
         self.infra(step, intended)?;
         let limit = Duration::from_secs_f64(self.args.check_timeout_min * 60.0);
-        let journal = &mut self.journal;
-        let mut on =
-            |phase, pid, job: Option<&str>| slot.record(journal, step, attempt, phase, pid, job);
-        let setup_env = self.verify_plan.setup_environment();
-        let environment = checks::CommandEnvironment {
-            repo: None,
-            extra: Some(&setup_env),
-        };
-        let (evidence, recorded) = checks::run_commands(
-            &self.verify_plan.setup,
-            self.verify_plan.setup_source,
+        let result = slot.run_writer_setup_commands(
+            &mut self.journal,
+            step,
+            attempt,
+            &self.verify_plan,
             workspace,
             &logs,
             limit,
-            &environment,
-            true,
-            &mut on,
+            &prepared,
         );
+        let (evidence, recorded) = self.infra(step, result)?;
         if !recorded {
             return self.infra(
                 step,

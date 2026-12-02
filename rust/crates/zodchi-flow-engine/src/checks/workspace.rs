@@ -70,7 +70,7 @@ impl ProjectPaths {
         if slot.files.is_empty() || slot.workspace_home.join(CHECKS_DIR) != self.check_root() {
             return fail("The check slot does not belong to this workspace home.");
         }
-        check_slot_repository(slot, self)?;
+        slot.set_repository(self)?;
         let slug = self
             .parent
             .file_name()
@@ -140,22 +140,6 @@ impl ProjectPaths {
         }
         Ok(())
     }
-}
-
-// Mirrors CheckSlot::set_repository, which needs &mut self; the next package claiming slots.rs changes it to &self and removes this copy.
-fn check_slot_repository(slot: &CheckSlot, paths: &ProjectPaths) -> Result<()> {
-    let repo = paths
-        .parent
-        .file_name()
-        .and_then(|name| name.to_str())
-        .expect("repository slug");
-    if match slot.owner["repoSlug"].as_str() {
-        Some(known) => known != repo,
-        None => !slot.wildcard_slot_one,
-    } {
-        return fail("The check workspace does not match the admitted repository.");
-    }
-    Ok(())
 }
 
 #[doc(hidden)]
