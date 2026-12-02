@@ -316,6 +316,14 @@ impl Drop for Scenario {
                 }
             }
         }
+        if thread::panicking() {
+            if let Some(path) = self.root.to_str() {
+                let _ = writeln!(std::io::stderr(), "Scenario directory retained: {}", path);
+            } else {
+                let _ = writeln!(std::io::stderr(), "Scenario directory retained: {:?}", self.root);
+            }
+            return;
+        }
         for _ in 0..3 {
             checks::remove(&self.root);
             if !self.root.exists() {
