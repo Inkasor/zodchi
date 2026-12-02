@@ -1253,3 +1253,6 @@ pub(super) mod tests_first_lifecycle {
 #[cfg(test)]
 #[path = "launch_rerun_tests.rs"]
 mod rerun_tests;
+
+#[path = "starting_check.rs"]
+pub(super) mod starting_check;

@@ -245,7 +245,7 @@ impl Scenario {
         );
     }
 
-    fn cli(&self) -> Command {
+    pub(super) fn cli(&self) -> Command {
         let binaries = fixture_binaries::binaries();
         let mut cli = command(self.repo(), &binaries.cli);
         cli.env("ZODCHI_CODEX_BIN", &binaries.flow_codex);
