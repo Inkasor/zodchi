@@ -85,7 +85,10 @@ pub(in crate::code_package) struct RrRawConfirmation {
     pub(in crate::code_package) saved_outcome: Option<Value>,
 }
 
-#[allow(clippy::large_enum_variant, reason = "the raw confirmation is returned by value")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the raw confirmation is returned by value"
+)]
 pub(in crate::code_package) enum RrConfirmResult {
     Raw(RrRawConfirmation),
     Refused(RrConfirmRefusal),
@@ -240,16 +243,24 @@ impl Stream {
                     && row["role"] == "repairConfirmer"
                     && row["model"] == pick.model
                     && row["effort"] == pick.effort
-                    && row["executor"].as_str().is_some_and(|s| !s.trim().is_empty())
+                    && row["executor"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
                     && row["request"]
-                        == format!("requests/{}.json", gateway::slug(input["key"].as_str().unwrap_or("")))
+                        == format!(
+                            "requests/{}.json",
+                            gateway::slug(input["key"].as_str().unwrap_or(""))
+                        )
                     && row.get("after").is_none()
                     && row.get("writerBuildGuard").is_none() =>
             {
                 self.intent = true;
             }
             Some("submitted")
-                if self.intent && !self.submitted && !self.credits && row["created"].is_boolean() =>
+                if self.intent
+                    && !self.submitted
+                    && !self.credits
+                    && row["created"].is_boolean() =>
             {
                 self.submitted = true;
             }
@@ -337,13 +348,21 @@ fn publication(
     {
         return None;
     }
-    Some(json!({"beforeTree": binding["episode"]["beforeTree"], "checkedTree": binding["tree"], "commit": result["commit"], "check": {"seq": seq(c), "digest": digest(&c["result"])}, "publication": {"seq": seq(receipt), "digest": digest(result)}}))
+    Some(
+        json!({"beforeTree": binding["episode"]["beforeTree"], "checkedTree": binding["tree"], "commit": result["commit"], "check": {"seq": seq(c), "digest": digest(&c["result"])}, "publication": {"seq": seq(receipt), "digest": digest(result)}}),
+    )
 }
 
 fn same_binding(binding: &Value, publication: &Value) -> bool {
-    ["beforeTree", "checkedTree", "commit", "check", "publication"]
-        .iter()
-        .all(|field| binding[*field] == publication[*field])
+    [
+        "beforeTree",
+        "checkedTree",
+        "commit",
+        "check",
+        "publication",
+    ]
+    .iter()
+    .all(|field| binding[*field] == publication[*field])
         && hex(&binding["diffDigest"], &[64])
 }
 
@@ -363,7 +382,9 @@ pub(in crate::code_package) fn dispatch_confirmation(
     if round == 0 || port.journal().dir.file_name().and_then(|s| s.to_str()) != Some(run_id) {
         refuse!(Refusal::InvalidIdentity);
     }
-    let Some((known_ids, open_count)) = ledger_details(ledger, |_, _| port.observe(RrConfirmOp::LedgerEntry)) else {
+    let Some((known_ids, open_count)) =
+        ledger_details(ledger, |_, _| port.observe(RrConfirmOp::LedgerEntry))
+    else {
         refuse!(Refusal::InvalidLedger);
     };
     let run = port.journal().read_value("run.json");
@@ -510,12 +531,25 @@ pub(in crate::code_package) fn dispatch_confirmation(
         || !input["pick"].is_object()
         || !input["binding"].is_object()
         || !hex(&input["binding"]["diffDigest"], &[64])
-        || !["beforeTree", "checkedTree", "commit"].iter().all(|field| hex(&input["binding"][*field], &[40, 64]))
-        || !["check", "publication"].iter().all(|field| input["binding"][*field]["seq"].as_u64().is_some_and(|n| n > 0) && hex(&input["binding"][*field]["digest"], &[64]))
-        || !["model", "effort"].iter().all(|field| input["pick"][*field].as_str().is_some_and(|s| !s.trim().is_empty()))
+        || !["beforeTree", "checkedTree", "commit"]
+            .iter()
+            .all(|field| hex(&input["binding"][*field], &[40, 64]))
+        || !["check", "publication"].iter().all(|field| {
+            input["binding"][*field]["seq"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+                && hex(&input["binding"][*field]["digest"], &[64])
+        })
+        || !["model", "effort"].iter().all(|field| {
+            input["pick"][*field]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
         || !match input["pick"]["provider"].as_str() {
             Some("codex") => input["pick"].get("account").is_none(),
-            Some("claude") => input["pick"]["account"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            Some("claude") => input["pick"]["account"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
             _ => false,
         }
         || Pick::from_json(&input["pick"]).to_json() != input["pick"]
@@ -551,7 +585,9 @@ pub(in crate::code_package) fn dispatch_confirmation(
     }
     if stream.terminal.is_none() && !stream.safety {
         if !stream.intent && first_body.is_none() {
-            let artifact = port.journal().read_value(input["request"].as_str().unwrap());
+            let artifact = port
+                .journal()
+                .read_value(input["request"].as_str().unwrap());
             if artifact
                 .as_ref()
                 .is_none_or(|v| digest(v) != request_digest || !prompt(v))
@@ -626,4 +662,3 @@ pub(in crate::code_package) fn dispatch_confirmation(
 #[cfg(test)]
 #[path = "rr_confirm_dispatch_tests.rs"]
 pub(in crate::code_package) mod tests;
-

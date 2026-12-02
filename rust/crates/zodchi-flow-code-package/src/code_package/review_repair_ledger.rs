@@ -38,7 +38,10 @@ pub(in crate::code_package) fn validate_ledger(ledger: &Value, mut observe: impl
     ledger_details(ledger, |_, _| observe()).is_some()
 }
 
-pub(in crate::code_package) fn ledger_details(ledger: &Value, mut observe: impl FnMut(&str, &Value)) -> Option<(Vec<String>, usize)> {
+pub(in crate::code_package) fn ledger_details(
+    ledger: &Value,
+    mut observe: impl FnMut(&str, &Value),
+) -> Option<(Vec<String>, usize)> {
     let entries = ledger.as_object()?;
     let mut known = Vec::new();
     let mut open = 0;
@@ -161,7 +164,9 @@ pub(in crate::code_package) fn finish_confirmation(
         });
     }
     port.journal().append(json!({"kind": "done", "step": step, "round": round, "attempt": 1, "pinSeq": raw.pin_seq, "rawSeq": raw.seq, "key": raw.key, "requestDigest": raw.request_digest, "answerDigest": digest(&raw.answer), "ledgerDigest": raw.ledger_digest, "resultDigest": digest(&result), "result": result}))?;
-    let seq = port.journal().last_event().unwrap()["seq"].as_u64().unwrap();
+    let seq = port.journal().last_event().unwrap()["seq"]
+        .as_u64()
+        .unwrap();
     Ok(RrOutcomeStatus::Saved(RrOutcome { seq, result }))
 }
 
@@ -202,7 +207,13 @@ pub(super) fn finish_run_confirmation(
 ) -> Result<RrOutcomeStatus> {
     let id = run.id.clone();
     let defects = fresh.as_ref().map(|f| f.inputs.defects);
-    finish_confirmation(&mut RunConfirmPort { run, fresh }, &id, round, ledger, defects)
+    finish_confirmation(
+        &mut RunConfirmPort { run, fresh },
+        &id,
+        round,
+        ledger,
+        defects,
+    )
 }
 
 #[cfg(test)]
