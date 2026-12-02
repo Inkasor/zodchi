@@ -29,12 +29,143 @@ if (process.argv.length === 3 && process.argv[2] === "--refresh-flow-skills") {
 }
 
 const problems = [];
-const bad = (file, msg) => problems.push(`${path.relative(ROOT, file).replace(/\\/g, "/")}: ${msg}`);
+const bad = (file, msg, line) => problems.push(`${path.relative(ROOT, file).replace(/\\/g, "/")}${line === undefined ? "" : `:${line}`}: ${msg}`);
+function failIfProblems() {
+  if (problems.length) { console.error(problems.join("\n")); console.error(`\n${problems.length} problem(s)`); process.exit(1); }
+}
+
+// 8. Ratchet slash-joined native test paths without admitting new occurrences.
+function isNativeTestSource(rel) {
+  const parts = rel.split("/");
+  return parts.length >= 4 && parts[0] === "rust" && parts[1] === "crates" &&
+    !rel.includes("\\") && parts.every(part => part && part !== "." && part !== "..") &&
+    rel.endsWith(".rs") &&
+    (parts[2] === "zodchi-e2e" || parts.slice(3, -1).includes("tests") || rel.endsWith("_tests.rs"));
+}
+function scanNativeTestPaths(text) {
+  if (!text.includes("/") || (!text.includes("join") && !text.includes("journal"))) return [];
+  const lex = /\s+|\/\/[^\n]*|\/\*|(?:br|cr|r)(#*)"|(?:b|c)?"(?:[^"\\]|\\[\s\S])*"|b?'(?:[^'\\\r\n]|\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[^\r\n]))'|(?:r#)?(?:\p{XID_Start}|_)\p{XID_Continue}*|[\s\S]/uy;
+  const edges = /\/\*|\*\//g;
+  const tokens = [];
+  let line = 1;
+  while (lex.lastIndex < text.length) {
+    const start = lex.lastIndex;
+    const match = lex.exec(text);
+    let value = match[0];
+    let skip = /^\s/.test(value) || value.startsWith("//");
+    if (value === "/*") {
+      let depth = 1;
+      edges.lastIndex = lex.lastIndex;
+      while (depth) {
+        const edge = edges.exec(text);
+        if (!edge) break;
+        depth += edge[0] === "/*" ? 1 : -1;
+      }
+      lex.lastIndex = depth ? text.length : edges.lastIndex;
+      value = text.slice(start, lex.lastIndex);
+      skip = true;
+    } else if (match[1] !== undefined) {
+      const close = '"' + match[1];
+      const end = text.indexOf(close, lex.lastIndex);
+      lex.lastIndex = end === -1 ? text.length : end + close.length;
+      value = text.slice(start, lex.lastIndex);
+    }
+    if (!skip) tokens.push({ value, line });
+    for (let at = value.indexOf("\n"); at !== -1; at = value.indexOf("\n", at + 1)) line++;
+  }
+  const directory = "[A-Za-z0-9_-][A-Za-z0-9_.-]*";
+  const plainLog = `logs/(?:${directory}/)*checks-[0-9]+\\.log`;
+  const formattedLog = `logs/(?:(?:${directory}|\\{[A-Za-z_][A-Za-z0-9_]*\\})/)*checks-[0-9]+\\.log`;
+  const joinLiteral = /^"[^"\\]*\/[^"\\]*"$/;
+  const journalLiteral = new RegExp(`^"${plainLog}"$`);
+  const formatLiteral = new RegExp(`^"${formattedLog}"$`);
+  const token = i => tokens[i]?.value ?? "";
+  const afterComma = i => token(i) === "," ? i + 1 : i;
+  const hits = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (token(i) === "join" && token(i - 1) === "." && token(i + 1) === "(" &&
+        joinLiteral.test(token(i + 2)) && token(afterComma(i + 3)) === ")") hits.push({ kind: 0, line: tokens[i].line });
+    if (token(i) !== "journal" || token(i + 1) !== "." || token(i + 2) !== "file" || token(i + 3) !== "(") continue;
+    const direct = journalLiteral.test(token(i + 4)) && token(afterComma(i + 5)) === ")";
+    const macroClose = afterComma(i + 9);
+    const formatted = token(i + 4) === "&" && token(i + 5) === "format" && token(i + 6) === "!" &&
+      token(i + 7) === "(" && formatLiteral.test(token(i + 8)) && token(macroClose) === ")" &&
+      token(afterComma(macroClose + 1)) === ")";
+    if (direct || formatted) hits.push({ kind: 1, line: tokens[i].line });
+  }
+  return hits;
+}
+const nativePathFile = path.join(ROOT, "scripts", "native-test-path-ceilings.json");
+function loadNativePathBaseline(file) {
+  try {
+    if (!fs.lstatSync(file).isFile()) throw new Error();
+    const baseline = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!baseline || Array.isArray(baseline) || typeof baseline !== "object" ||
+        Object.keys(baseline).sort().join(",") !== "files,version" || baseline.version !== 1 ||
+        !baseline.files || Array.isArray(baseline.files) || typeof baseline.files !== "object") throw new Error();
+    for (const [rel, counts] of Object.entries(baseline.files)) {
+      if (!isNativeTestSource(rel) || !Array.isArray(counts) || counts.length !== 2 ||
+          !counts.every(n => Number.isSafeInteger(n) && n >= 0) || !counts.some(n => n > 0)) throw new Error();
+    }
+    return baseline;
+  } catch {
+    bad(file, "native test path baseline is missing or invalid");
+    return null;
+  }
+}
+function checkNativePathHits(file, rel, text, baseline) {
+  const counts = [0, 0];
+  const ceiling = Object.hasOwn(baseline.files, rel) ? baseline.files[rel] : [0, 0];
+  for (const hit of scanNativeTestPaths(text)) {
+    counts[hit.kind]++;
+    if (counts[hit.kind] > ceiling[hit.kind]) bad(file, `native test path (${hit.kind === 0 ? "join" : "journal.file"}): join per component`, hit.line);
+  }
+  return counts;
+}
+function writeNativePathBaseline(file, baseline) {
+  let dir;
+  try {
+    dir = fs.mkdtempSync(path.join(path.dirname(file), ".native-path-refresh-"));
+    const tempFile = path.join(dir, "baseline.json");
+    fs.writeFileSync(tempFile, JSON.stringify(baseline, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+    fs.renameSync(tempFile, file);
+  } catch { bad(file, "could not replace native test path baseline"); }
+  finally {
+    if (dir) {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+      catch { bad(file, "could not clean up native test path refresh"); }
+    }
+  }
+}
+function refreshNativeTestPaths(file) {
+  failIfProblems();
+  const baseline = loadNativePathBaseline(file);
+  failIfProblems();
+  const files = {};
+  const seen = new Set();
+  for (const source of tracked) {
+    const rel = path.relative(ROOT, source).replace(/\\/g, "/");
+    if (!isNativeTestSource(rel) || seen.has(rel)) continue;
+    seen.add(rel);
+    try {
+      const buf = fs.readFileSync(source);
+      if (buf.includes(0)) continue;
+      const counts = checkNativePathHits(source, rel, buf.toString("utf8"), baseline);
+      if (counts.some(n => n > 0)) files[rel] = counts;
+    } catch { bad(source, "could not read Rust test source for native test path refresh"); }
+  }
+  failIfProblems();
+  writeNativePathBaseline(file, { version: 1, files: Object.fromEntries(Object.entries(files).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) });
+  failIfProblems();
+  console.log("refreshed native test path baseline");
+  process.exit(0);
+}
 // -z: NUL-separated and unquoted, so names with spaces or non-ASCII letters come through as they are.
 const tracked = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: ROOT, encoding: "utf8", windowsHide: true })
   .split("\0").filter(Boolean).map(f => path.join(ROOT, f));
 for (const f of tracked.filter(f => !fs.existsSync(f))) problems.push(`${path.relative(ROOT, f)}: listed by git but not on disk (commit or restore the deletion)`);
 tracked.splice(0, tracked.length, ...tracked.filter(f => fs.existsSync(f)));
+if (process.argv.length === 3 && process.argv[2] === "--refresh-native-test-paths") refreshNativeTestPaths(nativePathFile);
 
 // 1. Keep the CLI and plugins free of JavaScript outside the Playwright adapter.
 const browserDriver = "rust/crates/zodchi-flow-acceptance/src/acceptance/browser_driver.mjs";
@@ -120,6 +251,8 @@ if (process.argv.length === 3 && process.argv[2] === "--refresh-size-ceilings") 
   process.exit(0);
 }
 const split = "put the new code into a separate module (scripts/split-module.mjs moves existing functions)";
+const nativePathBaseline = loadNativePathBaseline(nativePathFile);
+const nativePathSeen = new Set();
 for (const [rel, size] of sources) {
   const ceiling = sizes.ceilings[rel];
   if (ceiling === undefined && size > sizes.limit) bad(path.join(ROOT, rel), `${kb(size)}: a source file may not pass ${kb(sizes.limit)}; ${split}`);
@@ -153,9 +286,19 @@ const deny = words(denyFile).filter(w => !allowed.includes(w.toLowerCase()));
 for (const f of tracked) {
   const rel = path.relative(ROOT, f).replace(/\\/g, "/");
   if (ALLOW[1].test(rel) || rel === "LICENSE" || rel === ".zodchi/allowed-words.txt") continue;
-  const buf = fs.readFileSync(f);
+  let buf;
+  try {
+    buf = fs.readFileSync(f);
+  } catch (error) {
+    if (!nativePathBaseline && f === nativePathFile) continue;
+    throw error;
+  }
   if (buf.includes(0)) continue;
   const text = buf.toString("utf8");
+  if (nativePathBaseline && isNativeTestSource(rel) && !nativePathSeen.has(rel)) {
+    nativePathSeen.add(rel);
+    checkNativePathHits(f, rel, text, nativePathBaseline);
+  }
   for (const [re, what] of PATTERNS) for (const m of text.matchAll(re)) {
     if (ALLOW[0].test(m[0])) continue;
     if (what === "a Windows path" && /^[A-Za-z]:[\\/]$/.test(m[0])) continue;
@@ -167,5 +310,5 @@ for (const f of tracked) {
 if (!deny.length) console.log(`note: no private deny-list at ${denyFile}; only generic patterns were checked`);
 if (allowed.length) console.log(`note: ${allowed.length} word(s) allowed by .zodchi/allowed-words.txt in this fork`);
 
-if (problems.length) { console.error(problems.join("\n")); console.error(`\n${problems.length} problem(s)`); process.exit(1); }
+failIfProblems();
 console.log(`ok: ${tracked.length} files checked`);
