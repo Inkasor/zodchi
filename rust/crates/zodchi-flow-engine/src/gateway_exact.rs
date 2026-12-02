@@ -748,5 +748,9 @@ fn level_paragraph(
 mod project_level_tests;
 
 #[cfg(test)]
+#[path = "gateway_project_level_default_tests.rs"]
+mod project_level_default_tests;
+
+#[cfg(test)]
 #[path = "gateway_exact_tests.rs"]
 mod tests;
