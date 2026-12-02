@@ -36,3 +36,4 @@ pub use code_package::{
 };
 #[doc(hidden)]
 pub use integrate::{integrate, land};
+pub use code_package::tests_first;
