@@ -1,7 +1,11 @@
 //! Committed verification policy and a candidate-specific integration plan.
+mod named;
 pub mod pre_review;
+pub(crate) use named::valid_name;
+pub use named::NamedPhase;
 
 use super::{parse_config, Args, Git, Plan, ProjectPaths, ProjectSettings, WriterSettings, CONFIG};
+use crate::checks::TimedCheck;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -34,6 +38,15 @@ pub struct Policy {
     fallback: Coverage,
     release: ReleasePolicy,
     pre_review: Option<pre_review::PreReview>,
+    named: named::NamedPolicy,
+    verify_names: Vec<String>,
+}
+
+fn reject_legacy_names(args: &Args) -> Result<()> {
+    if !args.verify_names.is_empty() {
+        return fail(format!("args.verifyNames requires {CONFIG}.levels."));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -411,10 +424,12 @@ impl Policy {
         paths: &ProjectPaths,
     ) -> Result<Option<(Self, Plan)>> {
         let Some(blob) = policy_blob(git, trust)? else {
+            reject_legacy_names(args)?;
             return Ok(None);
         };
         let config = read_config(git, &blob)?;
         if config.get("levels").is_none() {
+            reject_legacy_names(args)?;
             return Ok(None);
         }
         Self::load(git, trust, seed, blob, &config, args, paths).map(Some)
@@ -434,9 +449,13 @@ impl Policy {
             None if run.get("verificationMode").is_none()
                 && run.get("verificationPolicy").is_none() =>
             {
-                return Ok(None)
+                reject_legacy_names(args)?;
+                return Ok(None);
             }
-            Some("legacy") if run.get("verificationPolicy").is_none() => return Ok(None),
+            Some("legacy") if run.get("verificationPolicy").is_none() => {
+                reject_legacy_names(args)?;
+                return Ok(None);
+            }
             Some(MODE) => {}
             _ => return fail("The run has an invalid pinned verification mode."),
         }
@@ -465,7 +484,7 @@ impl Policy {
         if trust != seed && policy_blob(git, seed)?.as_deref() != Some(blob.as_str()) {
             return fail(format!("The seed {seed} must carry {CONFIG} blob {blob} from the trusted base {trust}. Start with a seed that carries the admitted policy."));
         }
-        let (policy, checks) = Self::parse(trust, seed, blob, &config["levels"])?;
+        let (mut policy, checks) = Self::parse(trust, seed, blob, &config["levels"])?;
         for (field, commands) in [
             ("setup", &args.setup),
             ("checks", &args.checks),
@@ -475,6 +494,8 @@ impl Policy {
                 return fail(format!("args.{field} cannot contain commands under {CONFIG}.levels. Commit verification commands to the trusted policy."));
             }
         }
+        policy.named.validate_loop(&args.verify_names)?;
+        policy.verify_names.clone_from(&args.verify_names);
         let mut plan = Plan::from_commands(vec![], checks, vec![]);
         plan.check_source = PACKAGE_SOURCE;
         plan.project = ProjectSettings::configured(config, &paths.cache)?;
@@ -498,7 +519,15 @@ impl Policy {
         object(
             value,
             "policy",
-            &["version", "package", "integration", "release", "preReview"],
+            &[
+                "version",
+                "package",
+                "integration",
+                "release",
+                "preReview",
+                "namedChecks",
+                "pathChecks",
+            ],
         )?;
         if value["version"].as_u64() != Some(1) {
             return Err(invalid("version", "expected version 1"));
@@ -565,9 +594,12 @@ impl Policy {
                 ))
             }
         };
+        let named = named::NamedPolicy::parse(value)?;
         Ok((
             Self {
                 pre_review,
+                named,
+                verify_names: Vec::new(),
                 trust: trust.into(),
                 seed: seed.into(),
                 blob,
@@ -586,7 +618,18 @@ impl Policy {
     pub fn pin(&self) -> Value {
         let mut pin = self.binding();
         pin["release"] = self.release.to_json();
+        if !self.verify_names.is_empty() {
+            pin["verifyNames"] = json!(self.verify_names);
+        }
         pin
+    }
+
+    pub fn resolve_named(
+        &self,
+        phase: NamedPhase<'_>,
+        changed_paths: &[&str],
+    ) -> Result<Vec<TimedCheck>> {
+        self.named.resolve(phase, changed_paths, &self.verify_names)
     }
 
     pub fn select(&self, git: &Git, tree: &str) -> Result<Value> {

@@ -32,6 +32,7 @@ pub struct Args {
     pub setup: Vec<String>,
     pub checks: Vec<String>,
     pub verify: Vec<String>,
+    pub verify_names: Vec<String>,
     pub protect: Vec<String>,
     pub allow_check_changes: Vec<String>,
     /// The allowed paths in their first supplied spelling, for display.
@@ -65,6 +66,7 @@ const SUPPORTED: &[&str] = &[
     "setup",
     "checks",
     "verify",
+    "verifyNames",
     "protect",
     "allowCheckChanges",
     "models",
@@ -191,6 +193,30 @@ fn count(
             _ => Err(format!("args.{name} is a whole number from {min} to {max}")),
         },
     }
+}
+
+fn parse_verify_names(value: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let entries = value
+        .as_array()
+        .ok_or("args.verifyNames: expected an array of check names")?;
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let name = entry
+                .as_str()
+                .filter(|name| crate::verify::levels::valid_name(name))
+                .ok_or_else(|| format!("args.verifyNames: invalid check name at index {i}"))?;
+            if !seen.insert(name) {
+                return Err(format!("args.verifyNames: duplicate check name at index {i}"));
+            }
+            Ok(name.to_owned())
+        })
+        .collect()
 }
 
 pub fn parse(a: &Value) -> Result<Args, String> {
@@ -417,6 +443,7 @@ pub fn parse(a: &Value) -> Result<Args, String> {
         setup,
         checks: commands(o.get("checks"), "checks")?,
         verify: commands(o.get("verify"), "verify")?,
+        verify_names: parse_verify_names(o.get("verifyNames"))?,
         protect,
         allow_check_changes,
         allow_check_changes_display,
