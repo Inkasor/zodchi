@@ -274,7 +274,7 @@ impl CheckBatch<'_> {
                 if pid != started
                     || result["command"] != cmd
                     || result["source"] != source
-                    || result["log"].as_str().map(Path::new) != Some(log.as_path())
+                    || result["log"] != log.display().to_string()
                     || result.get("exitCode").is_none()
                     || (source == PRE_REVIEW_SOURCE
                         && (result["checkId"] != selected[number - 1].id
