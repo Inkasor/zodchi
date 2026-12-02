@@ -50,17 +50,87 @@ pub fn cli(args: &[String]) -> Result<Exit> {
     let options = Options::parse(args)?;
     let home = trusted_root(zodchi_home()?);
     let profile_packages = profile_packages()?;
-    let report = collect(
+    Ok(complete_cleanup_with_retention(
         &home,
         &trusted_root(std::env::temp_dir()),
         Some(&profile_packages),
         &options,
         checks::live_slot_owners,
-    );
-    Ok(Exit {
-        code: if report.errors.is_empty() { 0 } else { 2 },
-        result: report.json(options.apply),
-    })
+        None,
+        || {
+            checks::CheckSlot::maintain_extra_lanes_for_process(&home, || {
+                checks::CheckSlot::cache_limit_bytes(&home)
+            })
+        },
+    ))
+}
+
+fn complete_cleanup_with_retention(
+    home: &Path,
+    temp: &Path,
+    profile_packages: Option<&Path>,
+    options: &Options,
+    slot_owners: impl Fn() -> Result<Vec<Value>>,
+    selection: Option<(&[PathBuf], bool)>,
+    retain: impl FnOnce() -> Vec<String>,
+) -> Exit {
+    let report = match selection {
+        Some(selection) => collect_with_selection(
+            home,
+            temp,
+            profile_packages,
+            options,
+            slot_owners,
+            Some(selection),
+        ),
+        None => collect(home, temp, profile_packages, options, slot_owners),
+    };
+    let code = if report.errors.is_empty() { 0 } else { 2 };
+    let mut result = report.json(options.apply);
+    if options.apply {
+        let issues = retain();
+        if !issues.is_empty() {
+            result["extraLaneRetentionIssues"] = json!(issues);
+        }
+    }
+    Exit { code, result }
+}
+
+impl checks::CheckSlot {
+    #[doc(hidden)]
+    pub fn cleanup_maintenance_in(
+        home: &Path,
+        temp: &Path,
+        apply: bool,
+        selected_slot_dirs: &[PathBuf],
+        nested: bool,
+        per_slot_enabled: bool,
+    ) -> (bool, Value) {
+        let home = trusted_root(home.to_path_buf());
+        let temp = trusted_root(temp.to_path_buf());
+        let options = Options {
+            apply,
+            ..Options::default()
+        };
+        let exit = complete_cleanup_with_retention(
+            &home,
+            &temp,
+            None,
+            &options,
+            || Ok(Vec::new()),
+            Some((selected_slot_dirs, nested)),
+            || {
+                Self::maintain_extra_lanes_in(
+                    &home,
+                    selected_slot_dirs,
+                    nested,
+                    per_slot_enabled,
+                    || Self::cache_limit_bytes(&home),
+                )
+            },
+        );
+        (exit.code == 0, exit.result)
+    }
 }
 
 impl Kind {
@@ -266,6 +336,17 @@ pub(super) fn collect(
     options: &Options,
     slot_owners: impl Fn() -> Result<Vec<Value>>,
 ) -> Report {
+    collect_with_selection(home, temp, profile_packages, options, slot_owners, None)
+}
+
+fn collect_with_selection(
+    home: &Path,
+    temp: &Path,
+    profile_packages: Option<&Path>,
+    options: &Options,
+    slot_owners: impl Fn() -> Result<Vec<Value>>,
+    selection: Option<(&[PathBuf], bool)>,
+) -> Report {
     let runs = Runs::load(home, true).unwrap_or_else(|error| Runs {
         errors: vec![error.0],
         ..Runs::default()
@@ -359,18 +440,20 @@ pub(super) fn collect(
     report.errors.extend(runs.errors);
     report.errors.extend(packages.errors);
     if options.apply {
-        apply(
+        apply_with_selection(
             home,
             profile_packages,
             options,
             cutoff,
             &mut report,
             &slot_owners,
+            selection,
         );
     }
     report
 }
 
+#[cfg(test)]
 pub(super) fn apply(
     home: &Path,
     profile_packages: Option<&Path>,
@@ -378,6 +461,26 @@ pub(super) fn apply(
     cutoff: i128,
     report: &mut Report,
     slot_owners: &impl Fn() -> Result<Vec<Value>>,
+) {
+    apply_with_selection(
+        home,
+        profile_packages,
+        options,
+        cutoff,
+        report,
+        slot_owners,
+        None,
+    );
+}
+
+fn apply_with_selection(
+    home: &Path,
+    profile_packages: Option<&Path>,
+    options: &Options,
+    cutoff: i128,
+    report: &mut Report,
+    slot_owners: &impl Fn() -> Result<Vec<Value>>,
+    selection: Option<(&[PathBuf], bool)>,
 ) {
     // The plan lists external workspaces, check temps and writer stand-ins before their journals.
     let mut failed_writer_caches = BTreeSet::new();
@@ -387,7 +490,15 @@ pub(super) fn apply(
         let result = match item.kind {
             Kind::BuildCache => {
                 let age = Duration::from_secs(u64::from(options.retention_hours) * 3600);
-                match checks::with_idle_slot(home, || sweep_build_cache(&item.path, age, true)) {
+                let work = || sweep_build_cache(&item.path, age, true);
+                let guarded = match selection {
+                    None => checks::with_idle_slot(home, work),
+                    Some((_, true)) => Ok(None),
+                    Some((dirs, false)) => {
+                        checks::CheckSlot::with_legacy_idle_slot_in(home, dirs, work)
+                    }
+                };
+                match guarded {
                     Ok(Some(bytes)) => {
                         item.bytes = bytes;
                         Ok(())
