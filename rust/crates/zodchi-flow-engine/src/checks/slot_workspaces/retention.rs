@@ -194,7 +194,10 @@ fn managed_root(home: &Path, selected: &Path) -> Result<Option<&'static str>> {
     {
         let bytes = name.as_encoded_bytes();
         if !bytes.is_ascii() {
-            return fail(format!("Ambiguous name under home: {}", candidate.display()));
+            return fail(format!(
+                "Ambiguous name under home: {}",
+                candidate.display()
+            ));
         }
         Ok(LANE_ROOTS
             .into_iter()
