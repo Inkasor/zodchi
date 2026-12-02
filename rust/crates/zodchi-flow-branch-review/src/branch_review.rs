@@ -24,8 +24,7 @@ use zodchi_flow_engine::{
     package_source::Source,
     patch, review_contract,
     review_source::{self, DIFF_ARGS},
-    verify,
-    Exit,
+    verify, Exit,
 };
 
 pub const NAME: &str = "branch-review";
