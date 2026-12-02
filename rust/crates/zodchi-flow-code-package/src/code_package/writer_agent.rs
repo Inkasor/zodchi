@@ -1,3 +1,5 @@
+mod draft_checks;
+
 use super::review_repair_writer::{
     rr_verify_writer_snapshot, rr_writer_approved, rr_writer_receipt, RrWriterBinding,
     RrWriterReceipt,
@@ -739,6 +741,7 @@ impl Run {
                         .saturating_add(if n > 0 { 1 } else { 0 });
                     writer_turn_budget(false, continuations.saturating_sub(consumed))
                 };
+                let mut draft_feedback = None;
                 let continuation_prompt = if n > 0 || same_turn {
                     let previous = if same_turn {
                         turn.clone()
@@ -848,6 +851,11 @@ impl Run {
                             Err(error) => return self.infra(&turn, Err(error)),
                         }
                     }
+                    if !same_turn && repair.is_none() {
+                        draft_feedback = self.draft_check_feedback(
+                            step, &turn, &prior, &progress, &root, &scope,
+                        )?;
+                    }
                     let key = self.infra(
                         &turn,
                         prior["key"].as_str().map(str::to_owned).ok_or_else(|| {
@@ -899,6 +907,10 @@ impl Run {
                             self.id, root.display(), scrubber.text(&if outside.is_empty() { "none".into() } else { outside.join(", ") }, &self.private_places()),
                             scrubber.text(summary, &self.private_places())
                         );
+                        if let Some(feedback) = &draft_feedback {
+                            prompt.push_str("\n\n");
+                            prompt.push_str(feedback);
+                        }
                         if repair.is_some() {
                             prompt.push_str(&format!("\n\nAllowed files: {}", allowed.join(", ")));
                         }
@@ -939,6 +951,10 @@ impl Run {
                     if let Some(summary) = &previous_summary {
                         preamble.push_str("\n\nPrevious writer summary (work status):\n");
                         preamble.push_str(&scrubber.text(summary, &places));
+                    }
+                    if let Some(feedback) = &draft_feedback {
+                        preamble.push_str("\n\n");
+                        preamble.push_str(feedback);
                     }
                     let omissions = self.withheld_brief(&scrubber);
                     if !omissions.is_empty() {

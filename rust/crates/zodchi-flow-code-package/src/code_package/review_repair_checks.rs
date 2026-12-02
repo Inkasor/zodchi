@@ -170,6 +170,7 @@ pub(super) fn rr_check_effect(
 
 pub(super) enum CheckTarget<'a> {
     Legacy(Option<&'a str>),
+    Draft(&'a str),
     Repair { tree: &'a str, mode: RrCheckMode },
 }
 
@@ -180,9 +181,10 @@ impl Run {
         round: u32,
         target: CheckTarget<'_>,
     ) -> Step<Value> {
-        let (full_tree, repair_tree, repair_mode) = match target {
-            CheckTarget::Legacy(tree) => (tree, None, None),
-            CheckTarget::Repair { tree, mode } => (None, Some(tree), Some(mode)),
+        let (full_tree, draft_tree, repair_tree, repair_mode) = match target {
+            CheckTarget::Legacy(tree) => (tree, None, None, None),
+            CheckTarget::Draft(tree) => (None, Some(tree), None, None),
+            CheckTarget::Repair { tree, mode } => (None, None, Some(tree), Some(mode)),
         };
         self.step = step.to_string();
         if let Some(d) = self.done(step) {
@@ -307,7 +309,7 @@ impl Run {
             return self.infra(step, fail("Missing completed repair checks."));
         }
         let scratch = self.journal.file("tmp");
-        let tree = if let Some(tree) = repair_tree {
+        let tree = if let Some(tree) = repair_tree.or(draft_tree) {
             tree.to_string()
         } else {
             match full_tree {

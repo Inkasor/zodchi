@@ -11,6 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use zodchi_core::util::{fail, GatewayError, Result};
 
+impl Plan {
+    pub fn writer_blocks_rust_build(&self) -> bool {
+        ["cargo", "rustc"]
+            .iter()
+            .all(|tool| self.writer.blocked_tools.iter().any(|blocked| blocked == tool))
+    }
+}
+
 pub const MODE: &str = "tiered-v1";
 const PACKAGE_SOURCE: &str = "project.levels.package";
 pub const INTEGRATION_SOURCE: &str = "project.levels.integration.verify";

@@ -1010,6 +1010,32 @@ impl Run {
         )
     }
 
+    pub(super) fn run_draft_checks(
+        &mut self,
+        step: &str,
+        round: u32,
+        tree: &str,
+    ) -> Step<Value> {
+        self.run_checks_inner(step, round, review_repair_checks::CheckTarget::Draft(tree))
+    }
+
+    pub(super) fn draft_check_text(&self, step: &str, result: &Value) -> Result<String> {
+        if result["ok"] == true {
+            return Ok("Draft checks passed. Finish any remaining work; if everything is written, answer done.".into());
+        }
+        let scrubber = Scrubber::new(&self.cfg)?;
+        let places = self.check_result_output_places(Some(step), result, CheckOutputStyle::OrdinaryFix)?;
+        let mut excerpt = self.check_failure_prose(result, &scrubber, 12 * 1024, false, &places);
+        if excerpt.len() > 12 * 1024 {
+            let mut end = 12 * 1024;
+            while !excerpt.is_char_boundary(end) {
+                end -= 1;
+            }
+            excerpt.truncate(end);
+        }
+        Ok(format!("Draft checks failed. Use the evidence below and finish any remaining work. Do not run builds or checks.\n\n{excerpt}"))
+    }
+
     /// One immutable selection per checks step, including across attempts of that step.
     pub(super) fn integration_plan(
         &mut self,
