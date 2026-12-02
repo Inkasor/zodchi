@@ -720,3 +720,7 @@ impl Run {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "launch_rerun_tests.rs"]
+mod rerun_tests;
