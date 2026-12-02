@@ -140,6 +140,11 @@ impl Template {
         templates.entry(seed.to_owned()).or_insert_with(|| {
             let repo = private_root("template").join("repo");
             fs::create_dir(&repo).unwrap();
+            fs::write(
+                repo.parent().unwrap().join("missing-gitconfig"),
+                "[maintenance]\n\tautoDetach = false\n",
+            )
+            .unwrap();
             build(&repo);
             Box::leak(Box::new(Self { repo }))
         })
