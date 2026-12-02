@@ -1,7 +1,7 @@
 use super::*;
 use std::ffi::OsStr;
 
-const PRODUCTION_PER_SLOT: bool = false;
+pub(super) const PRODUCTION_PER_SLOT: bool = false;
 
 fn validate_lane(count: usize, effective_per_slot: bool, lane: Option<usize>) -> Result<()> {
     let max = if effective_per_slot { count } else { 1 };
