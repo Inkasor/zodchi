@@ -798,3 +798,7 @@ mod tests {
         assert!(parse_land(&args(&["ref", "--expect", ""])).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "integrate/admitted_tests.rs"]
+mod admitted_tests;
