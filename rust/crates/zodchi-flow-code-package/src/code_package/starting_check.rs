@@ -114,10 +114,15 @@ enum CommandVerdict {
 
 fn command_verdict(evidence: &Value) -> CommandVerdict {
     let note = evidence.get("note").and_then(Value::as_str);
-    if !matches!(
-        note,
-        Some("") | Some("a damaged check slot receipt was replaced")
-    ) {
+    // The Rust test gate turns a command that selected no test into a failure with its own note;
+    // that is a command verdict, not an infrastructure stop.
+    let zero_tests = evidence["rustTests"]["status"] == "zero";
+    if !zero_tests
+        && !matches!(
+            note,
+            Some("") | Some("a damaged check slot receipt was replaced")
+        )
+    {
         return CommandVerdict::Infrastructure;
     }
     match evidence.get("exitCode").and_then(Value::as_i64) {
