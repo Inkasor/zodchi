@@ -32,13 +32,10 @@
   },
   "levels": {
     "version": 1,
+    "packageSelection": true,
     "package": [
       "node scripts/check.mjs",
-      "cargo fmt --manifest-path rust/Cargo.toml --all --check",
-      "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --test check_slots",
-      "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib checks::slots::lock_lifetime_tests",
-      "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib checks::slots::admission_tests",
-      "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib runs::stage_replay::slot_wait_tests"
+      "node --test scripts/e2e/check-native-test-paths.test.mjs scripts/e2e/cargo-dev-profile.test.mjs scripts/e2e/pair-retention.test.mjs"
     ],
     "integration": {
       "areas": [
@@ -402,26 +399,6 @@
           "id": "rust.clippy",
           "cmd": "cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings",
           "timeoutSec": 600
-        },
-        {
-          "id": "a8.slots.check_slots",
-          "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --test check_slots",
-          "timeoutSec": 600
-        },
-        {
-          "id": "a8.slots.lock_lifetime",
-          "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib checks::slots::lock_lifetime_tests",
-          "timeoutSec": 600
-        },
-        {
-          "id": "a8.slots.admission",
-          "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib checks::slots::admission_tests",
-          "timeoutSec": 600
-        },
-        {
-          "id": "a8.slots.replay",
-          "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib runs::stage_replay::slot_wait_tests",
-          "timeoutSec": 600
         }
       ],
       "areas": {
@@ -483,7 +460,7 @@
           },
           {
             "id": "engine.unit-and-slots",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib --test check_slots --test check_slot_workspaces --test check_slot_shared_admission --test check_slot_paths --test check_slot_policy_binding --test check_slot_domain --test check_slot_writer_setup --test check_slot_fifo --test owner_delivery --test check_slot_preference --test check_slot_resume --test check_slot_retention --test check_slot_retention_overlap --test check_slot_maintenance --test check_slot_stuck_lane --test check_slot_production --test named_check_policy --test external_wait --test git_minimum_version",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib --test check_slots --test check_slot_workspaces --test check_slot_shared_admission --test check_slot_paths --test check_slot_policy_binding --test check_slot_domain --test check_slot_writer_setup --test check_slot_fifo --test owner_delivery --test check_timeout_receipt --test check_slot_preference --test check_slot_resume --test check_slot_retention --test check_slot_retention_overlap --test check_slot_maintenance --test check_slot_stuck_lane --test check_slot_production --test named_check_policy --test external_wait --test git_minimum_version",
             "timeoutSec": 600
           }
         ]

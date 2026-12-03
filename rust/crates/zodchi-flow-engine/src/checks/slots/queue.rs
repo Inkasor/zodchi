@@ -4,7 +4,6 @@ use crate::checks::workspace::ensure_ordinary_dirs;
 
 pub(super) struct Queue {
     dir: PathBuf,
-    #[allow(dead_code)]
     selected_namespace: bool,
 }
 
@@ -17,7 +16,6 @@ pub(super) struct Need {
     lanes: u8,
     per_slot: bool,
     repo: Option<String>,
-    #[allow(dead_code)]
     waiter: Option<(PathBuf, String)>,
 }
 
@@ -43,7 +41,7 @@ impl Need {
         }
     }
 
-    fn read(path: &Path) -> Result<Self> {
+    fn read(path: &Path, selected_namespace: bool) -> Result<Self> {
         require_ordinary(path)?;
         let value: Value = serde_json::from_slice(&fs::read(path)?)
             .map_err(|_| GatewayError("Invalid check slot queue need.".into()))?;
@@ -63,16 +61,35 @@ impl Need {
         if per_slot && !repo.as_deref().is_some_and(usable_slug) {
             return fail("Invalid check slot queue repository.");
         }
+        let waiter = if selected_namespace
+            && (value.get("waiterHome").is_some() || value.get("waiterRunId").is_some())
+        {
+            let home = value["waiterHome"]
+                .as_str()
+                .ok_or_else(|| GatewayError("Invalid check slot queue waiter.".into()))?;
+            let run_id = value["waiterRunId"]
+                .as_str()
+                .ok_or_else(|| GatewayError("Invalid check slot queue waiter.".into()))?;
+            Some(Self::validated_waiter(Path::new(home), run_id)?)
+        } else {
+            None
+        };
         Ok(Self {
             lanes,
             per_slot,
             repo,
-            waiter: None,
+            waiter,
         })
     }
 
     fn value(&self) -> Value {
-        json!({ "lanes": self.lanes, "perSlot": self.per_slot, "repoSlug": self.repo })
+        let mut value =
+            json!({ "lanes": self.lanes, "perSlot": self.per_slot, "repoSlug": self.repo });
+        if let Some((home, run_id)) = &self.waiter {
+            value["waiterHome"] = json!(home.to_str());
+            value["waiterRunId"] = json!(run_id);
+        }
+        value
     }
 }
 
@@ -129,7 +146,10 @@ impl Queue {
                 }
                 Err(TryLockError::WouldBlock) => {
                     if number < current {
-                        older.push(Need::read(&path.with_extension("json"))?);
+                        older.push(Need::read(
+                            &path.with_extension("json"),
+                            self.selected_namespace,
+                        )?);
                     }
                 }
                 Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -273,22 +293,44 @@ fn domain_key(sorted_dirs: &[&Path], extra_legacy: Option<&Path>) -> String {
     sha256_hex(input)
 }
 
-#[allow(dead_code)]
 impl Queue {
     pub(super) fn for_selection(dirs: &[PathBuf]) -> Option<Self> {
-        let _ = dirs;
-        todo!()
+        let mut sorted: Vec<_> = dirs.iter().map(PathBuf::as_path).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let anchor = *sorted.first()?;
+        Some(Self {
+            dir: anchor.join(format!(
+                "check-slot-queue-v1-selection-{}",
+                domain_key(&sorted, None)
+            )),
+            selected_namespace: true,
+        })
     }
 }
 
-#[allow(dead_code)]
 impl Need {
-    pub(super) fn with_waiter(self, home: &Path, run_id: &str) -> Result<Self> {
-        let _ = (self, home, run_id);
-        todo!()
+    fn validated_waiter(home: &Path, run_id: &str) -> Result<(PathBuf, String)> {
+        let mut components = Path::new(run_id).components();
+        if !home.is_absolute()
+            || home.to_str().is_none()
+            || !matches!(components.next(), Some(std::path::Component::Normal(value)) if value == std::ffi::OsStr::new(run_id))
+            || components.next().is_some()
+            || fs::canonicalize(home).ok().as_deref() != Some(home)
+        {
+            return fail("Invalid check slot queue waiter.");
+        }
+        Ok((home.to_path_buf(), run_id.to_owned()))
+    }
+
+    pub(super) fn with_waiter(mut self, home: &Path, run_id: &str) -> Result<Self> {
+        self.waiter = Some(Self::validated_waiter(home, run_id)?);
+        Ok(self)
     }
 
     pub(super) fn waiter(&self) -> Option<(&Path, &str)> {
-        todo!()
+        self.waiter
+            .as_ref()
+            .map(|(home, run_id)| (home.as_path(), run_id.as_str()))
     }
 }

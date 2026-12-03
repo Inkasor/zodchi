@@ -304,10 +304,7 @@ response for guarded runs includes `writerToolDenials.count` and `writerToolDeni
 the invocation ID, run and turn coordinates, tool basename and time. Inherited PATH is applied only to the private
 gateway job, outside the saved Flow request and prompt.
 
-`ZODCHI_CHECK_SLOTS` accepts 1 through 8 and defaults to 1. With a count of 3, three eligible
-check batches from the same repository can run at once. The count is a cap, not a guarantee that
-a package reaches checks or that its policy permits a dedicated lane. An unset count or explicit 1
-keeps the previous admission, workspace, cache and wait behavior. Nested admission remains Shared.
+`ZODCHI_CHECK_SLOTS` accepts 1 through 8 and defaults to 1. It caps the lanes a run can use; it does not guarantee a dedicated workspace. Count 1 uses only lane 1 and keeps the legacy checkout and build cache. A check can use a dedicated checkout and cache on lanes 2–8 only when its policy and recorded workspace allow it. Shared and nested checks do not get a dedicated workspace merely by using a numbered lock. Outer checks and writer setup share admission across homes that select the same lock-directory set. Each older waiter that can run reserves one lane and its workspace; younger work can use a non-conflicting lane without waiting for an ineligible waiter. Short status for a run with a recorded project level shows the active wait’s duration and reason, and held lanes out of permitted lanes when occupancy is known. A run without a recorded project level keeps the legacy wait format.
 
 All outer runs and cleanup for a home must use the same effective directory selection, whether
 using defaults or an override. A caller probes only its selected directories and home. A verified

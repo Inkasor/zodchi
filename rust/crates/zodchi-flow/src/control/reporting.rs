@@ -214,6 +214,9 @@ pub(crate) fn run_line(row: &Value) -> String {
     ));
     columns.push(format!("#{}", row["seq"].as_u64().unwrap_or(0)));
     let mut text = columns.join("  ");
+    if let Some(wait) = row["checkSlotWait"].as_str() {
+        let _ = write!(text, "\n  {}", single_line(wait));
+    }
     if let Some(skips) = row["checkSlotSkips"].as_array() {
         for skip in skips {
             let _ = write!(

@@ -1427,7 +1427,6 @@ pub(super) fn ordinary_file(meta: &Metadata) -> bool {
     meta.is_file()
 }
 
-#[allow(dead_code)]
 #[derive(PartialEq)]
 struct SlotWaitSample {
     holder: Option<String>,
@@ -1437,13 +1436,20 @@ struct SlotWaitSample {
     lane_count: usize,
 }
 
-#[allow(dead_code)]
 fn record_detailed_slot_wait(
     journal: &mut Journal,
     step: &str,
     attempt: u32,
     sample: &SlotWaitSample,
 ) -> Result<()> {
-    let _ = (journal, step, attempt, sample);
-    todo!()
+    let display = sample.holder.as_ref().map_or_else(
+        || step.to_string(),
+        |holder| format!("{step} (held by {holder})"),
+    );
+    journal.append(json!({
+        "kind": "waiting for the check slot", "step": display,
+        "checkStep": step, "attempt": attempt, "holder": sample.holder,
+        "holderHome": sample.holder_home, "reason": sample.reason,
+        "lanesHeld": sample.lanes_held, "laneCount": sample.lane_count
+    }))
 }

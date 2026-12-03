@@ -210,6 +210,7 @@ pub(super) fn stage_batch(
     let mut attention_stage = None;
     let mut finish_stage = None;
     let mut queued_behind = None;
+    let mut slot_wait = SlotWait::default();
     let mut attempts: HashMap<&str, StepAttempts> = HashMap::new();
     let mut last_seq = 0_u64;
     for (index, event) in records.iter().enumerate() {
@@ -244,6 +245,7 @@ pub(super) fn stage_batch(
             .or_else(|| event["checkStep"].as_str())
             .or_else(|| event["step"].as_str());
         let previous = current;
+        slot_wait.advance(event);
         let mut stage = current;
         let reported = match kind {
             "rerun" => {
@@ -294,6 +296,11 @@ pub(super) fn stage_batch(
                 let Some(mut visit) = visit else {
                     continue;
                 };
+                if current.is_some_and(|before| {
+                    !visit.same_stage(before) || visit.attempt != before.attempt
+                }) {
+                    slot_wait.clear();
+                }
                 if let Some(before) = current.filter(|before| visit.same_stage(*before)) {
                     visit.since = before.since;
                 }
@@ -330,6 +337,11 @@ pub(super) fn stage_batch(
                 };
                 let started = &mut attempts.entry(visit.step).or_default().started;
                 let retry = visit.attempt > (*started).max(1);
+                if kind != "waiting for the check slot"
+                    && (retry || previous.is_some_and(|before| !visit.same_stage(before)))
+                {
+                    slot_wait.clear();
+                }
                 *started = (*started).max(visit.attempt);
                 if kind == "waiting for the check slot" {
                     queued_behind = event["holder"].as_str();
@@ -459,6 +471,11 @@ pub(super) fn stage_batch(
             None => Some(now_ms()),
         };
         let mut row = public_record(id, run, state, last_seq, outcome, point, as_of_ms);
+        if state == "running" {
+            if let Some(text) = as_of_ms.and_then(|now| slot_wait.text(now)) {
+                row["checkSlotWait"] = json!(text);
+            }
+        }
         control::describe_run(&mut row, run, records, finish.and(result), worker);
         if let Some(wait) = checkpoint.as_ref().and_then(|checkpoint| checkpoint.wait()) {
             row["providerWait"] = wait.clone();
@@ -549,25 +566,76 @@ impl StageBatch {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Default)]
 struct SlotWait<'a> {
     episode: Option<(&'a Value, &'a Value)>,
 }
 
-#[allow(dead_code)]
 impl<'a> SlotWait<'a> {
     fn advance(&mut self, event: &'a Value) {
-        let _ = event;
-        todo!()
+        let kind = event["kind"].as_str();
+        if kind == Some("waiting for the check slot") {
+            let identity = (event["checkStep"].as_str(), event["attempt"].as_u64());
+            if identity.0.is_none() || identity.1.is_none() {
+                self.clear();
+                return;
+            }
+            let first = self
+                .episode
+                .filter(|(first, _)| {
+                    (first["checkStep"].as_str(), first["attempt"].as_u64()) == identity
+                })
+                .map_or(event, |(first, _)| first);
+            self.episode = Some((first, event));
+        } else if matches!(kind, Some("stop" | "waiting" | "finished"))
+            || (matches!(
+                kind,
+                Some("check slot acquired" | "check started" | "done" | "rerun")
+            ) && self.episode.is_some_and(|(first, _)| {
+                event["checkStep"]
+                    .as_str()
+                    .or_else(|| event["step"].as_str())
+                    == first["checkStep"].as_str()
+                    && (kind == Some("rerun")
+                        || event["attempt"]
+                            .as_u64()
+                            .is_none_or(|attempt| Some(attempt) == first["attempt"].as_u64()))
+            }))
+        {
+            self.clear();
+        }
     }
 
     fn clear(&mut self) {
-        todo!()
+        self.episode = None;
     }
 
     fn text(&self, as_of_ms: i128) -> Option<String> {
-        let _ = as_of_ms;
-        todo!()
+        let (first, latest) = self.episode?;
+        let at = parse_iso_ms(first["at"].as_str()?)?;
+        let reason = latest["reason"].as_str().filter(|reason| {
+            matches!(
+                *reason,
+                "check slot maintenance"
+                    | "all lanes busy"
+                    | "same repository on a shared workspace"
+                    | "check workspace ownership unknown"
+                    | "older waiter first"
+                    | "descendant in use"
+            )
+        })?;
+        let count = latest["laneCount"]
+            .as_u64()
+            .filter(|count| (1..=8).contains(count))?;
+        let minutes = (as_of_ms - at).max(0) / 60_000;
+        let mut text = format!("waiting for a check slot {minutes}m · {reason}");
+        if let Some(held) = latest["lanesHeld"].as_u64().filter(|held| *held <= count) {
+            text.push_str(&format!(" · lanes held {held}/{count}"));
+        } else if reason != "check slot maintenance"
+            || latest.get("lanesHeld") != Some(&Value::Null)
+        {
+            return None;
+        }
+        Some(text)
     }
 }
