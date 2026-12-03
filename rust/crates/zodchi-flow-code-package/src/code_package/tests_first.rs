@@ -1,3 +1,8 @@
+#[cfg(test)]
+#[path = "../../tests/support/tests_first_contract.rs"]
+mod fixture_contract;
+#[cfg(test)]
+mod phase_budget;
 mod registration;
 
 use self::registration::{inline_registrations, registered_policy, validate_target};
@@ -29,6 +34,21 @@ use zodchi_flow_engine::{
 type ParentEntries = BTreeMap<String, (String, String)>;
 type Overlay = BTreeMap<String, Vec<u8>>;
 type FileImages = BTreeMap<String, FileImage>;
+
+struct PhaseInvocation<'a> {
+    binding: &'a Value,
+    number: usize,
+    formatted: Option<&'a str>,
+    test: Option<&'a str>,
+    marker: Option<&'a str>,
+}
+
+struct PhaseResults {
+    red: Overlay,
+    tree: Value,
+    checks: Vec<Value>,
+    fixture_validation: &'static str,
+}
 
 const INVALID: &str = "tests-first: invalid manifest";
 const STAGING: &str = "tests-first: staging contains unexpected changes";
@@ -614,16 +634,14 @@ fn remove_private(path: &Path) -> Result<()> {
 }
 
 fn overlay_tree(
-    journal: &Journal,
+    journal_dir: &Path,
     request: &Preparation<'_>,
     format: &str,
     alternate: &Path,
     image: &FileImages,
     overlay: &Overlay,
 ) -> Result<String> {
-    let stage = journal
-        .dir
-        .join(format!(".tests-first-{:032x}", rand::random::<u128>()));
+    let stage = journal_dir.join(format!(".tests-first-{:032x}", rand::random::<u128>()));
     std::fs::create_dir(&stage)?;
     let result = (|| {
         let tree = materialize(&stage, request.parent, format, alternate, image, overlay)?;
@@ -839,13 +857,16 @@ fn run_phase(
     overlay: &Overlay,
     format: &str,
     alternate: &Path,
-    binding: &Value,
-    number: usize,
-    formatted: Option<&str>,
-    test: Option<&str>,
-    marker: Option<&str>,
+    tree: &str,
+    phase: PhaseInvocation<'_>,
 ) -> Result<(Value, Option<Vec<u8>>)> {
-    let tree = overlay_tree(journal, request, format, alternate, image, overlay)?;
+    let PhaseInvocation {
+        binding,
+        number,
+        formatted,
+        test,
+        marker,
+    } = phase;
     let role = string(&binding["role"])?;
     let command = string(&binding["command"])?.to_string();
     let timeout = binding["timeoutSec"].as_u64().ok_or_else(invalid)?;
@@ -860,7 +881,7 @@ fn run_phase(
         step: &step,
         round: 1,
         attempt: 1,
-        tree: &tree,
+        tree,
         head: Some(request.parent),
         logs: &logs,
         limit: Duration::from_secs(timeout),
@@ -1249,6 +1270,116 @@ pub fn admit(request: &Preparation<'_>) -> Result<Value> {
     Ok(admission(request)?.pin)
 }
 
+fn run_phases(
+    manifest: &Value,
+    bindings: &[Value],
+    image: &FileImages,
+    mut red: Overlay,
+    mut prove: impl FnMut(&Overlay) -> Result<String>,
+    mut execute: impl FnMut(&Overlay, &str, PhaseInvocation<'_>) -> Result<(Value, Option<Vec<u8>>)>,
+) -> Result<PhaseResults> {
+    let binding = |id: &str| -> Result<&Value> {
+        bindings
+            .iter()
+            .find(|binding| binding["id"] == id)
+            .ok_or_else(|| GatewayError(INVALID_CHECK.into()))
+    };
+    let frozen = array(&manifest["frozen"])?;
+    let mut checks = Vec::new();
+    for item in frozen {
+        let binding = binding(check_id(&item["checks"]["format"])?)?;
+        let path = string(&item["path"])?;
+        let tree = prove(&red)?;
+        let (result, bytes) = execute(
+            &red,
+            &tree,
+            PhaseInvocation {
+                binding,
+                number: checks.len() + 1,
+                formatted: Some(path),
+                test: None,
+                marker: None,
+            },
+        )?;
+        red.insert(path.to_string(), bytes.ok_or_else(staging)?);
+        checks.push(result);
+    }
+    let stubbed = stub_overlay(manifest, image, &red)?;
+    let mut stub_tree = None;
+    let mut fixture_validation = "not run";
+    for item in frozen {
+        for role in ["compile", "lint", "fixture"] {
+            let Some(value) = item["checks"].get(role) else {
+                continue;
+            };
+            let (id, test) = if role == "fixture" {
+                (check_id(&value["id"])?, Some(string(&value["test"])?))
+            } else {
+                (check_id(value)?, None)
+            };
+            let binding = binding(id)?;
+            if stub_tree.is_none() {
+                stub_tree = Some(prove(&stubbed)?);
+            }
+            let (result, _) = execute(
+                &stubbed,
+                stub_tree.as_deref().unwrap(),
+                PhaseInvocation {
+                    binding,
+                    number: checks.len() + 1,
+                    formatted: None,
+                    test,
+                    marker: None,
+                },
+            )?;
+            checks.push(result);
+            if role == "fixture" {
+                fixture_validation = "passed";
+            }
+        }
+    }
+    let static_binding = binding(check_id(&manifest["static"])?)?;
+    let red_tree = prove(&red)?;
+    let (result, _) = execute(
+        &red,
+        &red_tree,
+        PhaseInvocation {
+            binding: static_binding,
+            number: checks.len() + 1,
+            formatted: None,
+            test: None,
+            marker: None,
+        },
+    )?;
+    let tree = result["inputTree"].clone();
+    checks.push(result);
+    for item in frozen {
+        if let Some(value) = item["checks"].get("expectedRed") {
+            let (result, _) = execute(
+                &red,
+                &red_tree,
+                PhaseInvocation {
+                    binding: binding(check_id(&value["id"])?)?,
+                    number: checks.len() + 1,
+                    formatted: None,
+                    test: Some(string(&value["test"])?),
+                    marker: Some(string(&value["marker"])?),
+                },
+            )?;
+            if result["inputTree"] != tree {
+                return fail(STAGING);
+            }
+            checks.push(result);
+        }
+    }
+    Ok(PhaseResults {
+        red,
+        tree,
+        checks,
+        fixture_validation,
+    })
+}
+
 pub fn prepare(request: &Preparation<'_>, journal: &mut Journal) -> Result<Value> {
     let unfinished = journal
         .events()
@@ -1278,112 +1409,24 @@ pub fn prepare(request: &Preparation<'_>, journal: &mut Journal) -> Result<Value
         return Ok(receipt);
     }
     let bindings = admitted.pin["checks"].as_array().ok_or_else(invalid)?;
-    let binding = |id: &str| -> Result<&Value> {
-        bindings
-            .iter()
-            .find(|binding| binding["id"] == id)
-            .ok_or_else(|| GatewayError(INVALID_CHECK.into()))
-    };
-    let mut red = admitted.overlay;
-    let frozen = array(&manifest["frozen"])?;
-    let mut results = Vec::new();
-    for item in frozen {
-        let id = check_id(&item["checks"]["format"])?;
-        let (result, bytes) = run_phase(
-            request,
-            journal,
-            &paths,
-            &plan,
-            &image,
-            &red,
-            &format,
-            &alternate,
-            binding(id)?,
-            results.len() + 1,
-            Some(string(&item["path"])?),
-            None,
-            None,
-        )?;
-        red.insert(
-            string(&item["path"])?.to_string(),
-            bytes.ok_or_else(staging)?,
-        );
-        results.push(result);
-    }
-    let stubbed = stub_overlay(manifest, &image, &red)?;
-    let mut fixture_validation = "not run";
-    for item in frozen {
-        for role in ["compile", "lint", "fixture"] {
-            let Some(value) = item["checks"].get(role) else {
-                continue;
-            };
-            let (id, test) = if role == "fixture" {
-                (check_id(&value["id"])?, Some(string(&value["test"])?))
-            } else {
-                (check_id(value)?, None)
-            };
-            let (result, _) = run_phase(
-                request,
-                journal,
-                &paths,
-                &plan,
-                &image,
-                &stubbed,
-                &format,
-                &alternate,
-                binding(id)?,
-                results.len() + 1,
-                None,
-                test,
-                None,
-            )?;
-            results.push(result);
-            if role == "fixture" {
-                fixture_validation = "passed";
-            }
-        }
-    }
-    let static_id = check_id(&manifest["static"])?;
-    let (result, _) = run_phase(
-        request,
-        journal,
-        &paths,
-        &plan,
+    let journal_dir = journal.dir.clone();
+    let PhaseResults {
+        red,
+        tree,
+        checks: results,
+        fixture_validation,
+    } = run_phases(
+        manifest,
+        bindings,
         &image,
-        &red,
-        &format,
-        &alternate,
-        binding(static_id)?,
-        results.len() + 1,
-        None,
-        None,
-        None,
+        admitted.overlay,
+        |overlay| overlay_tree(&journal_dir, request, &format, &alternate, &image, overlay),
+        |overlay, tree, phase| {
+            run_phase(
+                request, journal, &paths, &plan, &image, overlay, &format, &alternate, tree, phase,
+            )
+        },
     )?;
-    let tree = result["inputTree"].clone();
-    results.push(result);
-    for item in frozen {
-        if let Some(value) = item["checks"].get("expectedRed") {
-            let (result, _) = run_phase(
-                request,
-                journal,
-                &paths,
-                &plan,
-                &image,
-                &red,
-                &format,
-                &alternate,
-                binding(check_id(&value["id"])?)?,
-                results.len() + 1,
-                None,
-                Some(string(&value["test"])?),
-                Some(string(&value["marker"])?),
-            )?;
-            if result["inputTree"] != tree {
-                return fail(STAGING);
-            }
-            results.push(result);
-        }
-    }
     let mut changes = serde_json::Map::new();
     for (path, bytes) in &red {
         let output = request.git.output(

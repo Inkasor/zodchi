@@ -1,67 +1,18 @@
+#[path = "support/tests_first_contract.rs"]
+mod fixture_contract;
+#[path = "support/tests_first_temp.rs"]
+mod tests_first_temp;
+
+use fixture_contract::{contract_manifest, ANCHOR, FORMATTED, INTERFACE, ORIGINAL, SOURCE, TEST};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use zodchi_core::util::sha256_hex;
+use tests_first_temp::TempDir;
 use zodchi_flow_code_package::tests_first::{admit, prepare, Preparation};
 use zodchi_flow_engine::{args, git::Git, journal::Journal, verify::CONFIG};
 
-const TEST: &str = "tests/contract.rs";
-const SOURCE: &str = "src/lib.rs";
-const ANCHOR: &str = "// public interface\n";
-const INTERFACE: &str = "pub fn answer() -> u32;\n";
-const ORIGINAL: &str = "\n#[test] fn fixture_probe(){ let path=std::path::Path::new(\"fixture\").join(\"item\"); assert_eq!(path.file_name().unwrap(), \"item\"); }\n\n#[test] fn contract(){ assert_eq!(fixture::answer(),42); }\n";
-const FORMATTED: &str = "\
-#[test]
-fn fixture_probe() {
-    let path = std::path::Path::new(\"fixture\").join(\"item\");
-    assert_eq!(path.file_name().unwrap(), \"item\");
-}
-
-#[test]
-fn contract() {
-    assert_eq!(fixture::answer(), 42);
-}
-";
 const FULL: &str = "cargo test --locked --manifest-path Cargo.toml -p fixture --lib";
 const NARROW: &str = "cargo test --locked --manifest-path Cargo.toml -p fixture --test contract";
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().canonicalize().unwrap();
-        // Windows canonical paths carry the long-path prefix; a check command run through Bash cannot use it.
-        #[cfg(windows)]
-        let root = PathBuf::from(
-            root.to_string_lossy()
-                .trim_start_matches([std::path::MAIN_SEPARATOR, '?']),
-        );
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        loop {
-            let next = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!("zodchi-tests-first-{}-{next}", std::process::id()));
-            match builder.create(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("could not create preparation fixture: {error}"),
-            }
-        }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct Fixture {
     git: Git,
@@ -117,9 +68,9 @@ fn policy(probe: &str) -> Value {
 impl Fixture {
     fn new(probe: &str) -> Self {
         let temp = TempDir::new();
-        let repo = temp.0.join("repo");
-        let home = temp.0.join("home");
-        let artifacts = temp.0.join("artifacts");
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        let artifacts = temp.path().join("artifacts");
         for dir in [&repo, &home, &artifacts] {
             fs::create_dir(dir).unwrap();
         }
@@ -156,7 +107,7 @@ assert.ok(policy.levels.preReview.areas["src/"][0].cmd.endsWith("--test contract
         )
         .unwrap();
         fs::write(artifacts.join("contract.rs"), ORIGINAL).unwrap();
-        let brief = temp.0.join("brief.md");
+        let brief = temp.path().join("brief.md");
         fs::write(&brief, "Implement the frozen contract.\n").unwrap();
 
         let git = Git::new(&repo);
@@ -181,33 +132,7 @@ assert.ok(policy.levels.preReview.areas["src/"][0].cmd.endsWith("--test contract
         let source_blob = git.rev(&format!("{parent}:{SOURCE}")).unwrap();
         let raw = json!({
             "label": "tests-first", "repo": repo, "brief": brief, "files": [SOURCE],
-            "testsFirst": {
-                "version": 1,
-                "frozen": [{
-                    "path": TEST, "artifact": "contract.rs", "sha256": sha256_hex(ORIGINAL),
-                    "prior": "absent",
-                    "target": {
-                        "kind": "integration", "manifest": "Cargo.toml",
-                        "package": "fixture", "name": "contract"
-                    },
-                    "checks": {
-                        "format": "prep.format", "compile": "prep.compile", "lint": "prep.lint",
-                        "fixture": {"id": "prep.probe", "test": probe}
-                    }
-                }],
-                "registrations": [{
-                    "kind": "policy", "path": CONFIG, "prior": policy_blob,
-                    "entries": [{"area": "src/", "loopId": "fixture.unit", "test": TEST}]
-                }],
-                "interface": {
-                    "text": INTERFACE,
-                    "scratch": [{
-                        "path": SOURCE, "prior": source_blob, "anchor": ANCHOR, "text": INTERFACE,
-                        "bodies": [{"line": 1, "body": "{ ::std::process::abort() }"}]
-                    }]
-                },
-                "static": "prep.static"
-            }
+            "testsFirst": contract_manifest(probe, &policy_blob, &source_blob)
         });
         Self {
             git,
