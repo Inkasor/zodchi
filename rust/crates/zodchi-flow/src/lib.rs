@@ -4,6 +4,9 @@
 #![allow(clippy::result_large_err)]
 
 mod child_package;
+// The dependent Desktop dispatcher will call this adapter and its acceptance fixture.
+// Keep the private seam available while that integration is prepared separately.
+#[allow(dead_code)]
 mod codex_delivery;
 mod command_help;
 mod control;
