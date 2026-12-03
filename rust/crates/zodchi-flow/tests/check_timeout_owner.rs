@@ -98,8 +98,8 @@ fn seed_named_only(repo: &Path) {
     seed_named(repo);
     let path = repo.join(".zodchi").join("verify.json");
     let mut policy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    policy["levels"]["package"] = json!([]);
-    policy["levels"]["integration"]["fallback"]["commands"] = json!([]);
+    policy["levels"]["package"] = json!(["git --version"]);
+    policy["levels"]["integration"]["fallback"]["commands"] = json!(["git --version"]);
     fs::write(path, policy.to_string()).unwrap();
     harness::git(repo, &["add", "-A"]);
     harness::git(repo, &["commit", "-qm", "Named-only fixture"]);
@@ -112,13 +112,23 @@ fn named_only_timeout_offers_retry_and_preserves_settled_receipts() {
         "Change code.txt.\n",
     );
     let initial = start(&f, false);
-    let id = initial["runId"].as_str().unwrap();
+    let id = initial["runId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("named-only start did not create a run: {initial}"));
     let child = "checks 1 named loop";
     let mut events = f.events(id);
     let receipt = events
         .iter()
         .position(|row| row["kind"] == "named loop receipt" && row["step"] == child)
-        .unwrap();
+        .unwrap_or_else(|| {
+            panic!(
+                "named-only checks did not record the child receipt: {initial}; events: {events:?}"
+            )
+        });
+    assert_eq!(events[receipt]["evidence"].as_array().unwrap().len(), 2);
+    assert!(!events.iter().any(|row| {
+        row["step"] == "checks 1" && row["kind"] == "check ended" && row["result"]["source"] == FAST
+    }));
     events.truncate(receipt);
     let end = events
         .iter_mut()
@@ -143,8 +153,20 @@ fn named_only_timeout_offers_retry_and_preserves_settled_receipts() {
     f.resume(id);
     let events = f.events(id);
     let retried = result_at(&events, "checks 1", 2);
-    assert_eq!(retried["evidence"][1], original["evidence"][1]);
-    assert_eq!(retried["evidence"][0]["exitCode"], 0);
+    let previous = original["evidence"].as_array().unwrap();
+    let current = retried["evidence"].as_array().unwrap();
+    assert_eq!(previous.len(), 4);
+    assert_eq!(current.len(), 4);
+    assert_eq!(current[0], previous[0]);
+    assert_eq!(current[1], previous[1]);
+    let named =
+        |rows: &[Value], id: &str| rows.iter().position(|row| row["checkId"] == id).unwrap();
+    let sibling = named(previous, "fixture.sibling");
+    assert_eq!(
+        current[named(current, "fixture.sibling")],
+        previous[sibling]
+    );
+    assert_eq!(current[named(current, "fixture.flaky")]["exitCode"], 0);
     check_starts(&events, child, &[(1, 1), (1, 2), (2, 1)]);
 }
 
@@ -234,25 +256,71 @@ fn start_variant(f: &Scenario, prior_review: bool, wave: bool, isolated: bool) -
 }
 
 #[test]
-fn wave_and_projectless_timeouts_offer_retry() {
-    for (wave, isolated) in [(true, true), (false, false)] {
-        let f = scenario();
-        let initial = start_variant(&f, false, wave, isolated);
-        let id = initial["runId"].as_str().unwrap();
-        let step = "checks 1";
-        substitute_timeout(&f, id, step);
-        let waiting = f.resume(id).expect_code(2).json();
-        assert_eq!(waiting["reason"], "check timeout");
-        let original = result_at(&f.events(id), step, 1).clone();
-        f.reply(id, "retry").expect_code(0);
-        f.resume(id);
-        let events = f.events(id);
-        let retried = result_at(&events, step, 2);
-        assert_eq!(retried["tree"], original["tree"]);
-        assert_eq!(retried["evidence"][0], original["evidence"][0]);
-        assert_eq!(retried["evidence"][2], original["evidence"][2]);
-        assert_eq!(retried["evidence"][1]["exitCode"], 0);
+fn wave_timeout_offers_retry() {
+    timeout_variant(true, true);
+}
+
+#[test]
+fn projectless_timeout_offers_retry() {
+    timeout_variant(false, false);
+}
+
+fn timeout_variant(wave: bool, isolated: bool) {
+    let f = scenario();
+    f.writer("write", "second\n");
+    let model = |name| json!({"provider": "codex", "model": name, "effort": "medium"});
+    let args = json!({
+        "label": "check-timeout", "repo": f.repo(), "brief": f.brief(),
+        "files": ["code.txt"], "mode": "agent", "isolated": isolated, "wave": wave,
+        "rounds": 1, "fixes": 0, "continuations": 0,
+        "models": {
+            "writer": {"candidates": [model("fake-writer")]},
+            "reviewer": {"candidates": [model("fake-reviewer")]}
+        }
+    });
+    let file = f.root().join("args.json");
+    fs::write(&file, args.to_string()).unwrap();
+    let output: harness::Out = f
+        .cli()
+        .args(["flow", "code-package", "--args", file.to_str().unwrap()])
+        .env("ZODCHI_FLOW_CUT", format!("checks 1 {FAST} #2"))
+        .output()
+        .unwrap()
+        .into();
+    output.expect_code(75);
+    let mut runs = fs::read_dir(f.root().join("zodchi").join("flows")).unwrap();
+    let id = runs
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    assert!(runs.next().is_none());
+    let step = "checks 1";
+    check_starts(&f.events(&id), step, &[(1, 1), (1, 2), (1, 3)]);
+    substitute_timeout(&f, &id, step);
+    let waiting = f.resume(&id).expect_code(2).json();
+    assert_eq!(waiting["status"], "waiting", "{waiting}");
+    assert_eq!(waiting["reason"], "check timeout", "{waiting}");
+    let original = result_at(&f.events(&id), step, 1).clone();
+    assert_eq!(
+        original["integration"]["status"],
+        if wave { "deferred" } else { "not_run" }
+    );
+    f.reply(&id, "retry").expect_code(0);
+    f.resume(&id);
+    let events = f.events(&id);
+    let retried = result_at(&events, step, 2);
+    if wave {
+        check_starts(&events, step, &[(1, 1), (1, 2), (1, 3), (2, 2)]);
+    } else {
+        check_starts(&events, step, &[(1, 1), (1, 2), (1, 3), (2, 2), (2, 4)]);
     }
+    assert_eq!(retried["tree"], original["tree"]);
+    assert_eq!(retried["evidence"][0], original["evidence"][0]);
+    assert_eq!(retried["evidence"][2], original["evidence"][2]);
+    assert_eq!(retried["evidence"][1]["exitCode"], 0);
 }
 
 fn journal_file(f: &Scenario, id: &str) -> PathBuf {
@@ -276,11 +344,12 @@ fn write_rows(f: &Scenario, id: &str, rows: &[Value]) {
 // timeout in the end row, then replay from before the batch's done record.
 fn substitute_timeout(f: &Scenario, id: &str, step: &str) {
     let mut events = f.events(id);
-    let done = events
+    if let Some(done) = events
         .iter()
         .position(|row| row["step"] == step && row["kind"] == "done")
-        .unwrap();
-    events.truncate(done);
+    {
+        events.truncate(done);
+    }
     let end = events
         .iter_mut()
         .find(|row| {
@@ -476,7 +545,7 @@ fn a_reaped_only_retry_is_unknown_and_never_starts_remaining_work() {
 }
 
 #[test]
-fn mixed_failure_waits_for_timeout_before_reporting_the_settled_failure() {
+fn mixed_failure_is_reported_before_timeout_retry() {
     let f = scenario();
     let initial = start(&f, false);
     let id = initial["runId"].as_str().unwrap();
@@ -496,6 +565,15 @@ fn mixed_failure_waits_for_timeout_before_reporting_the_settled_failure() {
 
     let waiting = f.resume(id).expect_code(2).json();
     assert_eq!(waiting["reason"], "check timeout");
+    assert!(waiting["question"].as_str().unwrap().contains("23"));
+    assert!(waiting["question"]
+        .as_str()
+        .unwrap()
+        .contains("failures remain"));
+    assert!(waiting["question"]
+        .as_str()
+        .unwrap()
+        .contains("only timed-out"));
     let origin = result_at(&f.events(id), step, 1).clone();
     f.reply(id, "retry").expect_code(0);
     let stopped = f.resume(id).expect_code(2).json();

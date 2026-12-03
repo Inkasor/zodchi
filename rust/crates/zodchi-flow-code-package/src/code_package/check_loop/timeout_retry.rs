@@ -38,10 +38,16 @@ fn initial_receipts_trusted(events: &[Value], intent: &Value, done: &Value) -> b
         position += 1;
         let start_seq = start.and_then(|event| event["seq"].as_u64());
         let end_seq = end["seq"].as_u64();
+        let mut annotated = end["result"].clone();
+        let note = annotated["note"].as_str().unwrap_or("");
+        let separator = if note.is_empty() { "" } else { "\n" };
+        annotated["note"] = json!(format!(
+            "{note}{separator}a damaged check slot receipt was replaced"
+        ));
         if end["kind"] != "check ended"
             || end["tree"] != done["result"]["tree"]
             || end["commandIndex"] != index + 1
-            || end["result"] != *row
+            || (end["result"] != *row && (index != 0 || annotated != *row))
             || end_seq.is_none_or(|seq| {
                 seq <= intent["seq"].as_u64().unwrap_or(0)
                     || seq >= done["seq"].as_u64().unwrap_or(0)
@@ -167,6 +173,7 @@ impl Run {
         };
         if !intent["policyDigest"].is_string() {
             self.stop_unsupported_timeout(step, &result)?;
+            return Ok(result);
         }
         if done["result"] != result
             || self.journal.all("intent", step, attempt).len() != 1
@@ -177,10 +184,23 @@ impl Run {
         if retry.is_none() && !initial_receipts_trusted(self.journal.events(), &intent, &done) {
             return self.timeout_inconsistent(step);
         }
+        let failures: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row["exitCode"] != 0 && !checks::command_timed_out(row))
+            .map(|(index, row)| {
+                format!("{} (exit {})", checks::name(&rows, index), row["exitCode"])
+            })
+            .collect();
+        let question = if failures.is_empty() {
+            "Checks reached their time limit. Reply retry to rerun only timed-out commands, then run the resume command.".to_string()
+        } else {
+            format!("Settled checks failed: {}. These failures remain after a retry. Reply retry to rerun only timed-out commands, then run the resume command.", failures.join(", "))
+        };
         let waiting = json!({ "kind": "waiting", "step": step, "round": round,
             "attempt": attempt, "originAttempt": attempt, "originDoneSeq": done["seq"],
             "privacyCycle": privacy_cycle, "tree": result["tree"], "policyDigest": intent["policyDigest"],
-            "reason": CHECK_TIMEOUT, "question": "Checks reached their time limit. Reply retry, then run the resume command." });
+            "reason": CHECK_TIMEOUT, "question": question });
         self.retain_timeout_candidate(step, round, privacy_cycle, &waiting)?;
         let recorded = self.journal.append(waiting.clone());
         self.infra(step, recorded)?;
@@ -224,10 +244,8 @@ impl Run {
             "stoppedAt".into(),
             json!(format!("{CHECK_TIMEOUT} at {step}")),
         );
-        self.out.insert(
-            "question".into(),
-            json!("Checks reached their time limit. Reply retry, then run the resume command."),
-        );
+        self.out
+            .insert("question".into(), waiting["question"].clone());
         self.out.insert(
             "next".into(),
             json!(format!(

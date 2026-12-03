@@ -307,6 +307,19 @@ impl CheckBatch<'_> {
         }
         if let Some(done) = done {
             let rows = done["result"]["evidence"].as_array().ok_or_else(invalid)?;
+            if let (Some(first), Some(saved)) = (evidence.first_mut(), rows.first()) {
+                if first != saved {
+                    let mut annotated = first.clone();
+                    let note = annotated["note"].as_str().unwrap_or("");
+                    let separator = if note.is_empty() { "" } else { "\n" };
+                    annotated["note"] = json!(format!(
+                        "{note}{separator}a damaged check slot receipt was replaced"
+                    ));
+                    if annotated == *saved {
+                        *first = saved.clone();
+                    }
+                }
+            }
             if pending || !rows.starts_with(&evidence) {
                 return Err(invalid());
             }

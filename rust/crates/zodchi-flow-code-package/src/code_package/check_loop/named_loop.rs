@@ -222,7 +222,7 @@ fn legacy_matches(
         );
     }
     let gate_len = expected.len();
-    let integration = policy.replay(
+    let integration = policy.replay_package(
         selected.event["tree"].as_str().ok_or_else(receipt_error)?,
         plan,
     )?;
@@ -881,7 +881,7 @@ pub(in crate::code_package) fn validate_completed(
         .levels
         .as_ref()
         .ok_or_else(invalid)?
-        .replay(
+        .replay_package(
             selected.event["tree"].as_str().ok_or_else(invalid)?,
             &result["integration"]["plan"],
         )
