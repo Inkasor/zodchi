@@ -798,6 +798,7 @@ fn check_cli_contract(
             == json!([
                 {"name":"--args","valueKind":"json-file"},
                 {"name":"--detach","valueKind":"boolean"},
+                {"name":"--level","valueKind":"name"},
                 {"name":"--only","valueKind":"checks|verify"},
                 {"name":"--release","valueKind":"boolean"},
                 {"name":"--repo","valueKind":"directory"},
