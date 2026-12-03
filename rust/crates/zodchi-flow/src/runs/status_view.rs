@@ -15,6 +15,10 @@ pub(super) fn observe(
         let data = JournalSnapshot::read(&journal)?;
         let snapshot = data.view(&journal, live, StageView::Snapshot);
         let approved = read_state(id, snapshot, details, &mut row)?;
+        if details && run["workflow"] == crate::release_sequence::NAME {
+            crate::release_sequence::status(&run, snapshot.records, &mut row);
+            crate::release_sequence::add_linux_attachment_to_status(&journal, &mut row);
+        }
         if short {
             line = Some(summary_line(id, &run, snapshot, &row));
         }

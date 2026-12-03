@@ -122,6 +122,16 @@ pub fn resume_with_approval(
         return zodchi_core::util::fail(format!("Run {id} belongs to {}.", run["workflow"]));
     }
     if let Some(given) = given {
+        if workflow == crate::release_sequence::NAME
+            && given
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("linuxReceipt"))
+        {
+            if detach || approval.is_some() {
+                return fail("Attach the Linux receipt without --detach or --resume-approval.");
+            }
+            return crate::release_sequence::resume(id, Some(given), rerun);
+        }
         if !args_match(&run["inputs"], given) {
             return zodchi_core::util::fail(format!(
                 "The args differ from those run {id} started with."

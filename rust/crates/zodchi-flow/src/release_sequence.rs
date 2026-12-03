@@ -20,6 +20,10 @@ use zodchi_core::{
 };
 use zodchi_flow_engine::verify::{self, release::Target};
 
+mod operator_receipts;
+use operator_receipts::*;
+pub(crate) use operator_receipts::{add_linux_attachment_to_status, status};
+
 pub(crate) const NAME: &str = "release-sequence";
 pub(crate) const VERSION: &str = "1";
 const PR: &str = "pull request";
@@ -326,12 +330,7 @@ impl Plan {
     }
 
     fn binary(&self) -> String {
-        let ext = if self.platform == "win32-x64" {
-            ".exe"
-        } else {
-            ""
-        };
-        format!("zodchi-{}{ext}", self.platform)
+        binary_name(&self.platform)
     }
 
     fn archive(&self) -> String {
@@ -420,15 +419,31 @@ pub(crate) fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Re
     let home = std::path::absolute(Config::new(None)?.home)?;
     let (mut journal, run) = Journal::open(&home, id)?;
     let args = &run["inputs"]["args"];
+    let attachment = given.filter(|value| {
+        value
+            .as_object()
+            .is_some_and(|map| map.len() == 1 && map.contains_key("linuxReceipt"))
+    });
     require(
         run["workflow"] == NAME
             && run["version"] == VERSION
             && run["runId"] == id
             && run["inputs"]["argsSha256"] == input_common::args_digest(args)
-            && given.is_none_or(|given| input_common::args_match(&run["inputs"], given)),
+            && (attachment.is_some()
+                || given.is_none_or(|given| input_common::args_match(&run["inputs"], given))),
         "The release sequence arguments do not match the saved approval.",
     )?;
     let plan = Plan::parse(args)?;
+    if let Some(attachment) = attachment {
+        require(
+            run["repository"] == plan.repository
+                && run["releaseVersion"] == plan.version
+                && run["head"] == plan.head
+                && run["base"] == plan.base,
+            "The release checkout or target changed since the run was pinned.",
+        )?;
+        return attach_linux(&journal, &run, &attachment["linuxReceipt"]);
+    }
     let repo = fs::canonicalize(&plan.repo)?;
     require(
         run["repo"] == json!(repo)
@@ -456,31 +471,6 @@ pub(crate) fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Re
         cli: env::current_exe()?,
     };
     execute(&mut journal, id, &plan, &tools)
-}
-
-pub(crate) fn status(run: &Value, events: &[Value], out: &mut Value) {
-    for key in ["repository", "releaseVersion", "head", "base"] {
-        out[key] = run[key].clone();
-    }
-    out["receipts"] = json!(events
-        .iter()
-        .filter(|row| row["kind"] == "receipt")
-        .filter_map(|row| Some((row["step"].as_str()?, &row["evidence"])))
-        .collect::<BTreeMap<_, _>>());
-    out["pendingEffects"] = json!(events
-        .iter()
-        .filter(|row| row["kind"] == "effect")
-        .filter(|row| !events
-            .iter()
-            .any(|done| done["kind"] == "receipt" && done["step"] == row["step"]))
-        .map(|row| &row["step"])
-        .collect::<Vec<_>>());
-    if let Some(next) = journal::last_state_event(events)
-        .filter(|e| e["kind"] == "stop")
-        .and_then(|e| e.get("evidence"))
-    {
-        out["neededEvidence"] = next.clone();
-    }
 }
 
 fn array<'a>(value: &'a Value, what: &str) -> Result<&'a [Value]> {
@@ -586,7 +576,7 @@ fn execute(journal: &mut Journal, id: &str, plan: &Plan, tools: &dyn Adapter) ->
         "head": plan.head, "base": plan.base });
     let mut result =
         json!({ "runId": id, "workflow": NAME, "tag": plan.tag(), "journal": run.journal.dir });
-    status(&target, run.journal.events(), &mut result);
+    status_details(&target, run.journal.events(), &mut result);
     if let Err(GatewayError(reason)) = verdict {
         run.journal.append(
             json!({ "kind": "stop", "step": run.step, "stoppedAt": run.step,
