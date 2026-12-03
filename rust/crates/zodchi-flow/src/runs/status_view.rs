@@ -138,7 +138,7 @@ pub(super) fn operator_projection(row: &Value, records: &[Value]) -> String {
                             ))))
         })
     } else {
-        last_state_event(records).filter(|event| {
+        current_status_event(records).filter(|event| {
             matches!(
                 (row["state"].as_str(), event["kind"].as_str()),
                 (Some("waiting"), Some("waiting")) | (Some("stopped"), Some("stop"))
@@ -151,6 +151,22 @@ pub(super) fn operator_projection(row: &Value, records: &[Value]) -> String {
             event,
             resume: if unknown.is_some() {
                 control::OperatorResume::UnknownPaidEffect
+            } else if row["workflow"] == "code-package"
+                && row["state"] == "stopped"
+                && row["stop"]["failureKind"] == "preflight"
+                && row["stop"]["commandStarted"] == false
+                && event.is_some_and(|event| {
+                    event["kind"] == "stop"
+                        && event["stoppedAt"].as_str().is_some_and(|at| {
+                            event["step"]
+                                .as_str()
+                                .is_some_and(|step| at == format!("infrastructure at {step}"))
+                        })
+                })
+            {
+                // Preflight runs before the verification batch starts. The package
+                // resume policy retries an infrastructure stop without a manual rerun.
+                control::OperatorResume::RetryAllowed
             } else {
                 control::OperatorResume::NotProved
             },

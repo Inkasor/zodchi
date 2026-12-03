@@ -852,10 +852,21 @@ pub(crate) fn render_operator_view(
             evidence = Some(("owner wait", &event["at"]));
         }
         if safe && event["kind"] == "waiting" {
+            let run = json!({"workflow": row["workflow"]});
+            let mut fallback =
+                json!({"runId": id, "workflow": row["workflow"], "status": "waiting"});
+            if row["workflow"] == "code-package" && event["reason"] == "rr writer scope" {
+                if let Some(details) = registry::status_hooks().details {
+                    details(&run, std::slice::from_ref(event), &mut fallback);
+                }
+            }
+            add_workflow_form(id, &run, event, &mut fallback);
             if let Some(form) = row["questions"]
                 .as_array()
                 .and_then(|q| q.first())
                 .map(|q| &q["answerForm"])
+                .filter(|form| form.is_object())
+                .or_else(|| fallback.get("answerForm"))
             {
                 let reply = json!(["zodchi", "flow", "reply", id, "--file", "<answer.txt>"]);
                 let close = json!(["zodchi", "flow", "close", id, "--reason", "<text>"]);
@@ -866,6 +877,21 @@ pub(crate) fn render_operator_view(
                     );
                     guard =
                         "Only the owner may choose to close; no further expert round is offered.";
+                } else if form["kind"] == "rr writer scope"
+                    && (form["command"]
+                        == json!([
+                            "zodchi",
+                            "flow",
+                            "reply",
+                            id,
+                            "--allow-files",
+                            "<file.json>"
+                        ])
+                        || form["command"]
+                            == format!("zodchi flow reply {id} --allow-files <file.json>"))
+                {
+                    next = format!("zodchi flow reply {id} --allow-files scope.json");
+                    guard = "The owner must put the requested paths in scope.json.";
                 } else if form["command"] == reply && !exhausted {
                     next = format!("zodchi flow reply {id} --file answer.txt");
                     guard = "The owner must put a valid reply in answer.txt.";
