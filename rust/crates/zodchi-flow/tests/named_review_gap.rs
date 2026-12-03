@@ -66,7 +66,7 @@ fn seed(repo: &Path, gap: Option<bool>) {
          console.log(['password', 'fixture-withheld-value'].join('='));\n\
          for (let n = 0; n < 160; n++) console.log('GAP_CHECK_PADDING ' + 'x'.repeat(100));\n\
          console.log('GAP_END_BEYOND_LIMIT');\n\
-         if (target === 'red') process.exitCode = 7;\n",
+         if (target === 'red' && state !== 'base') process.exitCode = 7;\n",
     )
     .unwrap();
     if let Some(gap) = gap {

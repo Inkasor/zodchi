@@ -80,6 +80,20 @@ fn args(f: &Scenario, continuations: u32) -> Value {
     })
 }
 
+fn start_after_starting_checks(f: &Scenario, continuations: u32, code: i32) -> Value {
+    let initial = f
+        .start("code-package", args(f, continuations))
+        .expect_code(2)
+        .json();
+    assert!(initial["question"]
+        .as_str()
+        .unwrap()
+        .contains("Starting checks failed"));
+    let id = initial["runId"].as_str().unwrap();
+    f.reply(id, "proceed").expect_code(0);
+    f.resume(id).expect_code(code).json()
+}
+
 fn more(f: &Scenario, step: &str, text: &str) {
     f.answer(
         step,
@@ -116,7 +130,7 @@ fn draft_checks_respect_the_grant_and_replay_before_the_next_turn() {
     f.writer("write continue 3", "green\n");
     let source_head = f.git(&["rev-parse", "HEAD"]);
 
-    let out = f.start("code-package", args(&f, 1)).expect_code(2).json();
+    let out = start_after_starting_checks(&f, 1, 2);
     let id = out["runId"].as_str().unwrap();
     assert_eq!(
         f.status(id).expect_code(0).json()["reason"],
@@ -195,7 +209,7 @@ fn a_draft_probe_in_a_fix_leaves_both_ordinary_fixes_available() {
     f.writer("fix 1.1 continue 2", "red fix\n");
     f.writer("fix 1.2", "green\n");
 
-    let out = f.start("code-package", args(&f, 2)).expect_code(0).json();
+    let out = start_after_starting_checks(&f, 2, 0);
     assert_eq!(out["approved"], true);
     let events = f.events(out["runId"].as_str().unwrap());
     for step in [WRITE_PROBE, "checks 1", FIX_PROBE, "checks 1.1"] {
@@ -235,7 +249,7 @@ fn first_turn_done_and_other_tool_blocks_do_not_probe() {
             more(&f, "write continue 1", "second\n");
             f.writer("write continue 2", "green\n");
         }
-        let out = f.start("code-package", args(&f, 2)).expect_code(0).json();
+        let out = start_after_starting_checks(&f, 2, 0);
         let events = f.events(out["runId"].as_str().unwrap());
         assert!(!events.iter().any(|row| row["kind"] == "writer draft"));
         assert!(!events.iter().any(|row| {

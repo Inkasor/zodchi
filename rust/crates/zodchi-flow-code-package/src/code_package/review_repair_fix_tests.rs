@@ -385,10 +385,31 @@ fn a_saved_no_progress_comparison_stops_without_a_fix_question() {
     let mut fixture = Fixture::new("rr-fix-no-progress");
     let start = key(&fixture.applied, 0, None);
     let previous = checkpoint(&mut fixture.journal, &start, 1);
+    let step = rr_apply_fix_step(1, 1);
+    let plan = patch::Plan {
+        writes: BTreeMap::new(),
+        before: BTreeMap::new(),
+        after: BTreeMap::new(),
+        exec: vec![],
+        modes: BTreeMap::new(),
+    };
+    let raw = plan.to_json();
+    let name = "plans/prior-fix.json";
+    fixture.journal.write_value(name, &raw).unwrap();
+    let intent = json!({
+        "kind": "intent", "effect": "apply patch", "step": step,
+        "round": 1, "attempt": 1, "plan": name, "digest": sha256_hex(raw.to_string()),
+        "paths": [], "claimAdded": []
+    });
+    fixture.journal.append(intent.clone()).unwrap();
+    let intent_seq = fixture.journal.events().last().unwrap()["seq"]
+        .as_u64()
+        .unwrap();
     let fixed = append_done(
         &mut fixture.journal,
-        &rr_apply_fix_step(1, 1),
-        &json!({ "tree": start.tree, "afterTree": start.tree }),
+        &step,
+        &json!({ "tree": start.tree, "afterTree": start.tree, "paths": [], "exec": [],
+            "claimAdded": [], "intentSeq": intent_seq, "intentDigest": sha256_hex(intent.to_string()) }),
     );
     let key = key(&fixture.applied, 1, Some(&fixed));
     let failed = checkpoint(&mut fixture.journal, &key, 1);

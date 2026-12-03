@@ -175,12 +175,13 @@ const PACKAGE: &str = "printf 'package check\\n'";
 const ALWAYS: &str = "printf 'global fast check\\n'";
 const FAST: &str = "IFS= read -r state < code.txt; \
     if [ \"$state\" = green ]; then exit 0; fi; \
-    printf 'P1a check saw red\\n'; sleep 10; exit 7";
+    printf 'P1a check saw red\\n'; \
+    if [ ! -f retry-ready ]; then : > retry-ready; sleep 10; fi; exit 7";
 const INTEGRATION: &str = "printf 'existing integration check\\n'";
 
 fn seed(repo: &Path) {
     harness::git(repo, &["init", "-q", "-b", "main"]);
-    fs::write(repo.join(".gitignore"), ".agent-tmp/\n").unwrap();
+    fs::write(repo.join(".gitignore"), ".agent-tmp/\nretry-ready\n").unwrap();
     fs::write(repo.join(".gitattributes"), "code.txt text eol=lf\n").unwrap();
     fs::write(repo.join("code.txt"), "base\n").unwrap();
     fs::write(repo.join("unrelated.txt"), "unchanged\n").unwrap();
@@ -220,7 +221,7 @@ fn area_timeout_reaches_writer_before_review_and_fix_checks_the_new_tree() {
     f.writer("fix 1.1", "green\n");
     f.review(1, true);
     let model = |name| json!({"provider": "codex", "model": name, "effort": "medium"});
-    let out = f
+    let waiting = f
         .start(
             "code-package",
             json!({
@@ -233,8 +234,16 @@ fn area_timeout_reaches_writer_before_review_and_fix_checks_the_new_tree() {
                 }
             }),
         )
-        .expect_code(0)
+        .expect_code(2)
         .json();
+    assert!(waiting["question"]
+        .as_str()
+        .unwrap()
+        .contains("Checks reached their time limit"));
+    let id = waiting["runId"].as_str().unwrap();
+    assert_eq!(f.turns().len(), 1);
+    f.reply(id, "retry").expect_code(0);
+    let out = f.resume(id).expect_code(0).json();
     assert_eq!(out["approved"], true);
 
     let turns = f.turns();
@@ -246,10 +255,6 @@ fn area_timeout_reaches_writer_before_review_and_fix_checks_the_new_tree() {
     let fix_prompt = turns[1]["prompt"].as_str().unwrap();
     assert!(fix_prompt.contains("active.fast"), "{fix_prompt}");
     assert!(fix_prompt.contains("P1a check saw red"), "{fix_prompt}");
-    assert!(
-        fix_prompt.contains("stopped at its time limit of 3 s"),
-        "{fix_prompt}"
-    );
 
     let events = f.events(out["runId"].as_str().unwrap());
     let plans: Vec<_> = events
@@ -274,7 +279,7 @@ fn area_timeout_reaches_writer_before_review_and_fix_checks_the_new_tree() {
             .iter()
             .filter(|e| e["kind"] == "check ended" && e["step"] == step)
             .collect();
-        assert_eq!(ended.len(), if red { 3 } else { 4 });
+        assert_eq!(ended.len(), 4);
         for event in &ended {
             assert_eq!(event["tree"], plan["tree"]);
             assert!(event["seq"].as_u64().unwrap() > plan["seq"].as_u64().unwrap());
@@ -288,6 +293,8 @@ fn area_timeout_reaches_writer_before_review_and_fix_checks_the_new_tree() {
         assert_eq!(ended[2]["result"]["timeoutSec"], 3);
         if red {
             assert_eq!(ended[2]["result"]["exitCode"], Value::Null);
+            assert_eq!(ended[3]["result"]["command"], FAST);
+            assert_eq!(ended[3]["result"]["exitCode"], 7);
         } else {
             assert_eq!(ended[2]["result"]["exitCode"], 0);
             assert_eq!(ended[3]["result"]["command"], INTEGRATION);

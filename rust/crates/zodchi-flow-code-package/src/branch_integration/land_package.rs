@@ -153,6 +153,8 @@ fn valid_manifest(run: &Value) -> bool {
         "policy",
         "verificationPolicy",
         "buildCommit",
+        "startingCheckVersion",
+        "ownerDelivery",
     ];
     const INPUTS: &[&str] = &[
         "args",
@@ -161,6 +163,7 @@ fn valid_manifest(run: &Value) -> bool {
         "reviewMd",
         "allowInputLines",
         "argsSha256",
+        "projectLevel",
     ];
     const POLICY_FIELDS: &[&str] = &[
         "rounds",

@@ -236,7 +236,11 @@ pub(super) fn cli_catalog_controls_and_invalid_calls() {
     let usage = recorded["usage"].as_str().unwrap()
         .replacen(
             "zodchi flow <workflow> --args <file.json> [--detach]\n",
-            "zodchi flow <workflow> --args <file.json> [--detach] [--level <name>]\n",
+            concat!(
+                "zodchi flow <workflow> --args <file.json> [--detach] [--level <name>]\n",
+                "       zodchi flow code-package --args <file.json> --detach [--notify-origin]\n",
+                "       zodchi flow code-package --resume <run-id> --detach [--notify-origin]\n",
+            ),
             1,
         )
         .replace("       zodchi flow <workflow> --resume", concat!(

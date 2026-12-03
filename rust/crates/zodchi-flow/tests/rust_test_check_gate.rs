@@ -114,7 +114,17 @@ fn ordinary_package_cannot_approve_zero_selected_tests_even_after_replay() {
     f.writer("fix 1.1", "different candidate\n");
     f.review(1, true);
 
-    let waiting = f.start("code-package", args(&f)).expect_code(2).json();
+    let initial = f.start("code-package", args(&f)).expect_code(2).json();
+    let waiting = if initial["question"]
+        .as_str()
+        .is_some_and(|question| question.contains("Starting checks failed"))
+    {
+        let id = initial["runId"].as_str().unwrap();
+        f.reply(id, "proceed").expect_code(0);
+        f.resume(id).expect_code(2).json()
+    } else {
+        initial
+    };
     assert_eq!(waiting["status"], "waiting");
     assert_ne!(waiting["approved"], true);
     assert!(waiting["question"].as_str().unwrap().contains(NOTE));
@@ -180,7 +190,14 @@ fn ordinary_package_approves_one_executed_test_with_an_empty_target() {
     f.writer("write", "candidate\n");
     f.review(1, true);
 
-    let approved = f.start("code-package", args(&f)).expect_code(0).json();
+    let initial = f.start("code-package", args(&f)).expect_code(2).json();
+    assert!(initial["question"]
+        .as_str()
+        .unwrap()
+        .contains("Starting checks failed"));
+    let id = initial["runId"].as_str().unwrap();
+    f.reply(id, "proceed").expect_code(0);
+    let approved = f.resume(id).expect_code(0).json();
     assert_eq!(approved["approved"], true);
     let events = f.events(approved["runId"].as_str().unwrap());
     let done = &only(&events, "checks 1", "done")["result"];
