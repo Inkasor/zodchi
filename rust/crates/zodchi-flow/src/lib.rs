@@ -57,6 +57,7 @@ pub mod gateway {
 }
 
 pub mod journal {
+    pub use zodchi_flow_engine::journal::owner_delivery;
     pub(crate) use zodchi_flow_engine::journal::{
         finished_event, last_state_event, last_write, live_pid, safety_block, status,
         status_outcome, unknown_model_step, StatusHooks, SHUTDOWN_REQUEST,

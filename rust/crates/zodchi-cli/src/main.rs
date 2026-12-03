@@ -1,6 +1,9 @@
 //! The `zodchi` command: one call to a Codex model in a named role. Commands and options are those of the
 //! reference gateway, so workflows and skills do not notice the replacement.
 
+mod claude_channel;
+#[cfg(test)]
+mod claude_channel_tests;
 mod expert;
 mod release;
 
