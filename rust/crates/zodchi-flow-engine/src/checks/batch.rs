@@ -196,9 +196,10 @@ impl CheckBatch<'_> {
         while let Some((source, cmd, number)) = next_combined(groups, evidence) {
             let log = command_log(self.logs, source, number);
             let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
-            let exit = run_one(
+            let (pid, mut result) = run_one_for_batch(
                 &bash,
                 cmd,
+                source,
                 checkout,
                 &log,
                 if source == PRE_REVIEW_SOURCE {
@@ -210,7 +211,6 @@ impl CheckBatch<'_> {
                 Some(&descendant_dir),
                 |pid, job| slot.record_start(journal, event.clone(), pid, job),
             )?;
-            let mut result = exit.evidence(cmd, source, &log);
             if source == PRE_REVIEW_SOURCE {
                 result["checkId"] = json!(selected[number - 1].id);
                 result["timeoutSec"] = json!(selected[number - 1].timeout_sec);
@@ -218,7 +218,7 @@ impl CheckBatch<'_> {
             if evidence.is_empty() {
                 slot.annotate_damage(std::slice::from_mut(&mut result));
             }
-            event["pid"] = json!(exit.pid);
+            event["pid"] = json!(pid);
             event["result"] = result.clone();
             slot.record_end(journal, event)?;
             crate::boundary::cut(&format!("{step} {source} #{number}"));

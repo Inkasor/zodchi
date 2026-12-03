@@ -3,6 +3,17 @@ use std::path::PathBuf;
 
 pub(super) mod named_loop;
 
+fn rust_test_failure_note(row: &Value) -> Option<&str> {
+    if row["exitCode"] != 1 || row["processExitCode"] != 0 {
+        return None;
+    }
+    match row["rustTests"]["status"].as_str() {
+        Some("zero") => Some("Cargo test ran zero tests."),
+        Some("unavailable") => Some("Cargo test has no complete libtest evidence."),
+        _ => None,
+    }
+}
+
 fn fix_evidence_name(evidence: &[Value], index: usize) -> String {
     if evidence[index]["source"] == verify::levels::pre_review::NAMED_LOOP_SOURCE {
         evidence[index]["checkId"]
@@ -365,7 +376,10 @@ impl Run {
                         .chars()
                         .take(512)
                         .collect();
-                    format!("{name} exit {exit}\nCommand: {command}\n{output}")
+                    let reason = rust_test_failure_note(row)
+                        .map(|note| format!("\n{}", clean(note)))
+                        .unwrap_or_default();
+                    format!("{name} exit {exit}{reason}\nCommand: {command}\n{output}")
                 } else {
                     let note = row["note"]
                         .as_str()
@@ -898,13 +912,16 @@ impl Run {
                 .filter(|(_, e)| e["exitCode"] != 0)
                 .map(|(i, e)| {
                     format!(
-                        "{} exit {}",
+                        "{} exit {}{}",
                         fix_evidence_name(&evidence, i),
                         if e["exitCode"].is_null() {
                             "none".to_string()
                         } else {
                             e["exitCode"].to_string()
-                        }
+                        },
+                        rust_test_failure_note(e)
+                            .map(|note| format!(" ({note})"))
+                            .unwrap_or_default()
                     )
                 })
                 .collect();

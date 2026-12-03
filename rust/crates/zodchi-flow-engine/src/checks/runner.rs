@@ -1,3 +1,5 @@
+mod rust_test;
+
 use super::workspace::BoundStorage;
 use super::*;
 
@@ -358,12 +360,71 @@ pub(super) fn run_one(
     descendant_dir: Option<&Path>,
     on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
 ) -> Result<CommandExit> {
+    run_one_inner(
+        bash,
+        cmd,
+        cwd,
+        log,
+        limit,
+        environment,
+        descendant_dir,
+        on_start,
+    )
+    .map(|(exit, _)| exit)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_one_for_batch(
+    bash: &Path,
+    cmd: &str,
+    source: &str,
+    cwd: &Path,
+    log: &Path,
+    limit: Duration,
+    environment: &CommandEnvironment<'_>,
+    descendant_dir: Option<&Path>,
+    on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
+) -> Result<(Option<u32>, Value)> {
+    use std::io::Seek;
+    let (exit, file) = run_one_inner(
+        bash,
+        cmd,
+        cwd,
+        log,
+        limit,
+        environment,
+        descendant_dir,
+        on_start,
+    )?;
+    let mut row = exit.evidence(cmd, source, log);
+    rust_test::inspect(&mut row, || {
+        let mut file = file.ok_or_else(|| std::io::Error::other("no owned log"))?;
+        file.rewind()?;
+        Ok(file)
+    });
+    Ok((exit.pid, row))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_inner(
+    bash: &Path,
+    cmd: &str,
+    cwd: &Path,
+    log: &Path,
+    limit: Duration,
+    environment: &CommandEnvironment<'_>,
+    descendant_dir: Option<&Path>,
+    on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
+) -> Result<(CommandExit, Option<File>)> {
     let started = Instant::now();
     let no_start = |note: String| {
-        Ok(CommandExit {
-            note,
-            ..CommandExit::default()
-        })
+        Ok((
+            CommandExit {
+                note,
+                ..CommandExit::default()
+            },
+            None,
+        ))
     };
     // Keep the new log open through settlement so a path replacement cannot redirect the excerpt.
     let (file, owned_log) = match OpenOptions::new()
@@ -476,18 +537,23 @@ pub(super) fn run_one(
     }
     go?;
     let ms = started.elapsed().as_millis() as u64;
-    let excerpt = if owned_log && code != Some(0) {
-        stopped_excerpt(file, cwd, environment.repo)
+    let (excerpt, held) = if owned_log && code != Some(0) {
+        (stopped_excerpt(file, cwd, environment.repo), None)
+    } else if owned_log && code == Some(0) {
+        (None, Some(file))
     } else {
-        None
+        (None, None)
     };
-    Ok(CommandExit {
-        pid: Some(pid),
-        code,
-        ms,
-        note,
-        excerpt,
-    })
+    Ok((
+        CommandExit {
+            pid: Some(pid),
+            code,
+            ms,
+            note,
+            excerpt,
+        },
+        held,
+    ))
 }
 
 /// Runs a list of commands in order, each to its end. Every entry of the evidence holds the command, its source,
