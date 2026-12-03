@@ -1,8 +1,13 @@
 //! Landing an approved package on a separately pinned branch.
 
+mod batch;
+
 use crate::candidate::{approved_candidate, ApprovedCandidate};
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use zodchi_core::{
     config::Config,
     util::{fail, sha256_hex, GatewayError, Result},
@@ -45,11 +50,7 @@ fn parse(args: &[String]) -> Result<Request<'_>> {
     if onto != "--onto"
         || expect_flag != "--expect"
         || !journal::is_run_id(id)
-        || !branch
-            .strip_prefix("refs/heads/")
-            .is_some_and(|suffix| !suffix.is_empty())
-        || !super::runner::oid(expect)
-        || expect.bytes().all(|byte| byte == b'0')
+        || !valid_target_syntax(branch, expect)
     {
         return fail(USAGE);
     }
@@ -57,25 +58,12 @@ fn parse(args: &[String]) -> Result<Request<'_>> {
 }
 
 pub fn land_package(args: &[String]) -> Result<Exit> {
+    if args.first().is_some_and(|arg| arg == "--batch") {
+        return batch::execute(&args[1..]);
+    }
     let result = (|| {
         let request = parse(args)?;
-        let cwd = std::env::current_dir()?;
-        let probe = Git::new(&cwd);
-        if probe.run(&["check-ref-format", request.branch]).is_err() {
-            return fail(USAGE);
-        }
-        let root = probe.run(&["rev-parse", "--show-toplevel"])?;
-        let git = Git::new(Path::new(root.trim_end_matches(['\r', '\n'])));
-        let format = git.run(&["rev-parse", "--show-object-format"])?;
-        let width = match format.trim() {
-            "sha1" => 40,
-            "sha256" => 64,
-            _ => return fail(USAGE),
-        };
-        if request.expect.len() != width {
-            return fail(USAGE);
-        }
-        let home = Config::new(None)?.home;
+        let (git, home) = landing_context(request.branch, request.expect, USAGE)?;
         run(&git, &home, request)
     })();
     Ok(match result {
@@ -88,6 +76,39 @@ pub fn land_package(args: &[String]) -> Result<Exit> {
             result: json!({"status": "blocked", "reason": error.0}),
         },
     })
+}
+
+fn valid_target_syntax(branch: &str, expect: &str) -> bool {
+    branch
+        .strip_prefix("refs/heads/")
+        .is_some_and(|suffix| !suffix.is_empty())
+        && super::runner::oid(expect)
+        && !expect.bytes().all(|byte| byte == b'0')
+}
+
+fn valid_ref_format(git: &Git, branch: &str) -> bool {
+    git.run(&["check-ref-format", branch]).is_ok()
+}
+
+fn landing_context(branch: &str, expect: &str, usage: &str) -> Result<(Git, PathBuf)> {
+    let cwd = std::env::current_dir()?;
+    let probe = Git::new(&cwd);
+    if !valid_ref_format(&probe, branch) {
+        return fail(usage);
+    }
+    let root = probe.run(&["rev-parse", "--show-toplevel"])?;
+    let git = Git::new(Path::new(root.trim_end_matches(['\r', '\n'])));
+    let format = git.run(&["rev-parse", "--show-object-format"])?;
+    let width = match format.trim() {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => return fail(usage),
+    };
+    if expect.len() != width {
+        return fail(usage);
+    }
+    let home = Config::new(None)?.home;
+    Ok((git, home))
 }
 
 fn valid_manifest(run: &Value) -> bool {
@@ -1148,8 +1169,12 @@ fn ancestor(git: &Git, base: &str, tip: &str) -> Result<bool> {
 }
 
 fn wrapper(git: &Git, tree: &str, parent: &str) -> Result<String> {
+    wrapper_with_message(git, tree, parent, "Package landing staging\n")
+}
+
+fn wrapper_with_message(git: &Git, tree: &str, parent: &str, message: &str) -> Result<String> {
     let body = format!(
-        "tree {tree}\nparent {parent}\nauthor Zodchi <flow@localhost> 0 +0000\ncommitter Zodchi <flow@localhost> 0 +0000\n\nPackage landing staging\n"
+        "tree {tree}\nparent {parent}\nauthor Zodchi <flow@localhost> 0 +0000\ncommitter Zodchi <flow@localhost> 0 +0000\n\n{message}"
     );
     Ok(git
         .run_env(
@@ -1191,7 +1216,7 @@ fn merge(git: &Git, base: &str, ours: &str, theirs: &str) -> Result<Option<Strin
 
 fn red_tree(git: &Git, base: &str, parent: &str, scratch: &Path) -> Result<String> {
     let entry = policy_entry(git, parent)?;
-    let index = scratch.join(format!("landing-index-{:032x}", rand::random::<u128>()));
+    let index = scratch.join(format!("{:x}", rand::random::<u64>()));
     let env = [("GIT_INDEX_FILE", index.clone().into_os_string())];
     let zero = "0".repeat(base.len());
     let row = match entry {

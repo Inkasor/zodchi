@@ -234,6 +234,7 @@
           { "id": "branch-review.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-branch-review --lib", "timeoutSec": 600 }
         ],
         "rust/crates/zodchi-flow-code-package/": [
+          { "id": "flow.approved-package-batch-landing", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test approved_package_batch_landing", "timeoutSec": 600 },
           { "id": "code-package.unit", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-code-package --lib --test tests_first_prepare --test wave_split_size", "timeoutSec": 600 },
           { "id": "flow.repair-scenarios", "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner --test review_repair_gate --test named_loop_checks --test named_review_gap --test writer_draft_checks", "timeoutSec": 600 }
         ],
