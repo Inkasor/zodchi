@@ -339,11 +339,11 @@ pub(super) fn ignored_cache(snapshot: &Git, entry: &str) -> Result<bool> {
 #[path = "checkout/move_cache_retry_tests.rs"]
 mod move_cache_retry_tests;
 
-#[cfg(test)]
-#[path = "short_lived_callers_tests.rs"]
-mod short_lived_callers_tests;
 #[path = "checkout/persistent.rs"]
 mod persistent;
 #[cfg(test)]
 #[path = "checkout/persistent_tests.rs"]
 mod persistent_tests;
+#[cfg(test)]
+#[path = "short_lived_callers_tests.rs"]
+mod short_lived_callers_tests;

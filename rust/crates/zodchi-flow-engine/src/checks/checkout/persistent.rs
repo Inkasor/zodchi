@@ -103,7 +103,8 @@ fn single_link(file: &File) -> bool {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Information) -> i32;
+        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Information)
+            -> i32;
     }
     let mut info = std::mem::MaybeUninit::<Information>::uninit();
     // The handle remains open for the duration of the query.
@@ -272,12 +273,10 @@ fn previous_inventory(
         else {
             return Ok(empty);
         };
-        let Some(mode) = row[1].as_str().filter(|mode| {
-            matches!(
-                *mode,
-                "040000" | "160000" | "120000" | "100644" | "100755"
-            )
-        }) else {
+        let Some(mode) = row[1]
+            .as_str()
+            .filter(|mode| matches!(*mode, "040000" | "160000" | "120000" | "100644" | "100755"))
+        else {
             return Ok(empty);
         };
         observe(CheckoutOp::Lookup)?;
@@ -286,7 +285,10 @@ fn previous_inventory(
         }
     }
     for path in result.keys() {
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             observe(CheckoutOp::Lookup)?;
             if result.get(parent).map(String::as_str) != Some("040000") {
                 return Ok(empty);
@@ -419,10 +421,7 @@ impl BoundProjectPaths<'_> {
             else {
                 return fail(INVALID);
             };
-            if !matches!(
-                mode,
-                "040000" | "160000" | "120000" | "100644" | "100755"
-            ) {
+            if !matches!(mode, "040000" | "160000" | "120000" | "100644" | "100755") {
                 return fail(INVALID);
             }
             observe(CheckoutOp::Lookup)?;

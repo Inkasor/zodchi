@@ -212,10 +212,7 @@ fn one_source_change_installs_one_leaf_with_bounded_work() {
     let checkout = bound
         .checkout_persistent(|stage| pin(stage, FIRST, &files))
         .unwrap();
-    let old: Vec<_> = names
-        .iter()
-        .map(|name| age(&checkout.join(name)))
-        .collect();
+    let old: Vec<_> = names.iter().map(|name| age(&checkout.join(name))).collect();
     files[0].1 = "modified";
 
     let budgets = BTreeMap::from([
@@ -359,7 +356,10 @@ fn a_mode_change_replaces_the_leaf_even_when_its_bytes_match() {
         .unwrap();
 
     assert_ne!(modified(&input), timestamp);
-    assert_eq!(fs::metadata(input).unwrap().permissions().mode() & 0o111, 0o111);
+    assert_eq!(
+        fs::metadata(input).unwrap().permissions().mode() & 0o111,
+        0o111
+    );
     assert_ne!(Git::new(&checkout).rev("HEAD^{tree}").unwrap(), old_tree);
 }
 

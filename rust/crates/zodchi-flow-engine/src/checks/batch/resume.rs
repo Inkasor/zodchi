@@ -362,7 +362,8 @@ impl CheckBatch<'_> {
                     None => self.append_intent(journal, lane)?,
                 };
                 if cache.is_empty() {
-                    bound.checkout_persistent(|staging| self.export_pinned(staging, &id, export))?;
+                    bound
+                        .checkout_persistent(|staging| self.export_pinned(staging, &id, export))?;
                 } else {
                     bound.checkout(cache, |staging| self.export_pinned(staging, &id, export))?;
                 }
