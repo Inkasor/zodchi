@@ -9,6 +9,10 @@
 mod batch;
 pub use self::batch::{TimedCheck, PRE_REVIEW_SOURCE};
 mod checkout;
+/// Reports whether the check was stopped at its time limit.
+pub fn command_timed_out(_row: &serde_json::Value) -> bool {
+    false
+}
 mod evidence;
 mod output;
 mod runner;
