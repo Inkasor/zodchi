@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 mod child_package;
+mod codex_delivery;
 mod command_help;
 mod control;
 mod guide;
