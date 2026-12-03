@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod cpu_budget_tests;
 mod rust_test;
 
 use super::workspace::BoundStorage;
