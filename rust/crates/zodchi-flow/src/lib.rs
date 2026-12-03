@@ -4,10 +4,14 @@
 #![allow(clippy::result_large_err)]
 
 mod child_package;
-// The dependent Desktop dispatcher will call this adapter and its acceptance fixture.
-// Keep the private seam available while that integration is prepared separately.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "red-stage integration of the frozen private queue adapter"
+)]
 mod codex_delivery;
+mod codex_origin;
+#[cfg(test)]
+mod codex_origin_frozen;
 mod command_help;
 mod control;
 mod guide;
@@ -57,7 +61,6 @@ pub mod gateway {
 }
 
 pub mod journal {
-    pub use zodchi_flow_engine::journal::owner_delivery;
     pub(crate) use zodchi_flow_engine::journal::{
         finished_event, last_state_event, last_write, live_pid, safety_block, status,
         status_outcome, unknown_model_step, StatusHooks, SHUTDOWN_REQUEST,
