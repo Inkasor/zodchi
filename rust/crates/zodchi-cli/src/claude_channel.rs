@@ -1,29 +1,59 @@
-#![allow(
-    unused,
-    reason = "frozen transport interface before first implementation"
-)]
+mod binding;
+mod delivery;
+mod operations;
+mod protocol;
+mod stdio;
+
 use serde_json::Value;
-use std::{io, path::Path};
-use zodchi_core::util::{fail, Result};
-pub(super) struct LiveBinding;
-pub(super) struct Endpoint {
-    lease: Option<std::fs::File>,
-}
+#[cfg(test)]
+use std::io;
+use std::path::Path;
+use zodchi_core::util::Result;
+
+pub(super) use binding::LiveBinding;
+pub(super) use stdio::run;
+
 pub(super) trait NativePackage {
     fn start(&mut self, args: &Value) -> Result<Value>;
     fn resume(&mut self, id: &str) -> Result<Value>;
 }
-pub(super) fn provision_original(_: &Path, _: &str) -> Result<LiveBinding> {
-    fail("Channel unavailable")
+
+pub(super) fn provision_original(home: &Path, conversation: &str) -> Result<LiveBinding> {
+    binding::provision_original(home, conversation)
 }
+
+pub(super) struct Endpoint {
+    binding: LiveBinding,
+    _lease: std::fs::File,
+    initialized: bool,
+}
+
 impl Endpoint {
-    pub(super) fn open(_: &LiveBinding) -> Result<Self> {
-        fail("Channel unavailable")
+    pub(super) fn open(binding: &LiveBinding) -> Result<Self> {
+        let lease = binding.lease()?;
+        Ok(Self {
+            binding: binding.clone(),
+            _lease: lease,
+            initialized: false,
+        })
     }
-    pub(super) fn receive(&mut self, _: Value, _: &mut impl NativePackage) -> Option<Value> {
-        None
+
+    pub(super) fn receive(
+        &mut self,
+        request: Value,
+        native: &mut impl NativePackage,
+    ) -> Option<Value> {
+        protocol::receive(self, request, native)
     }
-    pub(super) fn poll(&mut self, _: impl FnMut(&Value) -> io::Result<()>) -> Result<()> {
-        fail("Channel unavailable")
+
+    #[cfg(test)]
+    pub(super) fn poll(&mut self, mut output: impl FnMut(&Value) -> io::Result<()>) -> Result<()> {
+        if self.initialized {
+            delivery::poll(&self.binding, |frame, notice| {
+                delivery::mark_possible(&self.binding, notice)?;
+                output(frame)
+            })?;
+        }
+        Ok(())
     }
 }

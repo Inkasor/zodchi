@@ -1704,6 +1704,15 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["claude-channel", "stdio"] {
+        return match claude_channel::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let agent =
         agent_requested() || (!std::io::stdout().is_terminal() && requests_status_json(&args));
     match main_inner(&args, agent) {
