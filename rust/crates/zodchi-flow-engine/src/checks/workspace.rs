@@ -1,3 +1,4 @@
+pub(super) mod cargo;
 use super::*;
 
 pub(super) fn repo_slug(top: &str) -> Result<String> {
@@ -18,9 +19,49 @@ pub(super) fn repo_slug(top: &str) -> Result<String> {
 
 impl ProjectPaths {
     pub fn new(home: &Path, git: &Git) -> Result<Self> {
-        let top = git.run(&["rev-parse", "--show-toplevel"])?;
-        let top = top.trim_end_matches(['\r', '\n']);
-        Self::from_top(home, top)
+        git.run(&["rev-parse", "--show-toplevel"])?;
+        let common = git.run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let common = Path::new(common.trim_end_matches(['\r', '\n']));
+        if !common.is_absolute() {
+            return fail("Git did not report an absolute common directory.");
+        }
+        let common = fs::canonicalize(common)?;
+        if !fs::metadata(&common)?.is_dir() {
+            return fail("Git common directory is not a directory.");
+        }
+        let primary = common
+            .file_name()
+            .is_some_and(|name| name == ".git")
+            .then(|| {
+                let parent = common.parent()?;
+                let spelling = Git::new(parent)
+                    .run(&["rev-parse", "--show-toplevel"])
+                    .ok()?;
+                let spelling = spelling.trim_end_matches(['\r', '\n']);
+                let root = Path::new(spelling);
+                (root.is_absolute() && fs::canonicalize(root).ok().as_deref() == Some(parent))
+                    .then(|| spelling.to_owned())
+            })
+            .flatten();
+        let slug = if let Some(primary) = primary {
+            repo_slug(&primary)?
+        } else {
+            let spelling = common.to_string_lossy();
+            let readable = repo_slug(&spelling)?;
+            let digest = sha256_hex(format!("git-common-directory:{spelling}"));
+            format!(
+                "{}-{}",
+                readable.rsplit_once('-').expect("slug").0,
+                &digest[..12]
+            )
+        };
+        let home = std::path::absolute(home)?;
+        let (parent, cache) = super::slot_workspaces::workspace_dirs_for(&home, &slug, 1);
+        Ok(Self {
+            cache,
+            parent,
+            repository: Some(common),
+        })
     }
 
     #[doc(hidden)]
@@ -410,3 +451,6 @@ pub fn remove(dir: &Path) {
         pause(200);
     }
 }
+
+#[cfg(test)]
+mod cargo_tests;

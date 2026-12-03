@@ -1,6 +1,7 @@
 use super::*;
 use crate::checks::checkout::{is_check_stage, is_repo_check_stage, stage_marker};
-use crate::checks::slots::ordinary_file;
+use crate::checks::slots::{ordinary_file, with_idle_slot_in_mode, DamagedReceipt};
+use crate::checks::workspace::cargo::{inspect_artifact_tree, CargoTarget};
 use crate::checks::workspace::{clear_export, directory_path, ordinary_directory};
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +15,24 @@ impl CheckSlot {
         selected_slot_dirs: &[PathBuf],
         cache_limit_bytes: u64,
         now: SystemTime,
+    ) -> Result<Option<Vec<String>>> {
+        Self::retain_extra_lanes_with(
+            home,
+            selected_slot_dirs,
+            cache_limit_bytes,
+            now,
+            DamagedReceipt::Report,
+            &mut |_, _, _| {},
+        )
+    }
+
+    pub(in crate::checks) fn retain_extra_lanes_with(
+        home: &Path,
+        selected_slot_dirs: &[PathBuf],
+        cache_limit_bytes: u64,
+        now: SystemTime,
+        damaged: DamagedReceipt,
+        report: &mut dyn FnMut(&Path, u64, u64),
     ) -> Result<Option<Vec<String>>> {
         if selected_slot_dirs.is_empty() {
             return fail("At least one check slot directory is required.");
@@ -43,7 +62,7 @@ impl CheckSlot {
             dirs.push(selected);
         }
         dirs.push(home.join("locks"));
-        super::super::with_idle_slot_in(&home, &dirs, || {
+        with_idle_slot_in_mode(&home, &dirs, Some(damaged), || {
             let mut issues = Vec::new();
             for lane in 2..=8 {
                 let roots = managed.each_ref().map(|root| root.join(lane.to_string()));
@@ -78,10 +97,12 @@ impl CheckSlot {
                     }
                 }
                 for slug in slugs {
-                    if let Err(error) =
-                        retain_pair(&home, lane, &slug, cache_limit_bytes, now, now_ms)
-                    {
-                        issues.push(format!("{}: {error}", roots[0].join(&slug).display()));
+                    match retain_pair(&home, lane, &slug, cache_limit_bytes, now, now_ms) {
+                        Ok(Some((path, before, after))) => report(&path, before, after),
+                        Ok(None) => {}
+                        Err(error) => {
+                            issues.push(format!("{}: {error}", roots[0].join(&slug).display()));
+                        }
                     }
                 }
             }
@@ -317,17 +338,13 @@ fn retain_pair(
     limit: u64,
     now: SystemTime,
     now_ms: u128,
-) -> Result<()> {
-    let namespace = home
-        .join("flow-checks-slots")
-        .join(lane.to_string())
-        .join(slug);
-    let workspace = namespace.join("workspace");
+) -> Result<Option<(PathBuf, u64, u64)>> {
+    let (workspace, cache) = workspace_dirs_for(home, slug, lane);
+    let namespace = workspace
+        .parent()
+        .expect("workspace namespace")
+        .to_path_buf();
     let parked = workspace.with_extension("cache");
-    let cache = home
-        .join("flow-cache-slots")
-        .join(lane.to_string())
-        .join(slug);
     let hint = home
         .join("flow-checks-usage")
         .join(lane.to_string())
@@ -338,7 +355,7 @@ fn retain_pair(
     list_dir(home, &cache)?;
     for child in children {
         if is_repo_check_stage(&child)? {
-            return Ok(());
+            return Ok(None);
         }
     }
     for sibling in siblings {
@@ -348,7 +365,7 @@ fn retain_pair(
         if let Some(name) = name.strip_prefix("workspace.stage-") {
             let child = workspace.join(name);
             if is_check_stage(&child) && stage_marker(&child) == sibling {
-                return Ok(());
+                return Ok(None);
             }
         }
     }
@@ -358,6 +375,16 @@ fn retain_pair(
         repository: None,
     };
     let usage = paths.read_lane_usage(lane)?;
+    let target = CargoTarget::new(&cache);
+    if !target.settled_for_cleanup(home)? {
+        if inspect_artifact_tree(target.path(), |_| Ok(()))?.is_none() {
+            return fail("The managed Cargo target is unsafe.");
+        }
+        return Ok(None);
+    }
+    let swept = target
+        .sweep(home, limit)?
+        .map(|(before, after)| (target.path().to_path_buf(), before, after));
     if usage.is_some_and(|(last, _)| {
         now_ms
             .checked_sub(u128::from(last))
@@ -375,7 +402,7 @@ fn retain_pair(
         for path in [&cache, &parked, &namespace, &hint] {
             clear_export(path)?;
         }
-        return Ok(());
+        return Ok(swept);
     }
     let checkout = workspace.join("checkout");
     let writer = cache.join("writer");
@@ -394,5 +421,5 @@ fn retain_pair(
             }
         }
     }
-    Ok(())
+    Ok(swept)
 }

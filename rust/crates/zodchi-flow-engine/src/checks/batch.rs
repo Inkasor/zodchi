@@ -149,11 +149,23 @@ impl CheckBatch<'_> {
     }
 
     fn append_intent(&self, journal: &mut Journal, lane: usize) -> Result<String> {
+        self.append_intent_with_cargo(journal, lane, None)
+    }
+
+    fn append_intent_with_cargo(
+        &self,
+        journal: &mut Journal,
+        lane: usize,
+        cargo_policy: Option<&str>,
+    ) -> Result<String> {
         let id = format!("{:032x}", rand::random::<u128>());
         let mut event = json!({ "kind": "intent", "step": self.step, "round": self.round, "attempt": self.attempt,
             "effect": "run checks", "digest": sha256_hex(self.tree), "tree": self.tree, "head": self.head, "workspaceId": id });
         if lane > 1 {
             event["workspaceSlot"] = json!(lane);
+        }
+        if let Some(policy) = cargo_policy {
+            event["cargoTargetPolicy"] = json!(policy);
         }
         journal.append(event)?;
         Ok(id)

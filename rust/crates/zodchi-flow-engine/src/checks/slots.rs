@@ -2,6 +2,7 @@ mod domain;
 #[cfg(test)]
 pub(super) mod lock_lifetime_tests;
 mod queue;
+mod settlement;
 
 use super::slot_workspaces::{
     aliases_stuck_workspace, candidate_slot_dirs, preferred_lanes, probe_slot_conflict,
@@ -9,7 +10,6 @@ use super::slot_workspaces::{
     workspace_slot_dirs,
 };
 use super::*;
-use std::time::SystemTime;
 
 pub(super) struct StuckLane {
     pub(super) number: usize,
@@ -342,7 +342,7 @@ pub(crate) fn with_idle_slot<T>(
         .filter_map(|f| f.receipt.parent().map(Path::to_path_buf))
         .collect();
     drop(opened);
-    with_idle_slot_in_mode(home, &dirs, false, work)
+    with_idle_slot_in_mode(home, &dirs, None, work)
 }
 
 #[doc(hidden)]
@@ -351,7 +351,7 @@ pub fn with_idle_slot_in<T>(
     slot_dirs: &[PathBuf],
     work: impl FnOnce() -> Result<T>,
 ) -> Result<Option<T>> {
-    with_idle_slot_in_mode(home, slot_dirs, true, work)
+    with_idle_slot_in_mode(home, slot_dirs, Some(DamagedReceipt::Report), work)
 }
 
 impl CheckSlot {
@@ -360,7 +360,7 @@ impl CheckSlot {
         slot_dirs: &[PathBuf],
         work: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        with_idle_slot_in_mode(home, slot_dirs, false, work)
+        with_idle_slot_in_mode(home, slot_dirs, None, work)
     }
 }
 
@@ -373,24 +373,33 @@ fn idle_leaf(path: &Path) -> Result<()> {
     }
 }
 
-fn idle_receipt(path: &Path) -> Result<bool> {
+#[derive(Clone, Copy)]
+pub(super) enum DamagedReceipt {
+    Report,
+    SkipMaintenance,
+}
+
+fn idle_receipt(path: &Path, damaged: DamagedReceipt) -> Result<bool> {
     idle_leaf(path)?;
     match read_slot_receipt(path) {
         SlotReceipt::Missing => Ok(true),
         SlotReceipt::Owner(owner) => {
             Ok(owner["child"].is_null() && owner["descendantSlot"].is_null())
         }
-        SlotReceipt::Damaged => fail(format!("Damaged receipt: {}", path.display())),
+        SlotReceipt::Damaged => match damaged {
+            DamagedReceipt::Report => fail(format!("Damaged receipt: {}", path.display())),
+            DamagedReceipt::SkipMaintenance => Ok(false),
+        },
     }
 }
 
-fn with_idle_slot_in_mode<T>(
+pub(super) fn with_idle_slot_in_mode<T>(
     home: &Path,
     slot_dirs: &[PathBuf],
-    fail_closed: bool,
+    strict: Option<DamagedReceipt>,
     work: impl FnOnce() -> Result<T>,
 ) -> Result<Option<T>> {
-    if fail_closed {
+    if strict.is_some() {
         let locks = home.join("locks");
         if !directory_path(home, &locks, true)? && !directory_path(home, &locks, false)? {
             return fail(format!("Unsafe lock directory: {}", locks.display()));
@@ -399,7 +408,7 @@ fn with_idle_slot_in_mode<T>(
     let dirs = canonical_slot_dirs(slot_dirs)?;
     let mut admission = Vec::new();
     for dir in &dirs {
-        if fail_closed {
+        if strict.is_some() {
             idle_leaf(&dir.join("check-slot-admission.lock"))?;
             idle_leaf(&dir.join(slot_names(1).0))?;
         }
@@ -419,7 +428,7 @@ fn with_idle_slot_in_mode<T>(
         .iter()
         .map(|dir| open_slot_in(dir))
         .collect::<io::Result<Vec<_>>>()?;
-    if fail_closed {
+    if strict.is_some() {
         idle_leaf(&home.join("locks").join(slot_names(1).0))?;
     }
     let legacy = open_slot_in(&home.join("locks"))?;
@@ -428,13 +437,15 @@ fn with_idle_slot_in_mode<T>(
     }
     for number in 2..=8 {
         for dir in &dirs {
-            if fail_closed {
+            if strict.is_some() {
                 idle_leaf(&dir.join(slot_names(number).0))?;
             }
             if let Some(file) = existing_slot_in(dir, number)? {
                 files.push(file);
-            } else if fail_closed && !idle_receipt(&dir.join(slot_names(number).1))? {
-                return Ok(None);
+            } else if let Some(damaged) = strict {
+                if !idle_receipt(&dir.join(slot_names(number).1), damaged)? {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -444,8 +455,8 @@ fn with_idle_slot_in_mode<T>(
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        let settled = if fail_closed {
-            idle_receipt(&file.receipt)?
+        let settled = if let Some(damaged) = strict {
+            idle_receipt(&file.receipt, damaged)?
         } else {
             !matches!(read_slot_receipt(&file.receipt), SlotReceipt::Owner(owner) if !owner["child"].is_null() || !owner["descendantSlot"].is_null())
         };
@@ -1203,208 +1214,6 @@ impl CheckSlot {
         write_json_atomic(&files.files().receipt, &self.owner)?;
         self.files.push(files.into_files());
         Ok(())
-    }
-
-    pub(super) fn release_and_sweep(&mut self, journal: &mut Journal, paths: &ProjectPaths) {
-        self.release_and_sweep_selected(journal, paths, None);
-    }
-
-    pub(super) fn release_and_sweep_selected(
-        &mut self,
-        journal: &mut Journal,
-        paths: &ProjectPaths,
-        selection: Option<(&[PathBuf], bool)>,
-    ) {
-        self.release_and_sweep_with(journal, paths, selection, true, |home, limit| {
-            Self::maintain_extra_lanes_for_process(home, || limit)
-        });
-    }
-
-    #[doc(hidden)]
-    pub fn release_and_sweep_in(
-        &mut self,
-        journal: &mut Journal,
-        paths: &ProjectPaths,
-        selected_slot_dirs: &[PathBuf],
-        nested: bool,
-        per_slot_enabled: bool,
-    ) {
-        self.release_and_sweep_with(
-            journal,
-            paths,
-            Some((selected_slot_dirs, nested)),
-            false,
-            |home, limit| {
-                Self::maintain_extra_lanes_in(
-                    home,
-                    selected_slot_dirs,
-                    nested,
-                    per_slot_enabled,
-                    || limit,
-                )
-            },
-        );
-    }
-
-    fn release_and_sweep_with(
-        &mut self,
-        journal: &mut Journal,
-        paths: &ProjectPaths,
-        selection: Option<(&[PathBuf], bool)>,
-        fail_closed: bool,
-        retain: impl FnOnce(&Path, u64) -> Vec<String>,
-    ) {
-        if !self.owner["child"].is_null() {
-            return;
-        }
-        let had_handles = !self.files.is_empty();
-        let settled = self.remove_descendant_dir();
-        if settled {
-            for files in &self.files {
-                let _ = fs::remove_file(&files.receipt);
-            }
-        }
-        #[cfg(unix)]
-        for files in &self.files {
-            let _ = files.lock.unlock();
-        }
-        self.files.clear();
-        let Some(home) = self.owner["home"].as_str().map(PathBuf::from) else {
-            return;
-        };
-        let limit = Self::cache_limit_bytes(&home);
-        let work = || {
-            for root in [paths.parent.join("checkout"), paths.cache.join("writer")] {
-                let mut before = None;
-                let mut removed = 0u64;
-                let maintenance = (|| -> Result<()> {
-                    let scan = crate::cleanup::scan_build_cache(&root)?;
-                    before = Some(scan.before);
-                    if scan.before > limit {
-                        scan.remove(Duration::from_secs(24 * 3600), &mut removed)?;
-                        if scan.before.saturating_sub(removed) > limit {
-                            scan.remove(Duration::from_secs(6 * 3600), &mut removed)?;
-                        }
-                    }
-                    Ok(())
-                })();
-                if before.is_none()
-                    || before.is_some_and(|bytes| bytes > limit)
-                    || maintenance.is_err()
-                {
-                    let error = maintenance.err().map(|e| e.to_string());
-                    if let Err(e) = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep", "path": root,
-                        "bytesBefore": before, "bytesAfter": before.map(|n| n.saturating_sub(removed)), "error": error })) {
-                        eprintln!("Cannot journal build-cache maintenance: {e}");
-                    }
-                }
-            }
-            Ok(())
-        };
-        let result = match selection {
-            None => with_idle_slot(&home, work),
-            Some((_, true)) => Ok(None),
-            Some((dirs, false)) => with_idle_slot_in_mode(&home, dirs, fail_closed, work),
-        };
-        match result {
-            Ok(Some(())) => {}
-            Ok(None) => {
-                let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep skipped", "reason": "check slot busy" }));
-            }
-            Err(error) => {
-                let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep failed", "error": error.to_string() }));
-            }
-        }
-        if had_handles && settled {
-            let _ = retain(&home, limit);
-        }
-    }
-
-    pub(crate) fn cache_limit_bytes(home: &Path) -> u64 {
-        let limit = read_stored(&home.join("flow.json"))
-            .and_then(|v| v["cacheLimitGb"].as_f64())
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .unwrap_or(8.0);
-        (limit * 1024.0 * 1024.0 * 1024.0) as u64
-    }
-
-    pub(crate) fn maintain_extra_lanes_for_process(
-        home: &Path,
-        cache_limit_bytes: impl FnOnce() -> u64,
-    ) -> Vec<String> {
-        if !domain::PRODUCTION_PER_SLOT {
-            return Vec::new();
-        }
-        let nested = std::env::var_os(NESTED_CHECK_SLOT).as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-            && slot_directory(CHECK_SLOT_DIR).is_some();
-        Self::maintain_extra_lanes(
-            home,
-            nested,
-            true,
-            || {
-                let opened = open_check_slot()?;
-                let dirs = opened
-                    .iter()
-                    .filter_map(|f| f.receipt.parent().map(Path::to_path_buf))
-                    .collect();
-                drop(opened);
-                Ok(dirs)
-            },
-            cache_limit_bytes,
-        )
-    }
-
-    pub(crate) fn maintain_extra_lanes_in(
-        home: &Path,
-        selected_slot_dirs: &[PathBuf],
-        nested: bool,
-        per_slot_enabled: bool,
-        cache_limit_bytes: impl FnOnce() -> u64,
-    ) -> Vec<String> {
-        Self::maintain_extra_lanes(
-            home,
-            nested,
-            per_slot_enabled,
-            || Ok(selected_slot_dirs.to_vec()),
-            cache_limit_bytes,
-        )
-    }
-
-    fn maintain_extra_lanes(
-        home: &Path,
-        nested: bool,
-        per_slot_enabled: bool,
-        select: impl FnOnce() -> Result<Vec<PathBuf>>,
-        cache_limit_bytes: impl FnOnce() -> u64,
-    ) -> Vec<String> {
-        if !per_slot_enabled || nested {
-            return Vec::new();
-        }
-        let mut present = false;
-        for root in ["flow-checks-slots", "flow-cache-slots", "flow-checks-usage"] {
-            let path = home.join(root);
-            match fs::symlink_metadata(&path) {
-                Ok(_) => {
-                    present = true;
-                    break;
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return vec![format!("{}: {error}", path.display())],
-            }
-        }
-        if !present {
-            return Vec::new();
-        }
-        let selected = match select() {
-            Ok(selected) => selected,
-            Err(error) => return vec![error.to_string()],
-        };
-        match Self::retain_extra_lanes_in(home, &selected, cache_limit_bytes(), SystemTime::now()) {
-            Ok(Some(issues)) => issues,
-            Ok(None) => Vec::new(),
-            Err(error) => vec![format!("{}: {error}", home.display())],
-        }
     }
 }
 

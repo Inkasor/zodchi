@@ -1,9 +1,12 @@
 use super::*;
+use crate::checks::workspace::cargo::{inspect_artifact_tree, CargoTarget};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Component;
+use std::time::{Duration, Instant, SystemTime};
 
 const INVENTORY: &str = ".git/zodchi-check-inventory.json";
 const INVALID: &str = "The staged check export does not match its pinned tracked paths.";
+const CACHE_RECEIPT: &str = ".git/zodchi-check-cache.json";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::checks) enum CheckoutOp {
@@ -140,6 +143,28 @@ fn open_old(path: &Path) -> Option<File> {
     single_link(&file).then_some(file)
 }
 
+fn set_source_time(path: &Path, at: SystemTime) -> bool {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.read(true).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x100).custom_flags(0x0020_0000);
+    }
+    #[cfg(not(any(unix, windows)))]
+    options.read(true);
+    options.open(path).is_ok_and(|file| {
+        single_link(&file)
+            && file
+                .set_times(std::fs::FileTimes::new().set_modified(at))
+                .is_ok()
+    })
+}
+
 fn same_permissions(left: &Metadata, right: &Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -174,6 +199,34 @@ fn same_source(old: &Path, stage: &Path, observe: &mut Observer<'_>) -> Result<b
         if a == 0 {
             return Ok(true);
         }
+    }
+}
+
+fn same_link(old: &Path, stage: &Path, observe: &mut Observer<'_>) -> Result<bool> {
+    let old_meta = match fs::symlink_metadata(old) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let stage_meta = fs::symlink_metadata(stage)?;
+    if old_meta.file_type().is_symlink() && stage_meta.file_type().is_symlink() {
+        return Ok(fs::read_link(old)? == fs::read_link(stage)?);
+    }
+    if cfg!(windows)
+        && super::super::slots::ordinary_file(&old_meta)
+        && super::super::slots::ordinary_file(&stage_meta)
+    {
+        return same_source(old, stage, observe);
+    }
+    Ok(false)
+}
+
+fn empty_gitlink(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+        Ok(meta) if ordinary_directory(&meta) => Ok(fs::read_dir(path)?.next().is_none()),
+        Ok(_) => Ok(false),
     }
 }
 
@@ -298,12 +351,15 @@ fn previous_inventory(
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prune(
     checkout: &Path,
     stage: &Path,
     relative: &Path,
     rows: &BTreeMap<PathBuf, String>,
     previous: &BTreeMap<PathBuf, String>,
+    retained: &BTreeSet<PathBuf>,
+    retained_parents: &BTreeSet<PathBuf>,
     found: &mut (BTreeSet<PathBuf>, BTreeSet<PathBuf>),
     observe: &mut Observer<'_>,
 ) -> Result<()> {
@@ -315,13 +371,28 @@ fn prune(
         if relative.as_os_str().is_empty() && entry.file_name() == ".git" {
             continue;
         }
+        if retained.contains(&path) {
+            continue;
+        }
         observe(CheckoutOp::Lookup)?;
         let mode = rows.get(&path);
         let meta = fs::symlink_metadata(entry.path())?;
-        if mode.is_some_and(|mode| mode == "040000") && ordinary_directory(&meta) {
+        if (mode.is_some_and(|mode| mode == "040000") || retained_parents.contains(&path))
+            && ordinary_directory(&meta)
+        {
             observe(CheckoutOp::Lookup)?;
             found.1.insert(path.clone());
-            prune(checkout, stage, &path, rows, previous, found, observe)?;
+            prune(
+                checkout,
+                stage,
+                &path,
+                rows,
+                previous,
+                retained,
+                retained_parents,
+                found,
+                observe,
+            )?;
             continue;
         }
         let mut keep = false;
@@ -331,6 +402,16 @@ fn prune(
             observe(CheckoutOp::Lookup)?;
             if previous.get(&path) == mode {
                 keep = same_source(&entry.path(), &stage.join(&path), observe)?;
+            }
+        }
+        if mode.is_some_and(|mode| mode == "120000") && previous.get(&path) == mode {
+            keep = same_link(&entry.path(), &stage.join(&path), observe)?;
+        }
+        if mode.is_some_and(|mode| mode == "160000") && previous.get(&path) == mode {
+            keep = empty_gitlink(&entry.path())? && empty_gitlink(&stage.join(&path))?;
+            if keep {
+                found.1.insert(path.clone());
+                continue;
             }
         }
         if keep {
@@ -354,8 +435,32 @@ impl BoundProjectPaths<'_> {
     pub(in crate::checks) fn checkout_persistent_with(
         &self,
         export: impl FnOnce(&Path) -> Result<()>,
-        mut observe: impl FnMut(CheckoutOp) -> Result<()>,
+        observe: impl FnMut(CheckoutOp) -> Result<()>,
     ) -> Result<PathBuf> {
+        Ok(self.reconcile_persistent(&[], None, export, observe)?.0)
+    }
+
+    pub(in crate::checks) fn checkout_persistent_admitted(
+        &self,
+        cache: &[String],
+        cargo: Option<&CargoTarget>,
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<(PathBuf, bool)> {
+        if cache.is_empty() && cargo.is_none() {
+            return self
+                .checkout_persistent(export)
+                .map(|checkout| (checkout, false));
+        }
+        self.reconcile_persistent(cache, cargo, export, |_| Ok(()))
+    }
+
+    fn reconcile_persistent(
+        &self,
+        cache: &[String],
+        cargo: Option<&CargoTarget>,
+        export: impl FnOnce(&Path) -> Result<()>,
+        mut observe: impl FnMut(CheckoutOp) -> Result<()>,
+    ) -> Result<(PathBuf, bool)> {
         let base = self.storage_base()?;
         ensure_ordinary_dirs(base, self.parent.parent().expect("workspace parent"))?;
         if !directory_path(base, &self.parent, false)? {
@@ -377,7 +482,7 @@ impl BoundProjectPaths<'_> {
         crate::boundary::cut("check export staging");
         let marker_path = staging.join(CHECK_WORKSPACE);
         if !fs::symlink_metadata(staging.join(".git")).is_ok_and(|meta| ordinary_directory(&meta))
-            || !ordinary_leaf(&marker_path)
+            || open_old(&marker_path).is_none()
         {
             return fail(INVALID);
         }
@@ -403,6 +508,7 @@ impl BoundProjectPaths<'_> {
             return fail(INVALID);
         }
         let mut rows = BTreeMap::new();
+        let mut identities = BTreeMap::new();
         for row in output
             .stdout
             .split(|byte| *byte == 0)
@@ -421,10 +527,17 @@ impl BoundProjectPaths<'_> {
             else {
                 return fail(INVALID);
             };
+            let Some(identity) = std::str::from_utf8(&row[..tab])
+                .ok()
+                .and_then(|head| head.split_whitespace().nth(2))
+            else {
+                return fail(INVALID);
+            };
             if !matches!(mode, "040000" | "160000" | "120000" | "100644" | "100755") {
                 return fail(INVALID);
             }
             observe(CheckoutOp::Lookup)?;
+            identities.insert(path.clone(), identity.to_string());
             if rows.insert(path, mode.to_string()).is_some() {
                 return fail(INVALID);
             }
@@ -457,6 +570,247 @@ impl BoundProjectPaths<'_> {
         } else {
             BTreeMap::new()
         };
+        let old_git = checkout_ordinary && directory_path(base, &checkout.join(".git"), false)?;
+        let old_marker = if old_git && open_old(&checkout.join(CHECK_WORKSPACE)).is_some() {
+            read_stored(&checkout.join(CHECK_WORKSPACE))
+        } else {
+            None
+        };
+        let old_inventory = if old_git && open_old(&checkout.join(INVENTORY)).is_some() {
+            read_stored(&checkout.join(INVENTORY))
+        } else {
+            None
+        };
+        let authoritative =
+            old_marker
+                .as_ref()
+                .zip(old_inventory.as_ref())
+                .is_some_and(|(old, inventory)| {
+                    old["id"].as_str().is_some_and(|id| !id.is_empty())
+                        && old["tree"].as_str().is_some_and(|tree| !tree.is_empty())
+                        && inventory["version"] == 1
+                        && inventory["tree"] == old["tree"]
+                        && inventory["entries"]
+                            .as_array()
+                            .is_some_and(|entries| entries.len() == previous.len())
+                });
+        let old_receipt = if old_git && open_old(&checkout.join(CACHE_RECEIPT)).is_some() {
+            read_stored(&checkout.join(CACHE_RECEIPT))
+        } else {
+            None
+        };
+        let receipt_settled =
+            old_marker
+                .as_ref()
+                .zip(old_receipt.as_ref())
+                .is_some_and(|(old, receipt)| {
+                    receipt["version"] == 1
+                        && receipt["workspace"] == *old
+                        && receipt["settled"] == true
+                        && receipt["entries"].is_array()
+                });
+        let fence = if authoritative && receipt_settled {
+            match (cargo, old_marker.as_ref()) {
+                (Some(target), Some(old)) => target.warm_fence(base, old)?,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let old_identities = if fence.is_some() {
+            old_marker
+                .as_ref()
+                .and_then(|old| old["tree"].as_str())
+                .and_then(|tree| {
+                    let output = Git::new(&checkout)
+                        .output(
+                            &["ls-tree", "-r", "-t", "-z", "--full-tree", tree],
+                            &[],
+                            None,
+                        )
+                        .ok()?;
+                    if !output.status.success()
+                        || (!output.stdout.is_empty() && !output.stdout.ends_with(&[0]))
+                    {
+                        return None;
+                    }
+                    let mut result = BTreeMap::new();
+                    for row in output
+                        .stdout
+                        .split(|byte| *byte == 0)
+                        .filter(|row| !row.is_empty())
+                    {
+                        let tab = row.iter().position(|byte| *byte == b'\t')?;
+                        let path = decode_path(&row[tab + 1..])?;
+                        let identity = std::str::from_utf8(&row[..tab])
+                            .ok()?
+                            .split_whitespace()
+                            .nth(2)?;
+                        if result.insert(path, identity.to_string()).is_some() {
+                            return None;
+                        }
+                    }
+                    Some(result)
+                })
+        } else {
+            None
+        };
+        let mut tracked = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        for (path, mode) in &rows {
+            let spelling = path.to_string_lossy().replace('\\', "/");
+            let folded = spelling.to_lowercase();
+            if tracked.insert(folded.clone(), (spelling, mode)).is_some() {
+                ambiguous.insert(folded);
+            }
+        }
+        let mut eligible = BTreeSet::new();
+        let mut policy_names = BTreeMap::new();
+        let mut ambiguous_policy = BTreeSet::new();
+        for entry in cache {
+            let bytes = entry.as_bytes();
+            let Some(path) = decode_path(bytes) else {
+                return fail("The declared check cache path is invalid.");
+            };
+            if !directory_path(staging, &staging.join(&path), true)?
+                || !super::ignored_cache(&git, entry)?
+            {
+                continue;
+            }
+            let spelling = path.to_string_lossy().replace('\\', "/");
+            let folded = spelling.to_lowercase();
+            if let Some(previous) = policy_names.insert(folded.clone(), path.clone()) {
+                if previous != path {
+                    ambiguous_policy.insert(folded.clone());
+                }
+            }
+            let descendant = format!("{folded}/");
+            let mut overlap = tracked.contains_key(&folded)
+                || tracked
+                    .range(descendant.clone()..)
+                    .next()
+                    .is_some_and(|(key, _)| key.starts_with(&descendant));
+            for ancestor in path
+                .ancestors()
+                .skip(1)
+                .filter(|part| !part.as_os_str().is_empty())
+            {
+                let name = ancestor.to_string_lossy().replace('\\', "/");
+                let folded_name = name.to_lowercase();
+                if let Some((actual, mode)) = tracked.get(&folded_name) {
+                    if ambiguous.contains(&folded_name)
+                        || actual != &name
+                        || mode.as_str() != "040000"
+                    {
+                        overlap = true;
+                    }
+                }
+            }
+            if !overlap {
+                eligible.insert(path);
+            }
+        }
+        eligible.retain(|path| {
+            !ambiguous_policy.contains(&path.to_string_lossy().replace('\\', "/").to_lowercase())
+        });
+        let eligible_snapshot = eligible.clone();
+        eligible.retain(|path| {
+            !path
+                .ancestors()
+                .skip(1)
+                .any(|part| eligible_snapshot.contains(part))
+        });
+        let mut retained = BTreeSet::new();
+        let same_tree = authoritative
+            && old_marker
+                .as_ref()
+                .is_some_and(|old| old["tree"] == marker["tree"]);
+        let sources_unchanged = if same_tree && old_receipt.is_some() && !eligible.is_empty() {
+            let mut unchanged = previous == rows;
+            let mut directory_entries = BTreeMap::new();
+            for (path, mode) in &rows {
+                if !unchanged {
+                    break;
+                }
+                let parent = path.parent().unwrap_or(Path::new(""));
+                if !directory_entries.contains_key(parent) {
+                    let entries = match fs::read_dir(checkout.join(parent)) {
+                        Ok(entries) => entries,
+                        Err(_) => {
+                            unchanged = false;
+                            break;
+                        }
+                    };
+                    let names = entries
+                        .map(|entry| entry.map(|entry| entry.file_name()))
+                        .collect::<std::io::Result<BTreeSet<_>>>();
+                    let Ok(names) = names else {
+                        unchanged = false;
+                        break;
+                    };
+                    directory_entries.insert(parent.to_path_buf(), names);
+                }
+                let exact = path
+                    .file_name()
+                    .is_some_and(|name| directory_entries[parent].contains(name));
+                let old = checkout.join(path);
+                unchanged = match mode.as_str() {
+                    "160000" if !seen.contains(path) => {
+                        !exact
+                            && fs::symlink_metadata(&old)
+                                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                    }
+                    _ if !exact => false,
+                    "040000" => {
+                        fs::symlink_metadata(&old).is_ok_and(|meta| ordinary_directory(&meta))
+                    }
+                    "100644" | "100755" => same_source(&old, &staging.join(path), &mut observe)?,
+                    "120000" => same_link(&old, &staging.join(path), &mut observe)?,
+                    "160000" => empty_gitlink(&old)?,
+                    _ => false,
+                };
+            }
+            unchanged
+        } else {
+            false
+        };
+        if sources_unchanged {
+            if let (Some(old), Some(receipt)) = (old_marker.as_ref(), old_receipt.as_ref()) {
+                if receipt["version"] == 1
+                    && receipt["workspace"] == *old
+                    && receipt["settled"] == true
+                {
+                    if let Some(entries) = receipt["entries"].as_array() {
+                        for entry in entries.iter().filter_map(Value::as_str) {
+                            let path = PathBuf::from(entry);
+                            if eligible.contains(&path)
+                                && directory_path(&checkout, &checkout.join(&path), false)?
+                                && inspect_artifact_tree(&checkout.join(&path), |_| Ok(()))?
+                                    .is_some()
+                            {
+                                retained.insert(path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let receipt_entries: Vec<_> = eligible.iter().filter_map(|path| path.to_str()).collect();
+        write_json_atomic(
+            &staging.join(CACHE_RECEIPT),
+            &json!({"version": 1, "workspace": marker, "entries": receipt_entries, "settled": false}),
+        )?;
+        let mut retained_parents = BTreeSet::new();
+        for path in &retained {
+            let mut parent = path.parent();
+            while let Some(part) = parent.filter(|part| !part.as_os_str().is_empty()) {
+                retained_parents.insert(part.to_path_buf());
+                parent = part.parent();
+            }
+        }
+        let mut warm =
+            fence.is_some_and(|fence| SystemTime::now() > fence) && old_identities.is_some();
+        let freshness_deadline = Instant::now() + Duration::from_secs(2);
         if !checkout_ordinary {
             clear_export(&checkout)?;
             ensure_ordinary_dirs(base, &checkout)?;
@@ -474,11 +828,20 @@ impl BoundProjectPaths<'_> {
             Path::new(""),
             &rows,
             &previous,
+            &retained,
+            &retained_parents,
             &mut found,
             &mut observe,
         )?;
         for (path, mode) in &rows {
             if mode == "040000" || mode == "160000" {
+                if mode == "160000"
+                    && old_identities
+                        .as_ref()
+                        .is_none_or(|old| old.get(path) != identities.get(path))
+                {
+                    warm = false;
+                }
                 if mode == "040000" || {
                     observe(CheckoutOp::Lookup)?;
                     seen.contains(path)
@@ -493,17 +856,52 @@ impl BoundProjectPaths<'_> {
                 continue;
             }
             observe(CheckoutOp::Lookup)?;
-            if found.0.contains(path) {
-                continue;
+            let installed = !found.0.contains(path);
+            if installed {
+                ensure_ordinary_dirs(base, checkout.join(path).parent().expect("source parent"))?;
+                match fs::symlink_metadata(checkout.join(path)) {
+                    Ok(_) => return fail(INVALID),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                observe(CheckoutOp::InstallSource)?;
+                move_cache(&staging.join(path), &checkout.join(path))?;
             }
-            ensure_ordinary_dirs(base, checkout.join(path).parent().expect("source parent"))?;
-            match fs::symlink_metadata(checkout.join(path)) {
-                Ok(_) => return fail(INVALID),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+            let pinned_changed = old_identities
+                .as_ref()
+                .is_none_or(|old| old.get(path) != identities.get(path));
+            if let Some(fence) = fence.filter(|_| installed || pinned_changed) {
+                let destination = checkout.join(path);
+                if mode != "100644" && mode != "100755" {
+                    warm = false;
+                } else if let Some(file) = open_old(&destination) {
+                    while warm {
+                        let Some(modified) = file.metadata().and_then(|meta| meta.modified()).ok()
+                        else {
+                            warm = false;
+                            break;
+                        };
+                        if modified > fence {
+                            break;
+                        }
+                        let current = SystemTime::now();
+                        if current <= fence || !set_source_time(&destination, current) {
+                            warm = false;
+                            break;
+                        }
+                        if Instant::now() >= freshness_deadline {
+                            warm = file
+                                .metadata()
+                                .and_then(|meta| meta.modified())
+                                .is_ok_and(|modified| modified > fence);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                } else {
+                    warm = false;
+                }
             }
-            observe(CheckoutOp::InstallSource)?;
-            move_cache(&staging.join(path), &checkout.join(path))?;
         }
         observe(CheckoutOp::ReadDir)?;
         for entry in fs::read_dir(&self.parent)? {
@@ -512,10 +910,52 @@ impl BoundProjectPaths<'_> {
                 clear_export(&path)?;
             }
         }
-        clear_export(&self.parent.with_extension("cache"))?;
         clear_export(&dot_git)?;
         move_cache(&staging.join(".git"), &dot_git)?;
         clear_repo_check_stage(staging)?;
-        Ok(checkout)
+        clear_export(&self.parent.with_extension("cache"))?;
+        Ok((checkout, warm))
+    }
+
+    pub(in crate::checks) fn settle_persistent_cache(&self, workspace: &Value) -> Result<()> {
+        self.set_persistent_cache_settled(workspace, true)
+    }
+
+    pub(in crate::checks) fn activate_persistent_cache(&self, workspace: &Value) -> Result<()> {
+        self.set_persistent_cache_settled(workspace, false)
+    }
+
+    fn set_persistent_cache_settled(&self, workspace: &Value, settled: bool) -> Result<()> {
+        let checkout = self.parent.join("checkout");
+        if !directory_path(self.storage_base()?, &checkout.join(".git"), false)?
+            || open_old(&checkout.join(CHECK_WORKSPACE)).is_none()
+            || read_stored(&checkout.join(CHECK_WORKSPACE)).as_ref() != Some(workspace)
+        {
+            return fail("The check workspace receipt is unsafe or was replaced.");
+        }
+        let receipt_path = checkout.join(CACHE_RECEIPT);
+        match fs::symlink_metadata(&receipt_path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) if open_old(&receipt_path).is_none() => {
+                return fail("The check cache receipt is unsafe.");
+            }
+            Ok(_) => {}
+        }
+        let Some(mut receipt) = read_stored(&receipt_path) else {
+            return fail("The check cache receipt is invalid.");
+        };
+        if receipt.is_array() {
+            return Ok(());
+        }
+        if receipt["version"] != 1
+            || receipt["workspace"] != *workspace
+            || !receipt["entries"].is_array()
+            || !receipt["settled"].is_boolean()
+        {
+            return fail("The check cache receipt is invalid or was replaced.");
+        }
+        receipt["settled"] = json!(settled);
+        write_json_atomic(&receipt_path, &receipt)
     }
 }
