@@ -621,8 +621,6 @@ impl Journal {
 
     /// A new run folder; refuses one that exists.
     pub fn create(home: &Path, id: &str, run: &Value) -> Result<Journal> {
-        let pinned_run = owner_delivery::pin_for_create(run);
-        let run = &pinned_run;
         let dir = flows_dir(home).join(id);
         fs::create_dir_all(flows_dir(home))?;
         // Register source dependencies under the same lock the collector uses to retire a source.
@@ -637,6 +635,10 @@ impl Journal {
         };
         fs::create_dir(&dir)
             .map_err(|e| GatewayError(format!("Cannot make the journal {}: {e}", dir.display())))?;
+        // Take the pending owner only once the folder is ours: a refused create leaves it
+        // for the caller, which replays the refusal instead of losing the start.
+        let pinned_run = owner_delivery::pin_for_create(run);
+        let run = &pinned_run;
         fs::File::create(dir.join("events.jsonl"))?.sync_all()?;
         let mut pinned = run.clone();
         if let Some(commit) = zodchi_core::config::dev_build_commit(home) {
