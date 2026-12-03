@@ -361,7 +361,11 @@ impl CheckBatch<'_> {
                     Some(id) => id.to_string(),
                     None => self.append_intent(journal, lane)?,
                 };
-                bound.checkout(cache, |staging| self.export_pinned(staging, &id, export))?;
+                if cache.is_empty() {
+                    bound.checkout_persistent(|staging| self.export_pinned(staging, &id, export))?;
+                } else {
+                    bound.checkout(cache, |staging| self.export_pinned(staging, &id, export))?;
+                }
             } else {
                 let id = workspace_id.as_deref().unwrap_or("");
                 let matches = if lane > 1 && workspace_id.is_none() {
