@@ -208,6 +208,11 @@ fn combined_plan(
     }
     plan.selection =
         json!({"prefixes": selections, "final": final_selection, "changedPaths": changed});
+    for command in &plan.registration_commands {
+        if !commands.contains(command) {
+            commands.push(command.clone());
+        }
+    }
     plan.commands = commands;
     plan.full = unique_full;
     plan.land = unique_land;

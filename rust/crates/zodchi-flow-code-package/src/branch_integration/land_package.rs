@@ -1,6 +1,9 @@
 //! Landing an approved package on a separately pinned branch.
 
 mod batch;
+mod landing_policy;
+
+use landing_policy::stage;
 
 use crate::candidate::{approved_candidate, ApprovedCandidate};
 use serde_json::{json, Value};
@@ -355,6 +358,7 @@ struct LandingPlan {
     settings: verify::Plan,
     selection: Value,
     commands: Vec<String>,
+    registration_commands: Vec<String>,
     full: Vec<TimedCheck>,
     land: Vec<TimedCheck>,
     timeout: f64,
@@ -386,9 +390,16 @@ impl LandingPlan {
         let selection = policy
             .select(git, tree)
             .map_err(|_| GatewayError(DRIFT.into()))?;
-        let commands = policy
+        let mut commands = policy
             .replay(tree, &selection)
             .map_err(|_| GatewayError(DRIFT.into()))?;
+        let registration_commands = landing_policy::added_commands(git, expect, tree)
+            .map_err(|_| GatewayError(DRIFT.into()))?;
+        for command in &registration_commands {
+            if !commands.contains(command) {
+                commands.push(command.clone());
+            }
+        }
         let changed = selection["changedPaths"]
             .as_array()
             .ok_or_else(|| GatewayError(DRIFT.into()))?
@@ -403,6 +414,7 @@ impl LandingPlan {
             settings,
             selection,
             commands,
+            registration_commands,
             full,
             land,
             timeout: args.check_timeout_min,
@@ -1212,83 +1224,6 @@ fn merge(git: &Git, base: &str, ours: &str, theirs: &str) -> Result<Option<Strin
         }
         _ => fail("Cannot merge staged trees."),
     }
-}
-
-fn red_tree(git: &Git, base: &str, parent: &str, scratch: &Path) -> Result<String> {
-    let entry = policy_entry(git, parent)?;
-    let index = scratch.join(format!("{:x}", rand::random::<u64>()));
-    let env = [("GIT_INDEX_FILE", index.clone().into_os_string())];
-    let zero = "0".repeat(base.len());
-    let row = match entry {
-        Some((mode, _, blob)) => format!("{mode} {blob}\t{POLICY}\0"),
-        None => format!("0 {zero}\t{POLICY}\0"),
-    };
-    let result = git
-        .run_env(&["--no-replace-objects", "read-tree", base], &env, None)
-        .and_then(|_| {
-            git.run_env(
-                &["update-index", "-z", "--index-info"],
-                &env,
-                Some(row.as_bytes()),
-            )
-        })
-        .and_then(|_| git.run_env(&["write-tree"], &env, None));
-    let _ = std::fs::remove_file(index);
-    let tree = result?.trim().to_owned();
-    if policy_entry(git, &tree)? != policy_entry(git, parent)? {
-        return fail("Cannot preserve policy entry.");
-    }
-    Ok(tree)
-}
-
-fn stage(
-    git: &Git,
-    base: &str,
-    candidate: &str,
-    candidate_tree: &str,
-    target: &str,
-    scratch: &Path,
-) -> Result<Option<(String, String)>> {
-    if object(git, &format!("{candidate}^{{tree}}"))? != candidate_tree
-        || (candidate != base && parents(git, candidate)?.as_slice() != [base])
-    {
-        return fail(PROVENANCE);
-    }
-    if policy_entry(git, base)? != policy_entry(git, candidate)? {
-        return fail(DRIFT);
-    }
-    let mut current = target.to_owned();
-    if !ancestor(git, base, target)? {
-        let parent = parents(git, base)?;
-        if parent.len() != 1 || !ancestor(git, &parent[0], target)? {
-            return fail(PROVENANCE);
-        }
-        let red =
-            red_tree(git, base, &parent[0], scratch).map_err(|_| GatewayError(DRIFT.into()))?;
-        let red_commit = wrapper(git, &red, &parent[0])?;
-        let Some(tree) = merge(git, &parent[0], &current, &red_commit)? else {
-            return Ok(None);
-        };
-        current = wrapper(git, &tree, &current)?;
-    }
-    let tree = if candidate == base {
-        object(git, &format!("{current}^{{tree}}"))?
-    } else {
-        let Some(tree) = merge(git, base, &current, candidate)? else {
-            return Ok(None);
-        };
-        tree
-    };
-    if policy_entry(git, &tree)? != policy_entry(git, target)? {
-        return fail(DRIFT);
-    }
-    let target_tree = object(git, &format!("{target}^{{tree}}"))?;
-    let commit = if tree == target_tree {
-        target.to_owned()
-    } else {
-        wrapper(git, &tree, target)?
-    };
-    Ok(Some((commit, tree)))
 }
 
 mod publish {

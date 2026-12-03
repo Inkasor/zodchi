@@ -343,7 +343,8 @@ fn policy_blob(git: &Git, commit: &str) -> Result<Option<String>> {
     }
 }
 
-fn read_config(git: &Git, blob: &str) -> Result<Value> {
+#[doc(hidden)]
+pub fn read_config(git: &Git, blob: &str) -> Result<Value> {
     let output = git.output(
         &["--no-replace-objects", "cat-file", "blob", blob],
         &[],
