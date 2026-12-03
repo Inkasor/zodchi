@@ -102,7 +102,7 @@ fn capture(
                 }
             };
             #[cfg(not(unix))]
-            let mode = index_mode.as_deref().ok_or_else(scope_error)?;
+            let mode = index_mode.as_deref().unwrap_or("100644");
             point(Point::ReadPath)?;
             let bytes = std::fs::read(file)
                 .map_err(|_| GatewayError("Post-expert snapshot could not be sealed.".into()))?;
@@ -210,6 +210,11 @@ pub(crate) fn record_post_expert_answer(
             .as_array()
             .ok_or_else(|| GatewayError("Post-expert correction scope is invalid.".into()))?;
         let fields = &parsed.fields;
+        // Reuse the same argument parser used when a package is started.
+        zodchi_flow_engine::args::parse(&json!({
+            "label": fields["label"][0], "brief": "draft", "repo": ".", "files": ["draft"]
+        }))
+        .map_err(|_| GatewayError("Post-expert correction label is invalid.".into()))?;
         let paths = fields
             .get("path")
             .ok_or_else(|| GatewayError("Post-expert correction scope is invalid.".into()))?;
@@ -408,24 +413,32 @@ pub(crate) fn resume_post_expert(
         let result = journal.read_value("result.json").ok_or_else(conflict)?;
         let snapshot = artifact.as_ref().ok_or_else(proof_error)?;
         let expected = result_for(run, id, answer, binding, &sha256_hex(snapshot.to_string()));
-        let original_claim = zodchi_core::util::read_stored(&claim_path);
         if closed.first().is_none_or(|row| row["result"] != result)
             || result != expected
             || intents.is_empty()
             || finished[0]["verdict"] != "closed"
-            || original_claim
-                .as_ref()
-                .is_none_or(|claim| claim["run"] != id || claim["status"] != "closed")
         {
             return Err(conflict());
         }
         return Ok(Some(Exit { code: 2, result }));
     }
     let claim = zodchi_core::util::read_stored(&claim_path);
+    let receipt = journal.read_value("post-expert-release.json");
+    if receipt.is_none() && journal.file("post-expert-release.json").try_exists()? {
+        return Err(conflict());
+    }
+    if let Some(receipt) = &receipt {
+        if intents.first().is_none_or(|intent| {
+            receipt != &json!({"runId": id, "answerSeq": answer["seq"], "digest": intent["digest"]})
+        }) {
+            return Err(conflict());
+        }
+    }
     let released = !intents.is_empty()
-        && claim
+        && (claim
             .as_ref()
-            .is_some_and(|claim| claim["run"] == id && claim["status"] == "closed");
+            .is_some_and(|claim| claim["run"] == id && claim["status"] == "closed")
+            || (receipt.is_some() && claim.as_ref().is_none_or(|claim| claim["run"] != id)));
     if !released && !closed.is_empty() {
         return Err(conflict());
     }
@@ -536,6 +549,19 @@ pub(crate) fn resume_post_expert(
         if intents.is_empty() {
             journal.append(json!({"kind": "post-expert release intent", "digest": digest, "answerSeq": answer["seq"]}))?;
         }
+        let release_receipt = json!({"runId": id, "answerSeq": answer["seq"], "digest": digest});
+        if receipt
+            .as_ref()
+            .is_some_and(|saved| saved != &release_receipt)
+        {
+            return Err(conflict());
+        }
+        if receipt.is_none() {
+            journal.write_value("post-expert-release.json", &release_receipt)?;
+            if journal.read_value("post-expert-release.json").as_ref() != Some(&release_receipt) {
+                return Err(conflict());
+            }
+        }
         if !claims::close(&dir, label, id, "closed")? {
             return fail("Post-expert claim release did not settle.");
         }
@@ -572,3 +598,7 @@ fn binding_mode_invalid(waiting: &Value) -> bool {
 #[cfg(test)]
 #[path = "post_expert_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "post_expert_regression_tests.rs"]
+mod regression_tests;
