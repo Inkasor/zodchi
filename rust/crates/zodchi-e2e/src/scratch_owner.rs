@@ -93,22 +93,28 @@ impl ScratchOwner {
     }
 
     fn remove_owned(&self, target: &Path) -> io::Result<()> {
-        for attempt in 0..=5 {
+        #[cfg(not(windows))]
+        {
             self.check_root()?;
-            match fs::remove_dir_all(target) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    #[cfg(windows)]
-                    if attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        continue;
+            fs::remove_dir_all(target)
+        }
+        #[cfg(windows)]
+        {
+            for attempt in 0..=5 {
+                self.check_root()?;
+                match fs::remove_dir_all(target) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            continue;
+                        }
+                        return Err(e);
                     }
-                    let _ = attempt;
-                    return Err(e);
                 }
             }
+            unreachable!()
         }
-        unreachable!()
     }
 }
 
