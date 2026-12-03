@@ -10,7 +10,7 @@
     "version": 1,
     "package": [
       "node scripts/check.mjs",
-      "node --test scripts/e2e/check-native-test-paths.test.mjs"
+      "node --test scripts/e2e/check-native-test-paths.test.mjs scripts/e2e/cargo-dev-profile.test.mjs"
     ],
     "integration": {
       "areas": [

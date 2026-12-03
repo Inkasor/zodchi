@@ -39,6 +39,11 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 rand = "0.8"
 ureq = { version = "3.5", default-features = false }
 
+[profile.dev]
+# For full symbols, use the Cargo override for this invocation:
+# CARGO_PROFILE_DEV_DEBUG=2 for dev or CARGO_PROFILE_TEST_DEBUG=2 for default tests.
+debug = "line-tables-only"
+
 [profile.release]
 lto = true
 codegen-units = 1
