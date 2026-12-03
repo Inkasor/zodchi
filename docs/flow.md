@@ -54,6 +54,11 @@ Run `zodchi flow code-package --help` for the brief template (`briefTemplate`), 
 and commands. Include the review boundary from the template and put the brief and args in the project's ignored
 `.agent-tmp/` directory.
 
+Set `reviewRepair` to `true` to allow an eligible reviewer to propose edits for the checked candidate. Flow applies
+an admitted repair, runs the repair checks and asks `repairConfirmer` to assess that exact checked result. Configure
+`models.repairConfirmer` with a model independent of the reviewer; a missing, unavailable or identical confirmer is
+refused at start. Omitted, null and false keep the ordinary review path. A completed run reuses its saved evidence.
+
 From anywhere, with the repository named in the args:
 
 ```sh

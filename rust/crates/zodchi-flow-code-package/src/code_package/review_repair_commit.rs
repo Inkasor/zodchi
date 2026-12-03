@@ -1,8 +1,13 @@
 use self::review_repair_inspect::{RrPublication, RrPublicationProof};
 use super::review_repair_checks::{
-    rr_apply_fix_step, rr_checks_step, rr_commit_step, RrCheckReceipt,
+    rr_apply_fix_step, rr_checks_step, rr_commit_step, rr_read_check_chain, RrCheckChain,
+    RrCheckReceipt,
 };
 use super::review_repair_effects::rr_apply_step;
+use super::review_repair_episode::{commit_destination, rr_commit_object_type as object_type};
+use super::review_repair_episode::{
+    direct_ref, initial_anchor, matches_transition, reflog_rows, transition,
+};
 use super::review_repair_episode::{RrApplyKind, RrChecked, RrEpisodeId, RrReceiptId};
 use super::review_repair_pin::{rr_inspect_pin, rr_pin, RrPinKey, RrPinKind};
 use super::*;
@@ -169,31 +174,6 @@ fn admit(journal: &Journal, input: &RrCommitInput<'_>, checked: &RrChecked) -> R
     Ok(())
 }
 
-fn object_type(git: &Git, oid: &str, expected: &str) -> Result<()> {
-    if !matches!(oid.len(), 40 | 64)
-        || !oid
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || git
-            .run(&["--no-replace-objects", "cat-file", "-t", oid])?
-            .trim()
-            != expected
-        || git
-            .run(&[
-                "--no-replace-objects",
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                oid,
-            ])?
-            .trim()
-            != oid
-    {
-        return fail("Invalid repair object.");
-    }
-    Ok(())
-}
-
 fn verify_commit(git: &Git, commit: &str, parent: &str, tree: &str) -> Result<()> {
     object_type(git, commit, "commit")?;
     object_type(git, tree, "tree")?;
@@ -222,139 +202,335 @@ fn verify_commit(git: &Git, commit: &str, parent: &str, tree: &str) -> Result<()
     Ok(())
 }
 
-fn direct_ref(git: &Git, reference: &str) -> Result<Option<String>> {
-    git.run(&["check-ref-format", reference])?;
-    let symbolic = git.output(
-        &["symbolic-ref", "--quiet", "--no-recurse", reference],
-        &[],
-        None,
-    )?;
-    if symbolic.status.code() != Some(1)
-        || !symbolic.stdout.is_empty()
-        || !symbolic.stderr.is_empty()
-    {
-        return fail("Cannot inspect direct repair ref.");
-    }
-    let output = git.output(
-        &[
-            "for-each-ref",
-            "--format=%(refname)%09%(objectname)%09%(symref)",
-            "--",
-            reference,
-        ],
-        &[],
-        None,
-    )?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        return fail("Cannot inspect repair ref.");
-    }
-    if output.stdout.is_empty() {
-        return Ok(None);
-    }
-    let row = std::str::from_utf8(&output.stdout)
-        .map_err(|_| GatewayError("Invalid ref output.".into()))?;
-    let fields: Vec<_> = row.strip_suffix('\n').unwrap_or("").split('\t').collect();
-    if fields.len() != 3
-        || fields[0] != reference
-        || !fields[2].is_empty()
-        || !matches!(fields[1].len(), 40 | 64)
-        || !fields[1]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return fail("Malformed repair ref.");
-    }
-    Ok(Some(fields[1].to_string()))
+struct RecordedAdvance {
+    parent: String,
+    commit: String,
+    marker: String,
+    done_seq: u64,
 }
 
-fn reflog_field(input: &[u8], separator: u8) -> Result<(&[u8], &[u8])> {
-    let end = input
+fn recorded_advance(
+    git: &Git,
+    journal: &Journal,
+    branch: &str,
+    row: &Value,
+    label: &str,
+    run_id: &str,
+) -> Result<RecordedAdvance> {
+    let round = row["round"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| GatewayError("Invalid later commit round.".into()))?;
+    let step = row["step"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Invalid later commit step.".into()))?;
+    let parent = row["result"]["parent"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Missing later commit parent.".into()))?;
+    let commit = row["result"]["commit"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Missing later commit.".into()))?;
+    let tree = row["result"]["tree"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Missing later commit tree.".into()))?;
+    let intents: Vec<_> = journal
+        .events()
         .iter()
-        .position(|byte| *byte == separator)
-        .ok_or_else(|| GatewayError("Malformed branch reflog.".into()))?;
-    Ok((&input[..end], &input[end + 1..]))
-}
-
-fn matches_transition(row: &[u8], parent: &str, made: &str, marker: &str) -> Result<bool> {
-    let (old, rest) = reflog_field(row, b' ')?;
-    let (new, committer) = reflog_field(rest, b' ')?;
-    for oid in [old, new] {
-        if oid.len() != parent.len() || !oid.iter().all(u8::is_ascii_hexdigit) {
-            return fail("Malformed branch reflog.");
-        }
-    }
-    if !committer
-        .strip_suffix(marker.as_bytes())
-        .is_some_and(|prefix| prefix.ends_with(b"\t"))
-    {
-        return Ok(false);
-    }
-    let (name, rest) = reflog_field(committer, b'<')?;
-    let (email, rest) = reflog_field(rest, b'>')?;
-    let date = rest
-        .strip_prefix(b" ")
-        .ok_or_else(|| GatewayError("Malformed branch reflog.".into()))?;
-    let (timestamp, rest) = reflog_field(date, b' ')?;
-    let (timezone, message) = reflog_field(rest, b'\t')?;
-    if message != marker.as_bytes() {
-        return Ok(false);
-    }
-    if old != parent.as_bytes()
-        || new != made.as_bytes()
-        || !name.ends_with(b" ")
-        || name.iter().all(u8::is_ascii_whitespace)
-        || name.contains(&b'>')
-        || email.contains(&b'<')
-        || timestamp.is_empty()
-        || !timestamp.iter().all(u8::is_ascii_digit)
-        || timezone.len() != 5
-        || !matches!(timezone[0], b'+' | b'-')
-        || !timezone[1..].iter().all(u8::is_ascii_digit)
-    {
-        return fail("Invalid repair transition.");
-    }
-    Ok(true)
-}
-
-fn transition(git: &Git, reference: &str, parent: &str, made: &str, marker: &str) -> Result<bool> {
-    let config = git.output(&["config", "--get", "extensions.refStorage"], &[], None)?;
-    if !config.stderr.is_empty()
-        || !(config.status.success() && config.stdout == b"files\n"
-            || config.status.code() == Some(1) && config.stdout.is_empty())
-    {
-        return fail("Unsupported ref storage.");
-    }
-    let path = git.run(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        &format!("logs/{reference}"),
-    ])?;
-    let bytes = match std::fs::read(path.trim()) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.into()),
+        .filter(|event| {
+            event["kind"] == "intent"
+                && event["step"] == step
+                && event["round"] == round
+                && event["attempt"] == row["attempt"]
+                && seq(event) > 0
+                && seq(event) < seq(row)
+        })
+        .collect();
+    let [intent] = intents.as_slice() else {
+        return fail("Invalid later commit intent.");
     };
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        return fail("Incomplete branch reflog.");
-    }
-    let rows: Vec<_> = if bytes.is_empty() {
-        Vec::new()
+    let marker = if step == format!("rr commit {round}") {
+        let binding = &intent["binding"];
+        let check = &binding["check"];
+        let checks: Vec<_> = journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "done"
+                    && event["step"] == check["step"]
+                    && event["seq"] == check["seq"]
+                    && event["round"] == round
+                    && event["attempt"] == check["attempt"]
+            })
+            .collect();
+        let [checked] = checks.as_slice() else {
+            return fail("Invalid later repair check.");
+        };
+        let round_number =
+            u32::try_from(round).map_err(|_| GatewayError("Invalid later repair round.".into()))?;
+        let fixes = check["fixesUsed"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| GatewayError("Invalid later repair allowance.".into()))?;
+        let RrCheckChain::Complete(proved) =
+            rr_read_check_chain(git, journal, round_number, fixes, parent)
+        else {
+            return fail("Later repair check chain is not complete.");
+        };
+        if intent["effect"] != "rr commit"
+            || binding["mode"] != "branch"
+            || binding["branch"] != branch
+            || binding["ref"] != branch
+            || binding["old"] != parent
+            || binding["commit"] != commit
+            || binding["tree"] != tree
+            || binding["episode"]["parent"] != parent
+            || binding["episode"]["round"] != round
+            || intent["digest"] != sha256_hex(binding.to_string())
+            || row["result"]["intentSeq"] != intent["seq"]
+            || row["result"]["intentDigest"] != intent["digest"]
+            || check["digest"] != sha256_hex(checked["result"].to_string())
+            || checked["result"]["tree"] != tree
+            || checked["result"]["ok"] != true
+            || proved.done().seq != seq(checked)
+            || proved.done().digest != check["digest"].as_str().unwrap_or("")
+            || proved.binding().tree != tree
+            || seq(checked) >= seq(intent)
+        {
+            return fail("Invalid later repair publication.");
+        }
+        format!(
+            "zodchi rr {run_id} {} {}",
+            seq(intent),
+            intent["digest"].as_str().unwrap_or("")
+        )
     } else {
-        bytes[..bytes.len() - 1]
-            .split(|byte| *byte == b'\n')
-            .collect()
+        let ordinary = step == format!("commit {round}")
+            || (step.starts_with(&format!("privacy {round}.")) && step.ends_with(" commit"));
+        let message = intent["message"]
+            .as_str()
+            .ok_or_else(|| GatewayError("Missing later commit message.".into()))?;
+        let made = journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "made"
+                    && event["step"] == step
+                    && event["round"] == round
+                    && event["attempt"] == row["attempt"]
+                    && event["commit"] == commit
+                    && seq(event) > seq(intent)
+                    && seq(event) < seq(row)
+            })
+            .count();
+        if !ordinary
+            || intent["effect"] != "commit"
+            || intent["parent"] != parent
+            || intent["tree"] != tree
+            || intent["ref"] != branch
+            || intent["digest"] != sha256_hex(format!("{parent}{tree}{message}"))
+            || made != 1
+        {
+            return fail("Invalid later ordinary commit.");
+        }
+        format!("zodchi flow {label}: round {round}")
     };
-    let mut found = None;
-    for (index, row) in rows.iter().enumerate() {
-        if matches_transition(row, parent, made, marker)? && found.replace(index).is_some() {
-            return fail("Duplicate repair transition.");
+    verify_commit(git, commit, parent, tree)?;
+    Ok(RecordedAdvance {
+        parent: parent.to_string(),
+        commit: commit.to_string(),
+        marker,
+        done_seq: seq(row),
+    })
+}
+
+/// A later tip is replayable only when every intervening ref transition is a
+/// completed journaled commit following an explicit owner continuation.
+#[allow(clippy::too_many_arguments)]
+fn prove_later_history(
+    git: &Git,
+    journal: &Journal,
+    branch: &str,
+    anchor: &str,
+    origin: Option<(&str, &str)>,
+    done_seq: u64,
+    round: u32,
+) -> Result<()> {
+    let tip =
+        direct_ref(git, branch)?.ok_or_else(|| GatewayError("Missing repair branch.".into()))?;
+    if tip == anchor {
+        return Ok(());
+    }
+    let run = journal
+        .read_value("run.json")
+        .ok_or_else(|| GatewayError("Missing repair run.".into()))?;
+    let label = run["inputs"]["args"]["label"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Missing package label.".into()))?;
+    let run_id = journal
+        .dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| GatewayError("Invalid run identity.".into()))?;
+    let mut current = anchor.to_string();
+    let mut cursor = done_seq;
+    let mut chain = Vec::new();
+    while current != tip {
+        let candidates: Vec<_> = journal
+            .events()
+            .iter()
+            .filter(|row| {
+                row["kind"] == "done"
+                    && seq(row) > cursor
+                    && row["round"].as_u64().is_some_and(|n| n > u64::from(round))
+                    && row["result"]["parent"] == current
+                    && row["result"]["commit"]
+                        .as_str()
+                        .is_some_and(|commit| commit != current)
+                    && row["step"].as_str().is_some_and(|step| {
+                        step.starts_with("commit ")
+                            || (step.starts_with("privacy ") && step.ends_with(" commit"))
+                            || (step.starts_with("rr commit ") && row["result"]["ref"] == branch)
+                    })
+            })
+            .collect();
+        let [row] = candidates.as_slice() else {
+            return fail("Later branch history is missing or ambiguous.");
+        };
+        let advance = recorded_advance(git, journal, branch, row, label, run_id)?;
+        current.clone_from(&advance.commit);
+        cursor = advance.done_seq;
+        chain.push(advance);
+        if chain.len() > journal.events().len() {
+            return fail("Invalid later branch history.");
         }
     }
-    if found.is_some_and(|index| index + 1 != rows.len()) {
-        return fail("Repair transition is not latest.");
+    let first = chain
+        .first()
+        .ok_or_else(|| GatewayError("Missing later branch transition.".into()))?;
+    let publication = journal
+        .events()
+        .iter()
+        .find(|row| {
+            row["kind"] == "done" && row["step"] == rr_commit_step(round) && seq(row) == done_seq
+        })
+        .ok_or_else(|| GatewayError("Missing completed repair publication.".into()))?;
+    let authorized = journal.events().iter().any(|answer| {
+        answer["kind"] == "rerun"
+            && matches!(answer["ownerAnswer"].as_str(), Some("continue" | "expert"))
+            && answer["round"]
+                .as_u64()
+                .is_none_or(|n| n == u64::from(round))
+            && seq(answer) > done_seq
+            && seq(answer) < first.done_seq
+            && journal.events().iter().any(|wait| {
+                wait["kind"] == "waiting"
+                    && wait["step"] == answer["step"]
+                    && wait["round"] == round
+                    && seq(wait) > done_seq
+                    && seq(wait) < seq(answer)
+                    && match answer["ownerAnswer"].as_str() {
+                        Some("continue") => {
+                            wait["reason"] == NOT_CONVERGING
+                                && wait["options"]
+                                    .as_array()
+                                    .is_some_and(|options| options.contains(&json!("continue")))
+                        }
+                        Some("expert") => {
+                            wait["reason"] == REVIEW_ROUND_LIMIT
+                                && answer["answerType"] == REVIEW_ROUND_LIMIT
+                        }
+                        _ => false,
+                    }
+                    && journal.events().iter().any(|pin| {
+                        pin["kind"] == "rr owner pin"
+                            && pin["round"] == round
+                            && pin["input"]["candidate"] == publication["result"]["commit"]
+                            && pin["input"]["tree"] == publication["result"]["tree"]
+                            && pin["digest"] == sha256_hex(pin["input"].to_string())
+                            && seq(pin) > done_seq
+                            && seq(pin) < seq(wait)
+                    })
+            })
+    });
+    if !authorized {
+        return fail("Later branch history has no owner continuation.");
     }
-    Ok(found.is_some())
+    let rows = reflog_rows(git, branch)?;
+    let origin_index = if let Some((parent, marker)) = origin {
+        let origins: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(
+                |(index, row)| match matches_transition(row, parent, anchor, marker) {
+                    Ok(true) => Some(Ok(index)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+        let [index] = origins.as_slice() else {
+            return fail("Missing or duplicate branch origin transition.");
+        };
+        *index
+    } else {
+        let origins: Vec<_> = journal
+            .events()
+            .iter()
+            .filter(|row| {
+                row["kind"] == "done"
+                    && row["result"]["commit"] == anchor
+                    && seq(row) < done_seq
+                    && row["step"].as_str().is_some_and(|step| {
+                        step.starts_with("commit ")
+                            || (step.starts_with("privacy ") && step.ends_with(" commit"))
+                    })
+            })
+            .collect();
+        if let [row] = origins.as_slice() {
+            let prior = recorded_advance(git, journal, branch, row, label, run_id)?;
+            let matching: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    match matches_transition(row, &prior.parent, anchor, &prior.marker) {
+                        Ok(true) => Some(Ok(index)),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let [index] = matching.as_slice() else {
+                return fail("Missing or duplicate branch origin transition.");
+            };
+            *index
+        } else if origins.is_empty() && run["seed"] == anchor {
+            let matching: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| match initial_anchor(row, anchor) {
+                    Ok(true) => Some(Ok(index)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let [index] = matching.as_slice() else {
+                return fail("Missing or ambiguous seed branch origin.");
+            };
+            *index
+        } else {
+            return fail("Missing unambiguous branch origin.");
+        }
+    };
+    let tail = &rows[origin_index + 1..];
+    if tail.len() != chain.len() {
+        return fail("Branch reflog has unrecorded later transitions.");
+    }
+    for (row, advance) in tail.iter().zip(&chain) {
+        if !matches_transition(row, &advance.parent, &advance.commit, &advance.marker)? {
+            return fail("Branch reflog differs from recorded continuation.");
+        }
+    }
+    Ok(())
 }
 
 fn live_gate(
@@ -402,6 +578,7 @@ fn rr_commit_effect(
             stage
         };
         let (root, run_id, pin_ref) = commit_destination(
+            stage,
             destination,
             journal,
             parent,
@@ -463,7 +640,9 @@ fn rr_commit_effect(
         (current, pin.is_some(), pin.is_some() || pin_records)
     };
     if current.is_none()
-        || (unchanged && (current.as_deref() != Some(parent.as_str()) || pin_exists))
+        || (unchanged
+            && (pin_exists || (current.as_deref() != Some(parent.as_str()) && done.is_none())))
+        || (input.isolated && current.as_deref() != Some(parent.as_str()) && done.is_none())
         || (intent.is_none() && (current.as_deref() != Some(parent.as_str()) || pin_exists))
     {
         return fail("Unrecorded repair publication.");
@@ -497,7 +676,7 @@ fn rr_commit_effect(
         let commit = made.as_deref();
         if current.as_deref() == Some(parent.as_str()) {
             false
-        } else if current.as_deref() == commit && intent.is_some() {
+        } else if (current.as_deref() == commit && intent.is_some()) || done.is_some() {
             true
         } else {
             return fail("Repair branch moved.");
@@ -570,6 +749,50 @@ fn rr_commit_effect(
         {
             return fail("Invalid pin order.");
         }
+        // The staging parent may postdate the destination clone. Find an
+        // ancestor whose entire reachable object graph is already available so
+        // strict validation applies only to objects that actually need transfer.
+        let destination = project.unwrap();
+        if std::fs::canonicalize(&stage.root)? != std::fs::canonicalize(&destination.root)? {
+            let ancestors = stage.run(&["--no-replace-objects", "rev-list", parent])?;
+            let mut common = None;
+            for ancestor in ancestors.lines() {
+                let available = destination.output(
+                    &[
+                        "--no-replace-objects",
+                        "rev-list",
+                        "--objects",
+                        "--quiet",
+                        ancestor,
+                    ],
+                    &[],
+                    None,
+                )?;
+                if available.status.success() {
+                    common = Some(ancestor);
+                    break;
+                }
+            }
+            if common != Some(parent.as_str()) {
+                let revisions = match common {
+                    Some(base) => format!("{parent}\n^{base}\n"),
+                    None => format!("{parent}\n"),
+                };
+                let pack = stage.output(
+                    &["--no-replace-objects", "pack-objects", "--stdout", "--revs"],
+                    &[],
+                    Some(revisions.as_bytes()),
+                )?;
+                if !pack.status.success() || pack.stdout.is_empty() {
+                    return fail("Cannot prepare repair parent pack.");
+                }
+                destination.run_env(
+                    &["--no-replace-objects", "index-pack", "--stdin", "--strict"],
+                    &[],
+                    Some(&pack.stdout),
+                )?;
+            }
+        }
         let pin = rr_pin(
             project.unwrap(),
             stage,
@@ -591,7 +814,38 @@ fn rr_commit_effect(
         made = pin["commit"].as_str().map(str::to_string);
     }
     let made = made.ok_or_else(|| GatewayError("Missing repair commit.".into()))?;
-    if !input.isolated && !unchanged {
+    let anchor = if input.isolated || unchanged {
+        parent.as_str()
+    } else {
+        made.as_str()
+    };
+    let advanced = current
+        .as_deref()
+        .is_some_and(|tip| tip != anchor && tip != parent.as_str());
+    if advanced {
+        let saved = done
+            .as_ref()
+            .ok_or_else(|| GatewayError("Later branch has no completed repair.".into()))?;
+        let receipt = binding.receipt(&made, &intent);
+        verify_commit_receipt(saved, &receipt)?;
+        let marker = format!(
+            "zodchi rr {run_id} {} {}",
+            seq(&intent),
+            intent["digest"].as_str().unwrap_or("")
+        );
+        let origin = (!input.isolated && !unchanged).then_some((parent.as_str(), marker.as_str()));
+        let (git, _, journal) = port.parts();
+        prove_later_history(
+            git,
+            journal,
+            input.branch,
+            anchor,
+            origin,
+            seq(saved),
+            input.round,
+        )?;
+    }
+    if !input.isolated && !unchanged && !advanced {
         branch_publish(
             port,
             input,
@@ -897,44 +1151,6 @@ impl RrCommitBinding<'_> {
     }
 }
 
-fn commit_destination(
-    git: &Git,
-    journal: &Journal,
-    parent: &str,
-    before_tree: &str,
-    round: u32,
-) -> Result<(String, String, String)> {
-    object_type(git, parent, "commit")?;
-    let tree = git.run(&[
-        "--no-replace-objects",
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        &format!("{parent}^{{tree}}"),
-    ])?;
-    if tree.trim() != before_tree {
-        return fail("Repair parent tree differs.");
-    }
-    let root = std::fs::canonicalize(&git.root)?;
-    let root = root
-        .to_str()
-        .ok_or_else(|| GatewayError("Invalid destination root.".into()))?
-        .to_string();
-    let run_id = journal
-        .dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
-        .ok_or_else(|| GatewayError("Invalid journal id.".into()))?
-        .to_string();
-    let reference = format!("refs/zodchi/rr/isolated/{run_id}/{round}");
-    Ok((root, run_id, reference))
-}
-
 fn read_commit_records(journal: &Journal, step: &str, round: u32) -> Result<RrCommitRecords> {
     let mut records = RrCommitRecords {
         intent: None,
@@ -1068,6 +1284,7 @@ pub(super) fn rr_inspect_saved_commit(
             stage
         };
         let (root, run_id, pin_ref) = commit_destination(
+            stage,
             destination,
             journal,
             &episode.parent,
@@ -1085,7 +1302,10 @@ pub(super) fn rr_inspect_saved_commit(
                 .events()
                 .iter()
                 .any(|e| e["step"] == pin_step && (e["kind"] == "intent" || e["kind"] == "done"));
-            if stage_tip.as_deref() != Some(episode.parent.as_str()) || pin.is_some() || pin_records
+            if (stage_tip.as_deref() != Some(episode.parent.as_str())
+                && (records.intent.is_none() || records.done.is_none()))
+                || pin.is_some()
+                || pin_records
             {
                 return fail("Unrecorded repair publication.");
             }
@@ -1146,6 +1366,17 @@ pub(super) fn rr_inspect_saved_commit(
             let receipt = binding.receipt(&episode.parent, intent);
             if let Some(done) = &records.done {
                 verify_commit_receipt(done, &receipt)?;
+                if direct_ref(stage, input.branch)?.as_deref() != Some(episode.parent.as_str()) {
+                    prove_later_history(
+                        stage,
+                        journal,
+                        input.branch,
+                        &episode.parent,
+                        None,
+                        seq(done),
+                        episode.round,
+                    )?;
+                }
                 return Ok(RrPublication::Complete {
                     publication: RrPublicationProof {
                         intent: intent_id,
@@ -1232,6 +1463,17 @@ pub(super) fn rr_inspect_saved_commit(
                     return fail("Invalid completed pin order.");
                 }
                 verify_commit_receipt(done, &receipt)?;
+                if direct_ref(stage, input.branch)?.as_deref() != Some(episode.parent.as_str()) {
+                    prove_later_history(
+                        stage,
+                        journal,
+                        input.branch,
+                        &episode.parent,
+                        None,
+                        seq(done),
+                        episode.round,
+                    )?;
+                }
                 return Ok(RrPublication::Complete {
                     publication: RrPublicationProof {
                         intent: intent_id,
@@ -1255,6 +1497,32 @@ pub(super) fn rr_inspect_saved_commit(
             read_index_plan(plan, &paths)?;
         }
         let marker = format!("zodchi rr {run_id} {} {}", intent_id.seq, intent_id.digest);
+        let receipt = binding.receipt(made, intent);
+        if let Some(done) = &records.done {
+            let tip = direct_ref(stage, input.branch)?;
+            if tip.as_deref() != Some(episode.parent.as_str()) && tip.as_deref() != Some(made) {
+                verify_commit_receipt(done, &receipt)?;
+                prove_later_history(
+                    stage,
+                    journal,
+                    input.branch,
+                    made,
+                    Some((&episode.parent, &marker)),
+                    seq(done),
+                    episode.round,
+                )?;
+                return Ok(RrPublication::Complete {
+                    publication: RrPublicationProof {
+                        intent: intent_id,
+                        receipt: receipt.clone(),
+                    },
+                    done: RrReceiptId {
+                        seq: seq(done),
+                        digest: sha256_hex(receipt.to_string()),
+                    },
+                });
+            }
+        }
         let witness = classify_branch_witness(
             stage,
             input.branch,
@@ -1264,7 +1532,6 @@ pub(super) fn rr_inspect_saved_commit(
             records.plan.is_some(),
             records.done.is_some(),
         )?;
-        let receipt = binding.receipt(made, intent);
         match witness {
             RrBranchWitness::AtParent => Ok(RrPublication::IntentOnly {
                 intent: intent_id,

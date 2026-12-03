@@ -9,6 +9,10 @@ use super::*;
 #[path = "review_repair_shutdown.rs"]
 mod review_repair_shutdown;
 
+#[allow(dead_code, reason = "repair decision dispatch is not wired yet")]
+#[path = "review_repair_loop.rs"]
+pub(super) mod review_repair_loop;
+
 pub(super) fn exit_of(result: Value) -> Exit {
     let code = if result["approved"] == json!(true) {
         0
@@ -103,56 +107,6 @@ pub(super) fn finish_result(
     )
 }
 
-fn finish_result_with(
-    journal: &mut Journal,
-    mut result: Value,
-    close_claim: impl FnOnce(&str) -> std::result::Result<(), (String, String)>,
-    finish_threads: impl FnOnce(&mut Journal),
-) -> Result<Exit> {
-    let finished = journal
-        .events()
-        .iter()
-        .any(|entry| entry["kind"] == json!("finished"));
-    if finished && result.get("claimLeftOpen").is_none() {
-        if let Some(application) = application_status(journal.events()) {
-            result["application"] = application;
-        }
-        return Ok(exit_of(result));
-    }
-    if let Some(closing) = journal
-        .events()
-        .iter()
-        .rev()
-        .find(|entry| entry["kind"] == json!("closing"))
-    {
-        if closing["close"] == json!(true) {
-            let status = closing["status"].as_str().unwrap_or("stopped");
-            if let Err((path, why)) = close_claim(status) {
-                result["approved"] = json!(false);
-                result["verdict"] = json!("blocked");
-                result["stoppedAt"] = json!("infrastructure at close claim");
-                result["infra"] = json!(why);
-                result["claimLeftOpen"] = json!(path);
-                result["next"] =
-                    json!("Resolve the claim error, then resume this run to finish closing it.");
-                return Ok(exit_of(result));
-            }
-        }
-    }
-    if result
-        .as_object_mut()
-        .and_then(|out| out.remove("claimLeftOpen"))
-        .is_some()
-    {
-        journal.write_value("result.json", &result)?;
-    }
-    if !finished {
-        journal.append(json!({ "kind": "finished", "verdict": result["verdict"], "stoppedAt": result["stoppedAt"] }))?;
-    }
-    finish_threads(journal);
-    Ok(exit_of(result))
-}
-
 fn dispatch_before_claim<S>(
     mut state: S,
     legacy_guard: impl FnOnce(&mut S) -> bool,
@@ -174,6 +128,31 @@ impl Run {
         {
             self.keep_claim = true;
         }
+        let stored = self
+            .journal
+            .read_value("run.json")
+            .ok_or_else(|| GatewayError("Missing persisted package configuration.".into()));
+        let repair = stored.and_then(|run| review_repair_loop::persisted_repair_enabled(&run));
+        match repair {
+            Ok(true) => {
+                if let Err(error) = review_repair_loop::validate_repair_history(&self.journal) {
+                    self.keep_claim = true;
+                    self.halt_infra("repair recovery", "repair recovery".into(), error.0);
+                    return self.finish(false);
+                }
+                return self.machine_after_legacy_guard();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.keep_claim = true;
+                self.halt_infra(
+                    "repair configuration",
+                    "repair configuration".into(),
+                    error.0,
+                );
+                return self.finish(false);
+            }
+        }
         dispatch_before_claim(
             self,
             |run| run.rr_refuse_legacy_recovery().is_ok(),
@@ -182,120 +161,17 @@ impl Run {
         )
     }
 
-    fn machine_after_legacy_guard(mut self) -> Result<Exit> {
-        self.step = "claim".into();
-        let conflicts = match self.claim() {
-            Ok(c) => c,
-            Err(e) => {
-                self.halt_infra("claim", "infrastructure at claim".to_string(), e.0);
-                return Ok(exit_of(Value::Object(self.out)));
-            }
-        };
-        if !conflicts.is_empty() {
-            self.out.insert("conflicts".into(), json!(conflicts));
-            add_refusal(
-                &mut self.out,
-                Some(self.args.mode()),
-                claim_refusal(&self.claims_dir, &conflicts),
-            );
-            return self.finish(false);
-        }
-        if let Some(project) = &self.project {
-            let prepared = if !self.git.root.exists()
-                && self
-                    .journal
-                    .events()
-                    .iter()
-                    .any(|e| e["effect"] == "apply patch")
-            {
-                fail("The private checkout is missing. Recover it before continuing this run.")
-            } else {
-                candidate::prepare(project, &self.git, &self.seed)
-            };
-            if self.infra("private checkout", prepared).is_err() {
-                return self.finish(false);
-            }
-        }
-        // A halt has written its reason into the result already.
-        let _ = self.body();
-        let keep = self.keep_claim;
-        self.finish(!keep)
-    }
-
-    /// Writes the result and then closes the claim (unless the run stops to be resumed). The result and the intent to
-    /// close are in the journal before the claim changes, so a resume after a cut there returns the result and closes
-    /// the claim, instead of reading its own closed claim as a conflict.
-    pub(super) fn finish(mut self, close: bool) -> Result<Exit> {
-        if !self.keep_claim {
-            accept_writer_jobs(&self.cfg, &self.journal, self.journal.events(), None)?;
-        }
-        let receipts: Vec<_> = self
-            .journal
-            .events()
-            .iter()
-            .filter(|event| event["kind"] == "writer turn receipt")
-            .cloned()
-            .collect();
-        if !receipts.is_empty() {
-            self.out.insert("writerTurns".into(), json!(receipts));
-        }
-        let warnings: Vec<_> = self
-            .journal
-            .events()
-            .iter()
-            .filter(|event| event["kind"] == "writer turn warning")
-            .cloned()
-            .collect();
-        if !warnings.is_empty() {
-            self.out
-                .insert("writerTurnWarnings".into(), json!(warnings));
-        }
-        if let Some(budget) = self.args.budget() {
-            self.out
-                .insert("budget".into(), budget.report(self.journal.events()));
-        }
-        let events = self.journal.events();
-        if let Some(saved) = journal::saved_write(events) {
-            self.out.insert("savedWrite".into(), saved.clone());
-        }
-        if let Some(credits) = gateway::credits_report(events, None) {
-            self.out.insert("credits".into(), credits);
-            if let Some(Value::Array(rounds)) = self.out.get_mut("rounds") {
-                for round in rounds {
-                    if let Some(credits) = round["n"]
-                        .as_u64()
-                        .and_then(|n| gateway::credits_report(events, Some(n)))
-                    {
-                        round["credits"] = credits;
-                    }
-                }
-            }
-        }
-        let open = self.out["openFindings"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0);
-        if open > 0 && !self.out.contains_key("next") {
-            self.out.insert("next".into(), json!(format!("The last review left {open} finding(s) open (openFindings): close them with the writer, or decide on them.")));
-        }
-        if self.keep_claim {
-            return Ok(exit_of(Value::Object(self.out)));
-        }
-        self.pin_replacement_writers()?;
-        // The intent first: a cut before the saved result runs the machine again from the journal with the claim
-        // still open; a cut after it finds both.
-        let result = Value::Object(self.out);
-        self.journal
-            .append(json!({ "kind": "closing", "close": close, "status": self.claim_status }))?;
-        self.journal.write_value("result.json", &result)?;
-        cut("result");
-        finish_result(&mut self.journal, &self.args, &self.id, result)
-    }
-
     pub(super) fn body(&mut self) -> Step<()> {
         self.keep_claim = true;
         let starting_attachments = self.starting_check_attachments()?;
         self.keep_claim = false;
+        let stored = self
+            .journal
+            .read_value("run.json")
+            .ok_or_else(|| GatewayError("Missing package configuration.".into()));
+        let stored = self.infra("repair configuration", stored)?;
+        let repair = review_repair_loop::persisted_repair_enabled(&stored);
+        let repair = self.infra("repair configuration", repair)?;
         if self.args.fixes > 3
             && !self
                 .journal
@@ -319,148 +195,14 @@ impl Run {
         let mut summary = patch.summary.clone();
         let mut unverified = patch.unverified.clone();
         for n in 1..=self.args.rounds.saturating_add(1) {
-            let mut privacy_cycle = 0;
-            let (checks, verification, receipt, reviewed) = loop {
-                let checks = self.checked(n, privacy_cycle)?;
-                if let Some(integration) = checks.get("integration") {
-                    self.out
-                        .insert("integrationVerification".into(), integration.clone());
-                }
-                let evidence: Vec<Value> =
-                    checks["evidence"].as_array().cloned().unwrap_or_default();
-                if checks["ok"] != json!(true) {
-                    if let (Some(project), Some(tree)) = (&self.project, checks["tree"].as_str()) {
-                        let pin = candidate::pin(
-                            project,
-                            &self.git,
-                            &self.id,
-                            n,
-                            &self.base,
-                            tree,
-                            &self.args.label,
-                        );
-                        let retained = self.infra("pin candidate", pin)?;
-                        self.out.insert("candidate".into(), retained);
-                    }
-                    let first = evidence
-                        .iter()
-                        .find(|e| e["exitCode"] != json!(0))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let verification = json!({ "verifiedBy": "none", "evidence": evidence, "note": format!("not verified by running: the checks of round {n} failed"), "stamp": "Verified: none" });
-                    self.push_round(json!({ "n": n, "checks": checks }));
-                    self.out.insert("verifiedBy".into(), json!("none"));
-                    self.out.insert("verification".into(), verification);
-                    let failed = format!(
-                        "{} exit {}",
-                        first["source"].as_str().unwrap_or("?"),
-                        if first["exitCode"].is_null() {
-                            "none".to_string()
-                        } else {
-                            first["exitCode"].to_string()
-                        }
-                    );
-                    self.out.insert(
-                        "stoppedAt".into(),
-                        json!(if checks["noProgress"] == true {
-                            format!("checks (same failure on unchanged candidate: {failed})")
-                        } else {
-                            format!("checks ({failed})")
-                        }),
-                    );
-                    let repository = self.project.as_ref().unwrap_or(&self.git);
-                    let recovery = if let Some(reference) = self
-                        .out
-                        .get("candidate")
-                        .and_then(|candidate| candidate["ref"].as_str())
-                    {
-                        format!("It is retained at ref {reference}.")
-                    } else {
-                        "This tree is unreferenced; recover it promptly with git commit-tree before garbage collection.".to_string()
-                    };
-                    self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed. The last checked candidate is tree {} in the object store of repository {}. {recovery} Or decide that the check is flaky (args.allowCheckChanges).", failed, checks["tree"].as_str().unwrap_or("unknown"), repository.root.display())));
-                    return Err(Halt);
-                }
-                let verification = verification(&checks, &self.verify_plan, self.args.wave);
-                self.out
-                    .insert("verifiedBy".into(), verification["verifiedBy"].clone());
-                self.out.insert("verification".into(), verification.clone());
-                let mut receipt = self.commit(
-                    n,
-                    privacy_cycle,
-                    &checks,
-                    verification["stamp"].as_str().unwrap_or("Verified: none"),
-                )?;
-                let reviewed = if let Some(project) = &self.project {
-                    let tree = checks["tree"].as_str().expect("checked tree");
-                    let pin_id = if privacy_cycle == 0 {
-                        self.id.clone()
-                    } else {
-                        format!("{}/privacy-{n}-{privacy_cycle}", self.id)
-                    };
-                    let pin = candidate::pin(
-                        project,
-                        &self.git,
-                        &pin_id,
-                        n,
-                        &self.base,
-                        tree,
-                        &self.args.label,
-                    );
-                    let pinned = self.infra("pin candidate", pin)?;
-                    let commit = pinned["commit"]
-                        .as_str()
-                        .expect("pinned commit")
-                        .to_string();
-                    receipt = json!({ "commit": commit, "tree": tree, "parent": self.base, "staging": receipt });
-                    self.out.insert("candidate".into(), pinned);
-                    commit
-                } else {
-                    self.head.clone()
-                };
-                let tree = checks["tree"].as_str().expect("checked tree");
-                match self.privacy_choice(n, privacy_cycle, &reviewed, tree)? {
-                    None => break (checks, verification, receipt, reviewed),
-                    Some(lines) => {
-                        let step = format!("privacy revise {n}.{privacy_cycle}");
-                        let locations = lines
-                            .iter()
-                            .map(|line| {
-                                format!(
-                                    "{}:{}",
-                                    line["file"].as_str().unwrap_or(""),
-                                    line["line"].as_u64().unwrap_or(0)
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let instruction = format!(
-                            "The owner requested a correction at these candidate locations. Remove or replace the withheld lines; do not ask to see them. Preserve all other withheld lines.\n{locations}"
-                        );
-                        let mut fix = self.writer_turn(
-                            &step,
-                            n,
-                            PRIVACY_REVISION,
-                            vec![("failures", instruction)],
-                            vec![],
-                            Some(tree),
-                        )?;
-                        if fix.status != "done" {
-                            return self.stop_blocked(&step, n, &fix);
-                        }
-                        let restored =
-                            self.restore_privacy_placeholders(&reviewed, &lines, &mut fix);
-                        self.infra(&step, restored)?;
-                        self.apply_step(&format!("apply {step}"), n, &fix)?;
-                        self.set_changed();
-                        privacy_cycle = privacy_cycle.saturating_add(1);
-                    }
-                }
-            };
+            self.out.remove("repairWithheld");
+            let mut repair_checked = false;
+            let (mut checks, mut verification, receipt, mut reviewed, privacy_cycle) =
+                self.round_checked_candidate(n, repair)?;
             let RoundVerdict {
                 review,
-                findings,
-                important,
+                mut findings,
+                mut important,
                 mut verdict,
             } = self.review_round(&ReviewRound {
                 n,
@@ -471,13 +213,424 @@ impl Run {
                 checks: &checks,
                 commit: &receipt,
             })?;
-            let word = review["verdict"].as_str().unwrap_or("");
+            if repair {
+                let previous = self
+                    .journal
+                    .events()
+                    .iter()
+                    .rev()
+                    .find(|event| {
+                        event["kind"] == "done"
+                            && event["step"]
+                                .as_str()
+                                .is_some_and(|step| step.starts_with("rr outcome "))
+                            && event["round"]
+                                .as_u64()
+                                .is_some_and(|round| round < u64::from(n))
+                    })
+                    .and_then(|event| event["result"]["ledger"].as_object().cloned());
+                if let Some(ledger) = previous {
+                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = self.infra("repair findings", scrubber)?;
+                    let places = self.private_places();
+                    for entry in ledger
+                        .values()
+                        .filter(|entry| entry["kind"] == "must_fix" && entry["state"] == "open")
+                    {
+                        let text =
+                            scrubber.text(&finding_text(&entry["finding"], "important"), &places);
+                        if !important.contains(&text) {
+                            important.push(text.clone());
+                        }
+                        if !findings.contains(&text) {
+                            findings.push(text);
+                        }
+                    }
+                    if !important.is_empty() && verdict == "approved" {
+                        verdict = "changes_requested";
+                        self.out.insert("verdict".into(), json!(verdict));
+                    }
+                }
+            }
             let mut accepted_open = false;
+            if let (Some(cycle), Some(source_seq)) = (
+                review["repairCycle"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok()),
+                review["repairReceiptSeq"].as_u64(),
+            ) {
+                let original_tree = checks["tree"].as_str().expect("checked tree").to_string();
+                let (source, size) = review_repair_loop::recover_round_review(
+                    self,
+                    n,
+                    cycle,
+                    &reviewed,
+                    &original_tree,
+                    source_seq,
+                )?;
+                let repair_started = self.journal.events().iter().any(|event| {
+                    event["step"] == format!("rr apply {n}")
+                        && matches!(event["kind"].as_str(), Some("intent" | "done"))
+                });
+                let assessment = if repair_started {
+                    review_repair_loop::assess_repair(self, &original_tree, &source, true, size)
+                        .map(Some)
+                } else if verdict == "approved" {
+                    Ok(None)
+                } else {
+                    review_repair_loop::assess_round_repair(
+                        self,
+                        n,
+                        &original_tree,
+                        &source,
+                        true,
+                        size,
+                    )
+                };
+                if assessment.is_err() {
+                    self.keep_claim = true;
+                }
+                let assessment = self.infra("repair admission", assessment)?;
+                let repair = match assessment {
+                    Some((review_repair_plan::Decision::Admit(plan), claimed)) => {
+                        let parent = self.head.clone();
+                        let (checked, committed) = review_repair_loop::apply_reviewer_repair(
+                            self,
+                            n,
+                            &parent,
+                            &original_tree,
+                            &source,
+                            &plan,
+                            &claimed,
+                        )?;
+                        Some((checked, committed, plan.summary))
+                    }
+                    Some((review_repair_plan::Decision::WriterFallback(reason), claimed))
+                        if n < self.args.rounds =>
+                    {
+                        let continuing = if !repair_started
+                            && (continued_before_round(self.journal.events(), n)
+                                || not_converging(self.journal.events(), n))
+                        {
+                            self.convergence_reply(n)? == "continue"
+                        } else {
+                            true
+                        };
+                        if !continuing {
+                            None
+                        } else {
+                            let source_decision = review_repair_loop::record_fallback_decision(
+                                &mut self.journal,
+                                n,
+                                &original_tree,
+                                &source,
+                                &reason,
+                            );
+                            if source_decision.is_err() {
+                                self.keep_claim = true;
+                            }
+                            let (decision_step, decision) =
+                                self.infra("repair fallback decision", source_decision)?;
+                            let parent = self.head.clone();
+                            let repo_norm = self.args.repo_norm.clone();
+                            let input = review_repair_effects::RrInput {
+                                parent: &parent,
+                                tree: &original_tree,
+                                repo_norm: &repo_norm,
+                                claimed: &claimed,
+                                source_step: &decision_step,
+                                source_seq: decision.seq,
+                            };
+                            let review_file = std::fs::read(
+                                review["reviewFile"].as_str().unwrap_or(""),
+                            )
+                            .map_err(|error| {
+                                GatewayError(format!("Cannot read repair review: {error}"))
+                            });
+                            let review_file = self.infra("repair fallback", review_file)?;
+                            let vars = vec![
+                                ("round", self.review_number.to_string()),
+                                (
+                                    "findings",
+                                    important
+                                        .iter()
+                                        .map(|finding| format!("- {finding}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                ),
+                            ];
+                            let attachments =
+                                vec![(format!("review-{}.json", self.review_number), review_file)];
+                            let (checked, committed, summary) =
+                                review_repair_loop::apply_writer_fallback(
+                                    self,
+                                    n,
+                                    input,
+                                    &decision,
+                                    CLOSE,
+                                    vars,
+                                    attachments,
+                                )?;
+                            Some((checked, committed, summary))
+                        }
+                    }
+                    Some((review_repair_plan::Decision::Block(_), _)) => {
+                        if repair_started {
+                            self.keep_claim = true;
+                            return self.infra(
+                                "repair recovery",
+                                Err(GatewayError(
+                                    "A recorded repair is no longer admitted.".into(),
+                                )),
+                            );
+                        }
+                        if n < self.args.rounds {
+                            match self.convergence_reply(n)?.as_str() {
+                                "accept" => {
+                                    verdict = "approved";
+                                    accepted_open = true;
+                                    self.out.insert("ownerDecision".into(), json!("accept"));
+                                    None
+                                }
+                                "close" => {
+                                    self.out.insert("ownerDecision".into(), json!("close"));
+                                    self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
+                                    return Err(Halt);
+                                }
+                                "continue" => {
+                                    self.out.insert("ownerDecision".into(), json!("continue"));
+                                    summary = format!("{summary} | owner requested another review after the blocked repair");
+                                    continue;
+                                }
+                                _ => {
+                                    self.keep_claim = true;
+                                    self.out
+                                        .insert("stoppedAt".into(), json!("repair admission"));
+                                    self.out.insert("next".into(), json!("The repair remains blocked; resolve the named issue before continuing."));
+                                    return Err(Halt);
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Some((review_repair_plan::Decision::NoRepairNeeded, _)) if repair_started => {
+                        self.keep_claim = true;
+                        return self.infra(
+                            "repair recovery",
+                            Err(GatewayError(
+                                "An existing repair apply has no admitted repair.".into(),
+                            )),
+                        );
+                    }
+                    Some((review_repair_plan::Decision::NoRepairNeeded, _))
+                        if verdict == "changes_requested" =>
+                    {
+                        if n < self.args.rounds {
+                            match self.convergence_reply(n)?.as_str() {
+                                "accept" => {
+                                    verdict = "approved";
+                                    accepted_open = true;
+                                    self.out.insert("ownerDecision".into(), json!("accept"));
+                                }
+                                "close" => {
+                                    self.out.insert("ownerDecision".into(), json!("close"));
+                                    self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
+                                    return Err(Halt);
+                                }
+                                "continue" => {
+                                    self.out.insert("ownerDecision".into(), json!("continue"));
+                                    summary = format!("{summary} | owner requested another review of the unresolved findings");
+                                    continue;
+                                }
+                                _ => {
+                                    self.keep_claim = true;
+                                    self.out
+                                        .insert("stoppedAt".into(), json!("repair admission"));
+                                    self.out.insert("next".into(), json!("Resolve the prior findings before another writer turn."));
+                                    return Err(Halt);
+                                }
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some((checked_repair, committed, repair_summary)) = repair {
+                    repair_checked = true;
+                    let prior_ledger = self
+                        .journal
+                        .events()
+                        .iter()
+                        .rev()
+                        .find(|event| {
+                            event["kind"] == "done"
+                                && event["step"]
+                                    .as_str()
+                                    .is_some_and(|step| step.starts_with("rr outcome "))
+                                && event["round"]
+                                    .as_u64()
+                                    .is_some_and(|round| round < u64::from(n))
+                        })
+                        .map(|event| event["result"]["ledger"].clone());
+                    let outcome = review_repair_loop::confirm_round_repair(
+                        self,
+                        n,
+                        cycle,
+                        &checked_repair,
+                        &committed,
+                        &source,
+                        prior_ledger.as_ref(),
+                        &repair_summary,
+                        "",
+                    );
+                    if outcome.is_err() {
+                        self.keep_claim = true;
+                    }
+                    let outcome = self.infra("repair confirmation", outcome)?;
+                    if let review_rounds::review_repair_ledger::RrOutcomeStatus::Saved(saved) =
+                        &outcome
+                    {
+                        self.out.insert(
+                            "repairConfirmation".into(),
+                            json!({"status": saved.result["assessment"]}),
+                        );
+                    }
+                    if let review_rounds::review_repair_ledger::RrOutcomeStatus::Unconfirmed(
+                        reason,
+                    ) = &outcome
+                    {
+                        use review_repair_commit::review_repair_confirm::exec::RrConfirmRefusal as Refusal;
+                        self.out.insert(
+                            "repairConfirmation".into(),
+                            json!({"status": "unconfirmed", "reason": reason.message()}),
+                        );
+                        if let Refusal::Withheld(locations) = reason {
+                            self.out.insert("repairWithheld".into(), json!(locations));
+                        }
+                        if matches!(
+                            reason,
+                            Refusal::NoPin
+                                | Refusal::NoIntent
+                                | Refusal::InvalidIdentity
+                                | Refusal::InvalidModelPin
+                                | Refusal::InvalidCheckedPublication
+                                | Refusal::InvalidPin
+                                | Refusal::PinMismatch
+                                | Refusal::InvalidRequestArtifact
+                                | Refusal::InvalidGatewayHistory
+                                | Refusal::UnknownOutcome
+                                | Refusal::InvalidPreparedRequest
+                                | Refusal::InvalidLedger
+                                | Refusal::InvalidScope
+                                | Refusal::LedgerMismatch
+                                | Refusal::OrphanOutcome
+                                | Refusal::InvalidOutcome
+                        ) {
+                            self.keep_claim = true;
+                            self.out
+                                .insert("stoppedAt".into(), json!("repair confirmation recovery"));
+                            self.out.insert(
+                                "next".into(),
+                                json!("Inspect the saved confirmation evidence before resuming."),
+                            );
+                            return Err(Halt);
+                        }
+                    }
+                    if review_repair_loop::approve_confirmed_repair(
+                        self,
+                        n,
+                        cycle,
+                        &checked_repair,
+                        &committed,
+                        &outcome,
+                    )? {
+                        return Ok(());
+                    }
+                    checks = checked_repair.checks.clone();
+                    verification =
+                        check_loop::verification(&checks, &self.verify_plan, self.args.wave);
+                    reviewed = committed.commit.clone();
+                    self.out.insert("candidate".into(), committed.receipt);
+                    self.out
+                        .insert("verifiedBy".into(), verification["verifiedBy"].clone());
+                    self.out.insert("verification".into(), verification.clone());
+                    if n < self.args.rounds {
+                        let pin = review_rounds::review_repair_round_policy::RrRoundPin {
+                            round: n,
+                            gap_cycle: cycle,
+                            candidate: &reviewed,
+                            tree: checks["tree"].as_str().expect("checked tree"),
+                        };
+                        let pinned = review_repair_loop::pin_round_wait(self, pin);
+                        if pinned.is_err() {
+                            self.keep_claim = true;
+                        }
+                        self.infra("repair continuation pin", pinned)?;
+                        let choice = self.repair_convergence_reply(n)?;
+                        let validated =
+                            review_repair_loop::validate_convergence_owner(self, pin, &choice);
+                        if validated.is_err() {
+                            self.keep_claim = true;
+                        }
+                        self.infra("repair continuation", validated)?;
+                        match choice.as_str() {
+                            "accept" => {
+                                verdict = "approved";
+                                accepted_open = true;
+                                self.out.insert("ownerDecision".into(), json!("accept"));
+                            }
+                            "close" => {
+                                self.out.insert("ownerDecision".into(), json!("close"));
+                                self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
+                                return Err(Halt);
+                            }
+                            "continue" => {
+                                self.out.insert("ownerDecision".into(), json!("continue"));
+                                summary = format!("{summary} | owner requested another review of the checked repair");
+                                continue;
+                            }
+                            _ => {
+                                self.keep_claim = true;
+                                self.out
+                                    .insert("stoppedAt".into(), json!("unresolved repair"));
+                                self.out.insert("next".into(), json!("The repair is unresolved; close or redefine the package before continuing."));
+                                return Err(Halt);
+                            }
+                        }
+                    } else if !self.journal.events().iter().any(|event| {
+                        event["kind"] == "rerun"
+                            && event["answerType"] == REVIEW_ROUND_LIMIT
+                            && event["round"] == n
+                    }) {
+                        let pin = review_rounds::review_repair_round_policy::RrRoundPin {
+                            round: n,
+                            gap_cycle: cycle,
+                            candidate: &reviewed,
+                            tree: checks["tree"].as_str().expect("checked tree"),
+                        };
+                        let pinned = review_repair_loop::pin_round_wait(self, pin);
+                        if pinned.is_err() {
+                            self.keep_claim = true;
+                        }
+                        self.infra("repair owner pin", pinned)?;
+                        return self.wait_round_limit(n, &review, false, None);
+                    }
+                }
+            }
+            let word = review["verdict"].as_str().unwrap_or("");
+            let mut owner_continued = false;
             if self.gaps.iter().all(|gap| gap.state != GapState::Open)
                 && (word != "blocked" || self.gaps.iter().all(|gap| gap.state != GapState::Finding))
                 && verdict == "changes_requested"
                 && n < self.args.rounds
                 && (continued_before_round(self.journal.events(), n)
+                    || (repair
+                        && self.journal.events().iter().any(|event| {
+                            event["kind"] == "waiting"
+                                && event["reason"] == NOT_CONVERGING
+                                && event["round"] == n
+                        }))
                     || (word != "blocked" && not_converging(self.journal.events(), n)))
             {
                 match self.convergence_reply(n)?.as_str() {
@@ -492,11 +645,41 @@ impl Run {
                         self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
                         return Err(Halt);
                     }
+                    "continue" => owner_continued = true,
                     _ => {}
                 }
             }
+            let round_events = self.journal.events().to_vec();
             let (effective, action) =
-                review_round_action(n, self.args.rounds, word, verdict, self.journal.events());
+                review_round_action(n, self.args.rounds, word, verdict, &round_events);
+            if repair
+                && owner_continued
+                && !repair_checked
+                && matches!(&action, ReviewAction::CloseFindings)
+            {
+                self.out.insert("ownerDecision".into(), json!("continue"));
+                summary =
+                    format!("{summary} | owner requested another review of the checked candidate");
+                continue;
+            }
+            if repair && matches!(&action, ReviewAction::Accept | ReviewAction::Expert { .. }) {
+                let cycle = review["repairCycle"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| GatewayError("Missing repair review cycle.".into()));
+                let cycle = self.infra("repair owner choice", cycle)?;
+                let pin = review_rounds::review_repair_round_policy::RrRoundPin {
+                    round: n,
+                    gap_cycle: cycle,
+                    candidate: &reviewed,
+                    tree: checks["tree"].as_str().expect("checked tree"),
+                };
+                let validated = review_repair_loop::validate_round_owner(self, pin);
+                if validated.is_err() {
+                    self.keep_claim = true;
+                }
+                self.infra("repair owner choice", validated)?;
+            }
             if effective != verdict {
                 self.out.insert("verdict".into(), json!(effective));
                 if let Some(round) = self
@@ -511,6 +694,24 @@ impl Run {
             let mut expert_answer = None;
             let approved = match action {
                 ReviewAction::Wait { expert_used } => {
+                    if repair {
+                        let cycle = review["repairCycle"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| GatewayError("Missing repair review cycle.".into()));
+                        let cycle = self.infra("repair owner pin", cycle)?;
+                        let pin = review_rounds::review_repair_round_policy::RrRoundPin {
+                            round: n,
+                            gap_cycle: cycle,
+                            candidate: &reviewed,
+                            tree: checks["tree"].as_str().expect("checked tree"),
+                        };
+                        let pinned = review_repair_loop::pin_round_wait(self, pin);
+                        if pinned.is_err() {
+                            self.keep_claim = true;
+                        }
+                        self.infra("repair owner pin", pinned)?;
+                    }
                     let binding = if expert_used && !self.args.wave && self.project.is_some() {
                         let review_step = format!("review {}", self.review_number);
                         let decision =
@@ -571,6 +772,48 @@ impl Run {
                 }
             };
             if approved {
+                if repair
+                    && self.journal.events().iter().any(|event| {
+                        event["kind"] == "intent"
+                            && event["step"].as_str().is_some_and(|step| {
+                                step.strip_prefix("rr apply ")
+                                    .and_then(|value| value.parse::<u32>().ok())
+                                    .is_some_and(|round| {
+                                        round > n || (round == n && !repair_checked)
+                                    })
+                            })
+                    })
+                {
+                    self.keep_claim = true;
+                    return self.infra(
+                        "repair recovery",
+                        Err(GatewayError(
+                            "An unreconciled repair apply prevents approval.".into(),
+                        )),
+                    );
+                }
+                if repair
+                    && !repair_checked
+                    && self.levels.is_none()
+                    && !self.verify_plan.verify.is_empty()
+                {
+                    let tree = checks["tree"].as_str().expect("checked tree").to_string();
+                    let verified =
+                        self.run_checks(&format!("verify reviewed {n}"), n, Some(&tree))?;
+                    if verified["ok"] != true {
+                        self.out.insert("verdict".into(), json!("blocked"));
+                        self.out
+                            .insert("stoppedAt".into(), json!("verify reviewed"));
+                        self.out.insert("verification".into(), verified);
+                        return Err(Halt);
+                    }
+                    checks = verified;
+                    verification =
+                        check_loop::verification(&checks, &self.verify_plan, self.args.wave);
+                    self.out
+                        .insert("verifiedBy".into(), verification["verifiedBy"].clone());
+                    self.out.insert("verification".into(), verification.clone());
+                }
                 self.require_named_gap_approval(checks["tree"].as_str().expect("checked tree"))?;
                 if self.verify_plan.full_in_ci {
                     self.out

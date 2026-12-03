@@ -155,6 +155,194 @@ pub(crate) struct ConfirmMaterial<'a> {
     pub(crate) owner_context: &'a str,
 }
 
+struct ConfirmationAllowances {
+    diff: Vec<usize>,
+    sources: Vec<Vec<usize>>,
+    siblings: Vec<Vec<usize>>,
+}
+
+fn confirmation_allowances(
+    run: &Run,
+    round: u32,
+    material: &ConfirmMaterial<'_>,
+    scrubber: &Scrubber,
+    places: &[(String, &str)],
+) -> Result<ConfirmationAllowances> {
+    let empty = || ConfirmationAllowances {
+        diff: material.diff_allowed_lines.to_vec(),
+        sources: material
+            .diff_sources
+            .iter()
+            .map(|source| source.blob.allowed_lines.to_vec())
+            .collect(),
+        siblings: material
+            .sibling_blobs
+            .iter()
+            .map(|blob| blob.allowed_lines.to_vec())
+            .collect(),
+    };
+    if !run.journal.events().iter().any(|row| {
+        row["answerType"] == super::super::super::PRIVACY_GATE && row["ownerAnswer"] == "allow"
+    }) {
+        return Ok(empty());
+    }
+    let decisions: Vec<_> = run
+        .journal
+        .events()
+        .iter()
+        .filter(|row| {
+            row["kind"] == "done"
+                && row["round"] == round
+                && row["step"].as_str().is_some_and(|step| {
+                    step.starts_with("rr decision ") || step.starts_with("rr fallback decision ")
+                })
+        })
+        .collect();
+    let [decision] = decisions.as_slice() else {
+        return Err(GatewayError("Invalid confirmation privacy source.".into()));
+    };
+    let pins: Vec<_> = run
+        .journal
+        .events()
+        .iter()
+        .filter(|row| {
+            row["kind"] == "rr review pin"
+                && row["seq"] == decision["result"]["reviewPinSeq"]
+                && row["round"] == round
+                && row["input"]["tree"] == material.before_tree
+        })
+        .collect();
+    let [pin] = pins.as_slice() else {
+        return Err(GatewayError("Invalid confirmation privacy pin.".into()));
+    };
+    let candidate = pin["input"]["candidate"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Missing confirmation privacy candidate.".into()))?;
+    run.allowed_review_lines(candidate)?;
+    let mut before: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for row in run.journal.events().iter().filter(|row| {
+        row["answerType"] == super::super::super::PRIVACY_GATE
+            && row["ownerAnswer"] == "allow"
+            && row["candidate"] == candidate
+            && row["tree"] == material.before_tree
+    }) {
+        for line in row["lines"].as_array().into_iter().flatten() {
+            let path = line["file"]
+                .as_str()
+                .ok_or_else(|| GatewayError("Invalid privacy path.".into()))?;
+            let number = line["line"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| GatewayError("Invalid privacy line.".into()))?;
+            before.entry(path.to_string()).or_default().push(number);
+        }
+    }
+    if before.is_empty() {
+        return Ok(empty());
+    }
+    let mut after: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (path, lines) in &before {
+        let old = run.git.show(material.before_tree, path)?;
+        let new = run.git.show(material.checked_tree, path)?;
+        if let (Some(old), Some(new)) = (old, new) {
+            for number in lines {
+                let old_line = old.split_inclusive(|byte| *byte == b'\n').nth(*number - 1);
+                let new_line = new.split_inclusive(|byte| *byte == b'\n').nth(*number - 1);
+                if old_line.is_some() && old_line == new_line {
+                    after.entry(path.clone()).or_default().push(*number);
+                }
+            }
+        }
+    }
+    let for_blob = |path: &str, bytes: &[u8], existing: &[usize]| -> Result<Vec<usize>> {
+        let mut allowed = existing.to_vec();
+        for (tree, lines) in [
+            (material.before_tree, &before),
+            (material.checked_tree, &after),
+        ] {
+            if run.git.show(tree, path)?.as_deref() == Some(bytes) {
+                if let Some(numbers) = lines.get(path) {
+                    allowed.extend(numbers);
+                }
+            }
+        }
+        allowed.sort_unstable();
+        allowed.dedup();
+        Ok(allowed)
+    };
+    let sources = material
+        .diff_sources
+        .iter()
+        .map(|source| for_blob(source.path, source.blob.bytes, source.blob.allowed_lines))
+        .collect::<Result<Vec<_>>>()?;
+    let siblings = material
+        .sibling_paths
+        .iter()
+        .zip(material.sibling_blobs)
+        .map(|(path, blob)| for_blob(path, blob.bytes, blob.allowed_lines))
+        .collect::<Result<Vec<_>>>()?;
+    let output = run.git.output(
+        &[
+            "--no-replace-objects",
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            material.before_tree,
+            material.checked_tree,
+            "--",
+        ],
+        &[],
+        None,
+    )?;
+    if !output.status.success() {
+        return Err(GatewayError(
+            "Cannot inspect confirmation diff paths.".into(),
+        ));
+    }
+    let raw = std::str::from_utf8(&output.stdout)
+        .map_err(|_| GatewayError("Invalid confirmation diff paths.".into()))?;
+    let mut fields = raw.split_terminator('\0');
+    let files: Vec<_> = std::iter::from_fn(|| {
+        let mut header = fields.next()?.split_ascii_whitespace();
+        let path = fields.next()?;
+        let regular = matches!(header.next(), Some(":000000" | ":100644" | ":100755"))
+            && matches!(header.next(), Some("000000" | "100644" | "100755"));
+        Some(super::super::super::review_source::File { path, regular })
+    })
+    .collect();
+    let diff_text = std::str::from_utf8(material.diff)
+        .map_err(|_| GatewayError("Invalid confirmation diff.".into()))?;
+    let (_, omissions) = super::super::super::review_source::screen_with_locations(
+        diff_text, &files, scrubber, places,
+    );
+    let mut diff = material.diff_allowed_lines.to_vec();
+    for omission in omissions {
+        if let Some(path) = omission.file {
+            let selected = match omission.file_line {
+                Some(super::super::super::review_source::FileLine::Base(n)) => {
+                    before.get(path).is_some_and(|lines| lines.contains(&n))
+                }
+                Some(super::super::super::review_source::FileLine::Candidate(n)) => {
+                    after.get(path).is_some_and(|lines| lines.contains(&n))
+                }
+                None => false,
+            };
+            if selected {
+                diff.push(omission.diff_line);
+            }
+        }
+    }
+    diff.sort_unstable();
+    diff.dedup();
+    Ok(ConfirmationAllowances {
+        diff,
+        sources,
+        siblings,
+    })
+}
+
 pub(crate) struct ConfirmPrompt<'a> {
     pub(crate) step: &'a str,
     pub(crate) round: u32,
@@ -1017,9 +1205,62 @@ impl Run {
             owner_suffix: &suffix,
             limit: LIMIT_PROMPT,
         };
-        let mut result = prepare_confirmation(material, &options, |label, bytes, policy| {
-            screen_input(self, &scrubber, &places, label, bytes, policy)
-        })?;
+        let allowances = confirmation_allowances(self, round, material, &scrubber, &places)?;
+        let sources: Vec<_> = material
+            .diff_sources
+            .iter()
+            .zip(&allowances.sources)
+            .map(|(source, lines)| ConfirmSource {
+                path: source.path,
+                blob: ConfirmBlob {
+                    bytes: source.blob.bytes,
+                    allowed_lines: lines,
+                },
+            })
+            .collect();
+        let siblings: Vec<_> = material
+            .sibling_blobs
+            .iter()
+            .zip(&allowances.siblings)
+            .map(|(blob, lines)| ConfirmBlob {
+                bytes: blob.bytes,
+                allowed_lines: lines,
+            })
+            .collect();
+        // Local checkout and log paths are transport details, not review evidence.
+        // Replace only known private paths before applying the ordinary screening gate.
+        fn mask_paths(value: &mut Value, places: &[(String, &str)]) {
+            match value {
+                Value::String(text) => {
+                    *text = String::from_utf8_lossy(&privacy::input_attachment(text, places))
+                        .into_owned();
+                }
+                Value::Array(items) => items.iter_mut().for_each(|item| mask_paths(item, places)),
+                Value::Object(items) => {
+                    items.values_mut().for_each(|item| mask_paths(item, places))
+                }
+                _ => {}
+            }
+        }
+        let mut checks = material.checks.clone();
+        mask_paths(&mut checks, &places);
+        let screened_material = ConfirmMaterial {
+            before_tree: material.before_tree,
+            checked_tree: material.checked_tree,
+            diff: material.diff,
+            defects: material.defects,
+            repair_summary: material.repair_summary,
+            checks: &checks,
+            sibling_paths: material.sibling_paths,
+            sibling_blobs: &siblings,
+            diff_sources: &sources,
+            diff_allowed_lines: &allowances.diff,
+            owner_context: material.owner_context,
+        };
+        let mut result =
+            prepare_confirmation(&screened_material, &options, |label, bytes, policy| {
+                screen_input(self, &scrubber, &places, label, bytes, policy)
+            })?;
         if let Preparation::Ready(request) = &mut result {
             let run = self
                 .journal
@@ -1028,7 +1269,7 @@ impl Run {
             let pick = pinned_repair_confirmer(&run).map_err(GatewayError)?;
             let exec = executor::for_pick(&self.cfg, &pick).map_err(GatewayError)?;
             request.body["role"] =
-                exec.role("repairConfirmer", &pick, &repair_confirmation_schema())?;
+                exec.role(REVIEWER_GATEWAY_ROLE, &pick, &repair_confirmation_schema())?;
             if request.body["role"]["mode"] == "work" {
                 request.body["keepThread"] = json!(false);
             }

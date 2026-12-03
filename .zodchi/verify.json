@@ -436,7 +436,7 @@
           },
           {
             "id": "flow.repair-scenarios",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner --test review_repair_gate --test named_loop_checks --test check_timeout_owner --test named_review_gap --test writer_draft_checks --test rust_test_check_gate",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test round_limit_owner --test review_repair_gate --test review_repair_public --test named_loop_checks --test check_timeout_owner --test named_review_gap --test writer_draft_checks --test rust_test_check_gate",
             "timeoutSec": 600
           }
         ],

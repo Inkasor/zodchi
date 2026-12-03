@@ -1,5 +1,7 @@
 use super::*;
 
+type GapTracking = (Vec<String>, Vec<Option<Vec<String>>>);
+
 pub(super) fn expert_file_sizes(
     git: &Git,
     seed: &str,
@@ -132,4 +134,535 @@ pub(super) fn preview_pick(pick: &Pick, origin: Option<&str>) -> Value {
 
 pub fn dry_run(raw: &Value, require_workflow: ProjectGate) -> Result<Exit> {
     Git::with_preview(|| start_run(raw, StartMode::DryRun, require_workflow))
+}
+
+impl Run {
+    pub(super) fn round_checked_candidate(
+        &mut self,
+        n: u32,
+        repair: bool,
+    ) -> Step<(Value, Value, Value, String, u32)> {
+        let mut privacy_cycle = 0;
+        let (checks, verification, receipt, reviewed) = loop {
+            let deferred = if repair && self.levels.is_none() {
+                Some(std::mem::take(&mut self.verify_plan.verify))
+            } else {
+                None
+            };
+            let checked = self.checked(n, privacy_cycle);
+            if let Some(verify) = deferred {
+                self.verify_plan.verify = verify;
+            }
+            let checks = checked?;
+            if let Some(integration) = checks.get("integration") {
+                self.out
+                    .insert("integrationVerification".into(), integration.clone());
+            }
+            let evidence: Vec<Value> = checks["evidence"].as_array().cloned().unwrap_or_default();
+            if checks["ok"] != json!(true) {
+                if let (Some(project), Some(tree)) = (&self.project, checks["tree"].as_str()) {
+                    let pin = candidate::pin(
+                        project,
+                        &self.git,
+                        &self.id,
+                        n,
+                        &self.base,
+                        tree,
+                        &self.args.label,
+                    );
+                    let retained = self.infra("pin candidate", pin)?;
+                    self.out.insert("candidate".into(), retained);
+                }
+                let first = evidence
+                    .iter()
+                    .find(|e| e["exitCode"] != json!(0))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let verification = json!({ "verifiedBy": "none", "evidence": evidence, "note": format!("not verified by running: the checks of round {n} failed"), "stamp": "Verified: none" });
+                self.push_round(json!({ "n": n, "checks": checks }));
+                self.out.insert("verifiedBy".into(), json!("none"));
+                self.out.insert("verification".into(), verification);
+                let failed = format!(
+                    "{} exit {}",
+                    first["source"].as_str().unwrap_or("?"),
+                    if first["exitCode"].is_null() {
+                        "none".to_string()
+                    } else {
+                        first["exitCode"].to_string()
+                    }
+                );
+                self.out.insert(
+                    "stoppedAt".into(),
+                    json!(if checks["noProgress"] == true {
+                        format!("checks (same failure on unchanged candidate: {failed})")
+                    } else {
+                        format!("checks ({failed})")
+                    }),
+                );
+                let repository = self.project.as_ref().unwrap_or(&self.git);
+                let recovery = if let Some(reference) = self
+                    .out
+                    .get("candidate")
+                    .and_then(|candidate| candidate["ref"].as_str())
+                {
+                    format!("It is retained at ref {reference}.")
+                } else {
+                    "This tree is unreferenced; recover it promptly with git commit-tree before garbage collection.".to_string()
+                };
+                self.out.insert("next".into(), json!(format!("The checks failed after the change and the writer's fixes ({}): see the logs in verification.evidence. Nothing of round {n} was committed. The last checked candidate is tree {} in the object store of repository {}. {recovery} Or decide that the check is flaky (args.allowCheckChanges).", failed, checks["tree"].as_str().unwrap_or("unknown"), repository.root.display())));
+                return Err(Halt);
+            }
+            let verification = verification(&checks, &self.verify_plan, self.args.wave);
+            self.out
+                .insert("verifiedBy".into(), verification["verifiedBy"].clone());
+            self.out.insert("verification".into(), verification.clone());
+            let mut receipt = self.commit(
+                n,
+                privacy_cycle,
+                &checks,
+                verification["stamp"].as_str().unwrap_or("Verified: none"),
+            )?;
+            let reviewed = if let Some(project) = &self.project {
+                let tree = checks["tree"].as_str().expect("checked tree");
+                let pin_id = if privacy_cycle == 0 {
+                    self.id.clone()
+                } else {
+                    format!("{}/privacy-{n}-{privacy_cycle}", self.id)
+                };
+                let pin = candidate::pin(
+                    project,
+                    &self.git,
+                    &pin_id,
+                    n,
+                    &self.base,
+                    tree,
+                    &self.args.label,
+                );
+                let pinned = self.infra("pin candidate", pin)?;
+                let commit = pinned["commit"]
+                    .as_str()
+                    .expect("pinned commit")
+                    .to_string();
+                receipt = json!({ "commit": commit, "tree": tree, "parent": self.base, "staging": receipt });
+                self.out.insert("candidate".into(), pinned);
+                commit
+            } else {
+                self.head.clone()
+            };
+            let tree = checks["tree"].as_str().expect("checked tree");
+            match self.privacy_choice(n, privacy_cycle, &reviewed, tree)? {
+                None => break (checks, verification, receipt, reviewed),
+                Some(lines) => {
+                    let step = format!("privacy revise {n}.{privacy_cycle}");
+                    let locations = lines
+                        .iter()
+                        .map(|line| {
+                            format!(
+                                "{}:{}",
+                                line["file"].as_str().unwrap_or(""),
+                                line["line"].as_u64().unwrap_or(0)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let instruction = format!(
+                            "The owner requested a correction at these candidate locations. Remove or replace the withheld lines; do not ask to see them. Preserve all other withheld lines.\n{locations}"
+                        );
+                    let mut fix = self.writer_turn(
+                        &step,
+                        n,
+                        PRIVACY_REVISION,
+                        vec![("failures", instruction)],
+                        vec![],
+                        Some(tree),
+                    )?;
+                    if fix.status != "done" {
+                        return self.stop_blocked(&step, n, &fix);
+                    }
+                    let restored = self.restore_privacy_placeholders(&reviewed, &lines, &mut fix);
+                    self.infra(&step, restored)?;
+                    self.apply_step(&format!("apply {step}"), n, &fix)?;
+                    self.set_changed();
+                    privacy_cycle = privacy_cycle.saturating_add(1);
+                }
+            }
+        };
+        Ok((checks, verification, receipt, reviewed, privacy_cycle))
+    }
+}
+
+impl Run {
+    pub(super) fn machine_after_legacy_guard(mut self) -> Result<Exit> {
+        self.step = "claim".into();
+        let conflicts = match self.claim() {
+            Ok(c) => c,
+            Err(e) => {
+                self.halt_infra("claim", "infrastructure at claim".to_string(), e.0);
+                return Ok(exit_of(Value::Object(self.out)));
+            }
+        };
+        if !conflicts.is_empty() {
+            self.out.insert("conflicts".into(), json!(conflicts));
+            add_refusal(
+                &mut self.out,
+                Some(self.args.mode()),
+                claim_refusal(&self.claims_dir, &conflicts),
+            );
+            return self.finish(false);
+        }
+        if let Some(project) = &self.project {
+            let prepared = if !self.git.root.exists()
+                && self
+                    .journal
+                    .events()
+                    .iter()
+                    .any(|e| e["effect"] == "apply patch")
+            {
+                fail("The private checkout is missing. Recover it before continuing this run.")
+            } else {
+                candidate::prepare(project, &self.git, &self.seed)
+            };
+            if self.infra("private checkout", prepared).is_err() {
+                return self.finish(false);
+            }
+        }
+        // A halt has written its reason into the result already.
+        let _ = self.body();
+        let keep = self.keep_claim;
+        self.finish(!keep)
+    }
+
+    /// Writes the result and then closes the claim (unless the run stops to be resumed). The result and the intent to
+    /// close are in the journal before the claim changes, so a resume after a cut there returns the result and closes
+    /// the claim, instead of reading its own closed claim as a conflict.
+    pub(super) fn finish(mut self, close: bool) -> Result<Exit> {
+        if !self.keep_claim {
+            accept_writer_jobs(&self.cfg, &self.journal, self.journal.events(), None)?;
+        }
+        let receipts: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer turn receipt")
+            .cloned()
+            .collect();
+        if !receipts.is_empty() {
+            self.out.insert("writerTurns".into(), json!(receipts));
+        }
+        let warnings: Vec<_> = self
+            .journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "writer turn warning")
+            .cloned()
+            .collect();
+        if !warnings.is_empty() {
+            self.out
+                .insert("writerTurnWarnings".into(), json!(warnings));
+        }
+        if let Some(budget) = self.args.budget() {
+            self.out
+                .insert("budget".into(), budget.report(self.journal.events()));
+        }
+        let events = self.journal.events();
+        if let Some(saved) = journal::saved_write(events) {
+            self.out.insert("savedWrite".into(), saved.clone());
+        }
+        if let Some(credits) = gateway::credits_report(events, None) {
+            self.out.insert("credits".into(), credits);
+            if let Some(Value::Array(rounds)) = self.out.get_mut("rounds") {
+                for round in rounds {
+                    if let Some(credits) = round["n"]
+                        .as_u64()
+                        .and_then(|n| gateway::credits_report(events, Some(n)))
+                    {
+                        round["credits"] = credits;
+                    }
+                }
+            }
+        }
+        let open = self.out["openFindings"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if open > 0 && !self.out.contains_key("next") {
+            self.out.insert("next".into(), json!(format!("The last review left {open} finding(s) open (openFindings): close them with the writer, or decide on them.")));
+        }
+        if self.keep_claim {
+            return Ok(exit_of(Value::Object(self.out)));
+        }
+        self.pin_replacement_writers()?;
+        // The intent first: a cut before the saved result runs the machine again from the journal with the claim
+        // still open; a cut after it finds both.
+        let result = Value::Object(self.out);
+        self.journal
+            .append(json!({ "kind": "closing", "close": close, "status": self.claim_status }))?;
+        self.journal.write_value("result.json", &result)?;
+        cut("result");
+        finish_result(&mut self.journal, &self.args, &self.id, result)
+    }
+}
+
+impl Run {
+    pub(super) fn show_review_round(&mut self, round: &ReviewRound<'_>, outcome: &RoundVerdict) {
+        self.out
+            .insert("openFindings".into(), json!(outcome.findings));
+        self.out.insert("verdict".into(), json!(outcome.verdict));
+        self.push_round(json!({
+            "n": round.n, "checks": round.checks, "commit": round.commit, "review": outcome.review,
+            "verification": round.verification, "verdict": outcome.verdict,
+        }));
+    }
+
+    pub(super) fn record_gaps(
+        &mut self,
+        step: &str,
+        round: u32,
+        attempt: u32,
+        gaps: Vec<Value>,
+    ) -> Step<()> {
+        if !gaps.is_empty() && self.journal.last("gaps", step, attempt).is_none() {
+            let record = self.journal.append(json!({
+                "kind": "gaps", "step": step, "round": round, "attempt": attempt, "gaps": gaps,
+            }));
+            self.infra(step, record)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn track_gaps(
+        &mut self,
+        round: u32,
+        step: &str,
+        review: &Value,
+        reported: Option<Vec<GapEvidence>>,
+        raw: &Value,
+    ) -> Step<GapTracking> {
+        let (mut accepted, mut previous): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gaps)
+            .into_iter()
+            .partition(|gap| gap.state == GapState::Accepted);
+        let mut current = Vec::new();
+        let mut requests = Vec::new();
+        if let Some(reported) = reported {
+            if reported.is_empty() {
+                requests.push(None);
+                current.push(ReviewGap {
+                    id: format!("g{}-0", self.review_number),
+                    evidence: GapEvidence {
+                        what: review["summary"]
+                            .as_str()
+                            .unwrap_or("The reviewer could not establish enough evidence.")
+                            .to_string(),
+                        why: "The reviewer did not name a specific evidence gap.".into(),
+                        writer_closeable: false,
+                    },
+                    state: GapState::Open,
+                });
+            }
+            // An accepted gap stays waived. Match each remaining report to at most one unresolved gap,
+            // including one sent to a writer or re-review that has yet to settle it.
+            for (index, evidence) in reported.into_iter().enumerate() {
+                let identity = gap_identity(&evidence.what);
+                let id = match previous
+                    .iter()
+                    .position(|gap| gap_identity(&gap.evidence.what) == identity)
+                {
+                    Some(index) => previous.remove(index).id,
+                    None if accepted
+                        .iter()
+                        .any(|gap| gap_identity(&gap.evidence.what) == identity) =>
+                    {
+                        continue
+                    }
+                    None => format!("g{}-{}", self.review_number, index + 1),
+                };
+                let named_request = evidence.what.starts_with("check:")
+                    && self
+                        .levels
+                        .as_ref()
+                        .is_some_and(|policy| policy.gap_check_ids().next().is_some());
+                let state =
+                    if evidence.writer_closeable && round < self.args.rounds && !named_request {
+                        GapState::Finding
+                    } else {
+                        GapState::Open
+                    };
+                if state == GapState::Open {
+                    requests.push(
+                        raw["gaps"][index]["candidateFiles"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect()
+                            }),
+                    );
+                }
+                current.push(ReviewGap {
+                    id,
+                    evidence,
+                    state,
+                });
+            }
+        }
+        for gap in &mut previous {
+            gap.state = GapState::Superseded;
+        }
+        let writer_findings = current
+            .iter()
+            .filter(|gap| gap.state == GapState::Finding)
+            .map(|gap| gap_finding_text(&gap.id, &gap.evidence.what, &gap.evidence.why))
+            .collect();
+        if !current.is_empty() || !previous.is_empty() {
+            let snapshot = current
+                .iter()
+                .chain(&previous)
+                .chain(&accepted)
+                .map(ReviewGap::to_json)
+                .collect();
+            self.record_gaps(step, round, self.attempt(step), snapshot)?;
+        }
+        accepted.extend(current);
+        self.gaps = accepted;
+        Ok((writer_findings, requests))
+    }
+
+    pub(super) fn review_gap_reply(
+        &mut self,
+        round: u32,
+        review_step: &str,
+        candidate: &str,
+        fallback: Option<&str>,
+    ) -> Step<GapReply> {
+        let step = format!("{REVIEW_GAPS} {}", self.review_number);
+        let attempt = self.attempt(review_step);
+        if let Some(event) = self.journal.last("rerun", &step, attempt) {
+            let seq = event["seq"].as_u64().expect("journal sequence");
+            let decisions = event["ownerAnswer"]
+                .as_array()
+                .and_then(|answers| {
+                    answers
+                        .iter()
+                        .map(GapDecision::from_json)
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| GatewayError("The saved review gap reply is unreadable.".into()));
+            let decisions = self.infra(&step, decisions)?;
+            let mut changed = Vec::with_capacity(decisions.len());
+            for decision in &decisions {
+                let gap = self
+                    .gaps
+                    .iter_mut()
+                    .find(|gap| gap.id == decision.id)
+                    .expect("validated gap id");
+                gap.state = match decision.option {
+                    GapOption::Accept => GapState::Accepted,
+                    GapOption::Attach => GapState::ContextAttached,
+                    GapOption::ReviewAgain => GapState::ReviewAgain,
+                };
+                changed.push(gap.to_json());
+            }
+            self.record_gaps(&step, round, attempt, changed)?;
+            return Ok(GapReply { seq, decisions });
+        }
+        let gaps: Vec<_> = self
+            .gaps
+            .iter()
+            .filter(|gap| gap.state == GapState::Open)
+            .collect();
+        let items = gaps
+            .iter()
+            .map(|gap| {
+                format!(
+                    "- {}  {}\n  {}",
+                    gap.id, gap.evidence.what, gap.evidence.why
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut question = format!(
+            "The reviewer needs a decision on each of these evidence gaps.\n{}\n\n\
+             For each gap, use `<gap id>: accept`, `<gap id>: attach context or verification`, or `<gap id>: review again`. \
+             Put any supporting material under that gap's line. Repeat --context <path> for exact repository-relative paths from the checked candidate when choosing attach context or verification.", items.join("\n"),
+        );
+        if let Some(message) = fallback {
+            question.push_str("\n\n");
+            question.push_str(message);
+        }
+        let gaps: Vec<_> = gaps.into_iter().map(ReviewGap::to_json).collect();
+        if self.journal.last("waiting", &step, attempt).is_none() {
+            let repo = self.git.run(&["rev-parse", "--show-toplevel"]);
+            let repo = self.infra(&step, repo)?;
+            let record = self.journal.append(json!({
+                "kind": "waiting", "step": step, "round": round, "attempt": attempt, "reason": REVIEW_GAPS,
+                "candidate": candidate, "contextRepo": repo.trim(),
+                "question": question, "gaps": gaps, "options": GapOption::ALL.map(GapOption::label),
+            }));
+            self.infra(&step, record)?;
+        }
+        self.out.insert("status".into(), json!("waiting"));
+        self.out.insert("stoppedAt".into(), json!(REVIEW_GAPS));
+        self.out.insert("question".into(), json!(question));
+        self.out.insert("openGaps".into(), json!(gaps));
+        self.out.insert(
+            "next".into(),
+            json!(format!(
+                "Use zodchi flow reply {} --file <answer.txt> [--context <path> ...], then resume.",
+                self.id
+            )),
+        );
+        self.keep_claim = true;
+        Err(Halt)
+    }
+}
+
+pub(super) fn finish_result_with(
+    journal: &mut Journal,
+    mut result: Value,
+    close_claim: impl FnOnce(&str) -> std::result::Result<(), (String, String)>,
+    finish_threads: impl FnOnce(&mut Journal),
+) -> Result<Exit> {
+    let finished = journal
+        .events()
+        .iter()
+        .any(|entry| entry["kind"] == json!("finished"));
+    if finished && result.get("claimLeftOpen").is_none() {
+        if let Some(application) = application_status(journal.events()) {
+            result["application"] = application;
+        }
+        return Ok(exit_of(result));
+    }
+    if let Some(closing) = journal
+        .events()
+        .iter()
+        .rev()
+        .find(|entry| entry["kind"] == json!("closing"))
+    {
+        if closing["close"] == json!(true) {
+            let status = closing["status"].as_str().unwrap_or("stopped");
+            if let Err((path, why)) = close_claim(status) {
+                result["approved"] = json!(false);
+                result["verdict"] = json!("blocked");
+                result["stoppedAt"] = json!("infrastructure at close claim");
+                result["infra"] = json!(why);
+                result["claimLeftOpen"] = json!(path);
+                result["next"] =
+                    json!("Resolve the claim error, then resume this run to finish closing it.");
+                return Ok(exit_of(result));
+            }
+        }
+    }
+    if result
+        .as_object_mut()
+        .and_then(|out| out.remove("claimLeftOpen"))
+        .is_some()
+    {
+        journal.write_value("result.json", &result)?;
+    }
+    if !finished {
+        journal.append(json!({ "kind": "finished", "verdict": result["verdict"], "stoppedAt": result["stoppedAt"] }))?;
+    }
+    finish_threads(journal);
+    Ok(exit_of(result))
 }

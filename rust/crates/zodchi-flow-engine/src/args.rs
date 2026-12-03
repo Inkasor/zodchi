@@ -1261,13 +1261,7 @@ pub fn parse(a: &Value) -> Result<Args, String> {
         }
     }
     match o.get("reviewRepair") {
-        None | Some(Value::Null | Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => {
-            return Err(
-                "args.reviewRepair is not available in this build; omit it or set it to false"
-                    .into(),
-            );
-        }
+        None | Some(Value::Null | Value::Bool(_)) => {}
         Some(_) => return Err("args.reviewRepair is true or false".into()),
     }
     let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();

@@ -269,8 +269,6 @@ enum GapContextDecision {
     Owner(String),
 }
 
-type TrackedGaps = (Vec<String>, Vec<Option<Vec<String>>>);
-
 impl Run {
     fn preflight_gap_context(
         &self,
@@ -903,6 +901,31 @@ impl ReviewGap {
 }
 
 impl Run {
+    fn repair_open_findings(&self, round: u32) -> Option<Vec<Value>> {
+        let step = format!("rr outcome {round}");
+        let row = self
+            .journal
+            .events()
+            .iter()
+            .rev()
+            .find(|row| row["kind"] == "done" && row["step"] == step)?;
+        let ledger = row["result"]["ledger"].as_object()?;
+        let mut open: Vec<Value> = ledger
+            .values()
+            .filter(|entry| entry["kind"] == "must_fix" && entry["state"] == "open")
+            .map(|entry| {
+                json!({"id": entry["finding"]["id"], "severity": "important", "firstRound": round,
+                "finding": entry["finding"], "history": entry["history"]})
+            })
+            .collect();
+        let scrubber = Scrubber::new(&self.cfg).ok()?;
+        let places = self.private_places();
+        for entry in &mut open {
+            scrubber.value(entry, &places);
+        }
+        Some(open)
+    }
+
     pub(super) fn wait_round_limit(
         &mut self,
         round: u32,
@@ -914,7 +937,9 @@ impl Run {
             "stop rule: {} review rounds without approval",
             self.args.rounds
         );
-        let open = open_important(&findings_ledger(self.journal.events()));
+        let open = self
+            .repair_open_findings(round)
+            .unwrap_or_else(|| open_important(&findings_ledger(self.journal.events())));
         let prior = self
             .journal
             .events()
@@ -928,6 +953,15 @@ impl Run {
             .cloned();
         let question = self.render_round_limit_question(review, used, prior.as_ref(), &open);
         let (model, model_note, mut question) = self.infra(&step, question)?;
+        if let Some(locations) = self.out.get("repairWithheld").and_then(Value::as_array) {
+            let descriptions: Vec<_> = locations.iter().filter_map(Value::as_str).collect();
+            if !descriptions.is_empty() {
+                question.push_str(&format!(
+                    " Confirmation withheld: {}.",
+                    descriptions.join(", ")
+                ));
+            }
+        }
         let active_wait = self.journal.last_event().filter(|event| {
             event["kind"] == "waiting"
                 && event["reason"] == REVIEW_ROUND_LIMIT
@@ -976,7 +1010,9 @@ impl Run {
         {
             return Ok(answer);
         }
-        let open = open_important(&findings_ledger(self.journal.events()));
+        let open = self
+            .repair_open_findings(round)
+            .unwrap_or_else(|| open_important(&findings_ledger(self.journal.events())));
         let question = format!("Open important findings and history: {}. Reply with accept (isolated candidate only), continue (one more round), or close.", json!(open));
         if !self
             .journal
@@ -990,6 +1026,59 @@ impl Run {
                 "attempt": attempt, "reason": NOT_CONVERGING, "question": question,
                 "findings": open, "options": ["accept", "continue", "close"] }));
             self.infra(&step, record)?;
+        }
+        self.out.insert("status".into(), json!("waiting"));
+        self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
+        self.out.insert("question".into(), json!(question));
+        self.out.insert(
+            "next".into(),
+            json!(format!(
+                "Use zodchi flow reply {} --file <text>, then resume.",
+                self.id
+            )),
+        );
+        self.keep_claim = true;
+        Err(Halt)
+    }
+
+    pub(super) fn repair_convergence_reply(&mut self, round: u32) -> Step<String> {
+        let step = format!("{NOT_CONVERGING} {round}.repair");
+        if let Some(answer) = self
+            .journal
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event["kind"] == "rerun" && event["step"] == step)
+            .and_then(|event| event["ownerAnswer"].as_str())
+            .map(String::from)
+        {
+            return Ok(answer);
+        }
+        let open = self
+            .repair_open_findings(round)
+            .unwrap_or_else(|| open_important(&findings_ledger(self.journal.events())));
+        let mut question = format!("The checked repair remains unresolved. Open important findings and history: {}. Reply with accept (isolated candidate only), continue (one more review), or close.", json!(open));
+        if let Some(locations) = self.out.get("repairWithheld").and_then(Value::as_array) {
+            let descriptions: Vec<_> = locations.iter().filter_map(Value::as_str).collect();
+            if !descriptions.is_empty() {
+                question.push_str(&format!(
+                    " Confirmation withheld: {}.",
+                    descriptions.join(", ")
+                ));
+            }
+        }
+        if !self
+            .journal
+            .last_event()
+            .is_some_and(|event| event["kind"] == "waiting" && event["step"] == step)
+        {
+            let attempt = self.attempt(&step);
+            let recorded =
+                self.journal
+                    .append(json!({"kind": "waiting", "step": step, "round": round,
+                "attempt": attempt, "reason": NOT_CONVERGING, "question": question,
+                "findings": open, "options": ["accept", "continue", "close"]}));
+            self.infra(&step, recorded)?;
         }
         self.out.insert("status".into(), json!("waiting"));
         self.out.insert("stoppedAt".into(), json!(NOT_CONVERGING));
@@ -1201,6 +1290,19 @@ impl Run {
                             NamedGapDecision::Owner => {
                                 let answer =
                                     self.review_gap_reply(round.n, &step, round.candidate, None)?;
+                                if let Some(cycle) = outcome.review["repairCycle"]
+                                    .as_u64()
+                                    .and_then(|n| u32::try_from(n).ok())
+                                {
+                                    let validation =
+                                        super::run_loop::review_repair_loop::validate_gap_owner(
+                                            self, round, cycle, &answer,
+                                        );
+                                    if validation.is_err() {
+                                        self.keep_claim = true;
+                                    }
+                                    self.infra("repair gap decision", validation)?;
+                                }
                                 if answer
                                     .decisions
                                     .iter()
@@ -1241,6 +1343,18 @@ impl Run {
                 }
                 let answer =
                     self.review_gap_reply(round.n, &step, round.candidate, fallback.as_deref())?;
+                if let Some(cycle) = outcome.review["repairCycle"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                {
+                    let validation = super::run_loop::review_repair_loop::validate_gap_owner(
+                        self, round, cycle, &answer,
+                    );
+                    if validation.is_err() {
+                        self.keep_claim = true;
+                    }
+                    self.infra("repair gap decision", validation)?;
+                }
                 if answer
                     .decisions
                     .iter()
@@ -1258,218 +1372,6 @@ impl Run {
             }
             return Ok(outcome);
         }
-    }
-
-    pub(super) fn show_review_round(&mut self, round: &ReviewRound<'_>, outcome: &RoundVerdict) {
-        self.out
-            .insert("openFindings".into(), json!(outcome.findings));
-        self.out.insert("verdict".into(), json!(outcome.verdict));
-        self.push_round(json!({
-            "n": round.n, "checks": round.checks, "commit": round.commit, "review": outcome.review,
-            "verification": round.verification, "verdict": outcome.verdict,
-        }));
-    }
-
-    pub(super) fn record_gaps(
-        &mut self,
-        step: &str,
-        round: u32,
-        attempt: u32,
-        gaps: Vec<Value>,
-    ) -> Step<()> {
-        if !gaps.is_empty() && self.journal.last("gaps", step, attempt).is_none() {
-            let record = self.journal.append(json!({
-                "kind": "gaps", "step": step, "round": round, "attempt": attempt, "gaps": gaps,
-            }));
-            self.infra(step, record)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn track_gaps(
-        &mut self,
-        round: u32,
-        step: &str,
-        review: &Value,
-        reported: Option<Vec<GapEvidence>>,
-        raw: &Value,
-    ) -> Step<TrackedGaps> {
-        let (mut accepted, mut previous): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gaps)
-            .into_iter()
-            .partition(|gap| gap.state == GapState::Accepted);
-        let mut current = Vec::new();
-        let mut requests = Vec::new();
-        if let Some(reported) = reported {
-            if reported.is_empty() {
-                requests.push(None);
-                current.push(ReviewGap {
-                    id: format!("g{}-0", self.review_number),
-                    evidence: GapEvidence {
-                        what: review["summary"]
-                            .as_str()
-                            .unwrap_or("The reviewer could not establish enough evidence.")
-                            .to_string(),
-                        why: "The reviewer did not name a specific evidence gap.".into(),
-                        writer_closeable: false,
-                    },
-                    state: GapState::Open,
-                });
-            }
-            // An accepted gap stays waived. Match each remaining report to at most one unresolved gap,
-            // including one sent to a writer or re-review that has yet to settle it.
-            for (index, evidence) in reported.into_iter().enumerate() {
-                let identity = gap_identity(&evidence.what);
-                let id = match previous
-                    .iter()
-                    .position(|gap| gap_identity(&gap.evidence.what) == identity)
-                {
-                    Some(index) => previous.remove(index).id,
-                    None if accepted
-                        .iter()
-                        .any(|gap| gap_identity(&gap.evidence.what) == identity) =>
-                    {
-                        continue
-                    }
-                    None => format!("g{}-{}", self.review_number, index + 1),
-                };
-                let named_request = evidence.what.starts_with("check:")
-                    && self
-                        .levels
-                        .as_ref()
-                        .is_some_and(|policy| policy.gap_check_ids().next().is_some());
-                let state =
-                    if evidence.writer_closeable && round < self.args.rounds && !named_request {
-                        GapState::Finding
-                    } else {
-                        GapState::Open
-                    };
-                if state == GapState::Open {
-                    requests.push(
-                        raw["gaps"][index]["candidateFiles"]
-                            .as_array()
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .map(String::from)
-                                    .collect()
-                            }),
-                    );
-                }
-                current.push(ReviewGap {
-                    id,
-                    evidence,
-                    state,
-                });
-            }
-        }
-        for gap in &mut previous {
-            gap.state = GapState::Superseded;
-        }
-        let writer_findings = current
-            .iter()
-            .filter(|gap| gap.state == GapState::Finding)
-            .map(|gap| gap_finding_text(&gap.id, &gap.evidence.what, &gap.evidence.why))
-            .collect();
-        if !current.is_empty() || !previous.is_empty() {
-            let snapshot = current
-                .iter()
-                .chain(&previous)
-                .chain(&accepted)
-                .map(ReviewGap::to_json)
-                .collect();
-            self.record_gaps(step, round, self.attempt(step), snapshot)?;
-        }
-        accepted.extend(current);
-        self.gaps = accepted;
-        Ok((writer_findings, requests))
-    }
-
-    pub(super) fn review_gap_reply(
-        &mut self,
-        round: u32,
-        review_step: &str,
-        candidate: &str,
-        fallback: Option<&str>,
-    ) -> Step<GapReply> {
-        let step = format!("{REVIEW_GAPS} {}", self.review_number);
-        let attempt = self.attempt(review_step);
-        if let Some(event) = self.journal.last("rerun", &step, attempt) {
-            let seq = event["seq"].as_u64().expect("journal sequence");
-            let decisions = event["ownerAnswer"]
-                .as_array()
-                .and_then(|answers| {
-                    answers
-                        .iter()
-                        .map(GapDecision::from_json)
-                        .collect::<Option<Vec<_>>>()
-                })
-                .ok_or_else(|| GatewayError("The saved review gap reply is unreadable.".into()));
-            let decisions = self.infra(&step, decisions)?;
-            let mut changed = Vec::with_capacity(decisions.len());
-            for decision in &decisions {
-                let gap = self
-                    .gaps
-                    .iter_mut()
-                    .find(|gap| gap.id == decision.id)
-                    .expect("validated gap id");
-                gap.state = match decision.option {
-                    GapOption::Accept => GapState::Accepted,
-                    GapOption::Attach => GapState::ContextAttached,
-                    GapOption::ReviewAgain => GapState::ReviewAgain,
-                };
-                changed.push(gap.to_json());
-            }
-            self.record_gaps(&step, round, attempt, changed)?;
-            return Ok(GapReply { seq, decisions });
-        }
-        let gaps: Vec<_> = self
-            .gaps
-            .iter()
-            .filter(|gap| gap.state == GapState::Open)
-            .collect();
-        let items = gaps
-            .iter()
-            .map(|gap| {
-                format!(
-                    "- {}  {}\n  {}",
-                    gap.id, gap.evidence.what, gap.evidence.why
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut question = format!(
-            "The reviewer needs a decision on each of these evidence gaps.\n{}\n\n\
-             For each gap, use `<gap id>: accept`, `<gap id>: attach context or verification`, or `<gap id>: review again`. \
-             Put any supporting material under that gap's line. Repeat --context <path> for exact repository-relative paths from the checked candidate when choosing attach context or verification.", items.join("\n"),
-        );
-        if let Some(message) = fallback {
-            question.push_str("\n\n");
-            question.push_str(message);
-        }
-        let gaps: Vec<_> = gaps.into_iter().map(ReviewGap::to_json).collect();
-        if self.journal.last("waiting", &step, attempt).is_none() {
-            let repo = self.git.run(&["rev-parse", "--show-toplevel"]);
-            let repo = self.infra(&step, repo)?;
-            let record = self.journal.append(json!({
-                "kind": "waiting", "step": step, "round": round, "attempt": attempt, "reason": REVIEW_GAPS,
-                "candidate": candidate, "contextRepo": repo.trim(),
-                "question": question, "gaps": gaps, "options": GapOption::ALL.map(GapOption::label),
-            }));
-            self.infra(&step, record)?;
-        }
-        self.out.insert("status".into(), json!("waiting"));
-        self.out.insert("stoppedAt".into(), json!(REVIEW_GAPS));
-        self.out.insert("question".into(), json!(question));
-        self.out.insert("openGaps".into(), json!(gaps));
-        self.out.insert(
-            "next".into(),
-            json!(format!(
-                "Use zodchi flow reply {} --file <answer.txt> [--context <path> ...], then resume.",
-                self.id
-            )),
-        );
-        self.keep_claim = true;
-        Err(Halt)
     }
 }
 

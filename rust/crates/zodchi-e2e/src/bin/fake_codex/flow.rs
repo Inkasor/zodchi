@@ -422,7 +422,14 @@ impl<W: Write> Flow<W> {
         } else {
             String::new()
         };
-        let step = step_name(&prompt).to_owned();
+        let legacy_step = step_name(&prompt);
+        let step =
+            if legacy_step.is_empty() && self.home.join("fake-enable-repair-steps").is_file() {
+                repair_fixture_step(&prompt).unwrap_or_default()
+            } else {
+                legacy_step
+            }
+            .to_owned();
         let mut receipt =
             json!({"pid": std::process::id(), "at": timestamp(), "step": step, "prompt": prompt});
         for (field, source) in [
@@ -784,6 +791,20 @@ fn copy_field(target: &mut Value, field: &str, source: &Value, key: &str) {
 }
 
 // /^Step: (.+?) \([a-z][a-z0-9-]* v/m
+fn repair_fixture_step(prompt: &str) -> Option<&str> {
+    let step = prompt.lines().find_map(|line| {
+        line.strip_prefix("Step: ")?
+            .split_once(". Round: ")
+            .map(|(step, _)| step)
+    })?;
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if let Some(round) = step.strip_prefix("rr confirm ") {
+        return number(round).then_some(step);
+    }
+    let (round, cycle) = step.strip_prefix("rr review ")?.split_once('.')?;
+    (number(round) && number(cycle)).then_some(step)
+}
+
 fn step_name(prompt: &str) -> &str {
     prompt
         .split(['\r', '\n', '\u{2028}', '\u{2029}'])

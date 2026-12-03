@@ -498,8 +498,12 @@ impl Run {
         let run = self.journal.read_value("run.json").ok_or_else(|| {
             GatewayError("Cannot read run.json for gap context eligibility.".into())
         });
-        let enabled = gap_files_enabled(&self.infra(step, run)?);
-        let prompt = if self.done(step).is_some()
+        let run = self.infra(step, run)?;
+        let repair = super::run_loop::review_repair_loop::persisted_repair_enabled(&run);
+        let repair = self.infra(step, repair)?;
+        let enabled = gap_files_enabled(&run);
+        let prompt = if repair
+            || self.done(step).is_some()
             || self.journal.last("intent", step, attempt).is_some()
         {
             String::new()
@@ -550,6 +554,22 @@ impl Run {
                 }
             }
         };
+        if repair {
+            let evidence = match trigger {
+                GapReviewTrigger::Initial => json!({"kind": "initial"}),
+                GapReviewTrigger::Owner(reply) => json!({"kind": "owner", "seq": reply.seq,
+                    "decisions": reply.decisions.iter().map(|decision| json!({"id": decision.id,
+                        "option": decision.option.label(), "material": decision.material})).collect::<Vec<_>>()}),
+                GapReviewTrigger::Automatic(seq) => json!({"kind": "automatic", "seq": seq}),
+                GapReviewTrigger::NamedCheck { seq, evidence } => {
+                    json!({"kind": "named check", "seq": seq, "evidence": evidence})
+                }
+            };
+            let cycle = n.saturating_sub(previous_writer_review);
+            return super::run_loop::review_repair_loop::repair_review_round(
+                self, round, step, cycle, &evidence,
+            );
+        }
         let reviewer = self.reviewer.clone();
         // A completed answer is already normalized in the journal and replays as-is.
         let approved = if self.done(step).is_some() {

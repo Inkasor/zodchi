@@ -28,6 +28,14 @@ pub(super) trait RrApplyLog {
     fn owns(&mut self) -> Result<()>;
     fn save_intent(&mut self, intent: Value) -> Result<()>;
     fn save_done(&mut self, done: Value) -> Result<()>;
+    fn postimage_tree(
+        &mut self,
+        _git: &Git,
+        _input: &RrInput<'_>,
+        _plan: &patch::Plan,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub(super) fn full_id(git: &Git, id: &str, kind: &str) -> Result<()> {
@@ -493,6 +501,43 @@ fn unchanged_effect(plan: &patch::Plan, path: &str) -> bool {
     }
 }
 
+fn validate_postimage_tree(
+    git: &Git,
+    input: &RrInput<'_>,
+    plan: &patch::Plan,
+    tree: &str,
+) -> Result<()> {
+    full_id(git, tree, "tree")?;
+    let mut changed = BTreeSet::new();
+    for (path, after) in &plan.after {
+        let expected = after
+            .as_ref()
+            .ok_or_else(|| GatewayError("repair deletion is unsupported".into()))?;
+        let mode = if plan.exec.contains(path) {
+            "100755"
+        } else {
+            "100644"
+        };
+        if tree_entry(git, tree, path)?
+            != Some((mode.to_string(), "blob".to_string(), expected.clone()))
+        {
+            return fail("repair postimage tree differs from the plan");
+        }
+        if plan.before.get(path) != Some(after) {
+            changed.insert(path.clone());
+        }
+    }
+    let actual: BTreeSet<_> = git
+        .changes(input.tree, tree)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    if actual != changed {
+        return fail("repair postimage tree contains unexpected changes");
+    }
+    Ok(())
+}
+
 pub(super) fn rr_apply_effect(
     git: &Git,
     n: u32,
@@ -601,11 +646,21 @@ pub(super) fn rr_apply_effect(
         log.save_intent(intent.clone())?;
         (intent, plan)
     };
-    let receipt = json!({ "paths": plan.after.keys().collect::<Vec<_>>(), "exec": plan.exec,
+    let mut receipt = json!({ "paths": plan.after.keys().collect::<Vec<_>>(), "exec": plan.exec,
         "claimAdded": [], "source": source, "tree": input.tree, "intentDigest": intent["digest"] });
     if let Some(done) = saved.done {
-        if done != receipt {
+        let mut legacy = done.clone();
+        let postimage = legacy
+            .as_object_mut()
+            .and_then(|fields| fields.remove("postimageTree"));
+        if legacy != receipt {
             return fail("repair receipt differs from intent");
+        }
+        if let Some(tree) = postimage {
+            let tree = tree
+                .as_str()
+                .ok_or_else(|| GatewayError("invalid repair postimage tree".into()))?;
+            validate_postimage_tree(git, input, &plan, tree)?;
         }
         return Ok(done);
     }
@@ -621,6 +676,10 @@ pub(super) fn rr_apply_effect(
         }
     }
     sync_postimages(git, &plan)?;
+    if let Some(tree) = log.postimage_tree(git, input, &plan)? {
+        validate_postimage_tree(git, input, &plan, &tree)?;
+        receipt["postimageTree"] = json!(tree);
+    }
     log.save_done(receipt.clone())?;
     Ok(receipt)
 }
@@ -724,6 +783,24 @@ pub(super) fn rr_read_reviewer_intent(
 }
 
 impl RrApplyLog for RunLog<'_> {
+    fn postimage_tree(
+        &mut self,
+        git: &Git,
+        input: &RrInput<'_>,
+        plan: &patch::Plan,
+    ) -> Result<Option<String>> {
+        let paths: Vec<String> = plan.writes.keys().cloned().collect();
+        let scratch = self.run.journal.file("tmp");
+        super::review_repair_checks::rr_candidate_tree(
+            git,
+            input.parent,
+            input.tree,
+            &paths,
+            &plan.exec,
+            &scratch,
+        )
+        .map(Some)
+    }
     fn load(&self) -> Result<RrApplySaved> {
         let events = self.run.journal.events();
         let intents: Vec<_> = events
@@ -884,6 +961,22 @@ impl Run {
                 return Err(Halt);
             }
         };
+        if let Some(tree) = receipt.get("postimageTree").and_then(Value::as_str) {
+            let validated = super::review_repair_episode::rr_reviewer_applied(
+                &self.git,
+                &self.journal,
+                n,
+                input,
+                tree,
+            );
+            if let Err(error) = validated {
+                self.keep_claim = true;
+                self.out
+                    .insert("stoppedAt".into(), json!(format!("recovery at {step}")));
+                self.out.insert("infra".into(), json!(error.0));
+                return Err(Halt);
+            }
+        }
         self.replay_apply(&step, &receipt)?;
         self.set_changed();
         Ok(receipt)

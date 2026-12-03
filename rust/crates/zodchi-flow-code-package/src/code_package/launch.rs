@@ -327,13 +327,28 @@ pub(crate) fn start_run(
             });
         }
     };
+    let repair_confirmer = if package_args.get("reviewRepair") == Some(&json!(true)) {
+        match super::review_request::review_repair_request::resolve_repair_confirmer(
+            &table,
+            &reviewer,
+            || codex.clone(),
+        ) {
+            Ok((pick, _)) => Some(pick),
+            Err(why) => return Ok(refused(&label, Some(args.mode()), why)),
+        }
+    } else {
+        None
+    };
     let writer_gateway_role = if args.agent {
         agent::ROLE
     } else {
         WRITER_GATEWAY_ROLE
     };
     let on_server = |p: &Pick| server.is_some() && p.provider == "codex";
-    if !(on_server(&writer) && on_server(&reviewer)) {
+    if !(on_server(&writer)
+        && on_server(&reviewer)
+        && repair_confirmer.as_ref().is_none_or(on_server))
+    {
         for name in [writer_gateway_role, REVIEWER_GATEWAY_ROLE] {
             let role = load_role(&cfg, name, &Overrides::default()).and_then(|role| {
                 if name == agent::ROLE {
@@ -352,10 +367,11 @@ pub(crate) fn start_run(
         }
     }
     let mut preview_origin = None;
-    if let Some(url) = server
-        .as_ref()
-        .filter(|_| on_server(&writer) || on_server(&reviewer))
-    {
+    if let Some(url) = server.as_ref().filter(|_| {
+        on_server(&writer)
+            || on_server(&reviewer)
+            || repair_confirmer.as_ref().is_some_and(on_server)
+    }) {
         let url = if dry_run {
             let Some((endpoint, origin)) = preview_server(url) else {
                 return Ok(refused(&label, Some(args.mode()), "The flow server named in flow.json (\"server\") needs an HTTP or HTTPS origin.".into()));
@@ -456,6 +472,14 @@ pub(crate) fn start_run(
                 "parentTree": parent_tree, "preparationInput": preparation_input,
                 "artifacts": artifacts },
         });
+        if let Some(pick) = &repair_confirmer {
+            if let Err(why) = super::review_request::review_repair_request::pin_repair_confirmer(
+                &mut pending,
+                pick,
+            ) {
+                return Ok(refused(&label, Some(args.mode()), why));
+            }
+        }
         starting_check::pin_new(&mut pending, true);
         let mut journal = Journal::create(&cfg.home, &id, &pending)?;
         cut("tests-first bootstrap");
@@ -637,6 +661,13 @@ pub(crate) fn start_run(
             "checkTimeoutMin": args.check_timeout_min, "continuations": args.continuations,
             "executors": executors, "checksEnvironment": "exported candidate tree, reduced environment" },
     });
+    if let Some(pick) = &repair_confirmer {
+        if let Err(why) =
+            super::review_request::review_repair_request::pin_repair_confirmer(&mut run, pick)
+        {
+            return Ok(refused(&label, Some(args.mode()), why));
+        }
+    }
     starting_check::pin_new(&mut run, levels.is_some() && !verify_plan.checks.is_empty());
     if let Some(policy) = levels {
         run["verificationPolicy"] = policy.pin();

@@ -44,14 +44,6 @@ fn assert_parser_refusal(value: Value, message: &str) {
     assert!(!f.root().join("codex/fake-turns.jsonl").exists());
 }
 
-#[test]
-fn opt_in_is_recognized_but_refused_before_launch() {
-    assert_parser_refusal(
-        json!(true),
-        "args.reviewRepair is not available in this build; omit it or set it to false",
-    );
-}
-
 // Null is "not given", as for every other optional argument: the option stays off and the
 // parser goes on to the next refusal (here the missing brief), without a model turn.
 #[test]
