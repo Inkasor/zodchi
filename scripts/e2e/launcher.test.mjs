@@ -93,7 +93,7 @@ test("selected launch uses the custom candidate and keeps the caller's trace fil
 
 test("builds the locked workspace binaries and routes all scenarios using Cargo's artifact directory", t => {
   const { work, launch } = fixture(t);
-  for (const [flags, profile] of [[[], "flow-check"], [["--cargo-profile", "debug"], "dev"],
+  for (const [flags, profile] of [[[], "dev"], [["--cargo-profile", "debug"], "dev"],
     [["--cargo-profile", "release"], "release"]]) {
     const result = launch(flags);
     assert.equal(result.status, 0, result.stderr);
@@ -124,7 +124,7 @@ test("no-build resolves the debug and release directories and reports missing na
 
 test("single-scenario recording passes explicit paths and rejects an occupied scratch root", t => {
   const { work, makeBinaries, launch } = fixture(t);
-  makeBinaries(path.join(work, "cargo target", "flow-check"));
+  makeBinaries(path.join(work, "cargo target", "debug"));
   const scratch = path.join(work, "scratch [one]");
   fs.mkdirSync(scratch);
   const options = ["--no-build", "--record", "raw record.json", "--scratch-root", "scratch [one]"];
@@ -148,7 +148,7 @@ test("reports the Cargo failure and its log before invoking the suite", t => {
   const { work, launch } = fixture(t);
   const result = launch(["--out", "trace", "cli-status"], { STUB_CARGO_FAIL: "1" });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /Cargo build --profile flow-check failed \(exit 101\)/);
+  assert.match(result.stderr, /Cargo build --profile dev failed \(exit 101\)/);
   assert.equal(result.dispatch, null);
   const traces = path.join(work, "trace");
   const [run] = fs.readdirSync(traces);
