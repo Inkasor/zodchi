@@ -1817,6 +1817,7 @@ impl Adapter for Native<'_> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    include!("release_sequence_operator_tests.rs");
 
     const BASE: &str = "1111111111111111111111111111111111111111";
     const HEAD: &str = "2222222222222222222222222222222222222222";
