@@ -19,6 +19,36 @@ enum RecordedAttempt<'a> {
 }
 
 impl CheckBatch<'_> {
+    fn append_cached_candidate_intent(
+        &self,
+        journal: &mut Journal,
+        lane: usize,
+        policy: &Value,
+        borrowed: Option<(&str, TimeoutRetry)>,
+        managed: bool,
+    ) -> Result<String> {
+        if !managed {
+            return self.append_candidate_intent(journal, lane, policy, borrowed);
+        }
+        let id = borrowed.map_or_else(
+            || format!("{:032x}", rand::random::<u128>()),
+            |(id, _)| id.to_string(),
+        );
+        let mut event = json!({ "kind": "intent", "step": self.step, "round": self.round, "attempt": self.attempt,
+            "effect": "run checks", "digest": sha256_hex(self.tree), "tree": self.tree, "head": self.head,
+            "workspaceId": id, "checkPolicy": policy, "policyDigest": sha256_hex(policy.to_string()),
+            "logs": self.logs.display().to_string(), "cargoTargetPolicy": MANAGED_CARGO_POLICY });
+        if let Some((_, retry)) = borrowed {
+            event["timeoutRetry"] = json!({ "originAttempt": retry.origin_attempt, "originDoneSeq": retry.origin_done_seq,
+                "questionSeq": retry.question_seq, "answerSeq": retry.answer_seq });
+        }
+        if lane > 1 {
+            event["workspaceSlot"] = json!(lane);
+        }
+        journal.append(event)?;
+        Ok(id)
+    }
+
     pub fn run_preparation_admitted(
         &self,
         journal: &mut Journal,
@@ -94,6 +124,7 @@ impl CheckBatch<'_> {
             &groups,
             &[],
             &mut evidence,
+            false,
         )?;
         if let Err(error) = slot.record_settled_use(&bound, None) {
             let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": workspace_lane, "error": error.to_string() });
@@ -192,7 +223,34 @@ impl CheckBatch<'_> {
         export: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
         self.run_admitted_inner(
-            home, journal, paths, cache, plan, additional, selected, None, export,
+            home, journal, paths, cache, plan, additional, selected, None, None, export,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_candidate_admitted(
+        &self,
+        home: &Path,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        cache: &[String],
+        plan: &Plan,
+        selected: &[TimedCheck],
+        policy_digest: &str,
+        retry: Option<TimeoutRetry>,
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
+        self.run_admitted_inner(
+            home,
+            journal,
+            paths,
+            cache,
+            Some(plan),
+            (&[], &[]),
+            selected,
+            None,
+            Some((policy_digest, retry)),
+            export,
         )
     }
 
@@ -220,6 +278,7 @@ impl CheckBatch<'_> {
             additional,
             selected,
             Some((dirs, nested, setting, Some(per_slot))),
+            None,
             export,
         )
     }
@@ -248,6 +307,7 @@ impl CheckBatch<'_> {
             additional,
             selected,
             Some((dirs, nested, setting, None)),
+            None,
             export,
         )
     }
@@ -263,18 +323,65 @@ impl CheckBatch<'_> {
         additional: (&[String], &[String]),
         selected: &[TimedCheck],
         selection: Option<AdmissionSelection<'_>>,
+        candidate: Option<(&str, Option<TimeoutRetry>)>,
         export: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
+        let commands: Vec<String> = selected.iter().map(|check| check.cmd.clone()).collect();
+        let groups = self.command_groups(
+            AdditionalChecks {
+                setup: additional.0,
+                full: additional.1,
+            },
+            &commands,
+        );
+        let policy = candidate.map(|(digest, _)| self.candidate_policy(&groups, selected, digest));
+        let retry = candidate.and_then(|(_, retry)| retry);
+        let origin = if let (Some(policy), Some(retry)) = (&policy, retry) {
+            match self.retry_origin(journal, policy, retry, &groups, selected) {
+                Ok(origin) => Some(origin),
+                Err(reason) => return Ok((CheckOutcome::Unknown(reason), None)),
+            }
+        } else {
+            None
+        };
         let legacy_required = plan.is_some_and(Plan::requires_legacy_check_paths)
             || (plan.is_none() && self.environment.extra.is_some());
-        let (request, workspace_id, invalid, recorded_dedicated) =
-            match recorded_attempt(journal, self.step, self.attempt, self.tree) {
+        let recorded = recorded_attempt(journal, self.step, self.attempt, self.tree);
+        let (request, workspace_id, invalid, recorded_dedicated) = if let Some(retry) = retry {
+            let RecordedAttempt::Located {
+                lane,
+                workspace_id: Some(id),
+            } = recorded_attempt(journal, self.step, retry.origin_attempt, self.tree)
+            else {
+                return Ok((
+                    CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
+                    None,
+                ));
+            };
+            let matches_origin = match recorded {
+                RecordedAttempt::Absent => true,
+                RecordedAttempt::Located {
+                    lane: current,
+                    workspace_id,
+                } => current == lane && workspace_id == Some(id),
+                RecordedAttempt::Invalid(_) => false,
+            };
+            if !matches_origin || !crate::writer_guard::valid_identifier(id) {
+                return Ok((
+                    CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
+                    None,
+                ));
+            }
+            (Some(lane), Some(id.to_owned()), None, lane > 1)
+        } else {
+            match recorded {
                 RecordedAttempt::Absent => (legacy_required.then_some(1), None, None, false),
                 RecordedAttempt::Located { lane, workspace_id } => {
                     (Some(lane), workspace_id.map(str::to_string), None, lane > 1)
                 }
                 RecordedAttempt::Invalid(reason) => (Some(1), None, Some(reason), false),
-            };
+            }
+        };
         let acquired = match selection {
             Some((dirs, nested, setting, None)) => CheckSlot::acquire_production_selected_for(
                 home,
@@ -335,15 +442,63 @@ impl CheckBatch<'_> {
                 None,
             ));
         }
-        let commands: Vec<String> = selected.iter().map(|check| check.cmd.clone()).collect();
-        let groups = self.command_groups(
-            AdditionalChecks {
-                setup: additional.0,
-                full: additional.1,
-            },
-            &commands,
-        );
-        let mut evidence = match self.recover_inner(journal, &groups, selected) {
+        if let Some(policy) = &policy {
+            if journal.all("intent", self.step, self.attempt).len() > 1 {
+                return Ok((
+                    CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
+                    None,
+                ));
+            }
+            if let Some(intent) = journal.last("intent", self.step, self.attempt) {
+                let expected_retry = retry.map(|r| json!({ "originAttempt": r.origin_attempt, "originDoneSeq": r.origin_done_seq, "questionSeq": r.question_seq, "answerSeq": r.answer_seq }));
+                if intent["round"] != self.round
+                    || intent["effect"] != "run checks"
+                    || intent["digest"] != sha256_hex(self.tree)
+                    || intent["checkPolicy"] != *policy
+                    || intent["policyDigest"] != sha256_hex(policy.to_string())
+                    || intent["logs"] != self.logs.display().to_string()
+                    || intent.get("timeoutRetry") != expected_retry.as_ref()
+                    || retry.is_some_and(|r| {
+                        intent["seq"].as_u64().is_none_or(|seq| seq <= r.answer_seq)
+                    })
+                    || journal.events().iter().any(|event| {
+                        event["step"] == self.step
+                            && event["attempt"] == self.attempt
+                            && matches!(
+                                event["kind"].as_str(),
+                                Some("check started" | "check ended")
+                            )
+                            && event["seq"].as_u64() <= intent["seq"].as_u64()
+                    })
+                {
+                    return Ok((
+                        CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
+                        None,
+                    ));
+                }
+            } else if retry.is_some()
+                && journal.events().iter().any(|event| {
+                    event["step"] == self.step
+                        && event["attempt"] == self.attempt
+                        && matches!(
+                            event["kind"].as_str(),
+                            Some("check started" | "check ended")
+                        )
+                })
+            {
+                return Ok((
+                    CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
+                    None,
+                ));
+            }
+        }
+        let recovered = if let Some((_, origin_rows)) = &origin {
+            self.retry_recover(journal, &groups, selected, origin_rows)
+                .map(|(evidence, _)| evidence)
+        } else {
+            self.recover_inner(journal, &groups, selected)
+        };
+        let mut evidence = match recovered {
             Ok(evidence) => evidence,
             Err(reason) => return Ok((CheckOutcome::Unknown(reason), None)),
         };
@@ -362,7 +517,30 @@ impl CheckBatch<'_> {
                     None,
                 ));
             }
-            if !evidence.is_empty() {
+            if let Some(retry) = retry {
+                let id = workspace_id.as_deref().unwrap_or("");
+                if !bound.resume_checkout(id, self.tree).unwrap_or(false) {
+                    return Ok((
+                        CheckOutcome::Unknown(
+                            "Check timeout retry requires the original verification checkout."
+                                .into(),
+                        ),
+                        None,
+                    ));
+                }
+                if journal.last("intent", self.step, self.attempt).is_none() {
+                    let origin_managed = journal
+                        .last("intent", self.step, retry.origin_attempt)
+                        .is_some_and(|intent| intent["cargoTargetPolicy"] == MANAGED_CARGO_POLICY);
+                    self.append_cached_candidate_intent(
+                        journal,
+                        lane,
+                        policy.as_ref().expect("candidate policy"),
+                        Some((id, retry)),
+                        origin_managed,
+                    )?;
+                }
+            } else if !evidence.is_empty() {
                 let id = workspace_id.as_deref().unwrap_or("");
                 let matches = if lane > 1 && workspace_id.is_none() {
                     Ok(false)
@@ -435,10 +613,24 @@ impl CheckBatch<'_> {
             }
             let workspace;
             let mut prior_fence = None;
-            let reuse = if evidence.is_empty() {
+            let reuse = if retry.is_some() {
+                let id = workspace_id.as_deref().unwrap_or("");
+                workspace = json!({ "id": id, "tree": self.tree });
+                if let Some(target) = &cargo {
+                    prior_fence = target.warm_fence(bound.storage_base()?, &workspace)?;
+                }
+                cargo.is_some()
+            } else if evidence.is_empty() {
                 let id = match workspace_id.as_deref() {
                     Some(id) => id.to_string(),
                     None if recorded.is_some() => self.append_intent(journal, lane)?,
+                    None if policy.is_some() => self.append_cached_candidate_intent(
+                        journal,
+                        lane,
+                        policy.as_ref().expect("candidate policy"),
+                        None,
+                        managed,
+                    )?,
                     None => self.append_intent_with_cargo(
                         journal,
                         lane,
@@ -475,25 +667,56 @@ impl CheckBatch<'_> {
             }
             bound.activate_persistent_cache(&workspace)?;
             let started_at = SystemTime::now();
-            self.run_pending(
-                &mut slot,
-                journal,
-                &checkout,
-                bound.check_root(),
-                &environment,
-                budget,
-                &groups,
-                selected,
-                &mut evidence,
-            )?;
+            if let Some((_, origin_rows)) = &origin {
+                loop {
+                    let (recovered, pending) =
+                        match self.retry_recover(journal, &groups, selected, origin_rows) {
+                            Ok(value) => value,
+                            Err(reason) => return Ok((CheckOutcome::Unknown(reason), None)),
+                        };
+                    evidence = recovered;
+                    if !pending {
+                        break;
+                    }
+                    self.run_pending(
+                        &mut slot,
+                        journal,
+                        &checkout,
+                        bound.check_root(),
+                        &environment,
+                        budget,
+                        &groups,
+                        selected,
+                        &mut evidence,
+                        true,
+                    )?;
+                }
+            } else {
+                self.run_pending(
+                    &mut slot,
+                    journal,
+                    &checkout,
+                    bound.check_root(),
+                    &environment,
+                    budget,
+                    &groups,
+                    selected,
+                    &mut evidence,
+                    false,
+                )?;
+            }
             let finished_at = SystemTime::now();
-            let durable = self
-                .recover_inner(journal, &groups, selected)
-                .is_ok_and(|recovered| {
-                    recovered == evidence
-                        && next_combined(&groups, &recovered).is_none()
-                        && passed(&recovered)
-                });
+            let durable = (if let Some((_, origin_rows)) = &origin {
+                self.retry_recover(journal, &groups, selected, origin_rows)
+                    .map(|(rows, _)| rows)
+            } else {
+                self.recover_inner(journal, &groups, selected)
+            })
+            .is_ok_and(|recovered| {
+                recovered == evidence
+                    && next_combined(&groups, &recovered).is_none()
+                    && passed(&recovered)
+            });
             if durable {
                 let maintenance = (|| -> Result<()> {
                     if let Some(target) = &cargo {
@@ -524,8 +747,10 @@ impl CheckBatch<'_> {
                 let _ = journal.write_value("check-workspace-usage-note.json", &note);
             }
         }
-        slot.annotate_damage(&mut evidence);
-        if pending {
+        if retry.is_none() {
+            slot.annotate_damage(&mut evidence);
+        }
+        if pending || retry.is_some() {
             slot.release_and_sweep_selected(
                 journal,
                 paths,

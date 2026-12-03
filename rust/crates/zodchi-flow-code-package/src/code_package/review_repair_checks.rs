@@ -483,6 +483,7 @@ pub(super) enum CheckTarget<'a> {
     Legacy(Option<&'a str>),
     Draft(&'a str),
     Repair { tree: &'a str, mode: RrCheckMode },
+    Ordinary { retry: Option<checks::TimeoutRetry> },
 }
 
 impl Run {
@@ -492,13 +493,15 @@ impl Run {
         round: u32,
         target: CheckTarget<'_>,
     ) -> Step<Value> {
-        let (full_tree, draft_tree, repair_tree, repair_mode) = match target {
-            CheckTarget::Legacy(tree) => (tree, None, None, None),
-            CheckTarget::Draft(tree) => (None, Some(tree), None, None),
-            CheckTarget::Repair { tree, mode } => (None, None, Some(tree), Some(mode)),
+        let (full_tree, draft_tree, repair_tree, repair_mode, ordinary) = match target {
+            CheckTarget::Legacy(tree) => (tree, None, None, None, None),
+            CheckTarget::Draft(tree) => (None, Some(tree), None, None, None),
+            CheckTarget::Repair { tree, mode } => (None, None, Some(tree), Some(mode), None),
+            CheckTarget::Ordinary { retry } => (None, None, None, None, Some(retry)),
         };
         self.step = step.to_string();
-        if let Some(d) = self.done(step) {
+        let saved_done = self.done(step);
+        if let Some(d) = saved_done.clone().filter(|_| ordinary.flatten().is_none()) {
             if self.levels.is_some() && d["refused"] != "protected" {
                 let selected = self.integration_plan(step, round, d["tree"].as_str().unwrap_or(""));
                 let (plan, commands) = self.infra(step, selected)?;
@@ -620,7 +623,24 @@ impl Run {
             return self.infra(step, fail("Missing completed repair checks."));
         }
         let scratch = self.journal.file("tmp");
-        let tree = if let Some(tree) = repair_tree.or(draft_tree) {
+        let tree = if let Some(retry) = ordinary.flatten() {
+            let origin = self.journal.events().iter().find(|event| {
+                event["seq"] == retry.origin_done_seq
+                    && event["kind"] == "done"
+                    && event["step"] == step
+            });
+            let Some(tree) = origin
+                .and_then(|event| event["result"]["tree"].as_str())
+                .map(str::to_owned)
+            else {
+                return self.infra(step, fail("Check timeout retry evidence is inconsistent."));
+            };
+            let resolved = self.git.rev(&format!("{tree}^{{tree}}"));
+            if self.infra(step, resolved)? != tree {
+                return self.infra(step, fail("Check timeout retry evidence is inconsistent."));
+            }
+            tree
+        } else if let Some(tree) = repair_tree.or(draft_tree) {
             tree.to_string()
         } else {
             match full_tree {
@@ -645,6 +665,9 @@ impl Run {
             .map(|(_, p)| p)
             .collect();
         if !protected.is_empty() {
+            if ordinary.flatten().is_some() {
+                return self.infra(step, fail("Check timeout retry evidence is inconsistent."));
+            }
             if repair_mode == Some(RrCheckMode::Resume) {
                 return self.infra(step, fail("Pending repair checks cannot be refused."));
             }
@@ -692,8 +715,12 @@ impl Run {
                     plan,
                 );
                 let selected = self.infra(step, selected)?;
-                let pinned =
-                    check_loop::named_loop::pin(&mut self.journal, step, selected.as_ref(), true);
+                let pinned = check_loop::named_loop::pin(
+                    &mut self.journal,
+                    step,
+                    selected.as_ref(),
+                    ordinary.flatten().is_none(),
+                );
                 self.infra(step, pinned)?;
                 selected
             } else {
@@ -717,6 +744,9 @@ impl Run {
                 || pre_review.as_ref().is_some_and(|p| !p.checks.is_empty())
         };
         if !has_commands {
+            if ordinary.flatten().is_some() {
+                return self.infra(step, fail("Check timeout retry evidence is inconsistent."));
+            }
             if repair_mode == Some(RrCheckMode::Resume) {
                 return self.infra(step, fail("Pending repair checks have no commands."));
             }
@@ -778,23 +808,76 @@ impl Run {
                 ),
             },
         };
-        let run = batch.run_admitted(
-            &self.cfg.home,
-            &mut self.journal,
-            &self.check_paths,
-            &self.verify_plan.project().cache,
-            Some(&self.verify_plan),
-            (&[], &[]),
-            pre_review
-                .as_ref()
-                .map_or(&[][..], |selection| selection.checks.as_slice()),
-            |staging| self.git.checkout_for_checks(&tree, staging),
-        );
+        let legacy_attempt = ordinary == Some(None)
+            && matches!(self.journal.all("intent", step, attempt).as_slice(), [intent]
+                if ["checkPolicy", "policyDigest", "logs", "timeoutRetry"]
+                    .iter()
+                    .all(|field| intent.get(*field).is_none()));
+        let policy_digest = ordinary.filter(|_| !legacy_attempt).map(|_| {
+            let plans: Vec<_> = self
+                .journal
+                .events()
+                .iter()
+                .filter(|event| {
+                    event["step"] == step
+                        && matches!(
+                            event["kind"].as_str(),
+                            Some("integration plan" | "pre-review plan" | "named loop plan")
+                        )
+                })
+                .cloned()
+                .collect();
+            sha256_hex(
+                json!([
+                    "ordinary candidate",
+                    self.project.is_some(),
+                    self.args.wave,
+                    self.verify_plan.to_json(),
+                    plans,
+                    named.as_ref().map(|selection| &selection.event)
+                ])
+                .to_string(),
+            )
+        });
+        let run = if let Some(policy_digest) = &policy_digest {
+            batch.run_candidate_admitted(
+                &self.cfg.home,
+                &mut self.journal,
+                &self.check_paths,
+                &self.verify_plan.project().cache,
+                &self.verify_plan,
+                pre_review
+                    .as_ref()
+                    .map_or(&[][..], |selection| selection.checks.as_slice()),
+                policy_digest,
+                ordinary.flatten(),
+                |staging| self.git.checkout_for_checks(&tree, staging),
+            )
+        } else {
+            batch.run_admitted(
+                &self.cfg.home,
+                &mut self.journal,
+                &self.check_paths,
+                &self.verify_plan.project().cache,
+                Some(&self.verify_plan),
+                (&[], &[]),
+                pre_review
+                    .as_ref()
+                    .map_or(&[][..], |selection| selection.checks.as_slice()),
+                |staging| self.git.checkout_for_checks(&tree, staging),
+            )
+        };
         let (outcome, _) = self.infra(step, run)?;
         let (checkout, evidence) = match outcome {
             checks::CheckOutcome::Finished { checkout, evidence } => (checkout, evidence),
             checks::CheckOutcome::Unknown(why) => {
                 self.halt_infra(step, format!("unknown outcome at {step}"), why);
+                if ordinary.flatten().is_some() {
+                    self.out.insert(
+                        "next".into(),
+                        json!("Recover the original evidence and resume the answered attempt, or close the run."),
+                    );
+                }
                 return Err(Halt);
             }
         };
@@ -816,18 +899,41 @@ impl Run {
             };
             result["integration"] = json!({ "status": status, "plan": plan, "evidence": receipts });
         }
-        if let Some(selected) = &named {
-            check_loop::named_loop::complete(
-                self,
-                selected,
-                attempt,
-                &logs,
-                legacy_count,
-                &mut result,
-            )?;
+        if let Some(saved) = saved_done {
+            if let Some(selected) = &named {
+                let valid = check_loop::named_loop::validate_completed(
+                    self,
+                    step,
+                    selected,
+                    legacy_count,
+                    &saved,
+                );
+                if valid.is_err() {
+                    return self.infra(step, fail("Check timeout retry evidence is inconsistent."));
+                }
+                // Batch replay checked the parent rows. The named-loop validator checked
+                // the remaining rows and the combined verdict against the child receipt.
+                result["evidence"] = saved["evidence"].clone();
+                result["ok"] = saved["ok"].clone();
+                result["namedLoop"] = saved["namedLoop"].clone();
+            }
+            if saved != result {
+                return self.infra(step, fail("Check timeout retry evidence is inconsistent."));
+            }
+        } else {
+            if let Some(selected) = &named {
+                check_loop::named_loop::complete(
+                    self,
+                    selected,
+                    attempt,
+                    &logs,
+                    legacy_count,
+                    &mut result,
+                )?;
+            }
+            let r = self.record_done(step, round, result.clone());
+            self.infra(step, r)?;
         }
-        let r = self.record_done(step, round, result.clone());
-        self.infra(step, r)?;
         cut(step);
         Ok(result)
     }

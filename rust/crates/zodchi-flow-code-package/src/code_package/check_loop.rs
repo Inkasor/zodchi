@@ -2,6 +2,7 @@ use super::*;
 use std::path::PathBuf;
 
 pub(super) mod named_loop;
+pub(super) mod timeout_retry;
 
 fn rust_test_failure_note(row: &Value) -> Option<&str> {
     if row["exitCode"] != 1 || row["processExitCode"] != 0 {
@@ -599,7 +600,7 @@ impl Run {
         } else {
             format!("privacy {n}.{privacy_cycle} checks")
         };
-        let mut res = self.run_checks(&checks_step, n, None)?;
+        let mut res = self.run_ordinary_checks(&checks_step, n, privacy_cycle)?;
         let grants: Vec<Value> = self
             .journal
             .events()
@@ -759,7 +760,7 @@ impl Run {
             }
             self.apply_step(&format!("apply {step}"), n, &fix)?;
             self.set_changed();
-            let next = self.run_checks(&format!("{checks_step}.{f}"), n, None)?;
+            let next = self.run_ordinary_checks(&check_name, n, privacy_cycle)?;
             if next["ok"] != true {
                 history.push((Some(step.clone()), next.clone()));
             }
@@ -879,7 +880,8 @@ impl Run {
                     self.apply_step(&format!("apply {expert_step}"), n, &expert)?;
                     self.set_changed();
                 }
-                res = self.run_checks(&format!("{checks_step}.expert"), n, None)?;
+                res =
+                    self.run_ordinary_checks(&format!("{checks_step}.expert"), n, privacy_cycle)?;
                 expert_used = true;
             }
         }

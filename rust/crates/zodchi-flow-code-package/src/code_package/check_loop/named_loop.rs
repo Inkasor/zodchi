@@ -66,6 +66,126 @@ fn legacy_result_matches(raw: &Value, result: &Value) -> bool {
     &annotated == result
 }
 
+fn legacy_row_has_receipt(
+    events: &[Value],
+    step: &str,
+    tree: &Value,
+    attempt: u32,
+    index: usize,
+    row: &Value,
+) -> bool {
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["kind"] == "check ended"
+                && event["step"] == step
+                && event["attempt"] == attempt
+                && event["commandIndex"] == index + 1
+        })
+        .collect();
+    if let [end] = ends.as_slice() {
+        let starts: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["kind"] == "check started"
+                    && event["step"] == step
+                    && event["attempt"] == attempt
+                    && event["commandIndex"] == index + 1
+            })
+            .collect();
+        let paired = if end["pid"].is_null() {
+            starts.is_empty()
+        } else if let [start] = starts.as_slice() {
+            start["pid"] == end["pid"]
+                && start["tree"] == *tree
+                && start["seq"]
+                    .as_u64()
+                    .zip(end["seq"].as_u64())
+                    .is_some_and(|(a, b)| a < b)
+        } else {
+            false
+        };
+        return paired && end["tree"] == *tree && legacy_result_matches(&end["result"], row);
+    }
+    if !ends.is_empty() || row["exitCode"] != 0 {
+        return false;
+    }
+    let intents: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["kind"] == "intent" && event["step"] == step && event["attempt"] == attempt
+        })
+        .collect();
+    let [intent] = intents.as_slice() else {
+        return false;
+    };
+    let retry = &intent["timeoutRetry"];
+    let Some(origin_attempt) = retry["originAttempt"]
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+    else {
+        return false;
+    };
+    if origin_attempt.checked_add(1) != Some(attempt) || intent["tree"] != *tree {
+        return false;
+    }
+    let find = |seq: &Value| {
+        let mut found = events.iter().filter(|event| event["seq"] == *seq);
+        let event = found.next()?;
+        found.next().is_none().then_some(event)
+    };
+    let Some(done) = find(&retry["originDoneSeq"]) else {
+        return false;
+    };
+    let Some(wait) = find(&retry["questionSeq"]) else {
+        return false;
+    };
+    let Some(answer) = find(&retry["answerSeq"]) else {
+        return false;
+    };
+    let origin_intents: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["kind"] == "intent" && event["step"] == step && event["attempt"] == origin_attempt
+        })
+        .collect();
+    let [origin_intent] = origin_intents.as_slice() else {
+        return false;
+    };
+    let seq = |event: &Value| event["seq"].as_u64().unwrap_or(0);
+    if done["kind"] != "done"
+        || done["step"] != step
+        || done["attempt"] != origin_attempt
+        || done["result"]["tree"] != *tree
+        || done["result"]["evidence"].get(index) != Some(row)
+        || wait["kind"] != "waiting"
+        || wait["reason"] != "check timeout"
+        || wait["step"] != step
+        || wait["tree"] != *tree
+        || wait["originAttempt"] != origin_attempt
+        || wait["originDoneSeq"] != done["seq"]
+        || answer["kind"] != "rerun"
+        || answer["answerType"] != "check timeout"
+        || answer["ownerAnswer"] != "retry"
+        || answer["step"] != step
+        || answer["questionSeq"] != wait["seq"]
+        || answer["originDoneSeq"] != done["seq"]
+        || answer["originAttempt"] != origin_attempt
+        || answer["tree"] != *tree
+        || wait["policyDigest"] != intent["policyDigest"]
+        || answer["policyDigest"] != intent["policyDigest"]
+        || origin_intent["policyDigest"] != intent["policyDigest"]
+        || origin_intent["workspaceId"] != intent["workspaceId"]
+        || origin_intent["workspaceSlot"] != intent["workspaceSlot"]
+        || !valid_workspace(intent)
+        || !valid_workspace(origin_intent)
+        || !(seq(done) < seq(wait) && seq(wait) < seq(answer) && seq(answer) < seq(intent))
+    {
+        return false;
+    }
+    legacy_row_has_receipt(events, step, tree, origin_attempt, index, row)
+}
+
 fn legacy_matches(
     run: &Run,
     step: &str,
@@ -120,28 +240,38 @@ fn legacy_matches(
     {
         return Ok(false);
     }
-    let ends: Vec<_> = run
-        .journal
-        .events()
+    let mut previous = 0;
+    for end in run.journal.events().iter().filter(|event| {
+        event["kind"] == "check ended" && event["step"] == step && event["attempt"] == attempt
+    }) {
+        let Some(index) = end["commandIndex"].as_u64() else {
+            return Ok(false);
+        };
+        if index <= previous || index > evidence.len() as u64 {
+            return Ok(false);
+        }
+        previous = index;
+    }
+    Ok(evidence
         .iter()
-        .filter(|event| {
-            event["kind"] == "check ended" && event["step"] == step && event["attempt"] == attempt
-        })
-        .collect();
-    Ok(ends.len() == evidence.len()
-        && evidence.iter().zip(expected).zip(ends).enumerate().all(
-            |(index, ((row, (source, command, check)), event))| {
-                row["source"] == source
-                    && row["command"] == command
-                    && row.get("exitCode").is_some()
-                    && check.is_none_or(|check| {
-                        row["checkId"] == check.id && row["timeoutSec"] == check.timeout_sec
-                    })
-                    && event["commandIndex"] == index + 1
-                    && event["tree"] == selected.event["tree"]
-                    && legacy_result_matches(&event["result"], row)
-            },
-        ))
+        .zip(expected)
+        .enumerate()
+        .all(|(index, (row, (source, command, check)))| {
+            row["source"] == source
+                && row["command"] == command
+                && row.get("exitCode").is_some()
+                && check.is_none_or(|check| {
+                    row["checkId"] == check.id && row["timeoutSec"] == check.timeout_sec
+                })
+                && legacy_row_has_receipt(
+                    run.journal.events(),
+                    step,
+                    &selected.event["tree"],
+                    attempt,
+                    index,
+                    row,
+                )
+        }))
 }
 
 fn child_logs(run: &Run, step: &str, attempt: u32) -> PathBuf {

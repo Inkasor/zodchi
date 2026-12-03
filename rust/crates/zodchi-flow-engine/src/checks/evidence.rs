@@ -1,6 +1,20 @@
 use super::*;
 
 impl CommandExit {
+    pub(super) fn observed_evidence(
+        &self,
+        cmd: &str,
+        source: &str,
+        log: &Path,
+        timed_out: bool,
+    ) -> Value {
+        let mut result = self.evidence(cmd, source, log);
+        if timed_out {
+            result["runnerOutcome"] = json!("timeout");
+        }
+        result
+    }
+
     pub(super) fn evidence(&self, cmd: &str, source: &str, log: &Path) -> Value {
         let mut result = json!({ "command": cmd, "source": source, "exitCode": self.code, "log": log.display().to_string(),
             "ms": self.ms, "note": self.note });
@@ -9,6 +23,11 @@ impl CommandExit {
         }
         result
     }
+}
+
+/// Reports only a settled deadline observation made by the runner.
+pub fn command_timed_out(item: &Value) -> bool {
+    item["runnerOutcome"] == "timeout" && item.get("exitCode") == Some(&Value::Null)
 }
 
 /// Interpret the runner's receipt, including older receipts that record failures in the note.

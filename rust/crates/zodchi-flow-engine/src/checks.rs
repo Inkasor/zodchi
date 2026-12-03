@@ -7,12 +7,8 @@
 //! network and read what the user can read. Recorded in docs/flow.md.
 
 mod batch;
-pub use self::batch::{TimedCheck, PRE_REVIEW_SOURCE};
+pub use self::batch::{TimedCheck, TimeoutRetry, PRE_REVIEW_SOURCE};
 mod checkout;
-/// Reports whether the check was stopped at its time limit.
-pub fn command_timed_out(_row: &serde_json::Value) -> bool {
-    false
-}
 mod evidence;
 mod output;
 mod runner;
@@ -23,7 +19,7 @@ mod workspace;
 #[cfg(test)]
 use self::checkout::*;
 pub(crate) use self::checkout::{clear_repo_check_stage, is_check_stage, is_repo_check_stage};
-pub use self::evidence::{command_failure, name, passed, result};
+pub use self::evidence::{command_failure, command_timed_out, name, passed, result};
 pub(crate) use self::output::credential_url;
 use self::output::*;
 pub use self::output::{credential_line, review_output, sanitize, screen_paths, tail};
@@ -807,7 +803,8 @@ mod tests {
                 Some(&dir),
                 |_, _| Ok(()),
             )
-            .unwrap();
+            .unwrap()
+            .0;
             assert_eq!(exit.code, Some(0), "{}", exit.note);
             let output = fs::read_to_string(log).unwrap();
             let mut lines = output.lines();
@@ -1439,7 +1436,8 @@ mod tests {
             Some(&dir),
             |_, _| Ok(()),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(
             exit.code,
             Some(0),
@@ -1500,7 +1498,8 @@ mod tests {
                 None,
                 |_, _| Ok(()),
             )
-            .unwrap();
+            .unwrap()
+            .0;
             assert_eq!(
                 exit.code,
                 Some(0),

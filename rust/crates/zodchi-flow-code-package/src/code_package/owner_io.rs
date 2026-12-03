@@ -1,3 +1,4 @@
+use super::check_loop::timeout_retry::CHECK_TIMEOUT;
 #[cfg(test)]
 pub(in crate::code_package) use super::review_rounds::review_repair_round_policy::rr_owner_effect;
 use super::*;
@@ -113,6 +114,33 @@ pub(super) fn resume_command(id: &str) -> String {
 }
 
 pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+    if waiting["reason"] == CHECK_TIMEOUT {
+        return Some(AnswerForm {
+            choices: vec![Choice {
+                name: "retry".into(),
+                description: "Retry the timed-out checks".into(),
+                argument: None,
+                fields: vec![],
+            }],
+            command: vec![
+                "zodchi".into(),
+                "flow".into(),
+                "reply".into(),
+                id.into(),
+                "--file".into(),
+                "<answer.txt>".into(),
+            ],
+            flags: vec![],
+            close_command: Some(vec![
+                "zodchi".into(),
+                "flow".into(),
+                "close".into(),
+                id.into(),
+                "--reason".into(),
+                "<text>".into(),
+            ]),
+        });
+    }
     if let Some(form) = super::launch::starting_check::choice(id, waiting) {
         return Some(form);
     }
@@ -310,6 +338,9 @@ pub(super) fn answer_form(
             .collect();
         let mut rendered = form.render(max_chars, max_bytes);
         rendered["options"] = json!(options);
+        if waiting["reason"] == CHECK_TIMEOUT {
+            rendered["resumeCommand"] = json!(resume_command(id));
+        }
         if waiting["reason"] == CHECK_FIX_LIMIT && waiting["expertUsed"] == true {
             rendered["template"] =
                 json!("The expert fix also failed. Close or redefine the package.");
@@ -385,6 +416,19 @@ fn handle_reply_inner(
     let last = journal::last_state_event(&events);
     let wait = last.filter(|event| event["kind"] == "waiting");
     let boundary = reply_boundary(run, &events, last);
+    if last.is_some_and(|event| event["kind"] == "rerun" && event["answerType"] == CHECK_TIMEOUT) {
+        return fail("This check timeout already has a retry answer.");
+    }
+    if last.is_some_and(|event| {
+        event["kind"] == "stop"
+            && events.iter().rev().any(|answer| {
+                answer["kind"] == "rerun"
+                    && answer["answerType"] == CHECK_TIMEOUT
+                    && answer["step"] == event["step"]
+            })
+    }) {
+        return fail("This check timeout already has a retry answer.");
+    }
     if !matches!(boundary, ReplyBoundary::Legacy) {
         check_repair_reply_open(journal, id, input)?;
     }
@@ -417,6 +461,53 @@ fn handle_reply_inner(
             check_repair_reply_open(journal, id, input)?;
         }
         return super::launch::starting_check::proceed(journal, &reply, input, context, waiting);
+    }
+    if let Some(waiting) = wait.filter(|event| event["reason"] == CHECK_TIMEOUT) {
+        check_repair_reply_open(journal, id, input)?;
+        if reply.allow_files.is_some()
+            || reply.answered.is_some()
+            || reply.no_new_decisions
+            || !context.is_empty()
+        {
+            return fail("Reply needs retry in the answer file.");
+        }
+        let file = reply
+            .file
+            .ok_or_else(|| GatewayError("Reply needs retry in the answer file.".into()))?;
+        let raw = (input.read_input)(file, false)?;
+        if raw.len() > input.max_bytes
+            || raw.chars().count() > input.max_chars
+            || raw.contains('\0')
+        {
+            return fail("Reply needs an answer within the input limits and without NUL.");
+        }
+        let form = choice_form(id, run, waiting).expect("timeout choice form");
+        let parsed = form
+            .parse(raw.trim().as_bytes(), input.max_chars, input.max_bytes)
+            .map_err(|_| GatewayError("Reply needs retry in the answer file.".into()))?;
+        if parsed.choice != "retry" {
+            return fail("Reply needs retry in the answer file.");
+        }
+        journal.load()?;
+        if journal.events().iter().any(|event| {
+            event["kind"] == "rerun"
+                && event["answerType"] == CHECK_TIMEOUT
+                && event["questionSeq"] == waiting["seq"]
+        }) {
+            return fail("This check timeout already has a retry answer.");
+        }
+        if !journal::last_state_event(journal.events()).is_some_and(|event| {
+            event["kind"] == "waiting"
+                && event["reason"] == CHECK_TIMEOUT
+                && event["seq"] == waiting["seq"]
+        }) {
+            return fail("Check timeout retry evidence is inconsistent.");
+        }
+        let event = json!({ "kind": "rerun", "answerType": CHECK_TIMEOUT, "ownerAnswer": "retry", "step": waiting["step"], "round": waiting["round"], "privacyCycle": waiting["privacyCycle"], "originAttempt": waiting["originAttempt"], "tree": waiting["tree"], "originDoneSeq": waiting["originDoneSeq"], "policyDigest": waiting["policyDigest"], "questionSeq": waiting["seq"] });
+        let mut result = (input.record_answer)(journal, id, event, None)?;
+        result.result["answeredQuestions"] = json!([1]);
+        result.result["resumeCommand"] = json!(resume_command(id));
+        return Ok(result);
     }
     if !context.is_empty() && reply.file.is_none() {
         return fail("Reply needs --file <answer.txt> when using --context.");

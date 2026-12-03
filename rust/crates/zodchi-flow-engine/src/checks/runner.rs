@@ -402,7 +402,7 @@ pub(super) fn run_one(
     environment: &CommandEnvironment<'_>,
     descendant_dir: Option<&Path>,
     on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
-) -> Result<CommandExit> {
+) -> Result<(CommandExit, bool)> {
     run_one_inner(
         bash,
         cmd,
@@ -414,7 +414,7 @@ pub(super) fn run_one(
         None,
         on_start,
     )
-    .map(|(exit, _)| exit)
+    .map(|(exit, _, timed_out)| (exit, timed_out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,7 +431,7 @@ pub(super) fn run_one_for_batch(
     on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
 ) -> Result<(Option<u32>, Value)> {
     use std::io::Seek;
-    let (exit, file) = run_one_inner(
+    let (exit, file, timed_out) = run_one_inner(
         bash,
         cmd,
         cwd,
@@ -442,7 +442,7 @@ pub(super) fn run_one_for_batch(
         budget,
         on_start,
     )?;
-    let mut row = exit.evidence(cmd, source, log);
+    let mut row = exit.observed_evidence(cmd, source, log, timed_out);
     rust_test::inspect(&mut row, || {
         let mut file = file.ok_or_else(|| std::io::Error::other("no owned log"))?;
         file.rewind()?;
@@ -462,7 +462,7 @@ fn run_one_inner(
     descendant_dir: Option<&Path>,
     budget: Option<CheckCpuBudget>,
     on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
-) -> Result<(CommandExit, Option<File>)> {
+) -> Result<(CommandExit, Option<File>, bool)> {
     let started = Instant::now();
     let no_start = |note: String| {
         Ok((
@@ -471,6 +471,7 @@ fn run_one_inner(
                 ..CommandExit::default()
             },
             None,
+            false,
         ))
     };
     // Keep the new log open through settlement so a path replacement cannot redirect the excerpt.
@@ -546,23 +547,24 @@ fn run_one_inner(
             .map_err(|error| GatewayError(format!("Cannot open the check gate: {error}.")))
     });
     drop(stdin);
-    let (code, note, shell_ended) = if go.is_ok() {
+    let (code, note, shell_ended, timed_out) = if go.is_ok() {
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => break (status.code(), String::new(), true),
+                Ok(Some(status)) => break (status.code(), String::new(), true, false),
                 Ok(None) if started.elapsed() > limit => {
                     break (
                         None,
                         format!("stopped at its time limit of {} s", limit.as_secs()),
                         false,
+                        true,
                     )
                 }
                 Ok(None) => pause(100),
-                Err(e) => break (None, format!("waiting for it failed: {e}"), false),
+                Err(e) => break (None, format!("waiting for it failed: {e}"), false, false),
             }
         }
     } else {
-        (None, String::new(), false)
+        (None, String::new(), false, false)
     };
     #[cfg(windows)]
     {
@@ -605,6 +607,7 @@ fn run_one_inner(
             excerpt,
         },
         held,
+        timed_out,
     ))
 }
 
@@ -715,7 +718,7 @@ fn run_commands_with_descendant(
                 budget,
                 |pid, job| on(Phase::Started, pid, job),
             )
-            .map(|(exit, _)| exit)
+            .map(|(exit, _, timed_out)| (exit, timed_out))
         } else {
             run_one(
                 &bash,
@@ -728,7 +731,7 @@ fn run_commands_with_descendant(
                 |pid, job| on(Phase::Started, pid, job),
             )
         };
-        let exit = match exit {
+        let (exit, timed_out) = match exit {
             Ok(exit) => exit,
             Err(error) => {
                 // A failed start record leaves the gate closed. Keep the attempted command and its log in the evidence.
@@ -740,7 +743,7 @@ fn run_commands_with_descendant(
                 return (out, false);
             }
         };
-        out.push(exit.evidence(cmd, source, &log));
+        out.push(exit.observed_evidence(cmd, source, &log, timed_out));
         if exit
             .pid
             .is_some_and(|pid| on(Phase::Ended, pid, None).is_err())

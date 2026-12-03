@@ -1,4 +1,5 @@
 mod resume;
+mod timeout_retry;
 
 use super::*;
 
@@ -9,6 +10,14 @@ pub struct TimedCheck {
     pub id: String,
     pub cmd: String,
     pub timeout_sec: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimeoutRetry {
+    pub origin_attempt: u32,
+    pub origin_done_seq: u64,
+    pub question_seq: u64,
+    pub answer_seq: u64,
 }
 
 impl CheckBatch<'_> {
@@ -125,6 +134,7 @@ impl CheckBatch<'_> {
                 &groups,
                 selected,
                 &mut evidence,
+                false,
             )?;
         }
         slot.annotate_damage(&mut evidence);
@@ -172,6 +182,33 @@ impl CheckBatch<'_> {
         Ok(id)
     }
 
+    fn append_candidate_intent(
+        &self,
+        journal: &mut Journal,
+        lane: usize,
+        policy: &Value,
+        borrowed: Option<(&str, TimeoutRetry)>,
+    ) -> Result<String> {
+        let id = borrowed.map_or_else(
+            || format!("{:032x}", rand::random::<u128>()),
+            |(id, _)| id.to_string(),
+        );
+        let mut event = json!({ "kind": "intent", "step": self.step, "round": self.round, "attempt": self.attempt,
+            "effect": "run checks", "digest": sha256_hex(self.tree), "tree": self.tree, "head": self.head,
+            "workspaceId": id, "checkPolicy": policy, "policyDigest": sha256_hex(policy.to_string()),
+            "logs": self.logs.display().to_string() });
+        if let Some((_, retry)) = borrowed {
+            event["timeoutRetry"] = json!({ "originAttempt": retry.origin_attempt,
+                "originDoneSeq": retry.origin_done_seq, "questionSeq": retry.question_seq,
+                "answerSeq": retry.answer_seq });
+        }
+        if lane > 1 {
+            event["workspaceSlot"] = json!(lane);
+        }
+        journal.append(event)?;
+        Ok(id)
+    }
+
     fn export_pinned(
         &self,
         staging: &Path,
@@ -200,6 +237,7 @@ impl CheckBatch<'_> {
         groups: &[CommandGroup<'_>],
         selected: &[TimedCheck],
         evidence: &mut Vec<Value>,
+        single: bool,
     ) -> Result<()> {
         let step = self.step;
         let attempt = self.attempt;
@@ -238,6 +276,9 @@ impl CheckBatch<'_> {
             slot.record_end(journal, event)?;
             crate::boundary::cut(&format!("{step} {source} #{number}"));
             evidence.push(result);
+            if single {
+                break;
+            }
         }
         Ok(())
     }
