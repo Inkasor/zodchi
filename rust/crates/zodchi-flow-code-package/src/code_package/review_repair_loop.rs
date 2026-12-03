@@ -301,6 +301,104 @@ pub(super) fn dispatch_round_review(
     dispatch_repair_review(run, round.n, gap_cycle, round.candidate, tree, &bundle)
 }
 
+// Only a validated pin with no gateway history may be submitted for the first time.
+pub(in crate::code_package) fn resume_pinned_review_with(
+    journal: &mut Journal,
+    cfg: &super::super::Config,
+    git: &super::super::Git,
+    run_id: &str,
+    key: &RrReviewKey<'_>,
+    submit: impl FnOnce(
+        &mut Journal,
+        &super::super::Config,
+        super::super::gateway::Call<'_>,
+        super::super::gateway::exact::ExactRequest<'_>,
+        bool,
+    ) -> std::result::Result<Value, super::super::gateway::CallError>,
+) -> Result<RrReviewRecovery> {
+    use super::super::gateway;
+    use super::super::review_request::review_repair_request::{
+        repair_review_schema, review_repair_prepare::review_only_schema,
+    };
+    match rr_recover_review(journal, cfg, git, run_id, key)? {
+        RrReviewRecovery::NoIntent => {}
+        other => return Ok(other),
+    }
+    let full = format!("rr review {}.{}", key.round, key.gap_cycle);
+    let only = format!("rr review-only {}.{}", key.round, key.gap_cycle);
+    let pin = journal
+        .events()
+        .iter()
+        .find(|row| row["kind"] == "rr review pin" && (row["step"] == full || row["step"] == only))
+        .cloned()
+        .ok_or_else(|| GatewayError("Missing validated review pin.".into()))?;
+    let step = pin["step"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Missing review step.".into()))?;
+    let input = &pin["input"];
+    let path = input["request"]
+        .as_str()
+        .ok_or_else(|| GatewayError("Missing review request.".into()))?;
+    let body = journal
+        .read_value(path)
+        .ok_or_else(|| GatewayError("Missing review request.".into()))?;
+    let is_only = step == only;
+    let schema = if is_only {
+        review_only_schema()
+    } else {
+        repair_review_schema()
+    };
+    let call = gateway::Call {
+        id: run_id,
+        step,
+        round: key.round,
+        role: "reviewer",
+        pick: key.pick,
+        schema: &schema,
+        prompt: String::new(),
+        writer_workspace: None,
+    };
+    let exact = gateway::exact::ExactRequest {
+        key: input["key"].as_str().unwrap_or(""),
+        pin_seq: pin["seq"].as_u64().unwrap_or(0),
+        digest: input["requestDigest"].as_str().unwrap_or(""),
+        body: &body,
+    };
+    match submit(journal, cfg, call, exact, is_only) {
+        Ok(_) => rr_recover_review(journal, cfg, git, run_id, key),
+        Err(gateway::CallError::Stop { at, reason }) => {
+            Err(GatewayError(format!("Review stopped at {at}: {reason}")))
+        }
+        Err(gateway::CallError::Context { bytes }) => Err(GatewayError(format!(
+            "Review context rejected: {bytes} bytes."
+        ))),
+    }
+}
+
+fn resume_pinned_review(run: &mut Run, key: &RrReviewKey<'_>) -> Result<RrReviewRecovery> {
+    use super::super::gateway;
+    if gateway::exact::budget_exhausted(&run.journal, run.args.budget()) {
+        return Ok(RrReviewRecovery::Refused(
+            super::super::review_rounds::review_repair_review::recovery::RrReviewRecoveryRefusal::BudgetExhausted,
+        ));
+    }
+    resume_pinned_review_with(
+        &mut run.journal,
+        &run.cfg,
+        &run.git,
+        &run.id,
+        key,
+        |journal, cfg, call, exact, is_only| {
+            gateway::exact::submit_exact(journal, cfg, call, exact, |answer| {
+                if is_only && answer.get("repair") != Some(&Value::Null) {
+                    return Err("Review-only answer must have a null repair.".into());
+                }
+                parse_repair_review(answer).map(|_| ())
+            })
+        },
+    )
+}
+
 pub(in crate::code_package) fn repair_review_round(
     run: &mut Run,
     round: &ReviewRound<'_>,
@@ -323,6 +421,7 @@ pub(in crate::code_package) fn repair_review_round(
     let recovered = rr_recover_review(&mut run.journal, &run.cfg, &run.git, &run.id, &key);
     let response = match recovered {
         Ok(RrReviewRecovery::NoPin) => dispatch_round_review(run, round, gap_cycle, evidence),
+        Ok(RrReviewRecovery::NoIntent) => resume_pinned_review(run, &key),
         other => other,
     };
     let response = match response {
@@ -444,185 +543,8 @@ pub(super) fn recover_round_review(
     }
 }
 
-/// Construct the baseline from the validated review, retaining each original finding.
-pub(super) fn confirmation_ledger(
-    review: &RrReviewReceipt,
-    prior: Option<&Value>,
-    round: u32,
-) -> Result<(Value, Value)> {
-    let parsed = parse_repair_review(&review.answer).map_err(GatewayError)?;
-    let findings = parsed.answer()["findings"]
-        .as_array()
-        .ok_or_else(|| GatewayError("Missing repair findings.".into()))?;
-    let mut ledger = match prior {
-        Some(value)
-            if super::super::review_rounds::review_repair_ledger::validate_ledger(value, || {}) =>
-        {
-            value.as_object().expect("validated ledger").clone()
-        }
-        Some(_) => return Err(GatewayError("Invalid prior repair ledger.".into())),
-        None => serde_json::Map::new(),
-    };
-    for finding in findings {
-        let id = finding["id"]
-            .as_str()
-            .ok_or_else(|| GatewayError("Missing finding identity.".into()))?;
-        let must_fix = finding["severity"] == "important";
-        if let Some(previous) = ledger.get_mut(id) {
-            if previous["kind"] != if must_fix { "must_fix" } else { "follow_up" } {
-                return Err(GatewayError(
-                    "Repair finding conflicts with its prior identity.".into(),
-                ));
-            }
-            previous["finding"] = finding.clone();
-            previous["state"] = json!("open");
-            previous["history"]
-                .as_array_mut()
-                .expect("validated history")
-                .push(json!({"round": round, "state": "open", "evidence": null}));
-            continue;
-        }
-        ledger.insert(
-            id.to_string(),
-            json!({
-                "kind": if must_fix { "must_fix" } else { "follow_up" },
-                "state": "open", "finding": finding, "history": []
-            }),
-        );
-    }
-    let defects: Vec<Value> = ledger
-        .values()
-        .filter(|entry| entry["kind"] == "must_fix" && entry["state"] == "open")
-        .map(|entry| entry["finding"].clone())
-        .collect();
-    Ok((Value::Object(ledger), json!(defects)))
-}
-
-/// Assess only against the tree and claim that the review was bound to.
-pub(super) fn assess_repair(
-    run: &Run,
-    tree: &str,
-    review: &RrReviewReceipt,
-    screening_passed: bool,
-    size: SizeVerdict,
-) -> Result<(Decision, BTreeMap<String, bool>)> {
-    require_review_tree(&run.journal, review, tree)?;
-    let parsed = parse_repair_review(&review.answer).map_err(GatewayError)?;
-    let claimed: BTreeMap<_, _> = run
-        .claimed
-        .iter()
-        .map(|path| (path.clone(), protected_before_exceptions(&run.args, path)))
-        .collect();
-    if claimed.len() != run.claimed.len() {
-        return Err(GatewayError(
-            "Repair claim contains duplicate paths.".into(),
-        ));
-    }
-    let facts = rr_path_facts(&run.git, tree, &claimed)?;
-    let mut admission = parsed.admission(
-        &run.args.repo_norm,
-        &claimed,
-        &facts,
-        screening_passed,
-        size,
-    );
-    if admission.open_evidence_gap {
-        admission.open_evidence_gap = !review.answer["gaps"].as_array().is_some_and(|gaps| {
-            gaps.iter().all(|gap| {
-                gap["what"].as_str().is_some_and(|what| {
-                    let identity = super::super::review_rounds::gap_identity(what);
-                    run.gaps.iter().any(|existing| {
-                        existing.state == super::super::GapState::Accepted
-                            && super::super::review_rounds::gap_identity(&existing.evidence.what)
-                                == identity
-                    })
-                })
-            })
-        });
-    }
-    let decision = review_repair_plan::decide(admission);
-    Ok((decision, claimed))
-}
-
-/// An existing owner wait or expert authorization takes precedence over a new repair.
-pub(super) fn assess_round_repair(
-    run: &Run,
-    round: u32,
-    tree: &str,
-    review: &RrReviewReceipt,
-    screening_passed: bool,
-    size: SizeVerdict,
-) -> Result<Option<(Decision, BTreeMap<String, bool>)>> {
-    if round == 0
-        || round > run.args.rounds
-        || run
-            .gaps
-            .iter()
-            .any(|gap| gap.state == super::super::GapState::Open)
-        || run.journal.events().iter().any(|row| {
-            row["round"] == round
-                && ((row["kind"] == "waiting" && row["reason"] == super::super::REVIEW_ROUND_LIMIT)
-                    || (row["kind"] == "rerun"
-                        && row["answerType"] == super::super::REVIEW_ROUND_LIMIT))
-        })
-    {
-        return Ok(None);
-    }
-    let assessed = assess_repair(run, tree, review, screening_passed, size)?;
-    let prior_convergence = run.journal.events().iter().any(|row| {
-        row["kind"] == "waiting"
-            && row["reason"] == super::super::NOT_CONVERGING
-            && row["round"] == round
-    });
-    if prior_convergence && matches!(&assessed.0, Decision::Admit(_)) {
-        return Ok(None);
-    }
-    Ok(Some(assessed))
-}
-
-pub(super) fn pin_round_wait(run: &mut Run, pin: RrRoundPin<'_>) -> Result<()> {
-    if !pin.is_valid() {
-        return Err(GatewayError("Invalid repair owner candidate.".into()));
-    }
-    let step = format!("rr owner pin {}", pin.round);
-    let input = json!({"round": pin.round, "gapCycle": pin.gap_cycle,
-        "candidate": pin.candidate, "tree": pin.tree});
-    let rows: Vec<_> = run
-        .journal
-        .events()
-        .iter()
-        .filter(|row| row["step"] == step)
-        .collect();
-    if let Some(row) = rows.first() {
-        if rows.len() != 1
-            || row["kind"] != "rr owner pin"
-            || row["input"] != input
-            || row["digest"] != super::super::sha256_hex(input.to_string())
-        {
-            return Err(GatewayError(
-                "Repair owner candidate differs from its saved pin.".into(),
-            ));
-        }
-        return Ok(());
-    }
-    if run.journal.events().iter().any(|row| {
-        row["kind"] == "waiting"
-            && (row["reason"] == super::super::REVIEW_ROUND_LIMIT
-                || (row["reason"] == super::super::NOT_CONVERGING
-                    && row["step"]
-                        == format!("{} {}.repair", super::super::NOT_CONVERGING, pin.round)))
-            && row["round"] == pin.round
-    }) {
-        return Err(GatewayError(
-            "Repair owner question has no candidate pin.".into(),
-        ));
-    }
-    run.journal.append(
-        json!({"kind": "rr owner pin", "step": step, "round": pin.round,
-        "input": input, "digest": super::super::sha256_hex(input.to_string())}),
-    )?;
-    Ok(())
-}
+// Construct the baseline from the validated review, retaining each original finding.
+super::super::review_repair_episode::rr_loop_assessment_items!();
 
 pub(super) fn validate_convergence_owner(
     run: &Run,

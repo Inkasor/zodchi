@@ -202,336 +202,7 @@ fn verify_commit(git: &Git, commit: &str, parent: &str, tree: &str) -> Result<()
     Ok(())
 }
 
-struct RecordedAdvance {
-    parent: String,
-    commit: String,
-    marker: String,
-    done_seq: u64,
-}
-
-fn recorded_advance(
-    git: &Git,
-    journal: &Journal,
-    branch: &str,
-    row: &Value,
-    label: &str,
-    run_id: &str,
-) -> Result<RecordedAdvance> {
-    let round = row["round"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| GatewayError("Invalid later commit round.".into()))?;
-    let step = row["step"]
-        .as_str()
-        .ok_or_else(|| GatewayError("Invalid later commit step.".into()))?;
-    let parent = row["result"]["parent"]
-        .as_str()
-        .ok_or_else(|| GatewayError("Missing later commit parent.".into()))?;
-    let commit = row["result"]["commit"]
-        .as_str()
-        .ok_or_else(|| GatewayError("Missing later commit.".into()))?;
-    let tree = row["result"]["tree"]
-        .as_str()
-        .ok_or_else(|| GatewayError("Missing later commit tree.".into()))?;
-    let intents: Vec<_> = journal
-        .events()
-        .iter()
-        .filter(|event| {
-            event["kind"] == "intent"
-                && event["step"] == step
-                && event["round"] == round
-                && event["attempt"] == row["attempt"]
-                && seq(event) > 0
-                && seq(event) < seq(row)
-        })
-        .collect();
-    let [intent] = intents.as_slice() else {
-        return fail("Invalid later commit intent.");
-    };
-    let marker = if step == format!("rr commit {round}") {
-        let binding = &intent["binding"];
-        let check = &binding["check"];
-        let checks: Vec<_> = journal
-            .events()
-            .iter()
-            .filter(|event| {
-                event["kind"] == "done"
-                    && event["step"] == check["step"]
-                    && event["seq"] == check["seq"]
-                    && event["round"] == round
-                    && event["attempt"] == check["attempt"]
-            })
-            .collect();
-        let [checked] = checks.as_slice() else {
-            return fail("Invalid later repair check.");
-        };
-        let round_number =
-            u32::try_from(round).map_err(|_| GatewayError("Invalid later repair round.".into()))?;
-        let fixes = check["fixesUsed"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| GatewayError("Invalid later repair allowance.".into()))?;
-        let RrCheckChain::Complete(proved) =
-            rr_read_check_chain(git, journal, round_number, fixes, parent)
-        else {
-            return fail("Later repair check chain is not complete.");
-        };
-        if intent["effect"] != "rr commit"
-            || binding["mode"] != "branch"
-            || binding["branch"] != branch
-            || binding["ref"] != branch
-            || binding["old"] != parent
-            || binding["commit"] != commit
-            || binding["tree"] != tree
-            || binding["episode"]["parent"] != parent
-            || binding["episode"]["round"] != round
-            || intent["digest"] != sha256_hex(binding.to_string())
-            || row["result"]["intentSeq"] != intent["seq"]
-            || row["result"]["intentDigest"] != intent["digest"]
-            || check["digest"] != sha256_hex(checked["result"].to_string())
-            || checked["result"]["tree"] != tree
-            || checked["result"]["ok"] != true
-            || proved.done().seq != seq(checked)
-            || proved.done().digest != check["digest"].as_str().unwrap_or("")
-            || proved.binding().tree != tree
-            || seq(checked) >= seq(intent)
-        {
-            return fail("Invalid later repair publication.");
-        }
-        format!(
-            "zodchi rr {run_id} {} {}",
-            seq(intent),
-            intent["digest"].as_str().unwrap_or("")
-        )
-    } else {
-        let ordinary = step == format!("commit {round}")
-            || (step.starts_with(&format!("privacy {round}.")) && step.ends_with(" commit"));
-        let message = intent["message"]
-            .as_str()
-            .ok_or_else(|| GatewayError("Missing later commit message.".into()))?;
-        let made = journal
-            .events()
-            .iter()
-            .filter(|event| {
-                event["kind"] == "made"
-                    && event["step"] == step
-                    && event["round"] == round
-                    && event["attempt"] == row["attempt"]
-                    && event["commit"] == commit
-                    && seq(event) > seq(intent)
-                    && seq(event) < seq(row)
-            })
-            .count();
-        if !ordinary
-            || intent["effect"] != "commit"
-            || intent["parent"] != parent
-            || intent["tree"] != tree
-            || intent["ref"] != branch
-            || intent["digest"] != sha256_hex(format!("{parent}{tree}{message}"))
-            || made != 1
-        {
-            return fail("Invalid later ordinary commit.");
-        }
-        format!("zodchi flow {label}: round {round}")
-    };
-    verify_commit(git, commit, parent, tree)?;
-    Ok(RecordedAdvance {
-        parent: parent.to_string(),
-        commit: commit.to_string(),
-        marker,
-        done_seq: seq(row),
-    })
-}
-
-/// A later tip is replayable only when every intervening ref transition is a
-/// completed journaled commit following an explicit owner continuation.
-#[allow(clippy::too_many_arguments)]
-fn prove_later_history(
-    git: &Git,
-    journal: &Journal,
-    branch: &str,
-    anchor: &str,
-    origin: Option<(&str, &str)>,
-    done_seq: u64,
-    round: u32,
-) -> Result<()> {
-    let tip =
-        direct_ref(git, branch)?.ok_or_else(|| GatewayError("Missing repair branch.".into()))?;
-    if tip == anchor {
-        return Ok(());
-    }
-    let run = journal
-        .read_value("run.json")
-        .ok_or_else(|| GatewayError("Missing repair run.".into()))?;
-    let label = run["inputs"]["args"]["label"]
-        .as_str()
-        .ok_or_else(|| GatewayError("Missing package label.".into()))?;
-    let run_id = journal
-        .dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| GatewayError("Invalid run identity.".into()))?;
-    let mut current = anchor.to_string();
-    let mut cursor = done_seq;
-    let mut chain = Vec::new();
-    while current != tip {
-        let candidates: Vec<_> = journal
-            .events()
-            .iter()
-            .filter(|row| {
-                row["kind"] == "done"
-                    && seq(row) > cursor
-                    && row["round"].as_u64().is_some_and(|n| n > u64::from(round))
-                    && row["result"]["parent"] == current
-                    && row["result"]["commit"]
-                        .as_str()
-                        .is_some_and(|commit| commit != current)
-                    && row["step"].as_str().is_some_and(|step| {
-                        step.starts_with("commit ")
-                            || (step.starts_with("privacy ") && step.ends_with(" commit"))
-                            || (step.starts_with("rr commit ") && row["result"]["ref"] == branch)
-                    })
-            })
-            .collect();
-        let [row] = candidates.as_slice() else {
-            return fail("Later branch history is missing or ambiguous.");
-        };
-        let advance = recorded_advance(git, journal, branch, row, label, run_id)?;
-        current.clone_from(&advance.commit);
-        cursor = advance.done_seq;
-        chain.push(advance);
-        if chain.len() > journal.events().len() {
-            return fail("Invalid later branch history.");
-        }
-    }
-    let first = chain
-        .first()
-        .ok_or_else(|| GatewayError("Missing later branch transition.".into()))?;
-    let publication = journal
-        .events()
-        .iter()
-        .find(|row| {
-            row["kind"] == "done" && row["step"] == rr_commit_step(round) && seq(row) == done_seq
-        })
-        .ok_or_else(|| GatewayError("Missing completed repair publication.".into()))?;
-    let authorized = journal.events().iter().any(|answer| {
-        answer["kind"] == "rerun"
-            && matches!(answer["ownerAnswer"].as_str(), Some("continue" | "expert"))
-            && answer["round"]
-                .as_u64()
-                .is_none_or(|n| n == u64::from(round))
-            && seq(answer) > done_seq
-            && seq(answer) < first.done_seq
-            && journal.events().iter().any(|wait| {
-                wait["kind"] == "waiting"
-                    && wait["step"] == answer["step"]
-                    && wait["round"] == round
-                    && seq(wait) > done_seq
-                    && seq(wait) < seq(answer)
-                    && match answer["ownerAnswer"].as_str() {
-                        Some("continue") => {
-                            wait["reason"] == NOT_CONVERGING
-                                && wait["options"]
-                                    .as_array()
-                                    .is_some_and(|options| options.contains(&json!("continue")))
-                        }
-                        Some("expert") => {
-                            wait["reason"] == REVIEW_ROUND_LIMIT
-                                && answer["answerType"] == REVIEW_ROUND_LIMIT
-                        }
-                        _ => false,
-                    }
-                    && journal.events().iter().any(|pin| {
-                        pin["kind"] == "rr owner pin"
-                            && pin["round"] == round
-                            && pin["input"]["candidate"] == publication["result"]["commit"]
-                            && pin["input"]["tree"] == publication["result"]["tree"]
-                            && pin["digest"] == sha256_hex(pin["input"].to_string())
-                            && seq(pin) > done_seq
-                            && seq(pin) < seq(wait)
-                    })
-            })
-    });
-    if !authorized {
-        return fail("Later branch history has no owner continuation.");
-    }
-    let rows = reflog_rows(git, branch)?;
-    let origin_index = if let Some((parent, marker)) = origin {
-        let origins: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .filter_map(
-                |(index, row)| match matches_transition(row, parent, anchor, marker) {
-                    Ok(true) => Some(Ok(index)),
-                    Ok(false) => None,
-                    Err(error) => Some(Err(error)),
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
-        let [index] = origins.as_slice() else {
-            return fail("Missing or duplicate branch origin transition.");
-        };
-        *index
-    } else {
-        let origins: Vec<_> = journal
-            .events()
-            .iter()
-            .filter(|row| {
-                row["kind"] == "done"
-                    && row["result"]["commit"] == anchor
-                    && seq(row) < done_seq
-                    && row["step"].as_str().is_some_and(|step| {
-                        step.starts_with("commit ")
-                            || (step.starts_with("privacy ") && step.ends_with(" commit"))
-                    })
-            })
-            .collect();
-        if let [row] = origins.as_slice() {
-            let prior = recorded_advance(git, journal, branch, row, label, run_id)?;
-            let matching: Vec<_> = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(index, row)| {
-                    match matches_transition(row, &prior.parent, anchor, &prior.marker) {
-                        Ok(true) => Some(Ok(index)),
-                        Ok(false) => None,
-                        Err(error) => Some(Err(error)),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let [index] = matching.as_slice() else {
-                return fail("Missing or duplicate branch origin transition.");
-            };
-            *index
-        } else if origins.is_empty() && run["seed"] == anchor {
-            let matching: Vec<_> = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(index, row)| match initial_anchor(row, anchor) {
-                    Ok(true) => Some(Ok(index)),
-                    Ok(false) => None,
-                    Err(error) => Some(Err(error)),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let [index] = matching.as_slice() else {
-                return fail("Missing or ambiguous seed branch origin.");
-            };
-            *index
-        } else {
-            return fail("Missing unambiguous branch origin.");
-        }
-    };
-    let tail = &rows[origin_index + 1..];
-    if tail.len() != chain.len() {
-        return fail("Branch reflog has unrecorded later transitions.");
-    }
-    for (row, advance) in tail.iter().zip(&chain) {
-        if !matches_transition(row, &advance.parent, &advance.commit, &advance.marker)? {
-            return fail("Branch reflog differs from recorded continuation.");
-        }
-    }
-    Ok(())
-}
+super::review_repair_episode::rr_commit_history_items!();
 
 fn live_gate(
     port: &mut impl RrCommitPort,
@@ -1577,3 +1248,181 @@ pub(in crate::code_package) mod review_repair_retention;
 #[cfg(test)]
 #[path = "review_repair_commit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod continuation_regressions {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn privacy_origin_and_interrupted_later_publication_replay() {
+        let root = std::env::temp_dir().join(format!(
+            "rr-continuation-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let git = Git::new(&root);
+        git.run(&["init", "--quiet", "--template="]).unwrap();
+        git.run(&["config", "user.name", "Fixture"]).unwrap();
+        git.run(&["config", "user.email", "fixture@localhost"])
+            .unwrap();
+        let tree = git
+            .run_env(&["mktree"], &[], Some(b""))
+            .unwrap()
+            .trim()
+            .to_string();
+        let make = |parent: Option<&str>, message: &str| {
+            let mut args = vec!["commit-tree", &tree];
+            if let Some(parent) = parent {
+                args.extend(["-p", parent]);
+            }
+            git.run_env(&args, &[], Some(message.as_bytes()))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let seed = make(None, "seed");
+        let middle = make(Some(&seed), "ordinary");
+        let anchor = make(Some(&middle), "privacy");
+        let tip = make(Some(&anchor), "later");
+        let branch = "refs/heads/main";
+        git.run(&["update-ref", "--create-reflog", branch, &seed])
+            .unwrap();
+        let marker = "zodchi flow fixture: round 1";
+        git.run(&["update-ref", "-m", marker, branch, &middle, &seed])
+            .unwrap();
+        git.run(&["update-ref", "-m", marker, branch, &anchor, &middle])
+            .unwrap();
+        let mut journal = Journal::create(
+            &root.join("home"),
+            "continuation",
+            &json!({"seed": seed, "inputs": {"args": {"label": "fixture"}}}),
+        )
+        .unwrap();
+        let message = "privacy";
+        journal
+            .append(
+                json!({"kind":"intent", "step":"privacy 1.1 commit", "round":1, "attempt":1,
+            "effect":"commit", "parent":middle, "tree":tree, "ref":branch, "message":message,
+            "digest":sha256_hex(format!("{middle}{tree}{message}") )}),
+            )
+            .unwrap();
+        journal.append(json!({"kind":"made", "step":"privacy 1.1 commit", "round":1, "attempt":1, "commit":anchor})).unwrap();
+        journal
+            .append(
+                json!({"kind":"done", "step":"privacy 1.1 commit", "round":1, "attempt":1,
+            "result":{"parent":middle,"commit":anchor,"tree":tree}}),
+            )
+            .unwrap();
+        journal
+            .append(
+                json!({"kind":"done", "step":"rr commit 1", "round":1, "attempt":1,
+            "result":{"commit":anchor,"tree":tree}}),
+            )
+            .unwrap();
+        let done_seq = seq(journal.last_event().unwrap());
+        let input = json!({"candidate":anchor,"tree":tree});
+        journal.append(json!({"kind":"rr owner pin", "round":1, "input":input,"digest":sha256_hex(input.to_string())})).unwrap();
+        journal.append(json!({"kind":"waiting", "step":"owner", "round":1, "reason":NOT_CONVERGING, "options":["continue"]})).unwrap();
+        journal
+            .append(json!({"kind":"rerun", "step":"owner", "round":1, "ownerAnswer":"continue"}))
+            .unwrap();
+        let message = "later";
+        journal
+            .append(
+                json!({"kind":"intent", "step":"commit 2", "round":2, "attempt":1,
+            "effect":"commit", "parent":anchor, "tree":tree, "ref":branch, "message":message,
+            "digest":sha256_hex(format!("{anchor}{tree}{message}"))}),
+            )
+            .unwrap();
+        journal
+            .append(json!({"kind":"made", "step":"commit 2", "round":2, "attempt":1, "commit":tip}))
+            .unwrap();
+        git.run(&[
+            "update-ref",
+            "-m",
+            "zodchi flow fixture: round 2",
+            branch,
+            &tip,
+            &anchor,
+        ])
+        .unwrap();
+        assert!(prove_later_history(&git, &journal, branch, &anchor, None, done_seq, 1).is_ok());
+        let reflog = git
+            .run(&["reflog", "show", "--format=%H %gs", branch])
+            .unwrap();
+        drop(journal);
+        let (mut journal, _) = Journal::open(&root.join("home"), "continuation").unwrap();
+        journal.load().unwrap();
+        let args = super::super::args::parse(&json!({"label":"fixture", "brief":"brief.md",
+            "repo":root, "files":["fixture.txt"]}))
+        .unwrap();
+        let cfg = super::super::Config {
+            root: Some(root.clone()),
+            jobs_dir: Some(root.join("jobs")),
+            home: root.join("home"),
+            roles_dir: root.join("roles"),
+            codex_bin: root.join("unused"),
+            accounts: Vec::new(),
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let saved = json!({"base":seed, "seed":anchor, "branch":branch});
+        let mut run = Run::new(
+            "continuation".into(),
+            args,
+            cfg,
+            Git::new(&root),
+            journal,
+            &saved,
+            String::new(),
+            None,
+        )
+        .unwrap();
+        run.claims_dir = root.join("claims");
+        assert!(super::super::claims::open(
+            &run.claims_dir,
+            "fixture",
+            "continuation",
+            &["fixture.txt".into()],
+            "brief.md",
+            &seed
+        )
+        .unwrap()
+        .is_empty());
+        let checks = json!({"tree":tree});
+        let receipt = run
+            .commit(2, 0, &checks, "")
+            .unwrap_or_else(|_| panic!("commit recovery halted"));
+        assert_eq!(receipt["commit"], tip);
+        let events = run.journal.events().to_vec();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row["step"] == "commit 2" && row["kind"] == "done")
+                .count(),
+            1
+        );
+        assert_eq!(
+            run.commit(2, 0, &checks, "")
+                .unwrap_or_else(|_| panic!("commit replay halted")),
+            receipt
+        );
+        assert_eq!(run.journal.events(), events.as_slice());
+        assert_eq!(git.rev(branch).unwrap(), tip);
+        assert_eq!(
+            git.run(&["reflog", "show", "--format=%H %gs", branch])
+                .unwrap(),
+            reflog
+        );
+        assert!(
+            prove_later_history(&git, &run.journal, branch, &anchor, None, done_seq, 1).is_ok()
+        );
+        git.run(&["update-ref", "-m", "unexplained", branch, &middle, &tip])
+            .unwrap();
+        assert!(
+            prove_later_history(&git, &run.journal, branch, &anchor, None, done_seq, 1).is_err()
+        );
+    }
+}
