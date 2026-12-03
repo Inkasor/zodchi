@@ -1155,13 +1155,15 @@ function checkoutOracle(checkout, source, env, revision) {
   }
 }
 
-export function recordNodeOracle(checkout, temp, oracle, bin, env, sourceReceipt) {
+export function recordNodeOracle(checkout, temp, oracle, bin, env, sourceReceipt, scratch) {
   const { scenario, mode, revision } = oracle;
   const pinned = mode === 'pinned';
   const nodeRoot = path.join(temp, 'node');
   const nodeOut = path.join(temp, 'node-out');
   const record = path.join(temp, 'node.json');
-  for (const dir of [nodeRoot, nodeOut]) fs.mkdirSync(dir);
+  if (scratch && scratch.root === temp) scratch.createLane('node');
+  else fs.mkdirSync(nodeRoot);
+  fs.mkdirSync(nodeOut);
   const source = pinned ? fs.mkdtempSync(path.join(temp, 'node-source-')) : checkout;
   try {
     if (pinned) checkoutOracle(checkout, source, oracleGitEnv(temp), revision);
@@ -1193,8 +1195,36 @@ export function recordNodeOracle(checkout, temp, oracle, bin, env, sourceReceipt
 const sha256File = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const binHashes = dir => Object.fromEntries(binaries.map(name => [name, sha256File(path.join(dir, name))]));
 
+function writePairReceipt(receipt, result) {
+  let fd;
+  try {
+    fd = fs.openSync(receipt, 'wx');
+    try {
+      fs.writeFileSync(fd, JSON.stringify(result, null, 2) + '\n');
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+  } catch (error) { throw new Error(`pair receipt publication failed: ${error.message}`); }
+}
+
+export function finishPair(scratch, result, comparison, options = {}) {
+  const receipt = path.join(scratch.root, 'pair.json');
+  try {
+    compare(comparison.left, comparison.right, comparison.nodeExe, comparison.rustExe, comparison.nodeSource);
+    result.verdict = 'pass';
+  } catch (error) {
+    result.verdict = 'fail';
+    result.error = error.message;
+    writePairReceipt(receipt, result);
+    throw new Error(`${error.message}; ${receipt}`);
+  }
+  writePairReceipt(receipt, result);
+  try { scratch.cleanup(result, !!options.keepBinaries, !!options.keepScratch); }
+  catch (error) { return { cleanupError: error.message }; }
+  return { cleanupError: null };
+}
+
 function help() {
-  console.log(`Usage: node scripts/e2e-pair.mjs [--pinned] [--keep-binaries] [--mutate NAME] SCENARIO
+  console.log(`Usage: node scripts/e2e-pair.mjs [--pinned] [--keep-binaries] [--keep-scratch] [--mutate NAME] SCENARIO
 
 Paired scenarios: ${scenarios.join(', ')}
 
@@ -1211,7 +1241,11 @@ fixture files from the candidate checkout. The run's output directory contains
 pair.json and raw records.
 
 On Windows, successful pairs remove the two verified Node scratch executable
-copies after writing pair.json. Use --keep-binaries to retain them for debugging.`);
+copies after writing pair.json. Use --keep-binaries to retain them for debugging.
+Passing unmutated flow-wave-validate and flow-isolated-apply pairs remove only
+the two lane flow-seed/repo trees; records, logs and other workspaces remain.
+For raw replay, pass --keep-scratch on the original pair invocation; it retains
+both seed trees and executable copies.`);
 }
 
 function main() {
@@ -1223,17 +1257,21 @@ function main() {
   const mutation = mutationIndex < 0 ? null : args.splice(mutationIndex, 2)[1];
   const keepIndex = args.indexOf('--keep-binaries');
   if (keepIndex >= 0) args.splice(keepIndex, 1);
+  const scratchIndex = args.indexOf('--keep-scratch');
+  if (scratchIndex >= 0) args.splice(scratchIndex, 1);
   if (args.length !== 1 || !scenarios.includes(args[0])) throw new Error(`expected one of: ${scenarios.join(', ')}`);
   const id = args[0];
   const scratch = createPairScratch(fs.realpathSync(os.tmpdir()));
   const temp = scratch.root;
   const nodeRoot = path.join(temp, 'node'); const rustRoot = path.join(temp, 'rust');
   const rustOut = path.join(temp, 'rust-out');
-  for (const dir of [rustRoot, rustOut]) fs.mkdirSync(dir);
   const bin = path.join(target, 'flow-check');
   const result = { scenario: id, mutation, verdict: 'fail' };
   const receipt = path.join(temp, 'pair.json');
+  let comparison;
   try {
+    scratch.createLane('rust');
+    fs.mkdirSync(rustOut);
     const oracle = selectNodeOracle(project, temp, id, pinnedIndex >= 0);
     const env = pairRunnerEnvs(project, temp, oracle);
     result.oracle = { mode: oracle.mode, revision: oracle.revision };
@@ -1242,7 +1280,7 @@ function main() {
     result.harness = { revision: oracle.candidateRevision, sha256: sha256File(harness) };
     result.executables = { node: sha256File(process.execPath), candidate: binHashes(bin) };
     const nodeSource = {};
-    const left = recordNodeOracle(project, temp, oracle, bin, env.node, nodeSource);
+    const left = recordNodeOracle(project, temp, oracle, bin, env.node, nodeSource, scratch);
     const nodeBin = process.platform === 'win32' ? path.join(nodeRoot, 'bin') : bin;
     result.executables.oracle = binHashes(nodeBin);
     result.executables.rust = binHashes(bin);
@@ -1260,21 +1298,14 @@ function main() {
       verifyCliCheckout(right, project);
       result.roles = { node: roleReceipt(left), rust: roleReceipt(right) };
     }
-    compare(left, right, path.join(nodeBin, binaries[0]), path.join(bin, binaries[0]), nodeSource.checkout);
-    result.verdict = 'pass';
+    comparison = { left, right, nodeExe: path.join(nodeBin, binaries[0]), rustExe: path.join(bin, binaries[0]), nodeSource: nodeSource.checkout };
   } catch (error) {
     result.error = error.message;
+    writePairReceipt(receipt, result);
     throw new Error(`${error.message}; ${receipt}`);
-  } finally {
-    fs.writeFileSync(receipt, JSON.stringify(result, null, 2) + '\n');
   }
-  if (process.platform === 'win32') {
-    try {
-      scratch.cleanup(result, keepIndex >= 0);
-    } catch (error) {
-      console.warn(`pair scratch cleanup failed: ${error.message}; ${receipt}`);
-    }
-  }
+  const { cleanupError } = finishPair(scratch, result, comparison, { keepBinaries: keepIndex >= 0, keepScratch: scratchIndex >= 0 });
+  if (cleanupError) console.warn(`pair scratch cleanup failed: ${cleanupError}; ${receipt}`);
   console.log(`pair result: ${receipt}`);
   console.log(`parity: ${id}`);
 }
