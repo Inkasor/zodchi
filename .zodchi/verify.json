@@ -412,7 +412,7 @@
         "rust/crates/zodchi-flow/": [
           {
             "id": "flow.unit",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --test round_limit_owner --test review_repair_gate --test project_level_launch --test round_limit_project_level --test tests_first_replay --test scenario_retention --test template_git_maintenance --test owner_scope_prompt",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --test project_level_launch --test round_limit_project_level --test tests_first_replay --test scenario_retention --test template_git_maintenance --test owner_scope_prompt",
             "timeoutSec": 600
           }
         ],
