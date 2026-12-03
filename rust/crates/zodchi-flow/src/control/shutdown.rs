@@ -318,3 +318,28 @@ pub(super) fn resume_shutdown(
     drop(lock);
     Ok(Some(cleanup::after_run(Exit { code, result })))
 }
+
+#[allow(dead_code, reason = "repair shutdown is not wired in this package")]
+pub(super) enum RepairShutdown {
+    Legacy(journal::RunLock),
+    Handled(Exit),
+}
+
+#[allow(dead_code, reason = "repair shutdown is not wired in this package")]
+pub(super) fn finish_repair_shutdown_locked(
+    journal: &mut Journal,
+    lock: journal::RunLock,
+    finish: impl FnOnce(&mut Journal) -> Result<Option<Exit>>,
+) -> Result<RepairShutdown> {
+    match finish(journal)? {
+        None => Ok(RepairShutdown::Legacy(lock)),
+        Some(exit) => {
+            drop(lock);
+            if exit.result["status"] == "closed" && exit.result.get("claimLeftOpen").is_none() {
+                Ok(RepairShutdown::Handled(cleanup::after_run(exit)))
+            } else {
+                Ok(RepairShutdown::Handled(exit))
+            }
+        }
+    }
+}

@@ -380,7 +380,9 @@ impl Run {
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
-                        let instruction = format!("The owner requested a correction at these candidate locations. Remove or replace the withheld lines; do not ask to see them. Preserve all other withheld lines.\n{locations}");
+                        let instruction = format!(
+                            "The owner requested a correction at these candidate locations. Remove or replace the withheld lines; do not ask to see them. Preserve all other withheld lines.\n{locations}"
+                        );
                         let mut fix = self.writer_turn(
                             &step,
                             n,
@@ -659,4 +661,290 @@ pub(super) fn strings(v: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+use self::review_repair_shutdown::{rr_shutdown_gate, RrShutdownGate};
+use super::review_repair_commit::review_repair_retention::{
+    rr_inspect_retention, RrRetention, RrRetentionInput, RrRetentionKind,
+};
+
+#[allow(dead_code, reason = "repair shutdown is not wired in this package")]
+pub(super) struct RrCloseInput<'a> {
+    pub(super) run: &'a Value,
+    pub(super) id: &'a str,
+    pub(super) claim_path: Option<&'a Path>,
+    pub(super) request: &'a Value,
+    pub(super) stored: Option<&'a Value>,
+    pub(super) target: Option<RrRetentionInput<'a>>,
+}
+
+#[allow(dead_code, reason = "repair shutdown is not wired in this package")]
+pub(super) fn rr_finish_repair_shutdown(
+    journal: &mut Journal,
+    input: &RrCloseInput<'_>,
+    release: impl FnOnce(&Journal) -> Result<()>,
+) -> Result<Option<Exit>> {
+    let worker = journal.read_value("worker-result.json");
+    let closed_results: Vec<_> = journal
+        .events()
+        .iter()
+        .filter(|row| row["kind"] == "closed")
+        .map(|row| row["result"].clone())
+        .collect();
+    let closed_result = closed_results.last();
+    let prior = input.stored.or(worker.as_ref()).or(closed_result);
+    let mut hold = match rr_shutdown_gate(
+        journal,
+        input.run,
+        input.id,
+        input.claim_path,
+        input.request,
+        prior,
+    ) {
+        RrShutdownGate::Legacy => return Ok(None),
+        RrShutdownGate::Hold(exit) => exit,
+    };
+    if let Some(closed) = closed_result.filter(|closed| Some(*closed) != prior) {
+        hold.result["closedResult"] = closed.clone();
+    }
+    let refuse = |mut hold: Exit, reason: &str| {
+        hold.result["infra"] = json!(reason);
+        Ok(Some(hold))
+    };
+    let uncertain = hold.result.get("unknownOutcomeFiles").is_some()
+        || hold.result.get("unknownModelOutcome").is_some();
+    let Some(target) = &input.target else {
+        let reason = if uncertain {
+            "Repair shutdown has unresolved effects."
+        } else {
+            "Repair shutdown has no bound retention target."
+        };
+        return refuse(hold, reason);
+    };
+    let destination = target.project.unwrap_or(target.stage);
+    let repo = input.run["repo"]
+        .as_str()
+        .filter(|s| Path::new(s).is_absolute());
+    let roots_match = repo
+        .and_then(|repo| std::fs::canonicalize(repo).ok())
+        .zip(std::fs::canonicalize(&destination.root).ok())
+        .is_some_and(|(a, b)| a == b);
+    let norm_matches = repo
+        .and_then(|repo| claims::norm(repo).ok())
+        .is_some_and(|norm| norm == target.applied.episode.repo_norm);
+    let paths: std::collections::BTreeSet<_> = target.claimed.iter().cloned().collect();
+    let episode_paths: std::collections::BTreeSet<_> =
+        target.applied.episode.claimed.keys().cloned().collect();
+    if journal.dir.file_name().and_then(|s| s.to_str()) != Some(input.id)
+        || !roots_match
+        || !norm_matches
+        || !target.branch.starts_with("refs/heads/")
+        || input.run["branch"] != target.branch
+        || (input.run["inputs"]["args"]["isolated"] == true) != target.project.is_some()
+        || paths.len() != target.claimed.len()
+        || paths != episode_paths
+    {
+        let reason = if uncertain {
+            "Repair shutdown has unresolved effects."
+        } else {
+            "Repair shutdown target differs from the run."
+        };
+        return refuse(hold, reason);
+    }
+    if uncertain {
+        if hold.result.get("unknownModelOutcome").is_none() {
+            let commit_step =
+                super::review_repair_checks::rr_commit_step(target.applied.episode.round);
+            if hold.result["unknownOutcome"] == commit_step
+                && matches!(
+                    rr_inspect_retention(journal, target),
+                    RrRetention::Published
+                )
+            {
+                hold.result["reviewRepairShutdown"]["retention"] = json!("proved");
+                return refuse(hold, "Repair retention publication is not settled.");
+            }
+        }
+        return refuse(hold, "Repair shutdown has unresolved effects.");
+    }
+    let retained = match rr_inspect_retention(journal, target) {
+        RrRetention::Complete(proof) => proof,
+        state => {
+            if matches!(state, RrRetention::Published) {
+                hold.result["reviewRepairShutdown"]["retention"] = json!("proved");
+            }
+            return refuse(
+                hold,
+                state
+                    .refusal()
+                    .unwrap_or("Repair retention publication is missing."),
+            );
+        }
+    };
+    let proof = json!({
+        "retention": "proved", "publication": "settled",
+        "kind": match retained.kind { RrRetentionKind::Failed => "failed", RrRetentionKind::Checked => "checked" },
+        "checks": retained.checks,
+        "check": {"seq": retained.check.seq, "digest": retained.check.digest},
+        "done": {"seq": retained.done.seq, "digest": retained.done.digest},
+    });
+    let digest = sha256_hex(input.request.to_string());
+    let closed: Vec<_> = journal
+        .events()
+        .iter()
+        .filter(|row| row["kind"] == "closed")
+        .collect();
+    let finished: Vec<_> = journal
+        .events()
+        .iter()
+        .filter(|row| row["kind"] == "finished")
+        .collect();
+    let cancels: Vec<_> = journal
+        .events()
+        .iter()
+        .filter(|row| row["kind"] == "cancel requested")
+        .collect();
+    if closed.len() > 1
+        || finished.len() > 1
+        || cancels.len() > 1
+        || (closed.is_empty() && !finished.is_empty())
+        || cancels.first().is_some_and(|row| {
+            let mut actual = (*row).clone();
+            if let Some(map) = actual.as_object_mut() {
+                map.remove("seq");
+                map.remove("at");
+                map.remove("requestedAt");
+            }
+            let mut expected = input.request.clone();
+            if let Some(map) = expected.as_object_mut() {
+                map.remove("at");
+            }
+            input.request["kind"] != "cancel requested"
+                || row["requestedAt"] != input.request["at"]
+                || actual != expected
+        })
+        || (!closed.is_empty() && input.request["kind"] == "cancel requested" && cancels.is_empty())
+    {
+        return refuse(hold, "Repair shutdown records conflict.");
+    }
+    let code = if input.request["kind"] == "close requested" && input.request["cancel"] != true {
+        0
+    } else {
+        2
+    };
+    let existing = if let Some(row) = closed.first() {
+        let result = &row["result"];
+        let valid = row["seq"].as_u64() > Some(retained.done.seq)
+            && cancels.first().is_none_or(|cancel| {
+                cancel["seq"]
+                    .as_u64()
+                    .zip(row["seq"].as_u64())
+                    .is_some_and(|(cancel_seq, closed_seq)| cancel_seq < closed_seq)
+            })
+            && row["requestDigest"] == digest
+            && row["step"] == result["stoppedAt"]
+            && row["reason"] == input.request["reason"]
+            && result["reason"] == input.request["reason"]
+            && result["runId"] == input.id
+            && result["workflow"] == input.run["workflow"]
+            && result["version"] == input.run["version"]
+            && result["status"] == "closed"
+            && result["verdict"] == "closed"
+            && result["approved"] == false
+            && result["stoppedAt"].is_string()
+            && result["openFindings"].is_array()
+            && result.get("confirmation").is_none()
+            && result.get("waiver").is_none()
+            && result.get("claimLeftOpen").is_none()
+            && result["candidate"] == retained.receipt
+            && result["reviewRepairShutdown"] == proof;
+        if !valid {
+            return refuse(hold, "Repair shutdown records conflict.");
+        }
+        Some(result.clone())
+    } else {
+        None
+    };
+    if input.stored.is_some_and(|stored| {
+        (stored["status"] == "closed" || stored["verdict"] == "closed")
+            && existing.as_ref() != Some(stored)
+    }) {
+        return refuse(hold, "Repair shutdown records conflict.");
+    }
+    if let Some(row) = finished.first() {
+        let valid = existing.as_ref().is_some_and(|result| {
+            input.stored == Some(result)
+                && row["verdict"] == "closed"
+                && row["step"] == result["stoppedAt"]
+                && row["seq"].as_u64() > closed[0]["seq"].as_u64()
+        });
+        if !valid {
+            return refuse(hold, "Repair shutdown records conflict.");
+        }
+        return Ok(Some(Exit {
+            code,
+            result: existing.expect("validated close"),
+        }));
+    }
+    let result = if let Some(result) = existing {
+        result
+    } else {
+        if input.request["kind"] == "cancel requested" && cancels.is_empty() {
+            let mut event = input.request.clone();
+            event["requestedAt"] = input.request["at"].clone();
+            journal.append(event)?;
+        }
+        let step = journal
+            .last_event()
+            .and_then(|row| row["step"].as_str())
+            .or_else(|| prior.and_then(|value| value["stoppedAt"].as_str()))
+            .or_else(|| {
+                journal
+                    .events()
+                    .iter()
+                    .rev()
+                    .find_map(|row| row["step"].as_str())
+            })
+            .unwrap_or("start");
+        let findings = input
+            .stored
+            .and_then(|value| value.get("openFindings").cloned())
+            .or_else(|| recorded_findings(journal.events()).map(|v| json!(v)))
+            .or_else(|| prior.and_then(|value| value.get("openFindings").cloned()))
+            .unwrap_or_else(|| json!([]));
+        let mut result = json!({"runId": input.id, "workflow": input.run["workflow"], "version": input.run["version"],
+            "status": "closed", "verdict": "closed", "approved": false, "reason": input.request["reason"],
+            "stoppedAt": step, "openFindings": findings, "candidate": retained.receipt, "reviewRepairShutdown": proof});
+        if let Some(prior) = prior {
+            result["previousResult"] = prior.clone();
+            if let Some(value) = prior.get("claimAdded") {
+                result["claimAdded"] = value.clone();
+            }
+        }
+        checks::reap_unended(journal)?;
+        journal.append(json!({"kind": "closed", "step": result["stoppedAt"], "reason": input.request["reason"], "requestDigest": digest, "result": result}))?;
+        result
+    };
+    if release(journal).is_err() {
+        if Some(&result) != prior {
+            hold.result["closedResult"] = result.clone();
+        }
+        return refuse(hold, "Repair shutdown claim release did not settle.");
+    }
+    cut("flow close claim");
+    journal.write_value("result.json", &result)?;
+    journal
+        .append(json!({"kind": "finished", "step": result["stoppedAt"], "verdict": "closed"}))?;
+    gateway::finish_writer_threads(journal);
+    Ok(Some(Exit { code, result }))
+}
+
+impl PinnedClaim<'_> {
+    #[allow(dead_code, reason = "repair shutdown is not wired in this package")]
+    pub fn rr_release_retained(&self, id: &str) -> Result<()> {
+        if !self.dir.try_exists()? || !claims::close(&self.dir, self.label, id, "closed")? {
+            return fail("Repair shutdown claim release did not settle.");
+        }
+        Ok(())
+    }
 }

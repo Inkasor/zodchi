@@ -1297,6 +1297,10 @@ pub(in crate::code_package) mod review_repair_confirm;
 #[path = "review_repair_inspect.rs"]
 pub(in crate::code_package) mod review_repair_inspect;
 
+#[allow(dead_code, reason = "repair retention is not wired in this package")]
+#[path = "review_repair_retention.rs"]
+pub(in crate::code_package) mod review_repair_retention;
+
 #[cfg(test)]
 #[path = "review_repair_commit_tests.rs"]
 mod tests;

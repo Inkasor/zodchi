@@ -1,6 +1,21 @@
 use super::launch::tests_first_lifecycle::manifest;
 use super::*;
 
+pub(super) fn rr_saved_index_paths(
+    git: &Git,
+    claimed: &[String],
+    parent: &str,
+    made: &str,
+) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for path in claimed {
+        if git.exists_at(parent, path)? || git.exists_at(made, path)? {
+            paths.push(path.clone());
+        }
+    }
+    Ok(paths)
+}
+
 pub(super) fn scope_template(paths: &Value) -> String {
     serde_json::to_string_pretty(paths).expect("JSON paths can be formatted")
 }
@@ -95,7 +110,11 @@ pub(super) fn claim_keys(files: &[String]) -> Vec<String> {
 }
 
 pub(super) fn claim_refusal(dir: &Path, conflicts: &[String]) -> String {
-    format!("Open packages claim the same files: {}. Finish them, or close a stale one (status \"closed\" in {}).", conflicts.join("; "), dir.display())
+    format!(
+        "Open packages claim the same files: {}. Finish them, or close a stale one (status \"closed\" in {}).",
+        conflicts.join("; "),
+        dir.display()
+    )
 }
 
 pub(super) fn normalized(path: &str) -> String {
@@ -630,7 +649,10 @@ impl Run {
             if conflicts.is_empty()
                 && !claims::holds(&self.claims_dir, &self.args.label, &self.id, &keys)
             {
-                return Ok(vec![format!("{}: the claim is no longer the open claim of run {} (it was closed or taken over meanwhile)", self.args.label, self.id)]);
+                return Ok(vec![format!(
+                    "{}: the claim is no longer the open claim of run {} (it was closed or taken over meanwhile)",
+                    self.args.label, self.id
+                )]);
             }
             return Ok(conflicts);
         }
@@ -664,7 +686,10 @@ impl Run {
         }
         let protected = self.out.contains_key("protectedChanged");
         let question = if protected {
-            format!("Accept the protected changes to exactly these paths: {}? Reply drop to discard those edits.", paths.join(", "))
+            format!(
+                "Accept the protected changes to exactly these paths: {}? Reply drop to discard those edits.",
+                paths.join(", ")
+            )
         } else {
             format!(
                 "Accept the saved changes to exactly these additional paths: {}?",
@@ -720,7 +745,9 @@ impl Run {
         let next = if claim.is_some() {
             format!("Wait for the other package to release the claim, then run {resume}.")
         } else if reason == "stale patch" {
-            format!("Resolve the stale patch by restoring the expected checkout state, then run {resume} to retry the saved patch. To change the patch, close this run and start a new package.")
+            format!(
+                "Resolve the stale patch by restoring the expected checkout state, then run {resume} to retry the saved patch. To change the patch, close this run and start a new package."
+            )
         } else {
             "To change the patch, close this run and start a new package.".to_string()
         };
