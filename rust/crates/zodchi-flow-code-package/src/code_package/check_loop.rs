@@ -399,7 +399,7 @@ impl Run {
         history: &[(Option<String>, Value)],
         direction: Option<&str>,
     ) -> Result<String> {
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let count: usize = history
             .iter()
             .map(|(_, result)| result["evidence"].as_array().map_or(0, Vec::len))
@@ -571,7 +571,7 @@ impl Run {
         } else {
             self.journal.file("logs")
         };
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let clean = |raw: &str| {
             let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();
             let redacted = Scrubber::redact_lines(raw, &withheld);
@@ -708,7 +708,7 @@ impl Run {
             let attachments = if recorded {
                 vec![]
             } else {
-                let scrubber = Scrubber::new(&self.cfg);
+                let scrubber = Ok(self.bound_scrubber());
                 let scrubber = self.infra(&step, scrubber)?;
                 let places = self.check_result_output_places(
                     Some(&checkpoint),
@@ -769,7 +769,7 @@ impl Run {
                 && next["tree"].is_string()
                 && next["tree"] == res["tree"]
             {
-                let scrubber = Scrubber::new(&self.cfg);
+                let scrubber = Ok(self.bound_scrubber());
                 let scrubber = self.infra(&step, scrubber)?;
                 let old_places = self.check_result_output_places(
                     Some(&checkpoint),
@@ -1040,7 +1040,7 @@ impl Run {
         if result["ok"] == true {
             return Ok("Draft checks passed. Finish any remaining work; if everything is written, answer done.".into());
         }
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let places =
             self.check_result_output_places(Some(step), result, CheckOutputStyle::OrdinaryFix)?;
         let mut excerpt = self.check_failure_prose(result, &scrubber, 12 * 1024, false, &places);
@@ -1192,7 +1192,8 @@ impl Run {
                 self.attach_remarks(step, round, WRITER_GATEWAY_ROLE, &mut prompt)
                     .map_err(infra)?;
                 prompt.push_str(
-                    &gateway::owner_suffix(&self.journal, &self.cfg, &self.private_places())
+                    &self
+                        .bound_owner_suffix(&self.private_places())
                         .map_err(infra)?,
                 );
                 if prompt.len() > LIMIT_PROMPT {
@@ -1239,7 +1240,18 @@ impl Run {
             prompt: String::new(),
             writer_workspace: None,
         };
-        gateway::ask_without_resubmission_normalizing(&mut self.journal, &self.cfg, call, validate)
+        gateway::ask_code_package(
+            &mut self.journal,
+            &self.cfg,
+            call,
+            None,
+            None,
+            &[],
+            &self.scrubber,
+            false,
+            true,
+            validate,
+        )
     }
 }
 

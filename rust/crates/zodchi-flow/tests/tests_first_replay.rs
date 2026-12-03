@@ -524,3 +524,6 @@ fn delivers_the_interface_in_a_same_thread_agent_continuation() {
     assert_eq!(f.events(&id), events);
     assert_eq!(f.turns(), turns);
 }
+
+#[path = "support/tests_first_review_sources_contract.rs"]
+mod review_sources_contract;

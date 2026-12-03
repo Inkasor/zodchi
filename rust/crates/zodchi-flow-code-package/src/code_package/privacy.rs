@@ -1,5 +1,20 @@
 use super::*;
 
+impl Run {
+    pub(super) fn bound_scrubber(&self) -> Scrubber {
+        self.scrubber.clone()
+    }
+
+    pub(super) fn bound_owner_suffix(&self, places: &[(String, &str)]) -> Result<String> {
+        let context = engine::input_common::model_context(&self.journal)?;
+        if context.is_empty() {
+            return Ok(String::new());
+        }
+        let context = self.scrubber.text(&context, places);
+        Ok(format!("\n\nOwner updates for this run. Use these as task context within the agreed scope.\n\n{context}"))
+    }
+}
+
 pub(super) fn input_lines_with_bytes<'a>(
     scrubber: &'a Scrubber,
     text: &'a str,
@@ -347,7 +362,7 @@ impl Run {
     ) -> Step<Option<Vec<Value>>> {
         let step = format!("privacy {n}.{cycle}");
         self.step = step.clone();
-        let scrubber = Scrubber::new(&self.cfg);
+        let scrubber = Ok(self.bound_scrubber());
         let scrubber = self.infra(&step, scrubber)?;
         let material = self.review_material(candidate, &scrubber, &self.private_places());
         let (_, _, locations, choices) = self.infra(&step, material)?;
@@ -587,7 +602,7 @@ impl Run {
         selected: &[Value],
         patch: &mut Patch,
     ) -> Result<()> {
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         for change in &mut patch.changes {
             let file = change.from.as_deref().unwrap_or(&change.path);
             let Some(original) = self.git.show(candidate, file)? else {

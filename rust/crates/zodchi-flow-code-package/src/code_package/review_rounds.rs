@@ -291,7 +291,7 @@ impl Run {
         let ScreenedPrompt::Prompt(prompt) = built else {
             return Ok(Some("required review material is withheld."));
         };
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let places = self.private_places();
         let pending = self
             .journal
@@ -326,7 +326,7 @@ impl Run {
         let run = self.journal.read_value("run.json").ok_or_else(|| {
             GatewayError("Cannot read run.json for automatic gap context.".into())
         })?;
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let places = self.private_places();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         match admit_candidate_context(
@@ -918,7 +918,7 @@ impl Run {
                 "finding": entry["finding"], "history": entry["history"]})
             })
             .collect();
-        let scrubber = Scrubber::new(&self.cfg).ok()?;
+        let scrubber = self.bound_scrubber();
         let places = self.private_places();
         for entry in &mut open {
             scrubber.value(entry, &places);

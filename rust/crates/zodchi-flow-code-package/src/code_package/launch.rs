@@ -15,6 +15,61 @@ pub(super) fn refused(label: &str, mode: Option<&str>, why: String) -> Exit {
     exit_of(result)
 }
 
+fn initial_write_claim_refusal(args: &Args, preparation: Option<&Value>) -> Option<String> {
+    if let Some(preparation) = preparation {
+        let frozen = worktree::frozen_paths(&preparation["testsFirst"]);
+        for path in &args.files {
+            if frozen.iter().any(|item| worktree::overlaps(path, item)) {
+                return Some(format!(
+                    "tests-first: frozen path cannot be claimed for writing: {path}"
+                ));
+            }
+        }
+    }
+    for path in &args.files {
+        if args::is_protected(args, path)
+            && !args.allow_check_changes.contains(&path.to_lowercase())
+        {
+            return Some(format!(
+                "Protected write claim requires args.allowCheckChanges: {path}."
+            ));
+        }
+    }
+    None
+}
+
+fn pin_inherited_protected_context(
+    history: &mut Value,
+    evidence: package_source::RetainedProtectedEdits,
+    scrubber: &Scrubber,
+    places: &[(String, &str)],
+) {
+    let mut omitted = evidence.omitted;
+    let mut edits = Vec::new();
+    for edit in evidence.edits {
+        if !review_request::safe_context(
+            &edit.path,
+            edit.after.as_deref().unwrap_or(""),
+            scrubber,
+            places,
+        ) {
+            omitted += 1;
+            continue;
+        }
+        edits.push(json!({ "path": edit.path, "mode": edit.mode, "after": edit.after }));
+    }
+    let note = "Retained source-run postimages are historical evidence, not write permission.";
+    loop {
+        let value = json!({ "note": note, "edits": edits, "omitted": omitted });
+        if value.to_string().len() <= 16 * 1024 || edits.is_empty() {
+            history["ownerApprovedProtectedEdits"] = value;
+            break;
+        }
+        edits.pop();
+        omitted += 1;
+    }
+}
+
 /// Starts a new run from its arguments: the gate, then the journal, the claim and the machine.
 pub fn start(raw: &Value, require_workflow: ProjectGate) -> Result<Exit> {
     start_run(raw, StartMode::Foreground, require_workflow)
@@ -166,8 +221,8 @@ pub(crate) fn start_run(
         return Ok(refused(&label, Some(args.mode()), error.0));
     }
     let cfg = Config::new(Some(&repo))?;
-    let scrubber = match Scrubber::new(&cfg) {
-        Ok(scrubber) => scrubber,
+    let (scrubber, private_words_binding) = match Scrubber::for_code_package(&cfg, &git, None) {
+        Ok(selection) => selection,
         Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
     };
     let allowances = allowances
@@ -193,7 +248,18 @@ pub(crate) fn start_run(
             input_refusal(&omissions),
         ));
     }
-    let (seed, history, prior_writers) = match args.source_run.as_deref() {
+    if let Some(reason) = initial_write_claim_refusal(&args, preparation_input.as_ref()) {
+        let places = [
+            (args.repo_norm.clone(), "<repo>"),
+            (cfg.home.display().to_string(), "<zodchi-home>"),
+        ];
+        return Ok(refused(
+            &label,
+            Some(args.mode()),
+            scrubber.text(&reason, &places),
+        ));
+    }
+    let (seed, mut history, prior_writers, inherited) = match args.source_run.as_deref() {
         Some(source_id) => {
             let load = || -> Result<_> {
                 let source = package_source::Source::load(&cfg.home, &repo, source_id)?;
@@ -207,14 +273,20 @@ pub(crate) fn start_run(
                         (cfg.home.display().to_string(), "<zodchi-home>"),
                     ],
                 );
-                Ok((seed, context, source.writers()?))
+                let evidence = source
+                    .retained_owner_protected_edits(&cfg.home, &git, &seed)
+                    .unwrap_or(package_source::RetainedProtectedEdits {
+                        edits: vec![],
+                        omitted: 1,
+                    });
+                Ok((seed, context, source.writers()?, Some(evidence)))
             };
             match load() {
                 Ok(source) => source,
                 Err(error) => return Ok(refused(&label, Some(args.mode()), error.0)),
             }
         }
-        None => (base.clone(), Value::Null, vec![]),
+        None => (base.clone(), Value::Null, vec![], None),
     };
     let explicit_context = match review_context(&git, &seed, &args.review_context) {
         Ok(context) => context,
@@ -406,6 +478,17 @@ pub(crate) fn start_run(
         },
         None => Value::Null,
     };
+    if let Some(evidence) = inherited {
+        let check_paths = checks::ProjectPaths::new(&cfg.home, &git)?;
+        let places = private_places(
+            &cfg,
+            &args,
+            &journal::flows_dir(&cfg.home).join(&id),
+            &check_paths,
+            &browser,
+        );
+        pin_inherited_protected_context(&mut history, evidence, &scrubber, &places);
+    }
     let screening = json!({ "brief": "screened", "files": "screened", "agentWorkspace": args.agent.then_some("not screened") });
     let is_child = matches!(mode, StartMode::Child(_));
     if let Some(preparation_input) = preparation_input {
@@ -455,6 +538,7 @@ pub(crate) fn start_run(
             inputs["allowInputLines"] = json!(receipts);
         }
         let mut pending = json!({
+            "privateWordsBinding": private_words_binding,
             "runId": id, "workflow": WORKFLOW, "version": VERSION, "mode": args.mode(),
             "patchSchema": 2, "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
             "repo": args.repo, "branch": branch, "isolated": true,
@@ -527,7 +611,17 @@ pub(crate) fn start_run(
             return Ok(exit);
         }
         let active_args = args::parse(&run["inputs"]["args"]).map_err(GatewayError)?;
-        let machine = Run::new(id, active_args, cfg, git, journal, &run, brief, review_md)?;
+        let machine = Run::new(
+            id,
+            active_args,
+            cfg,
+            git,
+            journal,
+            &run,
+            brief,
+            review_md,
+            scrubber,
+        )?;
         let exit = machine.machine();
         drop(lock);
         return exit;
@@ -646,6 +740,7 @@ pub(crate) fn start_run(
         inputs["argsSha256"] = json!(args_digest(raw));
     }
     let mut run = json!({
+        "privateWordsBinding": private_words_binding,
         "runId": id, "workflow": WORKFLOW, "version": VERSION, "mode": args.mode(), "patchSchema": 2,
         "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
         "repo": args.repo, "base": base, "automaticReviewContextVersion": 1, "reviewGapContextVersion": 1, "automaticReviewContext": automatic_context, "branch": branch, "isolated": args.isolated,
@@ -703,7 +798,17 @@ pub(crate) fn start_run(
         return Ok(exit_of(result));
     }
     let home = cfg.home.clone();
-    let machine = Run::new(id.clone(), args, cfg, git, journal, &run, brief, review_md)?;
+    let machine = Run::new(
+        id.clone(),
+        args,
+        cfg,
+        git,
+        journal,
+        &run,
+        brief,
+        review_md,
+        scrubber,
+    )?;
     let exit = machine.machine();
     drop(lock);
     automatic_branch::finish(&home, &run, &id, exit?)
@@ -716,7 +821,7 @@ pub(super) fn restore_child_context(
     id: &str,
 ) -> Result<()> {
     let inputs = &run["inputs"];
-    if run.get("testsFirstReceipt").is_some() {
+    if !run["testsFirstReceipt"].is_null() {
         return super::worktree::tests_first_context(journal, run, git);
     }
     let brief_path = inputs["brief"]
@@ -867,12 +972,40 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     }
     let lock = journal.lock()?;
     journal.load()?;
+    run = journal
+        .read_value("run.json")
+        .ok_or_else(|| GatewayError("Cannot read run.json.".into()))?;
+    if rerun.is_none()
+        && journal
+            .events()
+            .iter()
+            .any(|event| event["kind"] == "finished")
+    {
+        if let Some(result) = journal.read_value("result.json") {
+            let exit = exit_of(result);
+            drop(lock);
+            // A finished run still goes through branch admission (an approved grouped run is queued).
+            return if !run["testsFirstReceipt"].is_null() {
+                Ok(exit)
+            } else {
+                automatic_branch::finish(&home, &run, id, exit)
+            };
+        }
+    }
+    let source_repo = run["repo"]
+        .as_str()
+        .filter(|repo| Path::new(repo).is_absolute())
+        .ok_or_else(|| GatewayError("The workflow private-words binding is invalid.".into()))?;
+    let source_git = Git::new(Path::new(source_repo));
+    let source_cfg = Config::new(Some(Path::new(source_repo)))?;
+    let (scrubber, _) =
+        Scrubber::for_code_package(&source_cfg, &source_git, run.get("privateWordsBinding"))?;
     let lifecycle = journal.events().iter().any(|event| {
         event["kind"]
             .as_str()
             .is_some_and(|kind| kind.starts_with("tests-first "))
     });
-    if run.get("testsFirstReceipt").is_some() || lifecycle {
+    if !run["testsFirstReceipt"].is_null() || lifecycle {
         run = journal.read_value("run.json").ok_or_else(|| {
             GatewayError("tests-first: red evidence is missing or inconsistent".into())
         })?;
@@ -1026,7 +1159,7 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     if let ResumeDispatch::Saved(done) = resume_dispatch(&mut journal, &run, id, rerun)? {
         let exit = finish_result(&mut journal, &args, id, done);
         drop(lock);
-        return if run.get("testsFirstReceipt").is_some() {
+        return if !run["testsFirstReceipt"].is_null() {
             exit
         } else {
             automatic_branch::finish(&home, &run, id, exit?)
@@ -1066,10 +1199,11 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
         &run,
         brief,
         review_md,
+        scrubber,
     )?;
     let exit = r.machine();
     drop(lock);
-    if run.get("testsFirstReceipt").is_some() {
+    if !run["testsFirstReceipt"].is_null() {
         exit
     } else {
         automatic_branch::finish(&home, &run, id, exit?)
@@ -1087,6 +1221,7 @@ impl Run {
         run: &Value,
         brief: String,
         review_md: Option<String>,
+        scrubber: Scrubber,
     ) -> Result<Run> {
         args.allow_owner_check_changes(journal.events());
         let base = run["base"].as_str().unwrap_or("").to_string();
@@ -1138,6 +1273,7 @@ impl Run {
             None => HashSet::new(),
         };
         Ok(Run {
+            scrubber,
             claims_dir: claims::claims_dir(&args.repo_norm),
             claimed: args.files.clone(),
             head: seed.clone(),

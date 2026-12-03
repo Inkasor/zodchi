@@ -230,8 +230,7 @@ impl Run {
                     })
                     .and_then(|event| event["result"]["ledger"].as_object().cloned());
                 if let Some(ledger) = previous {
-                    let scrubber = Scrubber::new(&self.cfg);
-                    let scrubber = self.infra("repair findings", scrubber)?;
+                    let scrubber = self.bound_scrubber();
                     let places = self.private_places();
                     for entry in ledger
                         .values()
@@ -846,8 +845,7 @@ impl Run {
                     }))
                     .collect();
                 if !deferred.is_empty() {
-                    let scrubber = Scrubber::new(&self.cfg);
-                    let scrubber = self.infra("review findings", scrubber)?;
+                    let scrubber = self.bound_scrubber();
                     let places = self.private_places();
                     for entry in &mut deferred {
                         scrubber.value(entry, &places);
@@ -922,8 +920,7 @@ impl Run {
                     findings.push_str("\n\n");
                     findings.push_str(&context);
                 }
-                let scrubber = Scrubber::new(&self.cfg);
-                let scrubber = self.infra(&step, scrubber)?;
+                let scrubber = self.bound_scrubber();
                 let material = self.review_material(&reviewed, &scrubber, &self.private_places());
                 let (diff, _, mut omissions, choices) = self.infra(&step, material)?;
                 omissions.extend(choices.iter().map(privacy_line_description));

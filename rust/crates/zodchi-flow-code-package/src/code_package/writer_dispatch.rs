@@ -1351,7 +1351,7 @@ impl Run {
             Ok(ScreenedPrompt::Prompt(String::new()))
         } else {
             (|| -> Result<ScreenedPrompt> {
-                let scrubber = Scrubber::new(&self.cfg)?;
+                let scrubber = self.bound_scrubber();
                 let places = self.private_places();
                 let writer_files = if let Some(binding) = repair {
                     let mut paths: Vec<_> = binding.claimed.keys().cloned().collect();
@@ -1557,27 +1557,18 @@ impl Run {
             .filter_map(|key| self.browser[key].as_str().filter(|path| !path.is_empty()))
             .map(|path| (path.to_string(), "<browser>"))
             .collect();
-        let result = if role == WRITER_GATEWAY_ROLE || role == agent::ROLE {
-            gateway::ask_budgeted_writer(
-                &mut self.journal,
-                &self.cfg,
-                call,
-                self.args.budget(),
-                browser,
-                &owner_private_places,
-                validate,
-            )
-        } else {
-            gateway::ask_budgeted(
-                &mut self.journal,
-                &self.cfg,
-                call,
-                self.args.budget(),
-                browser,
-                &owner_private_places,
-                validate,
-            )
-        };
+        let result = gateway::ask_code_package(
+            &mut self.journal,
+            &self.cfg,
+            call,
+            self.args.budget(),
+            browser,
+            &owner_private_places,
+            &self.scrubber,
+            role == WRITER_GATEWAY_ROLE || role == agent::ROLE,
+            false,
+            |data| validate(data),
+        );
         self.call_result(step, round, result)
     }
 }

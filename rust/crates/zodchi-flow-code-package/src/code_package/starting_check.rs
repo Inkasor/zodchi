@@ -764,7 +764,7 @@ impl Run {
             cut("starting checks green");
             return Ok(vec![]);
         };
-        let scrubber = Scrubber::new(&self.cfg);
+        let scrubber = Ok(self.bound_scrubber());
         let scrubber = self.infra(STEP, scrubber)?;
         let clean = |raw: &str| {
             let withheld: Vec<_> = scrubber.input_withholdings(raw).collect();

@@ -1028,7 +1028,7 @@ impl Run {
             pre_approval_args,
             editable_allowed_lines,
         } = *bundle;
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let places = self.private_places();
         let mut findings = self.withheld_brief(&scrubber);
         if !findings.is_empty() {
@@ -1191,7 +1191,7 @@ impl Run {
         round: u32,
         material: &ConfirmMaterial<'_>,
     ) -> Result<Preparation> {
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let places = self.private_places();
         let remarks = self
             .journal

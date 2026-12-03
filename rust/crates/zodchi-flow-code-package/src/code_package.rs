@@ -306,6 +306,7 @@ struct RoundVerdict {
 }
 
 struct Run {
+    scrubber: Scrubber,
     id: String,
     args: Args,
     cfg: Config,

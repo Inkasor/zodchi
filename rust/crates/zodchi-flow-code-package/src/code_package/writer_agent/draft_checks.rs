@@ -74,6 +74,32 @@ impl Run {
             tree
         };
         let result = self.run_draft_checks(&step, round, &tree)?;
+        if let Some(checked_tree) = result["tree"].as_str() {
+            let writer = Git::new(root);
+            let head = writer.rev("HEAD^{tree}");
+            let head = self.infra(next_turn, head)?;
+            let mut executable = Vec::new();
+            for path in scope {
+                let entry = self.git.entry_at(&tree, path);
+                if self
+                    .infra(next_turn, entry)?
+                    .is_some_and(|(mode, kind, _)| mode == "100755" && kind == "blob")
+                {
+                    executable.push(path.clone());
+                }
+            }
+            self.sync_candidate_format(
+                &step,
+                round,
+                checked_tree,
+                super::super::review_repair_checks::candidate_format::FormatDestination::Draft {
+                    git: &writer,
+                    head: &head,
+                    claimed: scope,
+                    executable: &executable,
+                },
+            )?;
+        }
         cut(&format!("writer draft checked after {step}"));
         let text = self.draft_check_text(&step, &result);
         self.infra(next_turn, text).map(Some)

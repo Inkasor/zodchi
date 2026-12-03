@@ -75,6 +75,7 @@ fn run_call_with_submit(
         scrub,
         no_resubmission,
         private_writer_result,
+        package_scrubber,
         exact,
     } = options;
     let Call {
@@ -295,11 +296,24 @@ fn run_call_with_submit(
             })
             .transpose()
             .map_err(infra)?;
-        let suffix = owner_suffix(journal, cfg, owner_private_places).map_err(infra)?;
+        let suffix = if let Some(scrubber) = package_scrubber {
+            let context = input_common::model_context(journal).map_err(infra)?;
+            if context.is_empty() {
+                String::new()
+            } else {
+                let context = scrubber.text(&context, owner_private_places);
+                format!("\n\nOwner updates for this run. Use these as task context within the agreed scope.\n\n{context}")
+            }
+        } else {
+            owner_suffix(journal, cfg, owner_private_places).map_err(infra)?
+        };
         let mut prompt = prompt;
         let shell_writer = writer.as_ref().filter(|_| agent_writer);
         if let Some(writer) = shell_writer.filter(|writer| !writer.env.is_empty()) {
-            let scrubber = input_common::Scrubber::new(cfg).map_err(infra)?;
+            let scrubber = match package_scrubber {
+                Some(scrubber) => scrubber.clone(),
+                None => input_common::Scrubber::new(cfg).map_err(infra)?,
+            };
             agent::describe_writer_environment(
                 &mut prompt,
                 writer,
@@ -624,7 +638,10 @@ fn run_call_with_submit(
             ));
         };
         let writer_scrubber = if private_writer_result {
-            Some(input_common::Scrubber::new(cfg).map_err(infra)?)
+            Some(match package_scrubber {
+                Some(scrubber) => scrubber.clone(),
+                None => input_common::Scrubber::new(cfg).map_err(infra)?,
+            })
         } else {
             None
         };

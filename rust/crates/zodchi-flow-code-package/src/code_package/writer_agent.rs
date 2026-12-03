@@ -715,7 +715,7 @@ impl Run {
             } else {
                 let same_turn = attempt > 1 && self.last_writer_answer(&turn).is_some();
                 let approval_text = if repair.is_none() && (n > 0 || same_turn) {
-                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = Ok(self.bound_scrubber());
                     let scrubber = self.infra(&turn, scrubber)?;
                     let paths: Vec<_> = self
                         .approved_paths(round)
@@ -827,7 +827,14 @@ impl Run {
                             }
                             _ => current == progress["readySnapshot"],
                         };
-                    if !ready_matches {
+                    if !ready_matches
+                        && !self.formatter_snapshot_matches(
+                            &prior,
+                            &root,
+                            &current,
+                            &progress["readySnapshot"],
+                        )
+                    {
                         return self.infra(&turn, fail("The writer workspace no longer matches the recorded end of the preceding turn; cannot continue."));
                     }
                     let source = continuation_snapshot(&self.git.root, &allowed);
@@ -925,7 +932,7 @@ impl Run {
                             }));
                             self.infra(&turn, recorded)?;
                         }
-                        let scrubber = Scrubber::new(&self.cfg);
+                        let scrubber = Ok(self.bound_scrubber());
                         let scrubber = self.infra(&turn, scrubber)?;
                         let summary = prior["result"]["summary"]
                             .as_str()
@@ -997,7 +1004,7 @@ impl Run {
                         preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
                     }
                     preamble.push_str(&approval_text);
-                    let scrubber = Scrubber::new(&self.cfg);
+                    let scrubber = Ok(self.bound_scrubber());
                     let scrubber = self.infra(&turn, scrubber)?;
                     let places = self.private_places();
                     if let Some(summary) = &previous_summary {

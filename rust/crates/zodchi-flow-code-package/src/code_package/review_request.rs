@@ -1,3 +1,6 @@
+mod owner_context;
+pub(super) use self::owner_context::*;
+
 use super::review_rounds::gap_context_receipts;
 use super::*;
 
@@ -175,10 +178,10 @@ pub(super) fn safe_context(
         return false;
     }
     let screened = scrubber.text(text, places);
-    if !text.is_empty() && !text.lines().eq(screened.split('\n')) {
+    if !text.is_empty() && !text.lines().eq(screened.lines()) {
         return false;
     }
-    let mut diff = String::from("diff --git a/file b/file\n@@ -0,0 +1 @@\n");
+    let mut diff = format!("diff --git a/{path} b/{path}\n@@ -0,0 +1 @@\n");
     for line in text.lines() {
         diff.push('+');
         diff.push_str(line);
@@ -219,88 +222,6 @@ pub(super) fn blob_text(git: &Git, blob: &str, size: usize) -> Result<String> {
     }
     String::from_utf8(output.stdout)
         .map_err(|_| GatewayError("Invalid owner review context blob.".into()))
-}
-
-pub(super) fn owner_receipts(
-    events: &[Value],
-    before: Option<u64>,
-) -> Result<Vec<(String, String)>> {
-    let mut receipts = Vec::new();
-    let mut seen = HashSet::new();
-    for event in events {
-        if event["kind"] != "rerun" {
-            continue;
-        }
-        let Some(step) = event["step"]
-            .as_str()
-            .and_then(|step| step.strip_prefix("review gaps "))
-        else {
-            continue;
-        };
-        let Some(value) = event.get("ownerReviewContext") else {
-            continue;
-        };
-        let number = step
-            .parse::<u64>()
-            .map_err(|_| GatewayError("Invalid owner review context receipt.".into()))?;
-        if before.is_some_and(|limit| number >= limit) {
-            continue;
-        }
-        for item in value
-            .as_array()
-            .ok_or_else(|| GatewayError("Invalid owner review context receipt.".into()))?
-        {
-            let path = item["path"]
-                .as_str()
-                .filter(|p| valid_context_path(p))
-                .ok_or_else(|| GatewayError("Invalid owner review context receipt.".into()))?;
-            let blob = item["blob"]
-                .as_str()
-                .ok_or_else(|| GatewayError("Invalid owner review context receipt.".into()))?;
-            if !seen.insert(path.to_string()) {
-                return fail("Invalid owner review context receipt.");
-            }
-            receipts.push((path.to_string(), blob.to_string()));
-        }
-    }
-    Ok(receipts)
-}
-
-pub(super) fn load_owner_context(
-    git: &Git,
-    receipts: &[(String, String)],
-    scrubber: &Scrubber,
-    places: &[(String, &str)],
-) -> Result<Vec<(String, String)>> {
-    let mut total = 0usize;
-    let mut result = Vec::new();
-    for (path, blob) in receipts {
-        let size = blob_size(git, blob)?;
-        total = total
-            .checked_add(size)
-            .filter(|n| *n <= LIMIT_PROMPT / 2)
-            .ok_or_else(|| GatewayError("Invalid owner review context reservation.".into()))?;
-        let text = blob_text(git, blob, size)?;
-        if !safe_context(path, &text, scrubber, places) {
-            return fail("Owner review context failed screening.");
-        }
-        result.push((path.clone(), text));
-    }
-    Ok(result)
-}
-
-pub(super) fn admit_owner_review_context(
-    waiting: &Value,
-    run: &Value,
-    events: &[Value],
-    paths: &[&str],
-    scrubber: &Scrubber,
-    places: &[(String, &str)],
-) -> Result<Value> {
-    super::review_rounds::admit_candidate_context(
-        waiting, run, events, paths, scrubber, places, false,
-    )
-    .map_err(super::review_rounds::CandidateContextError::owner_error)
 }
 
 impl Run {
@@ -391,9 +312,7 @@ impl Run {
                     };
                     return Err(stop("unknown outcome", reason));
                 }
-                // The server executor has its own account-bound recovery for an intent with a missing key.
-                // For a local executor, recover an absent key only inside the gateway's retention window
-                // and before a submission receipt. A known job is always reattached below.
+                // Recover a missing local job only within the gateway's retention window.
                 const RECOVERY_WINDOW_MS: i128 = 6 * 86_400_000;
                 let recent = intent["at"]
                     .as_str()
@@ -424,7 +343,8 @@ impl Run {
                 self.attach_remarks(step, round, REVIEWER_GATEWAY_ROLE, &mut prompt)
                     .map_err(infra)?;
                 prompt.push_str(
-                    &gateway::owner_suffix(&self.journal, &self.cfg, &self.private_places())
+                    &self
+                        .bound_owner_suffix(&self.private_places())
                         .map_err(infra)?,
                 );
                 if prompt.len() > LIMIT_PROMPT {
@@ -480,7 +400,18 @@ impl Run {
             prompt: String::new(),
             writer_workspace: None,
         };
-        gateway::ask_without_resubmission_normalizing(&mut self.journal, &self.cfg, call, validate)
+        gateway::ask_code_package(
+            &mut self.journal,
+            &self.cfg,
+            call,
+            None,
+            None,
+            &[],
+            &self.scrubber,
+            false,
+            true,
+            validate,
+        )
     }
 
     pub(super) fn review(
@@ -581,11 +512,11 @@ impl Run {
         let scrubber = if approved.is_empty() {
             None
         } else {
-            let scrubber = Scrubber::new(&self.cfg);
+            let scrubber = Ok(self.bound_scrubber());
             Some(self.infra(step, scrubber)?)
         };
         let places = self.private_places();
-        let cfg = self.cfg.clone();
+        let path_scrubber = self.bound_scrubber();
         let named_enabled = self
             .levels
             .as_ref()
@@ -631,7 +562,6 @@ impl Run {
                 .iter()
                 .any(|value| value.as_ref().is_some_and(Value::is_array))
             {
-                let path_scrubber = Scrubber::new(&cfg).map_err(|error| error.0)?;
                 for value in paths.iter_mut().flatten() {
                     if let Some(items) = value.as_array_mut() {
                         for item in items {
@@ -679,13 +609,16 @@ impl Run {
                 .filter_map(|key| self.browser[key].as_str().filter(|path| !path.is_empty()))
                 .map(|path| (path.to_string(), "<browser>"))
                 .collect();
-            gateway::ask_budgeted_normalizing(
+            gateway::ask_code_package(
                 &mut self.journal,
                 &self.cfg,
                 call,
                 self.args.budget(),
                 None,
                 &owner_private_places,
+                &self.scrubber,
+                false,
+                false,
                 normalize,
             )
         };
@@ -748,7 +681,7 @@ impl Run {
         if let Some(checkout) = verification["checkout"].as_str() {
             places.push((checkout.to_string(), "<candidate>"));
         }
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let logs = self.journal.file("logs");
         let output_budget = (24 * 1024 / evidence.len().max(1)).min(4096);
         let commands: Vec<Value> = evidence
@@ -774,9 +707,15 @@ impl Run {
                 })
             })
             .collect();
-        serde_json::to_vec_pretty(&json!({
+        let mut report = json!({
             "commit": candidate, "tree": tree, "verifiedBy": verification["verifiedBy"], "commands": commands,
-        })).map_err(|error| GatewayError(format!("Cannot encode the verification attachment: {error}")))
+        });
+        self.add_candidate_format_evidence(&tree, &mut report, &scrubber, &places)?;
+        serde_json::to_vec_pretty(&report).map_err(|error| {
+            GatewayError(format!(
+                "Cannot encode the verification attachment: {error}"
+            ))
+        })
     }
 
     pub(super) fn review_writer_checks(
@@ -814,7 +753,7 @@ impl Run {
         if reported.is_empty() {
             return Ok(None);
         }
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let places = self.private_places();
         reported.reverse();
         let checks: Vec<_> = reported
@@ -876,8 +815,7 @@ impl Run {
                         tail_bytes.saturating_add(scrubber.text(&remark.text, places).len());
                 }
             }
-            tail_bytes = tail_bytes
-                .saturating_add(gateway::owner_suffix(&self.journal, &self.cfg, places)?.len());
+            tail_bytes = tail_bytes.saturating_add(self.bound_owner_suffix(places)?.len());
         }
         Ok(LIMIT_PROMPT.saturating_sub(tail_bytes))
     }
@@ -901,7 +839,7 @@ impl Run {
             verification,
             ..
         } = *round;
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let places = self.private_places();
         let prompt_limit = self.review_prompt_limit(&scrubber, &places)?;
         let omissions = self.withheld_brief(&scrubber);
@@ -1052,7 +990,11 @@ impl Run {
                 "inheritedUnchanged": unchanged });
             required.push(("source-delta.json".into(), delta.to_string().into_bytes()));
         }
-        if !evidence.is_empty() {
+        if !evidence.is_empty()
+            || self.journal.events().iter().any(|row| {
+                row["kind"] == "candidate formatted" && row["outputTree"] == verification["tree"]
+            })
+        {
             required.push((
                 "verification.json".into(),
                 self.review_verification(candidate, verification, evidence)?,
@@ -1212,6 +1154,38 @@ impl Run {
         let run = self.journal.read_value("run.json").ok_or_else(|| {
             GatewayError("Cannot read run.json for automatic review context.".into())
         })?;
+        let already_attached: HashSet<&str> = self
+            .args
+            .review_context
+            .iter()
+            .map(String::as_str)
+            .chain(owner.iter().map(|(path, _)| path.as_str()))
+            .chain(gap_context.iter().map(|(path, _)| path.as_str()))
+            .collect();
+        let frozen = self.frozen_review_sources(
+            &run,
+            candidate,
+            &already_attached,
+            (LIMIT_PROMPT / 2).saturating_sub(explicit_bytes.saturating_add(owner_bytes)),
+            &scrubber,
+            &places,
+        )?;
+        let mut frozen_omitted = frozen.omitted;
+        let mut frozen_sources: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut frozen_number = 1;
+        for (path, bytes) in frozen.sources {
+            let label = loop {
+                let label = format!("tests-first-context-{frozen_number}.txt");
+                frozen_number += 1;
+                if !required.iter().any(|(name, _)| name == &label)
+                    && !files.iter().any(|(name, _)| name == &label)
+                {
+                    break label;
+                }
+            };
+            frozen_sources.push((label, path, bytes));
+        }
+        let frozen_bytes: usize = frozen_sources.iter().map(|(_, _, bytes)| bytes.len()).sum();
         let mut automatic: Vec<(String, String, Vec<u8>)> = Vec::new();
         let mut automatic_omissions: Vec<(String, String)> = Vec::new();
         let mut unsafe_count = 0u64;
@@ -1257,8 +1231,11 @@ impl Run {
                     .ok_or_else(invalid)?;
                 automatic_omissions.push((path.to_string(), reason.to_string()));
             }
-            let mut remaining =
-                (LIMIT_PROMPT / 2).saturating_sub(explicit_bytes.saturating_add(owner_bytes));
+            let mut remaining = (LIMIT_PROMPT / 2).saturating_sub(
+                explicit_bytes
+                    .saturating_add(owner_bytes)
+                    .saturating_add(frozen_bytes),
+            );
             let mut pinned_remaining = LIMIT_PROMPT / 2;
             let mut full = false;
             let mut next_label = 1usize;
@@ -1291,6 +1268,7 @@ impl Run {
                 if self.args.review_context.iter().any(|p| p.as_str() == path)
                     || owner.iter().any(|(p, _)| p == path)
                     || gap_context.iter().any(|(p, _)| p == path)
+                    || frozen_sources.iter().any(|(_, p, _)| p == path)
                 {
                     continue;
                 }
@@ -1350,6 +1328,17 @@ impl Run {
                     note.push_str(&format!("\n{label}: {display}"));
                 }
             }
+            if !frozen_sources.is_empty() {
+                note.push_str("\n\nTests-first frozen review sources:");
+                for (label, path, _) in &frozen_sources {
+                    note.push_str(&format!("\n{label}: {path}"));
+                }
+            }
+            if frozen_omitted > 0 && !compact_omissions {
+                note.push_str(&format!(
+                    "\nTests-first review sources omitted: {frozen_omitted}."
+                ));
+            }
             let mut omission_note = String::new();
             for (path, reason) in &automatic_omissions {
                 let display = scrubber.text(path, &places).replace(['\r', '\n'], " ");
@@ -1381,6 +1370,11 @@ impl Run {
                     .iter()
                     .map(|(label, _, body)| (label.clone(), body.clone())),
             );
+            all.extend(
+                frozen_sources
+                    .iter()
+                    .map(|(label, _, body)| (label.clone(), body.clone())),
+            );
             let prompt = compose_prompt(&format!("{text}{note}"), &all)?;
             if prompt.len() <= prompt_limit {
                 return Ok(ScreenedPrompt::Prompt(prompt));
@@ -1408,6 +1402,11 @@ impl Run {
             }
             if let Some((_, path, _)) = automatic.pop() {
                 automatic_omissions.push((path, "size".into()));
+                compact_omissions = false;
+                continue;
+            }
+            if frozen_sources.pop().is_some() {
+                frozen_omitted += 1;
                 compact_omissions = false;
                 continue;
             }

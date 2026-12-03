@@ -88,6 +88,10 @@ pub(crate) fn private_places(config: &Config, run: &Value) -> [(String, &'static
 fn sanitized(config: &Config, run: &Value, file: &str, media_reply: bool) -> Result<String> {
     let raw = read_input(file, media_reply)?;
     let places = private_places(config, run);
+    if run["workflow"] == "code-package" {
+        let scrubber = Scrubber::for_owner_input(config, run)?;
+        return Ok(scrubber.text(raw.trim(), &places));
+    }
     if media_reply {
         let mut value: Value = serde_json::from_str(raw.trim().trim_start_matches('\u{feff}'))
             .map_err(|_| {
@@ -279,6 +283,37 @@ pub(crate) fn record_standard_reply(
     policy: ReplyPolicy,
     approval: Option<Value>,
 ) -> Result<Exit> {
+    record_standard_reply_inner(journal, target, file, reply, policy, approval, None)
+}
+
+pub(crate) fn record_package_reply(
+    journal: &mut Journal,
+    target: &ReplyRun<'_>,
+    file: &str,
+    reply: &Reply<'_>,
+    approval: Option<Value>,
+    scrubber: &Scrubber,
+) -> Result<Exit> {
+    record_standard_reply_inner(
+        journal,
+        target,
+        file,
+        reply,
+        ReplyPolicy::TEXT,
+        approval,
+        Some(scrubber),
+    )
+}
+
+fn record_standard_reply_inner(
+    journal: &mut Journal,
+    target: &ReplyRun<'_>,
+    file: &str,
+    reply: &Reply<'_>,
+    policy: ReplyPolicy,
+    approval: Option<Value>,
+    package_scrubber: Option<&Scrubber>,
+) -> Result<Exit> {
     let &ReplyRun { id, config, run } = target;
     let waiting = journal.last_event();
     if let Some(error) = policy.waiting_only_error {
@@ -294,7 +329,20 @@ pub(crate) fn record_standard_reply(
         if reply.answered.is_some() || reply.no_new_decisions {
             return fail("A stopped run accepts a text clarification. Decision flags apply to displayed owner questions.");
         }
-        let text = sanitized(config, run, file, false)?;
+        let text = if let Some(scrubber) = package_scrubber {
+            let raw = read_input(file, false)?;
+            if scrubber.input_withholdings(&raw).any(|(_, reason)| {
+                matches!(
+                    reason,
+                    zodchi_flow_engine::input_common::Withholding::PrivateWord
+                )
+            }) {
+                return fail("The owner answer contains a workflow private word.");
+            }
+            scrubber.text(raw.trim(), &private_places(config, run))
+        } else {
+            sanitized(config, run, file, false)?
+        };
         journal.append(
             json!({ "kind": "owner clarification", "step": step, "ownerClarification": text }),
         )?;
@@ -331,7 +379,21 @@ pub(crate) fn record_standard_reply(
         }
         _ => None,
     };
-    let text = if let Some(read_text) = policy.read_text {
+    let text = if let Some(scrubber) = package_scrubber {
+        let raw = match &raw {
+            Some(raw) => raw.clone(),
+            None => read_input(file, false)?,
+        };
+        if scrubber.input_withholdings(&raw).any(|(_, reason)| {
+            matches!(
+                reason,
+                zodchi_flow_engine::input_common::Withholding::PrivateWord
+            )
+        }) {
+            return fail("The owner answer contains a workflow private word.");
+        }
+        scrubber.text(raw.trim(), &private_places(config, run))
+    } else if let Some(read_text) = policy.read_text {
         read_text(journal, config, run, Path::new(file))?
     } else if let Some(raw) = &raw {
         scrub(config, raw, &private_places(config, run))?

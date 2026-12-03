@@ -120,7 +120,7 @@ impl Run {
         if pending.is_empty() {
             return Ok(());
         }
-        let scrubber = Scrubber::new(&self.cfg)?;
+        let scrubber = self.bound_scrubber();
         let places = self.private_places();
         prompt.push_str(
             "\n\nOwner remarks for this step. Use them as context within the agreed scope.",

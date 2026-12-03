@@ -2,6 +2,79 @@ use super::*;
 
 type GapTracking = (Vec<String>, Vec<Option<Vec<String>>>);
 
+pub(super) struct FrozenReviewSources {
+    pub(super) sources: Vec<(String, Vec<u8>)>,
+    pub(super) omitted: usize,
+}
+
+impl Run {
+    pub(super) fn frozen_review_sources(
+        &self,
+        run: &Value,
+        candidate: &str,
+        already_attached: &HashSet<&str>,
+        limit: usize,
+        scrubber: &Scrubber,
+        places: &[(String, &str)],
+    ) -> Result<FrozenReviewSources> {
+        let mut result = FrozenReviewSources {
+            sources: vec![],
+            omitted: 0,
+        };
+        if run.get("testsFirstReceipt").is_none() {
+            return Ok(result);
+        }
+        let invalid =
+            || GatewayError("tests-first: red evidence is missing or inconsistent".into());
+        let manifest =
+            launch::tests_first_lifecycle::manifest(&self.journal)?.ok_or_else(invalid)?;
+        let items = manifest["frozen"].as_array().ok_or_else(invalid)?;
+        let mut remaining = limit;
+        let mut seen = HashSet::new();
+        for item in items {
+            let path = item["path"]
+                .as_str()
+                .filter(|p| review_request::valid_context_path(p))
+                .ok_or_else(invalid)?;
+            if !seen.insert(path) || already_attached.contains(path) {
+                continue;
+            }
+            let red = self.git.entry_at(&self.seed, path)?.ok_or_else(invalid)?;
+            if self.git.entry_at(candidate, path)? != Some(red.clone()) {
+                return fail(format!("tests-first: frozen path changed: {path}"));
+            }
+            if !matches!(red.0.as_str(), "100644" | "100755") || red.1 != "blob" {
+                return Err(invalid());
+            }
+            let size = self
+                .git
+                .run(&["cat-file", "-s", &red.2])?
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| invalid())?;
+            if size > remaining {
+                result.omitted += 1;
+                continue;
+            }
+            let bytes = self.git.show(&self.seed, path)?.ok_or_else(invalid)?;
+            if bytes.len() != size || item["sha256"] != sha256_hex(&bytes) {
+                return Err(invalid());
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                result.omitted += 1;
+                continue;
+            };
+            if bytes.contains(&0) || !review_request::safe_context(path, text, scrubber, places) {
+                result.omitted += 1;
+                continue;
+            }
+            remaining -= size;
+            result.sources.push((path.to_string(), bytes));
+        }
+        Ok(result)
+    }
+}
+
 pub(super) fn expert_file_sizes(
     git: &Git,
     seed: &str,

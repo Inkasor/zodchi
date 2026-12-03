@@ -668,7 +668,7 @@ pub(super) fn rr_handle_reply(
             let mut grant =
                 rr_parse_fix(&raw, max, input.max_chars, input.max_bytes).map_err(|_| refusal())?;
             if let Some(direction) = &grant.direction {
-                let scrubber = Scrubber::new(reply.config)?;
+                let scrubber = super::owner_io::owner_scrubber(reply.config, reply.run)?;
                 grant.direction = Some(
                     scrubber.text(direction, &(input.private_places)(reply.config, reply.run)),
                 );

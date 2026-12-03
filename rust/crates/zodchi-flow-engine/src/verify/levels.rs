@@ -488,7 +488,12 @@ impl Policy {
                 "The pinned {MODE} policy is missing {CONFIG} in {trust}."
             ))
         })?;
-        let config = read_config(git, &blob)?;
+        let mut config = read_config(git, &blob)?;
+        if run["verificationPlan"].get("candidateFormatter").is_none() {
+            if let Some(object) = config.as_object_mut() {
+                object.remove("candidateFormatter");
+            }
+        }
         let (policy, mut plan) = Self::load(git, trust, seed, blob, &config, args, paths)?;
         if run["verificationPlan"].get("checkEnvTemplate").is_none() {
             plan.check_env_template = None;
@@ -527,6 +532,8 @@ impl Policy {
         policy.named.validate_loop(&args.verify_names)?;
         policy.verify_names.clone_from(&args.verify_names);
         let mut plan = Plan::from_commands(vec![], checks, vec![]);
+        plan.candidate_formatter =
+            super::parse_candidate_formatter(config.get("candidateFormatter"))?;
         plan.check_source = PACKAGE_SOURCE;
         let mut template = BTreeMap::new();
         plan.project =

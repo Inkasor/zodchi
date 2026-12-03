@@ -130,7 +130,7 @@ impl Run {
         {
             return Ok(NamedGapDecision::Owner);
         }
-        let scrubber = Scrubber::new(&self.cfg);
+        let scrubber = Ok(self.bound_scrubber());
         let scrubber = self.infra(step, scrubber)?;
         let places = self.private_places();
         let mut ids = Vec::new();
@@ -590,7 +590,7 @@ impl Run {
             (cache.display().to_string(), "<cache>"),
         ];
         places.extend(self.private_places());
-        let scrubber = Scrubber::new(&self.cfg);
+        let scrubber = Ok(self.bound_scrubber());
         let scrubber = self.infra(step, scrubber)?;
         let root = self.journal.file("logs");
         let mut checks = Vec::new();

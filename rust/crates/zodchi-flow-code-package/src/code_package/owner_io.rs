@@ -3,6 +3,10 @@ use super::check_loop::timeout_retry::CHECK_TIMEOUT;
 pub(in crate::code_package) use super::review_rounds::review_repair_round_policy::rr_owner_effect;
 use super::*;
 
+pub(super) fn owner_scrubber(config: &Config, run: &Value) -> Result<Scrubber> {
+    Scrubber::for_owner_input(config, run)
+}
+
 pub fn credits(
     run: &Value,
     events: &[Value],
@@ -749,7 +753,7 @@ fn handle_reply_inner(
             }
         };
         if let Some(direction) = direction {
-            let scrubber = Scrubber::new(config)?;
+            let scrubber = owner_scrubber(config, run)?;
             event[field] = json!(scrubber.text(&direction, &(input.private_places)(config, run)));
         }
         journal.load()?;
@@ -825,7 +829,7 @@ fn handle_reply_inner(
             .and_then(|values| values.first())
             .and_then(Value::as_str)
         {
-            let scrubber = Scrubber::new(config)?;
+            let scrubber = owner_scrubber(config, run)?;
             let field = if waiting["reason"] == REVIEW_ROUND_LIMIT {
                 "expertDirection"
             } else {
@@ -851,7 +855,7 @@ fn handle_reply_inner(
         let answer = (input.read_input)(file, false)?;
         let mut decisions =
             gap_decisions(&answer, gaps).map_err(|error| invalid_gap_reply(gaps, error))?;
-        let scrubber = Scrubber::new(config)?;
+        let scrubber = owner_scrubber(config, run)?;
         let places = (input.private_places)(config, run);
         for decision in &mut decisions {
             decision.material = scrubber.text(decision.material.trim_end_matches('\n'), &places);

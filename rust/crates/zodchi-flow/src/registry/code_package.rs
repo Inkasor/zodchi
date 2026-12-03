@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     control,
-    input::{self, Reply, ReplyPolicy, ReplyRun},
+    input::{self, Reply, ReplyRun},
     journal::Journal,
     Exit,
 };
@@ -87,7 +87,11 @@ fn handle_reply(journal: &mut Journal, target: &ReplyRun<'_>, reply: &Reply<'_>)
             max_bytes: input::MAX_INPUT_BYTES,
         },
         |journal, file, approval| {
-            input::record_standard_reply(journal, target, file, reply, ReplyPolicy::TEXT, approval)
+            let scrubber = zodchi_flow_engine::input_common::Scrubber::for_owner_input(
+                target.config,
+                target.run,
+            )?;
+            input::record_package_reply(journal, target, file, reply, approval, &scrubber)
         },
     )
 }

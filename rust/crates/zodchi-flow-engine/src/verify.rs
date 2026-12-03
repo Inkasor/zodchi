@@ -35,7 +35,39 @@ const CONFIG_FIELDS: &[&str] = &[
     "writerBlockedTools",
     "levels",
     "projectLevel",
+    "candidateFormatter",
 ];
+
+fn parse_candidate_formatter(value: Option<&Value>) -> Result<Option<checks::TimedCheck>> {
+    let Some(value) = value else { return Ok(None) };
+    let invalid = || {
+        GatewayError(format!("{CONFIG}: candidateFormatter must have a nonblank single-line cmd and an integer timeoutSec from 1 to 3600"))
+    };
+    let object = value
+        .as_object()
+        .filter(|object| {
+            object.len() == 2 && object.contains_key("cmd") && object.contains_key("timeoutSec")
+        })
+        .ok_or_else(invalid)?;
+    let cmd = object["cmd"]
+        .as_str()
+        .filter(|cmd| {
+            !cmd.trim().is_empty()
+                && !cmd
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        })
+        .ok_or_else(invalid)?;
+    let timeout_sec = object["timeoutSec"]
+        .as_u64()
+        .filter(|value| (1..=3600).contains(value))
+        .ok_or_else(invalid)?;
+    Ok(Some(checks::TimedCheck {
+        id: "project.formatter".into(),
+        cmd: cmd.into(),
+        timeout_sec,
+    }))
+}
 
 pub fn checkout_project_level(repo: &Path) -> Result<Option<crate::journal::ProjectLevel>> {
     let bytes = match std::fs::read(repo.join(CONFIG)) {
@@ -241,6 +273,7 @@ impl WriterSettings {
 
 #[derive(Clone, Debug)]
 pub struct Plan {
+    candidate_formatter: Option<checks::TimedCheck>,
     pub setup: Vec<String>,
     pub setup_source: &'static str,
     pub checks: Vec<String>,
@@ -255,6 +288,9 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn candidate_formatter(&self) -> Option<&checks::TimedCheck> {
+        self.candidate_formatter.as_ref()
+    }
     #[doc(hidden)]
     pub fn from_branch_review_pin(pin: &Value) -> Result<Self> {
         let checks = args::commands(pin.get("checks"), "checks").map_err(GatewayError)?;
@@ -284,6 +320,7 @@ impl Plan {
 
     fn from_commands(setup: Vec<String>, checks: Vec<String>, verify: Vec<String>) -> Self {
         Self {
+            candidate_formatter: None,
             setup,
             setup_source: "args.setup",
             checks,
@@ -368,6 +405,9 @@ impl Plan {
         let setup = commands(value.get("setup"), "setup")?;
         let checks = commands(value.get("checks"), "checks")?;
         let verify = commands(value.get("verify"), "verify")?;
+        if package.is_some() && (!checks.is_empty() || !verify.is_empty()) {
+            self.candidate_formatter = parse_candidate_formatter(value.get("candidateFormatter"))?;
+        }
         self.project = ProjectSettings::from_json(&value)?;
         self.check_env_template = Some(self.project.env.clone());
         policy::expand_check_environment(&mut self.project.env, &paths.cache)?;
@@ -453,6 +493,10 @@ impl Plan {
 
     pub fn to_json(&self) -> Value {
         let mut plan = self.project.to_json();
+        if let Some(formatter) = &self.candidate_formatter {
+            plan["candidateFormatter"] =
+                json!({ "cmd": formatter.cmd, "timeoutSec": formatter.timeout_sec });
+        }
         if let Some(template) = &self.check_env_template {
             plan["checkEnvTemplate"] = json!(template);
         }
@@ -529,6 +573,7 @@ impl Plan {
             .as_bool()
             .ok_or_else(|| GatewayError("The pinned verification plan has no CI policy.".into()))?;
         Ok(Self {
+            candidate_formatter: parse_candidate_formatter(plan.get("candidateFormatter"))?,
             setup,
             setup_source,
             checks: commands("checks")?,

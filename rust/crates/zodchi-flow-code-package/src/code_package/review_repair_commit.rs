@@ -1369,6 +1369,7 @@ mod continuation_regressions {
             standalone: true,
         };
         let saved = json!({"base":seed, "seed":anchor, "branch":branch});
+        let scrubber = engine::input_common::Scrubber::new(&cfg).unwrap();
         let mut run = Run::new(
             "continuation".into(),
             args,
@@ -1378,6 +1379,7 @@ mod continuation_regressions {
             &saved,
             String::new(),
             None,
+            scrubber,
         )
         .unwrap();
         run.claims_dir = root.join("claims");

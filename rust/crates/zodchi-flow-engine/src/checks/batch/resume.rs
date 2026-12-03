@@ -9,6 +9,316 @@ use std::time::SystemTime;
 
 type AdmissionSelection<'a> = (&'a [PathBuf], bool, Option<&'a OsStr>, Option<bool>);
 
+pub struct CandidateCheckLane {
+    slot: CheckSlot,
+    bound: ProjectPaths,
+    prefix_workspace_id: Option<String>,
+}
+
+impl CheckBatch<'_> {
+    pub fn hold_candidate_lane(
+        &self,
+        home: &Path,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        plan: &Plan,
+    ) -> Result<std::result::Result<CandidateCheckLane, String>> {
+        let recorded = recorded_attempt(journal, self.step, self.attempt, self.tree);
+        let request = match recorded {
+            RecordedAttempt::Absent => plan.requires_legacy_check_paths().then_some(1),
+            RecordedAttempt::Located { lane, .. } => Some(lane),
+            RecordedAttempt::Invalid(reason) => return Ok(Err(reason.into())),
+        };
+        let slot = match CheckSlot::acquire_production_for(
+            home,
+            journal,
+            self.step,
+            self.attempt,
+            paths,
+            request,
+        ) {
+            Ok(slot) => slot,
+            Err(error) if request.is_some_and(|lane| lane > 1) => {
+                return Ok(Err(error.to_string()))
+            }
+            Err(error) => return Err(error),
+        };
+        reap_unended(journal)?;
+        if request.is_some_and(|lane| lane != slot.workspace_lane()) {
+            return Ok(Err(
+                "the admitted workspace lane does not match the recorded lane".into(),
+            ));
+        }
+        paths.bind_slot(&slot, None)?;
+        Ok(Ok(CandidateCheckLane {
+            slot,
+            bound: ProjectPaths {
+                parent: paths.parent.clone(),
+                cache: paths.cache.clone(),
+                repository: paths.repository.clone(),
+            },
+            prefix_workspace_id: None,
+        }))
+    }
+
+    pub fn export_for_candidate_formatter(
+        &self,
+        lane: &mut CandidateCheckLane,
+        plan: &Plan,
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        let bound = lane.bound.bind_slot(&lane.slot, None)?;
+        let env = bound.bind_check_environment(plan)?;
+        bound.create_env_cache(&env)?;
+        let id = format!("{:032x}", rand::random::<u128>());
+        let checkout = bound.checkout(&plan.project().cache, |staging| {
+            self.export_pinned(staging, &id, export)
+        })?;
+        // A prefix is not a reusable cache source until its output is accepted.
+        write_json_atomic(&checkout.join(".git/zodchi-check-cache.json"), &json!([]))?;
+        lane.prefix_workspace_id = Some(id);
+        Ok(checkout)
+    }
+
+    pub fn run_candidate_formatter(
+        &self,
+        lane: &mut CandidateCheckLane,
+        journal: &mut Journal,
+        plan: &Plan,
+        child_step: &str,
+        formatter: &TimedCheck,
+    ) -> Result<Value> {
+        let bound = lane.bound.bind_slot(&lane.slot, None)?;
+        let id = lane.prefix_workspace_id.as_deref().ok_or_else(|| {
+            GatewayError("project.formatter outcome unknown or evidence inconsistent".into())
+        })?;
+        if !bound.resume_checkout(id, self.tree)? {
+            return fail("project.formatter outcome unknown or evidence inconsistent");
+        }
+        if journal.events().iter().any(|row| {
+            row["step"] == child_step
+                && matches!(row["kind"].as_str(), Some("check started" | "check ended"))
+        }) {
+            return fail("project.formatter outcome unknown or evidence inconsistent");
+        }
+        let env = bound.bind_check_environment(plan)?;
+        bound.create_env_cache(&env)?;
+        let environment = CommandEnvironment {
+            repo: self.environment.repo,
+            extra: Some(&env),
+        };
+        fs::create_dir_all(self.logs)?;
+        let log = command_log(self.logs, "project.formatter", 1);
+        let checkout = bound.checkout_parent().join("checkout");
+        let descendant = lane.slot.descendant_dir(bound.check_root())?.to_path_buf();
+        let mut event = json!({ "step": child_step, "round": self.round, "attempt": self.attempt, "tree": self.tree, "commandIndex": 1 });
+        let (exit, timed_out) = super::super::runner::run_one(
+            &find_bash(),
+            &formatter.cmd,
+            &checkout,
+            &log,
+            Duration::from_secs(formatter.timeout_sec),
+            &environment,
+            Some(&descendant),
+            |pid, job| lane.slot.record_start(journal, event.clone(), pid, job),
+        )?;
+        let pid = exit.pid.ok_or_else(|| {
+            GatewayError("project.formatter outcome unknown or evidence inconsistent".into())
+        })?;
+        if exit.code.is_none() && !timed_out {
+            return fail("project.formatter outcome unknown or evidence inconsistent");
+        }
+        let mut result =
+            exit.observed_evidence(&formatter.cmd, "project.formatter", &log, timed_out);
+        result["checkId"] = json!(formatter.id);
+        result["timeoutSec"] = json!(formatter.timeout_sec);
+        result["timedOut"] = json!(timed_out);
+        event["pid"] = json!(pid);
+        event["result"] = result.clone();
+        lane.slot.record_end(journal, event)?;
+        Ok(result)
+    }
+
+    pub fn discard_candidate_formatter(
+        &self,
+        mut lane: CandidateCheckLane,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+    ) -> Result<()> {
+        let bound = lane.bound.bind_slot(&lane.slot, None)?;
+        let checkout = bound.checkout_parent().join("checkout");
+        let id = lane.prefix_workspace_id.as_deref().ok_or_else(|| {
+            GatewayError("project.formatter outcome unknown or evidence inconsistent".into())
+        })?;
+        if !lane.slot.owner["child"].is_null()
+            || !super::super::workspace::directory_path(bound.storage_base()?, &checkout, false)?
+            || !bound.resume_checkout(id, self.tree)?
+        {
+            return fail("project.formatter outcome unknown or evidence inconsistent");
+        }
+        super::super::workspace::clear_export(&checkout)?;
+        lane.slot.release_and_sweep_selected(journal, paths, None);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_on_candidate_lane(
+        &self,
+        lane: CandidateCheckLane,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        plan: &Plan,
+        selected: &[TimedCheck],
+        rebind_export: impl FnOnce(&Path) -> Result<()>,
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
+        self.run_on_candidate_lane_with_policy(
+            lane,
+            journal,
+            paths,
+            plan,
+            selected,
+            None,
+            rebind_export,
+            export,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_on_candidate_lane_with_policy(
+        &self,
+        mut lane: CandidateCheckLane,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        plan: &Plan,
+        selected: &[TimedCheck],
+        policy_digest: Option<&str>,
+        rebind_export: impl FnOnce(&Path) -> Result<()>,
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
+        let commands: Vec<String> = selected.iter().map(|check| check.cmd.clone()).collect();
+        let groups = self.command_groups(AdditionalChecks::default(), &commands);
+        let policy = policy_digest.map(|digest| self.candidate_policy(&groups, selected, digest));
+        let mut evidence = match self.recover_inner(journal, &groups, selected) {
+            Ok(evidence) => evidence,
+            Err(reason) => return Ok((CheckOutcome::Unknown(reason), None)),
+        };
+        let bound = lane.bound.bind_slot(&lane.slot, None)?;
+        let places = [
+            bound.checkout_parent().to_path_buf(),
+            bound.cache().to_path_buf(),
+        ];
+        let checkout = places[0].join("checkout");
+        if next_combined(&groups, &evidence).is_some() {
+            let recorded = journal.last("intent", self.step, self.attempt);
+            if recorded.is_some_and(|row| row["tree"] != self.tree || row["effect"] != "run checks")
+            {
+                return Ok((
+                    CheckOutcome::Unknown(
+                        "the candidate tree changed after this check attempt began".into(),
+                    ),
+                    None,
+                ));
+            }
+            if let (Some(row), Some(policy)) = (recorded, policy.as_ref()) {
+                if row["checkPolicy"] != *policy
+                    || row["policyDigest"] != sha256_hex(policy.to_string())
+                    || row["logs"] != self.logs.display().to_string()
+                {
+                    return Ok((
+                        CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
+                        None,
+                    ));
+                }
+            }
+            let id = match recorded.and_then(|row| row["workspaceId"].as_str()) {
+                Some(id) => id.to_owned(),
+                None => match &policy {
+                    Some(policy) => self.append_cached_candidate_intent(
+                        journal,
+                        lane.slot.workspace_lane(),
+                        policy,
+                        None,
+                        false,
+                    )?,
+                    None => self.append_intent(journal, lane.slot.workspace_lane())?,
+                },
+            };
+            if !evidence.is_empty() {
+                if !bound.resume_checkout(&id, self.tree)? {
+                    return Ok((CheckOutcome::Unknown("the checkout of the completed commands was replaced or no longer matches the candidate; pending commands may need its files".into()), None));
+                }
+            } else if lane.prefix_workspace_id.is_some() {
+                rebind_export(&checkout)?;
+                if Git::new(&checkout).rev("HEAD^{tree}")? != self.tree {
+                    return fail(
+                        "The verification checkout does not match the pinned candidate tree.",
+                    );
+                }
+                let git = Git::new(&checkout);
+                let receipt_path = checkout.join(".git/zodchi-check-cache.json");
+                if read_stored(&receipt_path) != Some(json!([])) {
+                    return fail("project.formatter outcome unknown or evidence inconsistent");
+                }
+                let mut eligible = Vec::new();
+                for entry in &plan.project().cache {
+                    let cache = checkout.join(entry);
+                    let vacant = super::super::workspace::directory_path(&checkout, &cache, true)?;
+                    let present = if vacant {
+                        false
+                    } else {
+                        super::super::workspace::directory_path(&checkout, &cache, false)?
+                    };
+                    if !vacant && !present {
+                        return fail("project.formatter outcome unknown or evidence inconsistent");
+                    }
+                    let tracked = git.run(&["ls-files", "-z", "--", entry])?;
+                    if tracked.is_empty() && super::super::checkout::ignored_cache(&git, entry)? {
+                        eligible.push(entry.clone());
+                    } else if present {
+                        super::super::workspace::clear_export(&cache)?;
+                    }
+                }
+                write_json_atomic(&receipt_path, &json!(eligible))?;
+                write_json_atomic(
+                    &checkout.join(CHECK_WORKSPACE),
+                    &json!({ "id": id, "tree": self.tree }),
+                )?;
+            } else {
+                bound.checkout(&plan.project().cache, |staging| {
+                    self.export_pinned(staging, &id, export)
+                })?;
+            }
+            let env = bound.bind_check_environment(plan)?;
+            bound.create_env_cache(&env)?;
+            let environment = CommandEnvironment {
+                repo: self.environment.repo,
+                extra: Some(&env),
+            };
+            let budget = check_cpu_budget(paths)?;
+            self.run_pending(
+                &mut lane.slot,
+                journal,
+                &checkout,
+                bound.check_root(),
+                &environment,
+                budget,
+                &groups,
+                selected,
+                &mut evidence,
+                false,
+            )?;
+            if let Err(error) = lane.slot.record_settled_use(&bound, None) {
+                let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": lane.slot.workspace_lane(), "error": error.to_string() });
+                let _ = journal.write_value("check-workspace-usage-note.json", &note);
+            }
+        }
+        lane.slot.annotate_damage(&mut evidence);
+        lane.slot.release_and_sweep_selected(journal, paths, None);
+        Ok((CheckOutcome::Finished { checkout, evidence }, Some(places)))
+    }
+}
+
 enum RecordedAttempt<'a> {
     Absent,
     Located {

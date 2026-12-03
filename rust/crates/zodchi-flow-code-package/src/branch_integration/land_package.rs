@@ -115,6 +115,40 @@ fn landing_context(branch: &str, expect: &str, usage: &str) -> Result<(Git, Path
 }
 
 fn valid_manifest(run: &Value) -> bool {
+    fn valid_private_words_binding(value: &Value) -> bool {
+        fn digest(value: &Value) -> bool {
+            value.as_str().is_some_and(|text| {
+                text.len() == 64
+                    && text
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        }
+        let Some(fields) = value.as_object() else {
+            return false;
+        };
+        if value["version"] != 1 {
+            return false;
+        }
+        match value["source"].as_str() {
+            Some("environment") => {
+                fields.len() == 4
+                    && value["path"]
+                        .as_str()
+                        .is_some_and(|path| Path::new(path).is_absolute())
+                    && digest(&value["sha256"])
+            }
+            Some("repository") => {
+                fields.len() == 4 && digest(&value["repoKey"]) && digest(&value["sha256"])
+            }
+            Some("fallback") => {
+                fields.len() == 3
+                    && fields.contains_key("sha256")
+                    && (value["sha256"].is_null() || digest(&value["sha256"]))
+            }
+            _ => false,
+        }
+    }
     fn has_receipt_field(value: &Value) -> bool {
         match value {
             Value::Object(map) => map.iter().any(|(key, value)| {
@@ -155,6 +189,7 @@ fn valid_manifest(run: &Value) -> bool {
         "buildCommit",
         "startingCheckVersion",
         "ownerDelivery",
+        "privateWordsBinding",
     ];
     const INPUTS: &[&str] = &[
         "args",
@@ -179,6 +214,9 @@ fn valid_manifest(run: &Value) -> bool {
     ];
     run["version"] == crate::VERSION
         && run["patchSchema"] == 2
+        && run
+            .get("privateWordsBinding")
+            .is_none_or(valid_private_words_binding)
         && !has_receipt_field(run)
         && run
             .as_object()

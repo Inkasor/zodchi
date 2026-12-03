@@ -1,6 +1,9 @@
 use super::review_repair_episode::RrReceiptId;
 use super::*;
 
+#[path = "candidate_format.rs"]
+pub(in crate::code_package) mod candidate_format;
+
 pub(super) fn rr_candidate_tree(
     git: &Git,
     parent: &str,
@@ -623,7 +626,19 @@ impl Run {
             return self.infra(step, fail("Missing completed repair checks."));
         }
         let scratch = self.journal.file("tmp");
-        let tree = if let Some(retry) = ordinary.flatten() {
+        let prior_input = self
+            .journal
+            .events()
+            .iter()
+            .rev()
+            .find(|row| {
+                row["kind"] == "candidate format intent"
+                    && row["step"] == step
+                    && row["attempt"] == self.attempt(step)
+            })
+            .and_then(|row| row["inputTree"].as_str())
+            .map(str::to_owned);
+        let mut tree = if let Some(retry) = ordinary.flatten() {
             let origin = self.journal.events().iter().find(|event| {
                 event["seq"] == retry.origin_done_seq
                     && event["kind"] == "done"
@@ -639,6 +654,8 @@ impl Run {
             if self.infra(step, resolved)? != tree {
                 return self.infra(step, fail("Check timeout retry evidence is inconsistent."));
             }
+            tree
+        } else if let Some(tree) = prior_input {
             tree
         } else if let Some(tree) = repair_tree.or(draft_tree) {
             tree.to_string()
@@ -675,6 +692,139 @@ impl Run {
             let r = self.record_done(step, round, result.clone());
             self.infra(step, r)?;
             return self.checks_result(step, result);
+        }
+        let mut candidate_lane = None;
+        let formatter = self.verify_plan.candidate_formatter().cloned();
+        if let Some(formatter) = formatter.filter(|_| {
+            full_tree.is_none() && repair_tree.is_none() && ordinary.flatten().is_none()
+        }) {
+            let seed_tree = self.git.rev(&format!("{}^{{tree}}", self.seed));
+            let seed_tree = self.infra(step, seed_tree)?;
+            let saved = self.saved_candidate_format(step, &tree);
+            let saved = self.infra(step, saved)?;
+            if saved.is_none()
+                && self.journal.events().iter().any(|row| {
+                    row["kind"] == "candidate format intent"
+                        && row["step"] == step
+                        && row["attempt"] == self.attempt(step)
+                })
+            {
+                self.reap_checks(step)?;
+                return self.formatter_stop(
+                    step,
+                    "project.formatter outcome unknown or evidence inconsistent".into(),
+                );
+            }
+            if saved.is_some() || tree != seed_tree {
+                let attempt = self.attempt(step);
+                let effective = saved
+                    .as_ref()
+                    .and_then(|row| row["outputTree"].as_str())
+                    .unwrap_or(&tree)
+                    .to_string();
+                let name = gateway::slug(step);
+                let logs = self.journal.file(&format!("logs/{name}"));
+                let repo = self.args.repo.clone();
+                let env = self.verify_plan.project().env.clone();
+                let formatter_plan = self.verify_plan.clone();
+                let checks = self.verify_plan.checks.clone();
+                let verify = self.verify_plan.verify.clone();
+                let held_tree = if saved.is_some() { &effective } else { &tree };
+                let prefix = checks::CheckBatch {
+                    step,
+                    round,
+                    attempt,
+                    tree: held_tree,
+                    head: None,
+                    logs: &logs,
+                    limit: Duration::from_secs_f64(self.args.check_timeout_min * 60.0),
+                    environment: checks::CommandEnvironment {
+                        repo: Some(Path::new(&repo)),
+                        extra: Some(&env),
+                    },
+                    checks: (self.verify_plan.check_source, &checks),
+                    verify: (self.verify_plan.verify_source, &verify),
+                };
+                let held = prefix.hold_candidate_lane(
+                    &self.cfg.home,
+                    &mut self.journal,
+                    &self.check_paths,
+                    &self.verify_plan,
+                );
+                let held = self.infra(step, held)?;
+                let mut lane = match held {
+                    Ok(lane) => lane,
+                    Err(_) => {
+                        return self.formatter_stop(
+                            step,
+                            "project.formatter outcome unknown or evidence inconsistent".into(),
+                        )
+                    }
+                };
+                if saved.is_none() {
+                    let git = Git::new(&self.git.root);
+                    let exported = prefix.export_for_candidate_formatter(
+                        &mut lane,
+                        &self.verify_plan,
+                        |staging| git.checkout_for_checks(&tree, staging),
+                    );
+                    let checkout = self.infra(step, exported)?;
+                    let target = Git::new(&self.git.root);
+                    let scratch_path = scratch.clone();
+                    let child = format!("format candidate for {step}");
+                    let input = candidate_format::FormatExport {
+                        check_step: step,
+                        round,
+                        attempt,
+                        input_tree: &tree,
+                        checkout: &checkout,
+                    };
+                    let receipt = self.format_candidate_export(
+                        input,
+                        |journal| {
+                            prefix.run_candidate_formatter(
+                                &mut lane,
+                                journal,
+                                &formatter_plan,
+                                &child,
+                                &formatter,
+                            )
+                        },
+                        |source, _, input, paths| {
+                            candidate_format::capture_candidate_tree(
+                                &target,
+                                &scratch_path,
+                                source,
+                                input,
+                                paths,
+                            )
+                        },
+                    );
+                    let receipt = match receipt {
+                        Ok(receipt) => receipt,
+                        Err(halt) => {
+                            let _ = prefix.discard_candidate_formatter(
+                                lane,
+                                &mut self.journal,
+                                &self.check_paths,
+                            );
+                            return Err(halt);
+                        }
+                    };
+                    tree = receipt["outputTree"].as_str().unwrap_or("").to_string();
+                } else {
+                    tree = effective;
+                }
+                if draft_tree.is_none() {
+                    self.sync_candidate_format(
+                        step,
+                        round,
+                        &tree,
+                        candidate_format::FormatDestination::Package,
+                    )?;
+                }
+                candidate_lane = Some(lane);
+            }
         }
         let full = full_tree.is_some();
         let integration = if self.levels.is_some() {
@@ -752,7 +902,10 @@ impl Run {
                 return self.infra(step, fail("Pending repair checks have no commands."));
             }
             let mut result = json!({ "ok": true, "tree": tree, "evidence": [] });
-            if let (Some(_), Some((plan, _))) = (repair_mode, integration) {
+            if let (true, Some((plan, _))) = (
+                repair_mode.is_some() || candidate_lane.is_some(),
+                integration,
+            ) {
                 let status = if self.args.wave {
                     "deferred"
                 } else {
@@ -840,7 +993,20 @@ impl Run {
                 .to_string(),
             )
         });
-        let run = if let Some(policy_digest) = &policy_digest {
+        let run = if let Some(lane) = candidate_lane {
+            batch.run_on_candidate_lane_with_policy(
+                lane,
+                &mut self.journal,
+                &self.check_paths,
+                &self.verify_plan,
+                pre_review
+                    .as_ref()
+                    .map_or(&[][..], |selection| selection.checks.as_slice()),
+                policy_digest.as_deref(),
+                |checkout| candidate_format::rebind_checkout(checkout, &tree),
+                |staging| self.git.checkout_for_checks(&tree, staging),
+            )
+        } else if let Some(policy_digest) = &policy_digest {
             batch.run_candidate_admitted(
                 &self.cfg.home,
                 &mut self.journal,

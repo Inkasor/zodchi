@@ -1,9 +1,9 @@
 //! Immutable input from a finished code package in the same checkout.
 
-use crate::{args, boundary::WORKFLOW, claims, git::Git, journal::Journal, patch};
+use crate::{args, boundary::WORKFLOW, claims, gateway, git::Git, journal::Journal, patch};
 use serde_json::{json, Value};
-use std::{fs, path::Path};
-use zodchi_core::util::{fail, GatewayError, Result};
+use std::{collections::BTreeMap, fs, path::Path};
+use zodchi_core::util::{fail, sha256_hex, GatewayError, Result};
 
 pub struct Source {
     pub id: String,
@@ -330,6 +330,212 @@ impl Source {
     }
 }
 
+#[cfg(test)]
+#[path = "package_source_protected_contract.rs"]
+mod protected_contract;
+struct ProtectedApplyProof<'a> {
+    path: &'a str,
+    intent: &'a Value,
+}
+fn protected_apply_proofs<'a>(
+    rows: impl IntoIterator<Item = &'a Value>,
+) -> Vec<ProtectedApplyProof<'a>> {
+    let mut active: BTreeMap<&str, (&Value, bool, Option<&Value>)> = BTreeMap::new();
+    let mut proofs = BTreeMap::new();
+    for row in rows {
+        let Some(step) = row["step"].as_str() else {
+            continue;
+        };
+        match row["kind"].as_str() {
+            Some("waiting") => {
+                active.remove(step);
+                if row["reason"] == "protected change" && row["scope"].is_array() {
+                    active.insert(step, (row, false, None));
+                }
+            }
+            Some("rerun" | "protected dropped") => {
+                active.remove(step);
+            }
+            Some("scope allowed") => {
+                if let Some((wait, approved, _)) = active.get_mut(step) {
+                    *approved = row["attempt"] == wait["attempt"]
+                        && row["round"] == wait["round"]
+                        && row["awaitingReply"] == false
+                        && row["files"] == wait["scope"]
+                        && row["allowCheckChanges"] == wait["scope"];
+                }
+            }
+            Some("intent") if row["effect"] == "apply patch" => {
+                if let Some((wait, approved, intent)) = active.get_mut(step) {
+                    if *approved
+                        && row["attempt"] == wait["attempt"]
+                        && row["round"] == wait["round"]
+                        && intent.is_none()
+                    {
+                        *intent = Some(row);
+                    } else {
+                        *approved = false;
+                    }
+                }
+            }
+            Some("done") => {
+                if let Some((wait, approved, Some(intent))) = active.remove(step) {
+                    if approved
+                        && row["attempt"] == wait["attempt"]
+                        && row["round"] == wait["round"]
+                        && row["result"].get("refused").is_none()
+                    {
+                        for path in wait["scope"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                        {
+                            let contains = |value: &Value| {
+                                value.as_array().is_some_and(|items| {
+                                    items.iter().any(|item| item.as_str() == Some(path))
+                                })
+                            };
+                            if contains(&intent["paths"]) && contains(&row["result"]["paths"]) {
+                                proofs.insert(path, ProtectedApplyProof { path, intent });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    proofs.into_values().collect()
+}
+
+pub struct RetainedProtectedEdit {
+    pub path: String,
+    pub mode: Option<String>,
+    pub after: Option<String>,
+}
+
+pub struct RetainedProtectedEdits {
+    pub edits: Vec<RetainedProtectedEdit>,
+    pub omitted: usize,
+}
+
+impl Source {
+    pub fn retained_owner_protected_edits(
+        &self,
+        home: &Path,
+        git: &Git,
+        retained_seed: &str,
+    ) -> Result<RetainedProtectedEdits> {
+        let (journal, run) = Journal::open(home, &self.id)?;
+        if run != self.run
+            || journal.read_value("result.json").as_ref() != Some(&self.result)
+            || self.result["candidate"]["commit"] != retained_seed
+        {
+            return fail("Source evidence is inconsistent.");
+        }
+        let events = journal.snapshot()?;
+        if !events.iter().any(|event| event["kind"] == "finished") {
+            return fail("Source evidence is inconsistent.");
+        }
+        let proofs = protected_apply_proofs(&events);
+        let mut plans = BTreeMap::new();
+        let mut edits = Vec::new();
+        let mut omitted = 0;
+        let mut used = 0;
+        for proof in proofs {
+            if edits.len() >= 8 {
+                omitted += 1;
+                continue;
+            }
+            let step = proof.intent["step"].as_str().unwrap_or("");
+            let file = format!("plans/{}.json", gateway::slug(step));
+            let plan = plans.entry(file.clone()).or_insert_with(|| {
+                journal
+                    .read_value(&file)
+                    .and_then(|v| patch::Plan::from_json(&v))
+            });
+            let Some(plan) = plan else {
+                omitted += 1;
+                continue;
+            };
+            if proof.intent["plan"] != file
+                || proof.intent["digest"] != sha256_hex(plan.to_json().to_string())
+                || !plan.after.contains_key(proof.path)
+                || !plan.writes.contains_key(proof.path)
+            {
+                omitted += 1;
+                continue;
+            }
+            let entry = git.entry_at(retained_seed, proof.path)?;
+            let base = git.entry_at(self.base()?, proof.path)?;
+            let start = git.entry_at(
+                self.run["seed"].as_str().unwrap_or(self.base()?),
+                proof.path,
+            )?;
+            if entry == base || entry == start {
+                continue;
+            }
+            let expected = &plan.writes[proof.path];
+            if expected
+                .as_ref()
+                .is_some_and(|bytes| bytes.len() > 16384usize.saturating_sub(used))
+            {
+                omitted += 1;
+                continue;
+            }
+            let expected_blob = match expected {
+                Some(bytes) => Some(git.blob_of(bytes)?),
+                None => None,
+            };
+            if plan.after.get(proof.path) != Some(&expected_blob) {
+                omitted += 1;
+                continue;
+            }
+            let (mode, after) = match (entry, expected) {
+                (None, None) => (None, None),
+                (Some((mode, kind, oid)), Some(bytes))
+                    if kind == "blob"
+                        && (mode == "100644" || mode == "100755")
+                        && (mode == "100755") == plan.exec.contains(&proof.path.to_string()) =>
+                {
+                    let size = git
+                        .run(&["cat-file", "-s", &oid])?
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap_or(usize::MAX);
+                    if size > 16384usize.saturating_sub(used) {
+                        omitted += 1;
+                        continue;
+                    }
+                    let Some(actual) = git.show(retained_seed, proof.path)? else {
+                        omitted += 1;
+                        continue;
+                    };
+                    if actual != *bytes || actual.contains(&0) {
+                        omitted += 1;
+                        continue;
+                    }
+                    let Ok(text) = String::from_utf8(actual) else {
+                        omitted += 1;
+                        continue;
+                    };
+                    used += text.len();
+                    (Some(mode), Some(text))
+                }
+                _ => {
+                    continue;
+                }
+            };
+            edits.push(RetainedProtectedEdit {
+                path: proof.path.to_string(),
+                mode,
+                after,
+            });
+        }
+        Ok(RetainedProtectedEdits { edits, omitted })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -682,6 +682,38 @@ pub fn ask_budgeted_writer(
     )
 }
 
+/// Code-package calls use the list admitted for this execution entry.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn ask_code_package(
+    journal: &mut Journal,
+    cfg: &Config,
+    call: Call<'_>,
+    budget: Option<Budget>,
+    browser: Option<&Value>,
+    owner_private_places: &[(String, &str)],
+    scrubber: &input_common::Scrubber,
+    writer: bool,
+    no_resubmission: bool,
+    validate: impl Fn(&mut Value) -> std::result::Result<(), String>,
+) -> std::result::Result<Value, CallError> {
+    ask_with(
+        journal,
+        cfg,
+        call,
+        CallOptions {
+            budget,
+            browser,
+            owner_private_places,
+            private_writer_result: writer,
+            no_resubmission,
+            package_scrubber: Some(scrubber),
+            ..Default::default()
+        },
+        validate,
+    )
+}
+
 fn writer_result_is_private(value: &Value, scrubber: &input_common::Scrubber) -> bool {
     match value {
         Value::String(text) => scrubber.input_withholdings(text).next().is_some(),
@@ -746,6 +778,7 @@ struct CallOptions<'a> {
     scrub: Option<&'a dyn Fn(&str) -> String>,
     no_resubmission: bool,
     private_writer_result: bool,
+    package_scrubber: Option<&'a input_common::Scrubber>,
     exact: Option<exact::ExactRequest<'a>>,
 }
 
