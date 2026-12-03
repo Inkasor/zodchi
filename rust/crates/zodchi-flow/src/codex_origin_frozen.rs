@@ -47,7 +47,7 @@ impl FakeRun {
         fs::create_dir_all(&dir).unwrap();
         let mut run = json!({"runId": self.id, "workflow": "code-package"});
         if let Some(host) = host {
-            run["ownerDelivery"] = json!({"host": host, "conversationId": A});
+            run["ownerDelivery"] = json!({"pinVersion": 1, "host": host, "conversationId": A});
         }
         fs::write(dir.join("run.json"), run.to_string()).unwrap();
         let (journal, _) = Journal::open(&self.home, &self.id).unwrap();

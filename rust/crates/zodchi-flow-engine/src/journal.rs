@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use zodchi_core::config::Config;
 use zodchi_core::process::{alive, process_start, reused_after_reboot};
 use zodchi_core::util::{
@@ -97,6 +97,8 @@ pub fn with_project_level<T>(level: Option<ProjectLevel>, start: impl FnOnce() -
 // A durable journal event that can be written while events.jsonl is held by the worker.
 pub const SHUTDOWN_REQUEST: &str = "shutdown-request.json";
 pub const PENDING_REMARKS: &str = "pending-remarks";
+/// A newly created lock directory may still be waiting for its owner file.
+pub const OWNERLESS_LOCK_GRACE: Duration = Duration::from_secs(60);
 
 pub fn flows_dir(home: &Path) -> PathBuf {
     home.join("flows")
@@ -792,7 +794,7 @@ impl Journal {
                             .and_then(|m| m.modified())
                             .ok()
                             .and_then(|t| t.elapsed().ok());
-                        if age.is_none_or(|a| a.as_secs() < 60) {
+                        if age.is_none_or(|a| a < OWNERLESS_LOCK_GRACE) {
                             return fail(
                                 "Another process is taking the lock of this run; one at a time.",
                             );

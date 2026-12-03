@@ -1,7 +1,12 @@
 use super::*;
 
 pub(crate) fn launch_start(journal: &Journal, id: &str) -> Result<Exit> {
-    launch(journal, id, None)
+    let pinned = crate::codex_origin::pin_launch(&Config::new(None)?.home, id)?;
+    let mut exit = launch(journal, id, None)?;
+    if pinned && exit.code == 0 {
+        exit.result["notifications"] = json!("origin-pinned");
+    }
+    Ok(exit)
 }
 
 /// Start a wave's reconciler as a detached worker. It is never a paid worker: packages start their own.
@@ -118,6 +123,7 @@ pub fn resume_with_approval(
     detach: bool,
 ) -> Result<Exit> {
     let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    let bound = run["workflow"] == "code-package" && run["ownerDelivery"]["host"] == "codex";
     if run["workflow"] != workflow {
         return zodchi_core::util::fail(format!("Run {id} belongs to {}.", run["workflow"]));
     }
@@ -138,12 +144,17 @@ pub fn resume_with_approval(
             ));
         }
     }
-    if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
-        return Ok(exit);
+    let delivery_only =
+        bound && detach && rerun.is_none() && journal.finished(&journal.snapshot()?);
+    if !delivery_only {
+        if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
+            return Ok(exit);
+        }
     }
     if approval.is_some()
-        || zodchi_flow_engine::external_wait::checkpoint(&journal.snapshot()?)
-            .is_some_and(|wait| wait["stopReason"] == "timed_out")
+        || (!delivery_only
+            && zodchi_flow_engine::external_wait::checkpoint(&journal.snapshot()?)
+                .is_some_and(|wait| wait["stopReason"] == "timed_out"))
     {
         let still_expired = {
             let _lock = journal.lock()?;
@@ -164,21 +175,51 @@ pub fn resume_with_approval(
             return status(id);
         }
     }
+    if delivery_only {
+        return launch(&journal, id, None);
+    }
     if let Some(exit) = refused_rerun(&journal, id, rerun)? {
         return Ok(exit);
     }
     if journal.active() && rerun.is_none() {
         return status(id);
     }
-    if detach && !journal.file("result.json").is_file() && !journal.active() {
+    let needs_worker = if bound {
+        rerun.is_some() || !journal.finished(&journal.snapshot()?)
+    } else {
+        !journal.file("result.json").is_file()
+    };
+    if detach && needs_worker && !journal.active() {
         return launch(&journal, id, rerun);
+    }
+    if bound && detach {
+        return status(id);
     }
     registry::resume(workflow, id, given, rerun).map(cleanup::after_run)
 }
 
 pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
     zodchi_core::job::mark_flow_worker();
-    let (mut journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    let home = Config::new(None)?.home;
+    let (mut journal, run) = Journal::open(&home, id)?;
+    if run["workflow"] == "code-package"
+        && run["ownerDelivery"]["host"] == "codex"
+        && rerun.is_none()
+        && journal.finished(&journal.snapshot()?)
+    {
+        let sweep =
+            || crate::codex_origin::tick(&home, id, zodchi_core::process::run, |_, _, _| None);
+        if let Err(error) = sweep() {
+            if error.0 != "Could not acquire the owner delivery lock." {
+                return Err(error);
+            }
+            // The previous worker may have died before publishing the lock owner.
+            thread::sleep(zodchi_flow_engine::journal::OWNERLESS_LOCK_GRACE);
+            let _ = sweep()?;
+        }
+        return status(id);
+    }
+    let _delivery = crate::codex_origin::delivery_loop(&home, id)?;
     if run["workflow"] == "wave" && rerun.is_none() {
         return wave_worker(&journal, id);
     }

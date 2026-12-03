@@ -123,6 +123,8 @@ pub fn environment_keys() -> impl Iterator<Item = &'static str> {
 }
 
 pub const USAGE: &str = "Usage: zodchi flow <workflow> --args <file.json> [--detach] [--level <name>]
+       zodchi flow code-package --args <file.json> --detach [--notify-origin]
+       zodchi flow code-package --resume <run-id> --detach [--notify-origin]
        zodchi flow code-package --args <file.json> --dry-run
        zodchi flow branch-review --args <file.json> --dry-run
        zodchi flow repo-audit --args <file.json> --dry-run
@@ -186,6 +188,7 @@ const RUN_FLAGS: &[(&str, &str)] = &[
     ("--resume-approval", "json-file"),
     ("--rerun", "step"),
     ("--detach", "boolean"),
+    ("--notify-origin", "boolean"),
     ("--dry-run", "boolean"),
     ("--level", "name"),
 ];
@@ -284,12 +287,12 @@ pub fn usage() -> Value {
         let name = entry["name"].as_str().expect("workflow name");
         let command = commands.entry(name).or_default();
         let supports_preview = registry::get(name).is_some_and(|entry| entry.dry_run.is_some());
-        command.flags.extend(
-            RUN_FLAGS
-                .iter()
-                .copied()
-                .filter(|(flag, _)| *flag != "--dry-run" || supports_preview),
-        );
+        command
+            .flags
+            .extend(RUN_FLAGS.iter().copied().filter(|(flag, _)| {
+                (*flag != "--dry-run" || supports_preview)
+                    && (*flag != "--notify-origin" || name == "code-package")
+            }));
         command.flags.extend(help_flags);
     }
     let mut subcommands: Vec<_> = commands
@@ -313,6 +316,7 @@ struct RunOptions<'a> {
     rerun: Option<&'a str>,
     detach: bool,
     dry_run: bool,
+    notify_origin: bool,
 }
 
 fn run_options(tail: &[String]) -> Result<RunOptions<'_>> {
@@ -325,6 +329,9 @@ fn run_options(tail: &[String]) -> Result<RunOptions<'_>> {
             .map(|(_, kind)| *kind);
         match (value_kind, flag) {
             (Some("boolean"), "--detach") if !parsed.detach => parsed.detach = true,
+            (Some("boolean"), "--notify-origin") if !parsed.notify_origin => {
+                parsed.notify_origin = true
+            }
             (Some("boolean"), "--dry-run") if !parsed.dry_run => parsed.dry_run = true,
             (Some("json-file"), "--resume-approval") if parsed.resume_approval.is_none() => {
                 parsed.resume_approval = Some(options.next().ok_or_else(|| unexpected(flag))?)
@@ -340,6 +347,9 @@ fn run_options(tail: &[String]) -> Result<RunOptions<'_>> {
             }
             _ => return Err(unexpected(flag)),
         }
+    }
+    if parsed.notify_origin && !parsed.detach {
+        return fail("--notify-origin requires --detach.");
     }
     if parsed.dry_run && (parsed.resume.is_some() || parsed.detach) {
         return fail("--dry-run cannot be used with --resume or --detach.");
@@ -401,6 +411,7 @@ pub fn starts_run(args: &[String]) -> bool {
             && options.resume.is_none()
             && options.rerun.is_none()
             && !options.dry_run
+            && (!options.notify_origin || name == "code-package")
     })
 }
 
@@ -738,19 +749,36 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
         rerun,
         detach,
         dry_run,
+        notify_origin,
     } = run_options(&args[1..])?;
+    if notify_origin && name != "code-package" {
+        return fail("--notify-origin is only available for code-package.");
+    }
     let given = file.map(read_args).transpose()?;
     let approval = resume_approval.map(read_args).transpose()?;
     match (resume, given) {
         (Some(id), given) => with_resumed_project_level(id, || {
-            control::resume_with_approval(
+            let pinned = if name == "code-package" {
+                codex_origin::guard_resume(
+                    &zodchi_core::config::Config::new(None)?.home,
+                    id,
+                    notify_origin,
+                )?
+            } else {
+                false
+            };
+            let mut exit = control::resume_with_approval(
                 name,
                 id,
                 given.as_ref(),
                 approval.as_ref(),
                 rerun,
                 detach,
-            )
+            )?;
+            if pinned && exit.code == 0 && exit.result["status"] == "submitted" {
+                exit.result["notifications"] = json!("origin-pinned");
+            }
+            Ok(exit)
         }),
         (None, Some(given)) => {
             if rerun.is_some() {
@@ -766,9 +794,18 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
                 Err(exit) => return Ok(exit),
             };
             let launch = detach.then_some(control::launch_start as boundary::Launch);
-            let exit = zodchi_flow_engine::journal::with_project_level(level, || {
-                registry::start(entry, &given, launch)
-            })?;
+            let execute = || {
+                zodchi_flow_engine::journal::with_project_level(level, || {
+                    registry::start(entry, &given, launch)
+                })
+            };
+            let exit = if notify_origin {
+                codex_origin::with_host(codex_origin::Proof::OptIn, |input, proof| {
+                    codex_origin::start(input, proof, execute)
+                })?
+            } else {
+                execute()?
+            };
             Ok(cleanup::after_run(exit))
         }
         (None, None) => fail(USAGE),
