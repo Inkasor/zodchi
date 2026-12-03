@@ -4,6 +4,9 @@
 mod claude_channel;
 #[cfg(test)]
 mod claude_channel_tests;
+mod claude_monitor;
+#[cfg(test)]
+mod claude_monitor_tests;
 mod expert;
 mod release;
 
@@ -1545,6 +1548,9 @@ fn status(args: &[String], agent: bool) -> CliResult<u8> {
 fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
     if let Some(code) = release::route(args, agent)? {
         return Ok(code);
+    }
+    if args.first().map(String::as_str) == Some("claude-monitor") {
+        return Ok(claude_monitor::run(&args[1..])?);
     }
     let Some(name) = args.first() else {
         println!("{USAGE}");
