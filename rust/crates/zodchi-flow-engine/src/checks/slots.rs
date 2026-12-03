@@ -1,4 +1,6 @@
 mod domain;
+#[cfg(test)]
+pub(super) mod lock_lifetime_tests;
 mod queue;
 
 use super::slot_workspaces::{
@@ -22,6 +24,33 @@ pub(super) enum NumberedSlotScan {
 }
 
 type HeldDescendants = Vec<(PathBuf, Option<File>, Option<Value>)>;
+
+pub(super) struct HeldSlotFiles {
+    files: Option<SlotFiles>,
+}
+
+impl HeldSlotFiles {
+    pub(super) fn new(files: SlotFiles) -> Self {
+        Self { files: Some(files) }
+    }
+
+    pub(super) fn files(&self) -> &SlotFiles {
+        self.files.as_ref().expect("held slot files")
+    }
+
+    fn into_files(mut self) -> SlotFiles {
+        self.files.take().expect("held slot files")
+    }
+}
+
+impl Drop for HeldSlotFiles {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(files) = &self.files {
+            let _ = files.lock.unlock();
+        }
+    }
+}
 
 pub(super) enum DescendantInspectionError {
     Busy(PathBuf),
@@ -646,7 +675,7 @@ impl CheckSlot {
                     for dir in candidate_slot_dirs(dirs, legacy_dir, number) {
                         let files = open_numbered_slot(dir, number)?;
                         match files.lock.try_lock() {
-                            Ok(()) => candidate.push(files),
+                            Ok(()) => candidate.push(HeldSlotFiles::new(files)),
                             Err(TryLockError::WouldBlock) => {
                                 if let SlotReceipt::Owner(mut owner) =
                                     read_slot_receipt(&files.receipt)
@@ -671,6 +700,13 @@ impl CheckSlot {
                         }
                     }
                     if !complete || candidate.is_empty() {
+                        #[cfg(all(test, unix))]
+                        if let Some(files) = candidate.first() {
+                            lock_lifetime_tests::retain_at(
+                                lock_lifetime_tests::Cut::PartialCandidate,
+                                &files.files().lock,
+                            );
+                        }
                         continue;
                     }
                     let preliminary = if count == 1 {
@@ -762,7 +798,7 @@ impl CheckSlot {
                     };
                     let mut recover = Vec::new();
                     for files in candidate {
-                        let previous = match read_slot_receipt(&files.receipt) {
+                        let previous = match read_slot_receipt(&files.files().receipt) {
                             SlotReceipt::Owner(value) => value,
                             SlotReceipt::Damaged => {
                                 slot.damaged_receipt = true;
@@ -798,7 +834,7 @@ impl CheckSlot {
                         settle_process(child, step).map(|_| ())
                     })?;
                     for (files, _) in recover {
-                        slot.publish_acquired(files)?;
+                        slot.publish_held_acquired(files)?;
                     }
                     if let (Some(queue), Some(ticket)) = (&queue, ticket.take()) {
                         queue.retire(ticket);
@@ -834,6 +870,8 @@ impl CheckSlot {
                 record_slot_wait(journal, step, attempt, holder)?;
                 waiting = true;
             }
+            #[cfg(test)]
+            lock_lifetime_tests::before_retry(blocked, yielded);
             pause(100);
         }
     }
@@ -1157,9 +1195,13 @@ impl CheckSlot {
     }
 
     pub(super) fn publish_acquired(&mut self, files: SlotFiles) -> Result<()> {
+        self.publish_held_acquired(HeldSlotFiles::new(files))
+    }
+
+    fn publish_held_acquired(&mut self, files: HeldSlotFiles) -> Result<()> {
         // Drop only removes receipts this guard published.
-        write_json_atomic(&files.receipt, &self.owner)?;
-        self.files.push(files);
+        write_json_atomic(&files.files().receipt, &self.owner)?;
+        self.files.push(files.into_files());
         Ok(())
     }
 
@@ -1493,9 +1535,9 @@ pub(super) fn inspect_descendants(
     visit(owner, home, &root, 0, held)
 }
 
-pub(super) fn reclaim_descendant_dirs(
-    recover: &[(SlotFiles, Value)],
-    mut held: Vec<(PathBuf, Option<File>, Option<Value>)>,
+pub(super) fn reclaim_descendant_dirs<T>(
+    recover: &[(T, Value)],
+    mut held: HeldDescendants,
     step: &str,
     mut settle: impl FnMut(&Value, &str) -> Result<()>,
 ) -> Result<()> {

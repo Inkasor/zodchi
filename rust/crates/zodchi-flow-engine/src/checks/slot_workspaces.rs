@@ -5,8 +5,8 @@ pub(super) use usage::preferred_lanes;
 
 use super::slots::{
     canonical_slot_dirs, conflicts, existing_slot_in, inspect_descendants, is_current_holder,
-    read_slot_receipt, reclaim_descendant_dirs, DescendantInspectionError, NumberedSlotScan,
-    StuckLane,
+    read_slot_receipt, reclaim_descendant_dirs, DescendantInspectionError, HeldSlotFiles,
+    NumberedSlotScan, StuckLane,
 };
 use super::*;
 
@@ -231,7 +231,15 @@ fn scan_other_slots_mode(
             };
             match files.lock.try_lock() {
                 Ok(()) => {
-                    if let SlotReceipt::Owner(owner) = read_slot_receipt(&files.receipt) {
+                    let files = HeldSlotFiles::new(files);
+                    #[cfg(all(test, unix))]
+                    if !recover {
+                        super::slots::lock_lifetime_tests::retain_at(
+                            super::slots::lock_lifetime_tests::Cut::OtherSlotProbe,
+                            &files.files().lock,
+                        );
+                    }
+                    if let SlotReceipt::Owner(owner) = read_slot_receipt(&files.files().receipt) {
                         if workspace.conflicts(&owner, number, other)
                             && (!owner["child"].is_null() || !owner["descendantSlot"].is_null())
                         {
@@ -271,7 +279,7 @@ fn scan_other_slots_mode(
             }
             let owners = held
                 .iter()
-                .filter_map(|files| match read_slot_receipt(&files.receipt) {
+                .filter_map(|files| match read_slot_receipt(&files.files().receipt) {
                     SlotReceipt::Owner(owner) => Some(owner),
                     _ => None,
                 })
@@ -279,7 +287,7 @@ fn scan_other_slots_mode(
             let recover: Vec<_> = held
                 .into_iter()
                 .map(|files| {
-                    let owner = match read_slot_receipt(&files.receipt) {
+                    let owner = match read_slot_receipt(&files.files().receipt) {
                         SlotReceipt::Owner(owner)
                             if workspace.conflicts(&owner, number, other)
                                 && (!owner["child"].is_null()
@@ -312,7 +320,7 @@ fn scan_other_slots_mode(
             })?;
             for (files, owner) in recover {
                 if !owner.is_null() {
-                    fs::remove_file(&files.receipt)?;
+                    fs::remove_file(&files.files().receipt)?;
                 }
             }
         }
