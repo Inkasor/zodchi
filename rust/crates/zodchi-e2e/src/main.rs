@@ -1,6 +1,7 @@
 mod flow_world;
 mod harness;
 mod scenarios;
+mod scratch_owner;
 
 use std::{
     env, io,
@@ -807,7 +808,29 @@ const SCENARIOS: &[(&str, Handler)] = &[
 ];
 
 fn main() {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("--ordinary-scratch-owner") {
+        let names: Vec<String> = args.skip(1).collect();
+        let valid = !names.is_empty()
+            && names.iter().enumerate().all(|(index, name)| {
+                SCENARIOS.iter().any(|(id, _)| *id == name.as_str())
+                    && !names[..index].contains(name)
+            });
+        if !valid {
+            eprintln!("invalid native scratch completion");
+            process::exit(1);
+        }
+        if let Err(error) = scratch_owner::serve(
+            &env::temp_dir(),
+            &names,
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+        ) {
+            eprintln!("{error}");
+            process::exit(1);
+        }
+        return;
+    }
     let mut bin = None;
     let mut out = None;
     let mut mutation = None;

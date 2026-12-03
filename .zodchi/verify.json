@@ -205,7 +205,7 @@
           "cargo": ["zodchi-e2e"],
           "e2e": ["flow-workflow-help"],
           "commands": [
-            "node --test scripts/ci-select.test.mjs scripts/e2e/launcher.test.mjs scripts/e2e/profile-consolidation.test.mjs",
+            "node --test scripts/ci-select.test.mjs scripts/e2e/launcher.test.mjs scripts/e2e/profile-consolidation.test.mjs scripts/e2e/native-scratch.test.mjs",
             "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
           ]
         }
