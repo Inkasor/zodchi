@@ -1,3 +1,5 @@
+#[cfg(test)]
+pub(in crate::code_package) use super::review_rounds::review_repair_round_policy::rr_owner_effect;
 use super::*;
 
 pub fn credits(

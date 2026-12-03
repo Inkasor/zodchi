@@ -1,4 +1,11 @@
 mod limit_question;
+#[path = "review_repair_round_policy.rs"]
+pub(super) mod review_repair_round_policy;
+
+#[allow(unused_imports)]
+pub(in crate::code_package) use review_repair_round_policy::{
+    rr_bind_confirmation, rr_final_effect, RrBoundConfirmation,
+};
 
 use super::review_request::named_review_gap::NamedGapDecision;
 use super::review_request::{
