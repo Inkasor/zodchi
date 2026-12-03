@@ -121,6 +121,7 @@ impl CheckBatch<'_> {
                 &checkout,
                 paths.check_root(),
                 &self.environment,
+                None,
                 &groups,
                 selected,
                 &mut evidence,
@@ -195,6 +196,7 @@ impl CheckBatch<'_> {
         checkout: &Path,
         check_root: &Path,
         environment: &CommandEnvironment<'_>,
+        budget: Option<CheckCpuBudget>,
         groups: &[CommandGroup<'_>],
         selected: &[TimedCheck],
         evidence: &mut Vec<Value>,
@@ -221,6 +223,7 @@ impl CheckBatch<'_> {
                 },
                 environment,
                 Some(&descendant_dir),
+                budget,
                 |pid, job| slot.record_start(journal, event.clone(), pid, job),
             )?;
             if source == PRE_REVIEW_SOURCE {

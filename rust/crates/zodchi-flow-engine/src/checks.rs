@@ -359,6 +359,30 @@ mod windows_job {
     }
 
     impl Job {
+        pub(super) fn set_cpu_hard_cap(&self, rate: u32) -> io::Result<()> {
+            #[repr(C)]
+            struct CpuRate {
+                flags: u32,
+                rate: u32,
+            }
+            let info = CpuRate {
+                flags: 0x1 | 0x4,
+                rate,
+            };
+            if unsafe {
+                SetInformationJobObject(
+                    self.handle.as_raw_handle(),
+                    15,
+                    (&info as *const CpuRate).cast(),
+                    size_of_val(&info) as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
         pub fn new() -> io::Result<Self> {
             let name = format!("Global\\zodchi-check-{:032x}", rand::random::<u128>());
             let wide = wide(OsStr::new(&name))?;

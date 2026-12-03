@@ -1,14 +1,20 @@
+mod cpu_budget;
 #[cfg(test)]
 mod cpu_budget_tests;
 mod rust_test;
 
 use super::workspace::BoundStorage;
 use super::*;
+#[cfg(test)]
+use cpu_budget::load_cpu_budget;
+use cpu_budget::{budgeted_extra, cpu_control_note};
+pub(super) use cpu_budget::{check_cpu_budget, CheckCpuBudget};
 
 #[doc(hidden)]
 pub struct WriterSetupEnvironment {
     extra: BTreeMap<String, String>,
     descendant_root: Option<PathBuf>,
+    cpu_budget: Option<CheckCpuBudget>,
 }
 
 impl CheckSlot {
@@ -19,6 +25,7 @@ impl CheckSlot {
         plan: &crate::verify::Plan,
     ) -> Result<WriterSetupEnvironment> {
         let bound = paths.bind_slot(self, None)?;
+        let cpu_budget = check_cpu_budget(paths)?;
         let check_env = bound.bind_check_environment(plan)?;
         let extra = bound.bind_setup_environment(plan)?;
         bound.create_env_cache(&check_env)?;
@@ -27,6 +34,7 @@ impl CheckSlot {
         Ok(WriterSetupEnvironment {
             extra,
             descendant_root,
+            cpu_budget,
         })
     }
 
@@ -63,6 +71,7 @@ impl CheckSlot {
             limit,
             &environment,
             descendant.as_deref(),
+            prepared.cpu_budget,
             true,
             &mut on,
         ))
@@ -349,6 +358,38 @@ pub(super) fn check_environment(command: &mut Command, descendant_dir: Option<&P
     command.env("ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS", "1");
 }
 
+#[allow(clippy::too_many_arguments)]
+fn check_command(
+    bash: &Path,
+    cmd: &str,
+    cwd: &Path,
+    log: &Path,
+    environment: &CommandEnvironment<'_>,
+    descendant_dir: Option<&Path>,
+    budget: Option<CheckCpuBudget>,
+    inherited: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Command {
+    let mut command = command_without_window(bash);
+    command
+        .arg("-c")
+        .arg(GATE)
+        .arg("zodchi-check")
+        .arg(cmd)
+        .current_dir(cwd);
+    check_environment(&mut command, descendant_dir);
+    if let Some(log_dir) = log.parent() {
+        command.env("LOG_DIR", log_dir);
+    }
+    if let Some(repo) = environment.repo {
+        command.env("ZODCHI_VERIFY_REPOSITORY", repo);
+    }
+    let capped = budget.map(|budget| budgeted_extra(environment.extra, budget, inherited));
+    for (key, value) in capped.as_ref().or(environment.extra).into_iter().flatten() {
+        command.arg(format!("{key}={value}"));
+    }
+    command
+}
+
 /// Open the gate only once the child is contained and the journal has its identity.
 /// Return evidence only after the shell and anything it started have been stopped.
 #[allow(clippy::too_many_arguments)]
@@ -370,6 +411,7 @@ pub(super) fn run_one(
         limit,
         environment,
         descendant_dir,
+        None,
         on_start,
     )
     .map(|(exit, _)| exit)
@@ -385,6 +427,7 @@ pub(super) fn run_one_for_batch(
     limit: Duration,
     environment: &CommandEnvironment<'_>,
     descendant_dir: Option<&Path>,
+    budget: Option<CheckCpuBudget>,
     on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
 ) -> Result<(Option<u32>, Value)> {
     use std::io::Seek;
@@ -396,6 +439,7 @@ pub(super) fn run_one_for_batch(
         limit,
         environment,
         descendant_dir,
+        budget,
         on_start,
     )?;
     let mut row = exit.evidence(cmd, source, log);
@@ -416,6 +460,7 @@ fn run_one_inner(
     limit: Duration,
     environment: &CommandEnvironment<'_>,
     descendant_dir: Option<&Path>,
+    budget: Option<CheckCpuBudget>,
     on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
 ) -> Result<(CommandExit, Option<File>)> {
     let started = Instant::now();
@@ -444,26 +489,24 @@ fn run_one_inner(
         }
         Err(_) => return no_start("the log could not be created".into()),
     };
-    let mut c = command_without_window(bash);
-    c.arg("-c")
-        .arg(GATE)
-        .arg("zodchi-check")
-        .arg(cmd)
-        .current_dir(cwd);
-    check_environment(&mut c, descendant_dir);
-    if let Some(log_dir) = log.parent() {
-        c.env("LOG_DIR", log_dir);
-    }
-    if let Some(repo) = environment.repo {
-        c.env("ZODCHI_VERIFY_REPOSITORY", repo);
-    }
-    // The declared variables reach Bash only after the pid and start time have been recorded.
-    for (key, value) in environment.extra.into_iter().flatten() {
-        c.arg(format!("{key}={value}"));
-    }
+    #[allow(unused_mut)]
+    let mut c = check_command(
+        bash,
+        cmd,
+        cwd,
+        log,
+        environment,
+        descendant_dir,
+        budget,
+        |key| std::env::var_os(key),
+    );
     #[cfg(windows)]
     let job = windows_job::Job::new()
         .map_err(|error| GatewayError(format!("Cannot create the check process job: {error}.")))?;
+    #[cfg(windows)]
+    let budget_note = cpu_control_note(budget, |rate| Some(job.set_cpu_hard_cap(rate)));
+    #[cfg(not(windows))]
+    let budget_note = cpu_control_note(budget, |_| None);
     #[cfg(windows)]
     let spawned = job
         .spawn(&c, &file)
@@ -538,6 +581,13 @@ fn run_one_inner(
         }
     }
     go?;
+    let note = if note.is_empty() {
+        budget_note
+    } else if budget_note.is_empty() {
+        note
+    } else {
+        format!("{note} {budget_note}")
+    };
     let ms = started.elapsed().as_millis() as u64;
     let (excerpt, held) = if owned_log && code != Some(0) {
         (stopped_excerpt(file, cwd, environment.repo), None)
@@ -629,6 +679,7 @@ pub fn run_commands(
         limit,
         environment,
         None,
+        None,
         stop_on_failure,
         on,
     )
@@ -643,6 +694,7 @@ fn run_commands_with_descendant(
     limit: Duration,
     environment: &CommandEnvironment<'_>,
     descendant_dir: Option<&Path>,
+    budget: Option<CheckCpuBudget>,
     stop_on_failure: bool,
     on: &mut ProcessObserver<'_>,
 ) -> (Vec<Value>, bool) {
@@ -651,16 +703,31 @@ fn run_commands_with_descendant(
     let mut out = Vec::new();
     for (i, cmd) in cmds.iter().enumerate() {
         let log = command_log(logs, source, i + 1);
-        let exit = run_one(
-            &bash,
-            cmd,
-            cwd,
-            &log,
-            limit,
-            environment,
-            descendant_dir,
-            |pid, job| on(Phase::Started, pid, job),
-        );
+        let exit = if budget.is_some() {
+            run_one_inner(
+                &bash,
+                cmd,
+                cwd,
+                &log,
+                limit,
+                environment,
+                descendant_dir,
+                budget,
+                |pid, job| on(Phase::Started, pid, job),
+            )
+            .map(|(exit, _)| exit)
+        } else {
+            run_one(
+                &bash,
+                cmd,
+                cwd,
+                &log,
+                limit,
+                environment,
+                descendant_dir,
+                |pid, job| on(Phase::Started, pid, job),
+            )
+        };
         let exit = match exit {
             Ok(exit) => exit,
             Err(error) => {

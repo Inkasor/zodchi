@@ -52,6 +52,7 @@ impl CheckBatch<'_> {
             return fail("tests-first: preparation outcome unknown");
         }
         let bound = paths.bind_slot(&slot, None)?;
+        let budget = check_cpu_budget(paths)?;
         let workspace_lane = slot.workspace_lane();
         let mut bound_env = if workspace_lane > 1 {
             bound.bind_check_environment(plan)?
@@ -89,6 +90,7 @@ impl CheckBatch<'_> {
             &checkout,
             bound.check_root(),
             &environment,
+            budget,
             &groups,
             &[],
             &mut evidence,
@@ -406,6 +408,25 @@ impl CheckBatch<'_> {
                 None => recorded.is_none() && !explicit,
             };
             let cargo = managed.then(|| CargoTarget::new(bound.cache()));
+            if !evidence.is_empty() {
+                let workspace =
+                    json!({ "id": workspace_id.as_deref().unwrap_or(""), "tree": self.tree });
+                if let Some(target) = &cargo {
+                    if !bound
+                        .storage_base()
+                        .and_then(|base| target.usable_for_prefix(base, &workspace))
+                        .unwrap_or(false)
+                    {
+                        return Ok((
+                            CheckOutcome::Unknown(
+                                "the managed Cargo target of the completed commands was replaced or is unsafe".into(),
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
+            let budget = check_cpu_budget(paths)?;
             if let Some(target) = &cargo {
                 let target_path = target.path().to_str().ok_or_else(|| {
                     GatewayError("The managed Cargo target path is not valid UTF-8.".into())
@@ -434,18 +455,6 @@ impl CheckBatch<'_> {
                 let id = workspace_id.as_deref().unwrap_or("");
                 workspace = json!({ "id": id, "tree": self.tree });
                 if let Some(target) = &cargo {
-                    if !bound
-                        .storage_base()
-                        .and_then(|base| target.usable_for_prefix(base, &workspace))
-                        .unwrap_or(false)
-                    {
-                        return Ok((
-                            CheckOutcome::Unknown(
-                                "the managed Cargo target of the completed commands was replaced or is unsafe".into(),
-                            ),
-                            None,
-                        ));
-                    }
                     prior_fence = target.warm_fence(bound.storage_base()?, &workspace)?;
                 }
                 cargo.is_some()
@@ -472,6 +481,7 @@ impl CheckBatch<'_> {
                 &checkout,
                 bound.check_root(),
                 &environment,
+                budget,
                 &groups,
                 selected,
                 &mut evidence,

@@ -119,6 +119,107 @@ fn invalid_budget_is_not_treated_as_absent() {
 }
 
 #[test]
+fn duplicate_policy_fields_are_invalid() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("check-cpu-budget.json");
+    let duplicate = [r#"{"percent":50,"#, r#""percent":60,"jobs":2}"#].concat();
+    fs::write(&path, duplicate).unwrap();
+    assert_eq!(
+        load_cpu_budget(&fixture.0, "example").unwrap_err().0,
+        format!("Invalid check CPU budget {}: expected only integer percent (1..=100) and jobs (1..=256).", path.display())
+    );
+}
+
+#[test]
+fn unsafe_resumed_target_takes_precedence_over_invalid_budget() {
+    use super::super::{CheckBatch, CheckOutcome};
+    use crate::checks::ProjectPaths;
+    use crate::git::Git;
+    use crate::journal::Journal;
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let repo = fixture.0.join("repo");
+    let slots = [fixture.0.join("slot")];
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&repo).unwrap();
+    let git = Git::new(&repo);
+    git.run(&["init", "--quiet", "--template="]).unwrap();
+    fs::write(repo.join("input"), "fixture\n").unwrap();
+    git.run(&["add", "-A"]).unwrap();
+    git.run(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@localhost",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ])
+    .unwrap();
+    let tree = git.rev("HEAD^{tree}").unwrap();
+    let paths = ProjectPaths::new(&home, &git).unwrap();
+    let mut journal = Journal::create(&home, "resume-budget", &json!({ "repo": repo })).unwrap();
+    let logs = journal.file("logs");
+    let checks = vec!["printf payload > \"$CARGO_TARGET_DIR/payload\"".into()];
+    let verify = vec!["test -f \"$CARGO_TARGET_DIR/payload\"".into()];
+    let run = |journal: &mut Journal, verify: &[String]| {
+        let batch = CheckBatch {
+            step: "verify",
+            round: 1,
+            attempt: 1,
+            tree: &tree,
+            head: None,
+            logs: &logs,
+            limit: Duration::from_secs(8),
+            environment: CommandEnvironment {
+                repo: None,
+                extra: None,
+            },
+            checks: ("checks", &checks),
+            verify: ("verify", verify),
+        };
+        batch.run_admitted_production_in(
+            &home,
+            journal,
+            &paths,
+            &["rust/target".into()],
+            None,
+            (&[], &[]),
+            &[],
+            (&slots, false, None),
+            |staging| git.checkout_for_checks(&tree, staging),
+        )
+    };
+    let (outcome, places) = run(&mut journal, &[]).unwrap();
+    assert!(matches!(outcome, CheckOutcome::Finished { .. }));
+    let [_, cache] = places.unwrap();
+    let target = cache.join("check").join("target");
+    let held = target.with_file_name("held-aside");
+    fs::rename(&target, &held).unwrap();
+    fs::create_dir(&target).unwrap();
+    let marker = "zodchi-cargo-owner.json";
+    fs::copy(held.join(marker), target.join(marker)).unwrap();
+    fs::write(home.join("check-cpu-budget.json"), "{").unwrap();
+
+    let (outcome, places) = run(&mut journal, &verify).unwrap();
+    assert!(matches!(outcome, CheckOutcome::Unknown(reason)
+        if reason == "the managed Cargo target of the completed commands was replaced or is unsafe"));
+    assert!(places.is_none());
+    assert_eq!(
+        journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "check started")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn opaque_existing_settings_are_preserved() {
     let declared = BTreeMap::from([("CARGO_BUILD_JOBS".into(), "-1".into())]);
     let extra = budgeted_extra(Some(&declared), budget(25, 3), |key| match key {
