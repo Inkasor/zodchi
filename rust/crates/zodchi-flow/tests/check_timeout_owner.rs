@@ -61,7 +61,152 @@ fn scenario() -> Scenario {
     )
 }
 
+fn seed_named(repo: &Path) {
+    seed(repo);
+    fs::write(
+        repo.join("named.sh"),
+        "if [ \"$1\" = flaky ] && [ ! -f named-ready ]; then : > named-ready; exit 19; fi\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".gitignore"),
+        ".agent-tmp/\nretry-prefix\nretry-ready\nnamed-ready\n",
+    )
+    .unwrap();
+    let path = repo.join(".zodchi").join("verify.json");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    policy["levels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("preReview");
+    policy["levels"]["integration"]["fallback"]["commands"] = json!([SIBLING]);
+    policy["levels"]["namedChecks"] = json!({
+        "templates": {"fixture": "sh named.sh {target}"},
+        "checks": {
+            "fixture.flaky": {"template": "fixture", "target": "flaky", "timeoutSec": 30, "uses": ["loop"]},
+            "fixture.sibling": {"template": "fixture", "target": "sibling", "timeoutSec": 30, "uses": ["loop"]}
+        }
+    });
+    policy["levels"]["pathChecks"] =
+        json!([{"paths": ["code.txt"], "loop": ["fixture.flaky", "fixture.sibling"]}]);
+    fs::write(path, policy.to_string()).unwrap();
+    harness::git(repo, &["add", "-A"]);
+    harness::git(repo, &["commit", "-qm", "Named fixture"]);
+}
+
+fn seed_named_only(repo: &Path) {
+    seed_named(repo);
+    let path = repo.join(".zodchi").join("verify.json");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    policy["levels"]["package"] = json!([]);
+    policy["levels"]["integration"]["fallback"]["commands"] = json!([]);
+    fs::write(path, policy.to_string()).unwrap();
+    harness::git(repo, &["add", "-A"]);
+    harness::git(repo, &["commit", "-qm", "Named-only fixture"]);
+}
+
+#[test]
+fn named_only_timeout_offers_retry_and_preserves_settled_receipts() {
+    let f = Scenario::copy_from(
+        Template::prepared("named-only-timeout-owner", seed_named_only),
+        "Change code.txt.\n",
+    );
+    let initial = start(&f, false);
+    let id = initial["runId"].as_str().unwrap();
+    let child = "checks 1 named loop";
+    let mut events = f.events(id);
+    let receipt = events
+        .iter()
+        .position(|row| row["kind"] == "named loop receipt" && row["step"] == child)
+        .unwrap();
+    events.truncate(receipt);
+    let end = events
+        .iter_mut()
+        .find(|row| {
+            row["step"] == child
+                && row["kind"] == "check ended"
+                && row["result"]["checkId"] == "fixture.flaky"
+        })
+        .unwrap();
+    assert_eq!(end["result"]["exitCode"], 19);
+    end["result"]["exitCode"] = Value::Null;
+    end["result"]["runnerOutcome"] = json!("timeout");
+    end["result"]["note"] = json!("stopped at its time limit of 30 s");
+    end["result"]["ms"] = json!(30088);
+    write_rows(&f, id, &events);
+    assert_eq!(
+        f.resume(id).expect_code(2).json()["reason"],
+        "check timeout"
+    );
+    let original = result_at(&f.events(id), "checks 1", 1).clone();
+    f.reply(id, "retry").expect_code(0);
+    f.resume(id);
+    let events = f.events(id);
+    let retried = result_at(&events, "checks 1", 2);
+    assert_eq!(retried["evidence"][1], original["evidence"][1]);
+    assert_eq!(retried["evidence"][0]["exitCode"], 0);
+    check_starts(&events, child, &[(1, 1), (1, 2), (2, 1)]);
+}
+
+#[test]
+fn named_loop_timeout_retries_only_the_unsettled_command() {
+    let f = Scenario::copy_from(
+        Template::prepared("named-timeout-owner", seed_named),
+        "Change code.txt.\n",
+    );
+    let initial = start(&f, false);
+    let id = initial["runId"].as_str().unwrap();
+    let step = "checks 1";
+    let child = "checks 1 named loop";
+    let mut events = f.events(id);
+    let receipt = events
+        .iter()
+        .position(|row| row["kind"] == "named loop receipt" && row["step"] == child)
+        .unwrap();
+    events.truncate(receipt);
+    let end = events
+        .iter_mut()
+        .find(|row| {
+            row["step"] == child
+                && row["kind"] == "check ended"
+                && row["result"]["checkId"] == "fixture.flaky"
+        })
+        .unwrap();
+    assert_eq!(end["result"]["exitCode"], 19);
+    end["result"]["exitCode"] = Value::Null;
+    end["result"]["runnerOutcome"] = json!("timeout");
+    end["result"]["note"] = json!("stopped at its time limit of 30 s");
+    end["result"]["ms"] = json!(30088);
+    write_rows(&f, id, &events);
+    let waiting = f.resume(id).expect_code(2).json();
+    assert_eq!(waiting["reason"], "check timeout");
+    let original = result_at(&f.events(id), step, 1).clone();
+    f.reply(id, "retry").expect_code(0);
+    f.resume(id);
+    let events = f.events(id);
+    let retried = result_at(&events, step, 2);
+    let previous = original["evidence"].as_array().unwrap();
+    let current = retried["evidence"].as_array().unwrap();
+    let sibling = previous
+        .iter()
+        .find(|row| row["checkId"] == "fixture.sibling")
+        .unwrap();
+    assert!(current.contains(sibling));
+    assert_eq!(
+        current
+            .iter()
+            .find(|row| row["checkId"] == "fixture.flaky")
+            .unwrap()["exitCode"],
+        0
+    );
+    check_starts(&events, child, &[(1, 1), (1, 2), (2, 1)]);
+}
+
 fn start(f: &Scenario, prior_review: bool) -> Value {
+    start_variant(f, prior_review, false, true)
+}
+
+fn start_variant(f: &Scenario, prior_review: bool, wave: bool, isolated: bool) -> Value {
     let model = |name| json!({"provider": "codex", "model": name, "effort": "medium"});
     let rounds = if prior_review { 2 } else { 1 };
     if prior_review {
@@ -76,7 +221,7 @@ fn start(f: &Scenario, prior_review: bool) -> Value {
         "code-package",
         json!({
             "label": "check-timeout", "repo": f.repo(), "brief": f.brief(),
-            "files": ["code.txt"], "mode": "agent", "isolated": true, "wave": false,
+            "files": ["code.txt"], "mode": "agent", "isolated": isolated, "wave": wave,
             "rounds": rounds, "fixes": 0, "continuations": 0,
             "models": {
                 "writer": {"candidates": [model("fake-writer")]},
@@ -86,6 +231,28 @@ fn start(f: &Scenario, prior_review: bool) -> Value {
     )
     .expect_code(2)
     .json()
+}
+
+#[test]
+fn wave_and_projectless_timeouts_offer_retry() {
+    for (wave, isolated) in [(true, true), (false, false)] {
+        let f = scenario();
+        let initial = start_variant(&f, false, wave, isolated);
+        let id = initial["runId"].as_str().unwrap();
+        let step = "checks 1";
+        substitute_timeout(&f, id, step);
+        let waiting = f.resume(id).expect_code(2).json();
+        assert_eq!(waiting["reason"], "check timeout");
+        let original = result_at(&f.events(id), step, 1).clone();
+        f.reply(id, "retry").expect_code(0);
+        f.resume(id);
+        let events = f.events(id);
+        let retried = result_at(&events, step, 2);
+        assert_eq!(retried["tree"], original["tree"]);
+        assert_eq!(retried["evidence"][0], original["evidence"][0]);
+        assert_eq!(retried["evidence"][2], original["evidence"][2]);
+        assert_eq!(retried["evidence"][1]["exitCode"], 0);
+    }
 }
 
 fn journal_file(f: &Scenario, id: &str) -> PathBuf {
@@ -306,4 +473,37 @@ fn a_reaped_only_retry_is_unknown_and_never_starts_remaining_work() {
     assert_ne!(stopped["approved"], true);
     assert_eq!(f.turns(), turns);
     check_starts(&f.events(id), step, &[(1, 1), (1, 2), (1, 3), (2, 2)]);
+}
+
+#[test]
+fn mixed_failure_waits_for_timeout_before_reporting_the_settled_failure() {
+    let f = scenario();
+    let initial = start(&f, false);
+    let id = initial["runId"].as_str().unwrap();
+    let step = "checks 1";
+    substitute_timeout(&f, id, step);
+    let mut events = f.events(id);
+    let sibling = events
+        .iter_mut()
+        .find(|row| {
+            row["step"] == step
+                && row["kind"] == "check ended"
+                && row["result"]["checkId"] == "fixture.sibling"
+        })
+        .unwrap();
+    sibling["result"]["exitCode"] = json!(23);
+    write_rows(&f, id, &events);
+
+    let waiting = f.resume(id).expect_code(2).json();
+    assert_eq!(waiting["reason"], "check timeout");
+    let origin = result_at(&f.events(id), step, 1).clone();
+    f.reply(id, "retry").expect_code(0);
+    let stopped = f.resume(id).expect_code(2).json();
+    assert_ne!(stopped["reason"], "check timeout");
+    let events = f.events(id);
+    check_starts(&events, step, &[(1, 1), (1, 2), (1, 3), (2, 2)]);
+    let retried = result_at(&events, step, 2);
+    assert_eq!(retried["evidence"][2], origin["evidence"][2]);
+    assert_eq!(retried["evidence"][1]["exitCode"], 0);
+    assert_eq!(retried["evidence"][2]["exitCode"], 23);
 }

@@ -223,7 +223,7 @@ impl CheckBatch<'_> {
         export: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
         self.run_admitted_inner(
-            home, journal, paths, cache, plan, additional, selected, None, None, export,
+            home, journal, paths, cache, plan, additional, selected, None, None, None, export,
         )
     }
 
@@ -250,6 +250,34 @@ impl CheckBatch<'_> {
             selected,
             None,
             Some((policy_digest, retry)),
+            None,
+            export,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_named_retry_admitted(
+        &self,
+        home: &Path,
+        journal: &mut Journal,
+        paths: &ProjectPaths,
+        cache: &[String],
+        plan: &Plan,
+        selected: &[TimedCheck],
+        origin_attempt: u32,
+        export: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
+        self.run_admitted_inner(
+            home,
+            journal,
+            paths,
+            cache,
+            Some(plan),
+            (&[], &[]),
+            selected,
+            None,
+            None,
+            Some(origin_attempt),
             export,
         )
     }
@@ -278,6 +306,7 @@ impl CheckBatch<'_> {
             additional,
             selected,
             Some((dirs, nested, setting, Some(per_slot))),
+            None,
             None,
             export,
         )
@@ -308,6 +337,7 @@ impl CheckBatch<'_> {
             selected,
             Some((dirs, nested, setting, None)),
             None,
+            None,
             export,
         )
     }
@@ -324,6 +354,7 @@ impl CheckBatch<'_> {
         selected: &[TimedCheck],
         selection: Option<AdmissionSelection<'_>>,
         candidate: Option<(&str, Option<TimeoutRetry>)>,
+        child_origin: Option<u32>,
         export: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
         let commands: Vec<String> = selected.iter().map(|check| check.cmd.clone()).collect();
@@ -367,6 +398,32 @@ impl CheckBatch<'_> {
                 RecordedAttempt::Invalid(_) => false,
             };
             if !matches_origin || !crate::writer_guard::valid_identifier(id) {
+                return Ok((
+                    CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
+                    None,
+                ));
+            }
+            (Some(lane), Some(id.to_owned()), None, lane > 1)
+        } else if let Some(origin_attempt) = child_origin {
+            let RecordedAttempt::Located {
+                lane,
+                workspace_id: Some(id),
+            } = recorded_attempt(journal, self.step, origin_attempt, self.tree)
+            else {
+                return Ok((
+                    CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
+                    None,
+                ));
+            };
+            let matches = match recorded {
+                RecordedAttempt::Absent => true,
+                RecordedAttempt::Located {
+                    lane: current,
+                    workspace_id,
+                } => current == lane && workspace_id == Some(id),
+                RecordedAttempt::Invalid(_) => false,
+            };
+            if !matches || !crate::writer_guard::valid_identifier(id) {
                 return Ok((
                     CheckOutcome::Unknown(timeout_retry::INCONSISTENT.into()),
                     None,
@@ -508,6 +565,28 @@ impl CheckBatch<'_> {
         ];
         let checkout = places[0].join("checkout");
         let pending = next_combined(&groups, &evidence).is_some();
+        if !pending {
+            if let Some(retry) = retry {
+                if journal.last("intent", self.step, self.attempt).is_none() {
+                    let origin_managed = journal
+                        .last("intent", self.step, retry.origin_attempt)
+                        .is_some_and(|intent| intent["cargoTargetPolicy"] == MANAGED_CARGO_POLICY);
+                    self.append_cached_candidate_intent(
+                        journal,
+                        lane,
+                        policy.as_ref().expect("candidate policy"),
+                        Some((workspace_id.as_deref().unwrap_or(""), retry)),
+                        origin_managed,
+                    )?;
+                }
+            } else if let Some(policy) = &policy {
+                if journal.last("intent", self.step, self.attempt).is_none()
+                    && groups.iter().all(|(_, commands, _)| commands.is_empty())
+                {
+                    self.append_candidate_intent(journal, lane, policy, None)?;
+                }
+            }
+        }
         if pending {
             if lane > 1 && legacy_required {
                 return Ok((
@@ -539,6 +618,32 @@ impl CheckBatch<'_> {
                         Some((id, retry)),
                         origin_managed,
                     )?;
+                }
+            } else if let Some(child_origin) = child_origin {
+                let id = workspace_id.as_deref().unwrap_or("");
+                if !bound.resume_checkout(id, self.tree).unwrap_or(false) {
+                    return Ok((
+                        CheckOutcome::Unknown(
+                            "Check timeout retry requires the original verification checkout."
+                                .into(),
+                        ),
+                        None,
+                    ));
+                }
+                if journal.last("intent", self.step, self.attempt).is_none() {
+                    let origin = journal
+                        .last("intent", self.step, child_origin)
+                        .ok_or_else(|| GatewayError(timeout_retry::INCONSISTENT.into()))?;
+                    let mut event = json!({ "kind": "intent", "step": self.step, "round": self.round,
+                        "attempt": self.attempt, "effect": "run checks", "digest": sha256_hex(self.tree),
+                        "tree": self.tree, "head": self.head, "workspaceId": id });
+                    if lane > 1 {
+                        event["workspaceSlot"] = json!(lane);
+                    }
+                    if let Some(value) = origin.get("cargoTargetPolicy") {
+                        event["cargoTargetPolicy"] = value.clone();
+                    }
+                    journal.append(event)?;
                 }
             } else if !evidence.is_empty() {
                 let id = workspace_id.as_deref().unwrap_or("");
@@ -613,7 +718,7 @@ impl CheckBatch<'_> {
             }
             let workspace;
             let mut prior_fence = None;
-            let reuse = if retry.is_some() {
+            let reuse = if retry.is_some() || child_origin.is_some() {
                 let id = workspace_id.as_deref().unwrap_or("");
                 workspace = json!({ "id": id, "tree": self.tree });
                 if let Some(target) = &cargo {
@@ -750,7 +855,7 @@ impl CheckBatch<'_> {
         if retry.is_none() {
             slot.annotate_damage(&mut evidence);
         }
-        if pending || retry.is_some() {
+        if pending || retry.is_some() || policy.is_some() {
             slot.release_and_sweep_selected(
                 journal,
                 paths,

@@ -107,7 +107,7 @@ fn legacy_row_has_receipt(
         };
         return paired && end["tree"] == *tree && legacy_result_matches(&end["result"], row);
     }
-    if !ends.is_empty() || row["exitCode"] != 0 {
+    if !ends.is_empty() || checks::command_timed_out(row) {
         return false;
     }
     let intents: Vec<_> = events
@@ -297,6 +297,66 @@ fn child_logs(run: &Run, step: &str, attempt: u32) -> PathBuf {
     run.journal.file(&format!("logs/{name}")).join("named-loop")
 }
 
+// A parent retry can inherit a completed child batch. Validate that receipt before
+// borrowing its settled rows, including through multiple timeout attempts.
+fn retry_child_origin(
+    run: &Run,
+    step: &str,
+    selected: &NamedLoopSelection,
+    attempt: u32,
+) -> Result<Option<(Vec<Value>, Vec<Value>)>> {
+    let Some(intent) = run.journal.last("intent", step, attempt) else {
+        return Ok(None);
+    };
+    let Some(origin) = intent["timeoutRetry"]["originAttempt"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+    else {
+        return Ok(None);
+    };
+    if origin.checked_add(1) != Some(attempt) {
+        return Err(receipt_error());
+    }
+    let child = format!("{step} named loop");
+    let receipts: Vec<_> = run
+        .journal
+        .events()
+        .iter()
+        .filter(|event| {
+            event["kind"] == "named loop receipt"
+                && event["step"] == child
+                && event["parentStep"] == step
+                && event["attempt"] == origin
+        })
+        .collect();
+    if receipts.is_empty() {
+        return Ok(None);
+    }
+    if receipts.len() != 1 {
+        return Err(receipt_error());
+    }
+    let normalized = validate_saved_receipt(run, step, selected, origin, receipts[0])?.to_vec();
+    let done = run
+        .journal
+        .events()
+        .iter()
+        .find(|event| {
+            event["seq"] == intent["timeoutRetry"]["originDoneSeq"]
+                && event["kind"] == "done"
+                && event["step"] == step
+                && event["attempt"] == origin
+        })
+        .ok_or_else(receipt_error)?;
+    let rows = done["result"]["evidence"]
+        .as_array()
+        .ok_or_else(receipt_error)?;
+    if !rows.ends_with(&normalized) || !normalized.iter().any(checks::command_timed_out) {
+        return Err(receipt_error());
+    }
+    let (raw, _) = raw_records(run, step, selected, origin)?;
+    Ok(Some((raw, normalized)))
+}
+
 pub(super) fn output_logs_root(run: &Run, result: &Value) -> Option<PathBuf> {
     let named = &result["namedLoop"];
     if !matches!(named["status"].as_str(), Some("passed" | "failed")) {
@@ -343,6 +403,11 @@ fn validate_pending(
         })
         .filter_map(|event| event["seq"].as_u64())
         .max()
+        .or_else(|| {
+            run.journal
+                .last("intent", step, attempt)
+                .and_then(|event| event["seq"].as_u64())
+        })
         .ok_or_else(receipt_error)?;
     if sequence <= parent_end
         || intent["kind"] != "intent"
@@ -397,6 +462,11 @@ fn raw_records(
         })
         .filter_map(|event| event["seq"].as_u64())
         .max()
+        .or_else(|| {
+            run.journal
+                .last("intent", step, attempt)
+                .and_then(|event| event["seq"].as_u64())
+        })
         .ok_or_else(receipt_error)?;
     if intent["effect"] != "run checks"
         || intent["round"] != *round
@@ -416,17 +486,31 @@ fn raw_records(
             )
         })
         .collect();
-    if effects.len() != selected.checks.len() * 2 {
+    let origin = retry_child_origin(run, step, selected, attempt)?;
+    let active: Vec<_> = selected
+        .checks
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            origin
+                .as_ref()
+                .is_none_or(|(_, rows)| checks::command_timed_out(&rows[*index]))
+        })
+        .collect();
+    if effects.len() != active.len() * 2 {
         return Err(receipt_error());
     }
-    let mut raw = Vec::new();
+    let mut raw = origin
+        .as_ref()
+        .map(|(rows, _)| rows.clone())
+        .unwrap_or_default();
     let logs = child_logs(run, step, attempt);
-    for (index, check) in selected.checks.iter().enumerate() {
-        let start = effects[index * 2];
-        let end = effects[index * 2 + 1];
+    for (number, (index, check)) in active.into_iter().enumerate() {
+        let start = effects[number * 2];
+        let end = effects[number * 2 + 1];
         let start_seq = start["seq"].as_u64().unwrap_or(0);
         let end_seq = end["seq"].as_u64().unwrap_or(0);
-        let log = logs.join(format!("project-levels-preReview-{}.log", index + 1));
+        let log = logs.join(format!("project-levels-preReview-{}.log", number + 1));
         let result = &end["result"];
         if start["kind"] != "check started"
             || end["kind"] != "check ended"
@@ -436,8 +520,8 @@ fn raw_records(
             || start["pid"] != end["pid"]
             || start["tree"] != *tree
             || end["tree"] != *tree
-            || start["commandIndex"] != index + 1
-            || end["commandIndex"] != index + 1
+            || start["commandIndex"] != number + 1
+            || end["commandIndex"] != number + 1
             || result["source"] != checks::PRE_REVIEW_SOURCE
             || result["command"] != check.cmd
             || result["checkId"] != check.id
@@ -448,7 +532,11 @@ fn raw_records(
             return Err(receipt_error());
         }
         seq = end_seq;
-        raw.push(result.clone());
+        if origin.is_some() {
+            raw[index] = result.clone();
+        } else {
+            raw.push(result.clone());
+        }
     }
     Ok((raw, seq))
 }
@@ -608,6 +696,19 @@ pub(in crate::code_package) fn complete(
     } else {
         let pending = validate_pending(run, step, selected, attempt);
         run.infra(step, pending)?;
+        let origin = retry_child_origin(run, step, selected, attempt);
+        let origin = run.infra(step, origin)?;
+        let active: Vec<_> = selected
+            .checks
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                origin
+                    .as_ref()
+                    .is_none_or(|(_, rows)| checks::command_timed_out(&rows[*index]))
+            })
+            .map(|(_, check)| check.clone())
+            .collect();
         let child_logs = logs.join("named-loop");
         let batch = checks::CheckBatch {
             step: &child,
@@ -624,16 +725,29 @@ pub(in crate::code_package) fn complete(
             checks: ("", &[]),
             verify: ("", &[]),
         };
-        let outcome = batch.run_admitted(
-            &run.cfg.home,
-            &mut run.journal,
-            &run.check_paths,
-            &run.verify_plan.project().cache,
-            Some(&run.verify_plan),
-            (&[], &[]),
-            &selected.checks,
-            |staging| run.git.checkout_for_checks(&tree, staging),
-        );
+        let outcome = if origin.is_some() {
+            batch.run_named_retry_admitted(
+                &run.cfg.home,
+                &mut run.journal,
+                &run.check_paths,
+                &run.verify_plan.project().cache,
+                &run.verify_plan,
+                &active,
+                attempt - 1,
+                |staging| run.git.checkout_for_checks(&tree, staging),
+            )
+        } else {
+            batch.run_admitted(
+                &run.cfg.home,
+                &mut run.journal,
+                &run.check_paths,
+                &run.verify_plan.project().cache,
+                Some(&run.verify_plan),
+                (&[], &[]),
+                &active,
+                |staging| run.git.checkout_for_checks(&tree, staging),
+            )
+        };
         let (outcome, _) = run.infra(step, outcome)?;
         let returned = match outcome {
             checks::CheckOutcome::Finished { evidence, .. } => evidence,
@@ -644,12 +758,20 @@ pub(in crate::code_package) fn complete(
         };
         let recorded = raw_records(run, step, selected, attempt);
         let (raw, _) = run.infra(step, recorded)?;
-        if returned.len() != raw.len() {
+        if returned.len() != active.len() {
             return run.infra(step, Err(receipt_error()));
         }
         let mut evidence = Vec::new();
+        let mut active_index = 0;
         for (index, row) in raw.iter().enumerate() {
-            let path = child_logs.join(format!("project-levels-preReview-{}.log", index + 1));
+            if let Some((_, prior)) = &origin {
+                if !checks::command_timed_out(&prior[index]) {
+                    evidence.push(prior[index].clone());
+                    continue;
+                }
+            }
+            active_index += 1;
+            let path = child_logs.join(format!("project-levels-preReview-{active_index}.log"));
             let check = &selected.checks[index];
             if row["source"] != checks::PRE_REVIEW_SOURCE
                 || row["command"] != check.cmd

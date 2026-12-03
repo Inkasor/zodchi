@@ -18,7 +18,11 @@ fn initial_receipts_trusted(events: &[Value], intent: &Value, done: &Value) -> b
         })
         .collect();
     let mut position = 0;
-    for (index, row) in rows.iter().enumerate() {
+    for (index, row) in rows
+        .iter()
+        .filter(|row| row["source"] != verify::levels::pre_review::NAMED_LOOP_SOURCE)
+        .enumerate()
+    {
         let Some(start) = relevant.get(position) else {
             return false;
         };
@@ -65,11 +69,6 @@ impl Run {
         round: u32,
         privacy_cycle: u32,
     ) -> Step<Value> {
-        if self.args.wave {
-            let result = self.run_checks(step, round, None)?;
-            self.stop_unsupported_timeout(step, &result)?;
-            return Ok(result);
-        }
         let wait = self
             .journal
             .events()
@@ -127,12 +126,9 @@ impl Run {
                 && event["attempt"]
                     .as_u64()
                     .is_some_and(|attempt| attempt < u64::from(self.attempt(step)))
-                && event["result"]["evidence"].as_array().is_some_and(|rows| {
-                    rows.iter().any(checks::command_timed_out)
-                        && rows
-                            .iter()
-                            .all(|row| row["exitCode"] == 0 || checks::command_timed_out(row))
-                })
+                && event["result"]["evidence"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(checks::command_timed_out))
         }) {
             return self.timeout_inconsistent(step);
         } else {
@@ -157,21 +153,8 @@ impl Run {
         };
         self.check_tests_first_tree(step, result["tree"].as_str())?;
         let rows = result["evidence"].as_array().cloned().unwrap_or_default();
-        let timeout_only = rows.iter().any(checks::command_timed_out)
-            && rows
-                .iter()
-                .all(|row| row["exitCode"] == 0 || checks::command_timed_out(row));
-        if !timeout_only {
+        if !rows.iter().any(checks::command_timed_out) {
             return Ok(result);
-        }
-        if self.project.is_none()
-            || self.args.wave
-            || rows.iter().any(|row| {
-                checks::command_timed_out(row)
-                    && row["source"] == verify::levels::pre_review::NAMED_LOOP_SOURCE
-            })
-        {
-            self.stop_unsupported_timeout(step, &result)?;
         }
         let attempt = self.attempt(step);
         let done = self.journal.last("done", step, attempt).cloned();

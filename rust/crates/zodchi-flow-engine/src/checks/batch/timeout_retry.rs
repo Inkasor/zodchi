@@ -186,11 +186,11 @@ impl CheckBatch<'_> {
         let (evidence, pending) = origin_batch.retry_recover(journal, groups, selected, &prior)?;
         let rows = done["result"]["evidence"].as_array().ok_or_else(invalid)?;
         if pending
-            || &evidence != rows
-            || !evidence.iter().any(command_timed_out)
-            || !evidence
+            || !rows.starts_with(&evidence)
+            || rows[evidence.len()..]
                 .iter()
-                .all(|row| row["exitCode"] == 0 || command_timed_out(row))
+                .any(|row| row["source"] != "project.levels.namedChecks")
+            || !rows.iter().any(command_timed_out)
         {
             return Err(invalid());
         }
@@ -277,7 +277,7 @@ impl CheckBatch<'_> {
             let index = evidence.len() + 1;
             if origin
                 .get(index - 1)
-                .is_some_and(|row| row["exitCode"] == 0)
+                .is_some_and(|row| !command_timed_out(row))
             {
                 evidence.push(origin[index - 1].clone());
                 continue;

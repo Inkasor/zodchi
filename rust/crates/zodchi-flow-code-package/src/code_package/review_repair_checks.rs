@@ -742,6 +742,7 @@ impl Run {
             !self.verify_plan.checks.is_empty()
                 || has_verify
                 || pre_review.as_ref().is_some_and(|p| !p.checks.is_empty())
+                || (ordinary.is_some() && named.as_ref().is_some_and(|p| !p.checks.is_empty()))
         };
         if !has_commands {
             if ordinary.flatten().is_some() {
