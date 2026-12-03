@@ -167,6 +167,177 @@ for (const f of tracked.filter(f => !fs.existsSync(f))) problems.push(`${path.re
 tracked.splice(0, tracked.length, ...tracked.filter(f => fs.existsSync(f)));
 if (process.argv.length === 3 && process.argv[2] === "--refresh-native-test-paths") refreshNativeTestPaths(nativePathFile);
 
+// Integration targets must be selected by a verification command that runs them.
+function cargoCommandArgs(command) {
+  // Join adjacent literal segments of a shell word. Stop at unsupported shell syntax.
+  const parts = /[ \t]+|"([^"\r\n$`]*?)"|'([^'\r\n]*)'|([^\s"';&|<>()$`#]+)/y;
+  const args = [];
+  let word = null;
+  while (parts.lastIndex < command.length) {
+    const part = parts.exec(command);
+    if (!part) return null;
+    const literal = part[1] ?? part[2] ?? part[3];
+    if (literal !== undefined) word = (word ?? "") + literal;
+    else if (word !== null) {
+      args.push(word);
+      word = null;
+    }
+  }
+  if (word !== null) args.push(word);
+  return args;
+}
+
+function cargoGlob(pattern) {
+  let regex = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "*") regex += ".*";
+    else if (ch === "?") regex += ".";
+    else if (ch === "[") {
+      const negated = pattern[i + 1] === "!";
+      const start = i + (negated ? 2 : 1);
+      const end = pattern.indexOf("]", start + 1);
+      if (end === -1) return null;
+      const group = pattern.slice(start, end).replace(/[\\\]^]/g, "\\$&");
+      regex += "[" + (negated ? "^" : "") + group + "]";
+      i = end;
+    } else regex += ch.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  }
+  try { return new RegExp(regex + "$"); } catch { return null; }
+}
+
+function parseCargoTest(command) {
+  const args = cargoCommandArgs(command);
+  if (args?.[0] !== "cargo" || args[1] !== "test") return null;
+  const selection = { packages: [], excluded: [], tests: [], manifest: null, workspace: false, broad: false, targeted: false };
+  const patterns = new Map([["--package", selection.packages], ["--exclude", selection.excluded], ["--test", selection.tests]]);
+  for (let i = 2; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      // Only credit harness options known to leave the set of runnable tests intact.
+      let colorSeen = false;
+      for (let j = i + 1; j < args.length; j++) {
+        if (["--nocapture", "--no-capture", "--show-output", "--include-ignored", "--quiet", "-q"].includes(args[j])) continue;
+        if (args[j] === "--test-threads") {
+          if (!/^[1-9]\d*$/.test(args[j + 1] || "")) return null;
+          j++;
+          continue;
+        }
+        if (/^--test-threads=[1-9]\d*$/.test(args[j])) continue;
+        if (args[j] === "--color") {
+          if (colorSeen || !/^(auto|always|never)$/.test(args[j + 1] || "")) return null;
+          colorSeen = true;
+          j++;
+          continue;
+        }
+        if (/^--color=(auto|always|never)$/.test(args[j])) {
+          if (colorSeen) return null;
+          colorSeen = true;
+          continue;
+        }
+        return null;
+      }
+      break;
+    }
+    if (["--workspace", "--all"].includes(arg)) selection.workspace = true;
+    else if (["--tests", "--all-targets"].includes(arg)) selection.broad = true;
+    else if (["--lib", "--bins", "--examples", "--benches"].includes(arg)) selection.targeted = true;
+    else if (["--locked", "--offline", "--frozen", "--release", "-r", "--all-features", "--no-default-features",
+      "--no-fail-fast", "--quiet", "-q", "--verbose", "-v", "-vv"].includes(arg)) continue;
+    else {
+      const equals = arg.indexOf("=");
+      let flag = equals < 0 ? arg : arg.slice(0, equals);
+      let value = equals < 0 ? undefined : arg.slice(equals + 1);
+      const short = arg.match(/^-(p|F|j)(?:=)?(.*)$/);
+      if (short) {
+        flag = { p: "--package", F: "--features", j: "--jobs" }[short[1]];
+        value = arg.length === 2 ? undefined : short[2];
+      }
+      const otherTarget = ["--bin", "--example", "--bench"].includes(flag);
+      if (!patterns.has(flag) && !otherTarget && !["--manifest-path", "--profile", "--features", "--jobs",
+        "--target", "--target-dir", "--color", "--message-format"].includes(flag)) return null;
+      value ??= args[++i];
+      if (!value || value.startsWith("-")) return null;
+      if (patterns.has(flag)) {
+        const pattern = cargoGlob(value);
+        if (!pattern) return null;
+        patterns.get(flag).push(pattern);
+        if (flag === "--test") selection.targeted = true;
+      } else if (flag === "--manifest-path") {
+        if (selection.manifest) return null;
+        try { selection.manifest = fs.realpathSync.native(path.resolve(ROOT, value)); }
+        catch { return null; }
+      } else if (otherTarget) selection.targeted = true;
+    }
+  }
+  if (selection.excluded.length && !selection.workspace) return null;
+  return selection;
+}
+
+function readCargoWorkspace(manifest) {
+  try {
+    const root = fs.realpathSync.native(manifest);
+    const metadata = JSON.parse(execFileSync("cargo", [
+      "metadata", "--format-version", "1", "--no-deps", "--offline", "--locked", "--manifest-path", manifest,
+    ], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, maxBuffer: 16 * 1024 * 1024 }));
+    if (fs.realpathSync.native(path.join(metadata.workspace_root, "Cargo.toml")) !== root) return null;
+    const memberIds = new Set(metadata.workspace_members);
+    const defaultIds = new Set(metadata.workspace_default_members);
+    const members = new Set();
+    const defaultMembers = new Set();
+    for (const pkg of metadata.packages) {
+      if (!memberIds.has(pkg.id)) continue;
+      const file = fs.realpathSync.native(pkg.manifest_path);
+      members.add(file);
+      if (defaultIds.has(pkg.id)) defaultMembers.add(file);
+    }
+    return { root, members, defaultMembers };
+  } catch {
+    // An unresolved workspace cannot establish coverage for an explicit manifest.
+    return null;
+  }
+}
+
+const policyFile = path.join(ROOT, ".zodchi", "verify.json");
+if (fs.existsSync(policyFile)) {
+  const policy = JSON.parse(fs.readFileSync(policyFile, "utf8"));
+  const integration = policy.levels?.integration;
+  const commands = [
+    ...(integration?.areas || []).flatMap(area => area.commands || []),
+    ...(integration?.fallback?.commands || []),
+    ...(policy.levels?.preReview?.always || []).map(item => item.cmd),
+    ...Object.values(policy.levels?.preReview?.areas || {}).flat().map(item => item.cmd),
+    ...(policy.levels?.package || []),
+  ].filter(cmd => typeof cmd === "string").map(parseCargoTest).filter(Boolean);
+  const workspaceManifest = path.join(ROOT, "rust", "Cargo.toml");
+  const workspace = commands.some(cmd => cmd.manifest) ? readCargoWorkspace(workspaceManifest) : null;
+  const validCommands = commands.filter(({ manifest }) =>
+    !manifest || (workspace && (manifest === workspace.root || workspace.members.has(manifest))));
+  const runsTarget = (selection, packageName, target, memberManifest) => {
+    if (selection.manifest && !workspace.members.has(memberManifest)) return false;
+    if (selection.excluded.some(pattern => pattern.test(packageName))) return false;
+    if (selection.packages.length) {
+      if (!selection.packages.some(pattern => pattern.test(packageName))) return false;
+    } else if (!selection.workspace) {
+      const selected = selection.manifest === workspace?.root
+        ? workspace.defaultMembers.has(memberManifest) : selection.manifest === memberManifest;
+      if (!selected) return false;
+    }
+    return selection.broad || !selection.targeted || selection.tests.some(pattern => pattern.test(target));
+  };
+  for (const file of tracked) {
+    const rel = path.relative(ROOT, file).replace(/\\/g, "/");
+    const match = rel.match(/^(rust\/crates\/[^/]+)\/tests\/([^/]+)(?:\.rs|\/main\.rs)$/);
+    if (!match) continue;
+    const manifest = path.join(ROOT, match[1], "Cargo.toml");
+    if (!fs.existsSync(manifest)) continue;
+    const text = fs.readFileSync(manifest, "utf8");
+    const name = text.match(/\[package\][\s\S]*?^name\s*=\s*["']([^"']+)["']/m)?.[1];
+    const memberManifest = fs.realpathSync.native(manifest);
+    if (name && !validCommands.some(cmd => runsTarget(cmd, name, match[2], memberManifest))) bad(file, "Cargo integration target has no verification command that runs it");
+  }
+}
+
 // 1. Keep the CLI and plugins free of JavaScript outside the Playwright adapter.
 const browserDriver = "rust/crates/zodchi-flow-acceptance/src/acceptance/browser_driver.mjs";
 for (const file of tracked.filter(file => /\.[cm]?js$/i.test(file))) {

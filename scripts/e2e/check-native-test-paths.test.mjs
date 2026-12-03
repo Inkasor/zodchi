@@ -216,3 +216,49 @@ test("missing or invalid baseline fails closed and refresh cannot seed it", (t) 
   assert.ok(missing.stderr.split(/\r?\n/).includes(error), missing.stderr);
   assert.equal(fs.existsSync(file), false);
 });
+
+test("the static check requires a policy command that runs each Cargo integration target", (t) => {
+  const root = fixture(t);
+  write(root, ["rust", "crates", "fixture", "Cargo.toml"], '[package]\nname = "fixture"\nversion = "0.0.0"\nedition = "2021"\n');
+  write(root, integration, "#[test]\nfn example() {}\n");
+  write(root, ["rust", "crates", "fixture", "tests", "support", "helpers.rs"], "// shared module\n");
+  const policy = (command) => write(root, [".zodchi", "verify.json"], json({
+    levels: {
+      version: 1,
+      integration: { areas: [{ paths: ["rust/crates/fixture/"], cargo: ["fixture"], e2e: [], commands: [command] }] },
+    },
+  }));
+  for (const cmd of ["cargo test -p fixture --lib", "cargo test -p another --test lanes", "cargo clippy -p fixture --all-targets", "cargo test -p fixture --test lanes --no-run"]) {
+    policy(cmd);
+    const result = check(root);
+    assert.equal(result.status, 1, cmd + "\n" + result.stdout + result.stderr);
+    assert.ok(result.stderr.includes(id(integration)), result.stderr);
+  }
+  for (const cmd of ["cargo test -p fixture --test lanes", "cargo test -p fixture --all-targets"]) {
+    policy(cmd);
+    const result = check(root);
+    assert.equal(result.status, 0, cmd + "\n" + result.stdout + result.stderr);
+  }
+});
+
+for (const [name, command, expected] of [
+  ["coverage accepts a harmless libtest display option", "cargo test -p fixture --test lanes -- --color never", 0],
+  ["coverage rejects an explicit manifest that does not exist", "cargo test --manifest-path rust/crates/missing/Cargo.toml -p fixture --test lanes", 1],
+]) {
+  test(name, (t) => {
+    const root = fixture(t);
+    write(root, ["rust", "crates", "fixture", "Cargo.toml"], '[package]\nname = "fixture"\nversion = "0.0.0"\nedition = "2021"\n');
+    write(root, integration, "#[test]\nfn example() {}\n");
+    write(root, ["rust", "crates", "fixture", "tests", "support", "helpers.rs"], "// shared module\n");
+    const policy = (command) => write(root, [".zodchi", "verify.json"], json({
+      levels: {
+        version: 1,
+        integration: { areas: [{ paths: ["rust/crates/fixture/"], cargo: ["fixture"], e2e: [], commands: [command] }] },
+      },
+    }));
+    policy(command);
+    const result = check(root);
+    assert.equal(result.status, expected, command + "\n" + result.stdout + result.stderr);
+    if (expected === 1) assert.ok(result.stderr.includes(id(integration)), result.stderr);
+  });
+}
