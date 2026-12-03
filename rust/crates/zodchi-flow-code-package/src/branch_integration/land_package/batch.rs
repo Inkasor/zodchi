@@ -1044,4 +1044,6 @@ mod tests {
             .unwrap();
         replay.assert_refusal(CHECKS);
     }
+
+    mod landing_policy_tests;
 }
