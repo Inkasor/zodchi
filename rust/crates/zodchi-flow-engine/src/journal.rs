@@ -4,6 +4,7 @@
 //! attempt, input digest, intended effect and gateway key, and after it the validated result or the Git receipt.
 //! One process at a time works on a run: `lock/` holds its pid and start.
 
+pub mod owner_delivery;
 use crate::{
     boundary::{Exit, WORKFLOW},
     budget::Budget,
