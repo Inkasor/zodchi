@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod slot_wait_tests;
+
 impl<'a> StageVisit<'a> {
     pub(super) fn same_step(self, other: Stage<'_>) -> bool {
         self.definition.name == other.name
@@ -543,5 +546,28 @@ impl StageBatch {
             }
         }
         self.events.push(row);
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Default)]
+struct SlotWait<'a> {
+    episode: Option<(&'a Value, &'a Value)>,
+}
+
+#[allow(dead_code)]
+impl<'a> SlotWait<'a> {
+    fn advance(&mut self, event: &'a Value) {
+        let _ = event;
+        todo!()
+    }
+
+    fn clear(&mut self) {
+        todo!()
+    }
+
+    fn text(&self, as_of_ms: i128) -> Option<String> {
+        let _ = as_of_ms;
+        todo!()
     }
 }

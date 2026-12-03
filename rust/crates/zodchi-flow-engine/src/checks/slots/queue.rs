@@ -4,6 +4,8 @@ use crate::checks::workspace::ensure_ordinary_dirs;
 
 pub(super) struct Queue {
     dir: PathBuf,
+    #[allow(dead_code)]
+    selected_namespace: bool,
 }
 
 pub(super) struct Ticket {
@@ -15,6 +17,8 @@ pub(super) struct Need {
     lanes: u8,
     per_slot: bool,
     repo: Option<String>,
+    #[allow(dead_code)]
+    waiter: Option<(PathBuf, String)>,
 }
 
 impl Need {
@@ -23,6 +27,7 @@ impl Need {
             lanes,
             per_slot: matches!(workspace, CheckWorkspace::PerSlot(_)),
             repo: workspace.repo().map(str::to_string),
+            waiter: None,
         }
     }
 
@@ -62,6 +67,7 @@ impl Need {
             lanes,
             per_slot,
             repo,
+            waiter: None,
         })
     }
 
@@ -82,6 +88,7 @@ impl Queue {
                 "check-slot-queue-v1-{}",
                 domain_key(&sorted, extra)
             )),
+            selected_namespace: false,
         })
     }
 
@@ -264,4 +271,24 @@ fn domain_key(sorted_dirs: &[&Path], extra_legacy: Option<&Path>) -> String {
     }
     input.push('\n');
     sha256_hex(input)
+}
+
+#[allow(dead_code)]
+impl Queue {
+    pub(super) fn for_selection(dirs: &[PathBuf]) -> Option<Self> {
+        let _ = dirs;
+        todo!()
+    }
+}
+
+#[allow(dead_code)]
+impl Need {
+    pub(super) fn with_waiter(self, home: &Path, run_id: &str) -> Result<Self> {
+        let _ = (self, home, run_id);
+        todo!()
+    }
+
+    pub(super) fn waiter(&self) -> Option<(&Path, &str)> {
+        todo!()
+    }
 }

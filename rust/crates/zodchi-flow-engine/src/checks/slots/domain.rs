@@ -219,3 +219,31 @@ impl CheckSlot {
         )
     }
 }
+
+impl CheckSlot {
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(super) fn acquire_scheduled_in_for(
+        home: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+        selection: (&[PathBuf], bool, Option<&OsStr>),
+        workspace: CheckWorkspace<'_>,
+        workspace_lane: Option<usize>,
+        detailed_waits: bool,
+    ) -> Result<Self> {
+        let _ = (
+            home,
+            journal,
+            step,
+            attempt,
+            selection,
+            workspace,
+            workspace_lane,
+            detailed_waits,
+        );
+        #[cfg(test)]
+        super::admission_tests::at_retry();
+        todo!()
+    }
+}

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod admission_tests;
 mod domain;
 #[cfg(test)]
 pub(super) mod lock_lifetime_tests;
@@ -108,6 +110,8 @@ pub(super) fn slot_directory(variable: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn open_slot_in(dir: &Path) -> io::Result<SlotFiles> {
+    #[cfg(test)]
+    admission_tests::note_lane_open();
     fs::create_dir_all(dir)?;
     let dir = fs::canonicalize(dir)?;
     let lock = OpenOptions::new()
@@ -132,6 +136,8 @@ pub(super) fn slot_names(number: usize) -> (String, String) {
 }
 
 pub(super) fn existing_slot_in(dir: &Path, number: usize) -> io::Result<Option<SlotFiles>> {
+    #[cfg(test)]
+    admission_tests::note_lane_open();
     let (lock, receipt) = slot_names(number);
     match OpenOptions::new()
         .read(true)
@@ -172,6 +178,8 @@ pub(super) fn slot_count(setting: Option<&std::ffi::OsStr>) -> Result<usize> {
 }
 
 pub(super) fn open_numbered_slot(dir: &Path, number: usize) -> io::Result<SlotFiles> {
+    #[cfg(test)]
+    admission_tests::note_lane_open();
     let (lock, receipt) = slot_names(number);
     Ok(SlotFiles {
         lock: OpenOptions::new()
@@ -1417,4 +1425,25 @@ pub(super) fn ordinary_file(meta: &Metadata) -> bool {
         }
     }
     meta.is_file()
+}
+
+#[allow(dead_code)]
+#[derive(PartialEq)]
+struct SlotWaitSample {
+    holder: Option<String>,
+    holder_home: Option<String>,
+    reason: &'static str,
+    lanes_held: Option<usize>,
+    lane_count: usize,
+}
+
+#[allow(dead_code)]
+fn record_detailed_slot_wait(
+    journal: &mut Journal,
+    step: &str,
+    attempt: u32,
+    sample: &SlotWaitSample,
+) -> Result<()> {
+    let _ = (journal, step, attempt, sample);
+    todo!()
 }
