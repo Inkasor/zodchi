@@ -5,6 +5,89 @@ use super::review_repair_writer::rr_scope_reply;
 use super::*;
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordedRepairAnswer {
+    FixGrant,
+    ScopeApproval,
+}
+
+pub fn checked_repair_answer(
+    records: &[Value],
+    selected: Option<&Value>,
+) -> Option<RecordedRepairAnswer> {
+    checked_answer(records, selected, |_| {})
+}
+
+#[cfg(feature = "repair-status-test-fixtures")]
+pub fn checked_repair_answer_observed(
+    records: &[Value],
+    selected: Option<&Value>,
+    on_row: impl FnMut(&'static str),
+) -> Option<RecordedRepairAnswer> {
+    checked_answer(records, selected, on_row)
+}
+
+fn checked_answer(
+    records: &[Value],
+    selected: Option<&Value>,
+    mut on_row: impl FnMut(&'static str),
+) -> Option<RecordedRepairAnswer> {
+    let selected = selected?;
+    let is_state = |event: &Value| match event["kind"].as_str() {
+        Some(
+            "owner clarification"
+            | "cleanup"
+            | "cancel requested"
+            | "remarks attached"
+            | "writer thread"
+            | "writer thread deletion"
+            | "writer tool denied",
+        ) => false,
+        Some("scope allowed") => event["awaitingReply"] != true,
+        Some("finished") => event["verdict"] != "closed",
+        _ => true,
+    };
+    let index = records.iter().rposition(|row| {
+        on_row("candidate");
+        is_state(row)
+    })?;
+    let answer = &records[index];
+    on_row("candidate");
+    if answer != selected {
+        return None;
+    }
+    let kind = answer["kind"].as_str()?;
+    if !matches!(kind, "rr fix grant" | "rr writer scope approved") {
+        return None;
+    }
+    let preceding = &records[..index];
+    let wait = preceding
+        .iter()
+        .rev()
+        .inspect(|_| on_row("candidate"))
+        .find(|event| is_state(event))?;
+    on_row("candidate");
+    if wait["kind"] != "waiting" || answer["waitingSeq"] != wait["seq"] {
+        return None;
+    }
+    if kind == "rr fix grant" {
+        let mut visit = || on_row("fix proof");
+        let (key, failed) = key_from_wait_records(preceding, wait, &mut visit).ok()?;
+        fix_grant_records(&records[..=index], &key, &failed, &mut visit)
+            .ok()
+            .flatten()?;
+        Some(RecordedRepairAnswer::FixGrant)
+    } else {
+        super::review_repair_writer::checked_scope_answer(
+            &records[..=index],
+            wait,
+            answer,
+            &mut || on_row("scope proof"),
+        )
+        .then_some(RecordedRepairAnswer::ScopeApproval)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct RrFixGrant {
     pub(super) turns: u32,
@@ -19,6 +102,23 @@ fn valid_hex(value: &str, lengths: &[usize]) -> bool {
 }
 
 fn checkpoint(journal: &Journal, key: &RrCheckKey<'_>, failed: &RrReceiptId) -> Result<String> {
+    checkpoint_records(journal.events(), key, failed, &mut || {})
+}
+
+fn attempt(records: &[Value], step: &str, visit: &mut dyn FnMut()) -> u32 {
+    1 + records
+        .iter()
+        .inspect(|_| visit())
+        .filter(|row| row["kind"] == "rerun" && row["step"] == step)
+        .count() as u32
+}
+
+fn checkpoint_records(
+    records: &[Value],
+    key: &RrCheckKey<'_>,
+    failed: &RrReceiptId,
+    visit: &mut dyn FnMut(),
+) -> Result<String> {
     let step = rr_checks_step(key.round, key.fixes_used);
     if key.round == 0
         || key.fixes_used > 3
@@ -31,17 +131,20 @@ fn checkpoint(journal: &Journal, key: &RrCheckKey<'_>, failed: &RrReceiptId) -> 
         || key
             .last_fix
             .is_some_and(|(_, digest)| !valid_hex(digest, &[64]))
-        || journal.attempt(&step) != 1
+        || attempt(records, &step, visit) != 1
     {
         return fail("Invalid repair checkpoint identity.");
     }
-    let source = |name: &str, seq: u64, digest: &str| -> Result<()> {
-        let rows: Vec<_> = journal
-            .events()
+    let mut source = |name: &str, seq: u64, digest: &str| -> Result<()> {
+        let rows: Vec<_> = records
             .iter()
+            .inspect(|_| visit())
             .filter(|row| row["kind"] == "done" && row["step"] == name)
             .collect();
-        if journal.attempt(name) != 1
+        if !rows.is_empty() {
+            visit();
+        }
+        if attempt(records, name, visit) != 1
             || rows.len() != 1
             || rows[0]["round"] != key.round
             || rows[0]["attempt"] != 1
@@ -67,9 +170,9 @@ fn checkpoint(journal: &Journal, key: &RrCheckKey<'_>, failed: &RrReceiptId) -> 
         "apply": { "seq": key.apply_seq, "digest": key.apply_digest },
         "fix": key.last_fix.map(|(seq, digest)| json!({ "seq": seq, "digest": digest })) });
     let digest = sha256_hex(binding.to_string());
-    let rows: Vec<_> = journal
-        .events()
+    let rows: Vec<_> = records
         .iter()
+        .inspect(|_| visit())
         .filter(|row| {
             row["step"] == step
                 && matches!(
@@ -80,15 +183,28 @@ fn checkpoint(journal: &Journal, key: &RrCheckKey<'_>, failed: &RrReceiptId) -> 
         .collect();
     let bound: Vec<_> = rows
         .iter()
+        .inspect(|_| visit())
         .filter(|row| row["kind"] == "rr check bound")
         .collect();
-    let intent: Vec<_> = rows.iter().filter(|row| row["kind"] == "intent").collect();
-    let done: Vec<_> = rows.iter().filter(|row| row["kind"] == "done").collect();
+    let intent: Vec<_> = rows
+        .iter()
+        .inspect(|_| visit())
+        .filter(|row| row["kind"] == "intent")
+        .collect();
+    let done: Vec<_> = rows
+        .iter()
+        .inspect(|_| visit())
+        .filter(|row| row["kind"] == "done")
+        .collect();
+    for _ in bound.iter().chain(&intent).chain(&done) {
+        visit();
+    }
     if bound.len() != 1
         || intent.len() != 1
         || done.len() != 1
         || rows
             .iter()
+            .inspect(|_| visit())
             .any(|row| row["round"] != key.round || row["attempt"] != 1)
         || bound[0]["binding"] != binding
         || bound[0]["digest"] != digest
@@ -147,10 +263,20 @@ fn saved_wait<'a>(
     failed: &RrReceiptId,
     digest: &str,
 ) -> Result<Option<&'a Value>> {
+    saved_wait_records(journal.events(), key, failed, digest, &mut || {})
+}
+
+fn saved_wait_records<'a>(
+    records: &'a [Value],
+    key: &RrCheckKey<'_>,
+    failed: &RrReceiptId,
+    digest: &str,
+    visit: &mut dyn FnMut(),
+) -> Result<Option<&'a Value>> {
     let body = wait_body(key.round, key.fixes_used, failed, digest);
-    let rows: Vec<_> = journal
-        .events()
+    let rows: Vec<_> = records
         .iter()
+        .inspect(|_| visit())
         .filter(|row| {
             row["kind"] == "waiting"
                 && (row["check"]["seq"] == failed.seq
@@ -158,6 +284,9 @@ fn saved_wait<'a>(
                         && (row["step"] == body["step"] || row["bindingDigest"] == digest)))
         })
         .collect();
+    if !rows.is_empty() {
+        visit();
+    }
     if rows.len() > 1
         || rows
             .first()
@@ -189,11 +318,20 @@ pub(super) fn rr_fix_grant(
     key: &RrCheckKey<'_>,
     failed: &RrReceiptId,
 ) -> Result<Option<RrFixGrant>> {
-    let digest = checkpoint(journal, key, failed)?;
-    let wait = saved_wait(journal, key, failed, &digest)?;
-    let rows: Vec<_> = journal
-        .events()
+    fix_grant_records(journal.events(), key, failed, &mut || {})
+}
+
+fn fix_grant_records(
+    records: &[Value],
+    key: &RrCheckKey<'_>,
+    failed: &RrReceiptId,
+    visit: &mut dyn FnMut(),
+) -> Result<Option<RrFixGrant>> {
+    let digest = checkpoint_records(records, key, failed, visit)?;
+    let wait = saved_wait_records(records, key, failed, &digest, visit)?;
+    let rows: Vec<_> = records
         .iter()
+        .inspect(|_| visit())
         .filter(|row| {
             row["kind"] == "rr fix grant"
                 && (row["step"] == rr_checks_step(key.round, key.fixes_used)
@@ -208,6 +346,8 @@ pub(super) fn rr_fix_grant(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
+    visit();
+    visit();
     let wait = wait.expect("checked wait");
     let turns = row["turns"]
         .as_u64()
@@ -282,14 +422,23 @@ fn key_from_wait<'a>(
     journal: &'a Journal,
     waiting: &Value,
 ) -> Result<(RrCheckKey<'a>, RrReceiptId)> {
-    let rows: Vec<_> = journal
-        .events()
+    key_from_wait_records(journal.events(), waiting, &mut || {})
+}
+
+fn key_from_wait_records<'a>(
+    records: &'a [Value],
+    waiting: &Value,
+    visit: &mut dyn FnMut(),
+) -> Result<(RrCheckKey<'a>, RrReceiptId)> {
+    let rows: Vec<_> = records
         .iter()
+        .inspect(|_| visit())
         .filter(|row| row["kind"] == "rr check bound" && row["step"] == waiting["step"])
         .collect();
     if rows.len() != 1 {
         return fail("Missing repair check binding.");
     }
+    visit();
     let b = &rows[0]["binding"];
     let number = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
     let text = |v: &'a Value| {
@@ -618,6 +767,10 @@ fn malformed_fix_wait_gives_the_same_close_instruction_on_a_live_reply() {
     }
     checks::remove(&dir);
 }
+
+#[cfg(any(test, feature = "repair-status-test-fixtures"))]
+#[path = "review_repair_status_fixtures.rs"]
+pub mod status_fixtures;
 
 #[cfg(test)]
 #[path = "review_repair_replies_tests.rs"]

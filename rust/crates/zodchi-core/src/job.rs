@@ -1590,12 +1590,32 @@ fn spawn_detached_worker(cfg: &Config, key: &str, kind: &str) -> Result<()> {
 /// Windows creation flags of a worker: no console, its own process group, and out of the job object of the caller.
 /// The shell of an agent runs inside a job object that ends its children when the shell ends; a worker that stays in
 /// it dies with the shell, and the job it was running ends as `unknown`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub const WORKER_FLAGS: u32 = 0x0000_0008 /* DETACHED_PROCESS */ | 0x0000_0200 /* CREATE_NEW_PROCESS_GROUP */ | WORKER_BREAKAWAY;
 /// CREATE_BREAKAWAY_FROM_JOB: the child leaves the job object of its parent when that job allows it.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub const WORKER_BREAKAWAY: u32 = 0x0100_0000;
 
+pub const FLOW_WINDOWS_DETACH_REFUSED: &str =
+    "Windows did not allow the Flow worker to leave the caller's job object. Resume this run in the foreground or in another terminal.";
+
+#[cfg(any(windows, test))]
+fn spawn_windows_worker<T>(
+    lifetime: WorkerLifetime,
+    mut spawn: impl FnMut(u32) -> std::io::Result<T>,
+) -> Result<T> {
+    if matches!(lifetime, WorkerLifetime::HostOwned) {
+        return Ok(spawn(WORKER_FLAGS & !WORKER_BREAKAWAY)?);
+    }
+    match spawn(WORKER_FLAGS) {
+        Err(e) if e.raw_os_error() == Some(5) => match lifetime {
+            WorkerLifetime::AllowJobFallback => Ok(spawn(WORKER_FLAGS & !WORKER_BREAKAWAY)?),
+            WorkerLifetime::CallerIndependent => fail(FLOW_WINDOWS_DETACH_REFUSED),
+            WorkerLifetime::HostOwned => unreachable!(),
+        },
+        result => Ok(result?),
+    }
+}
 /// Stdio::null gives the child its own streams, but CreateProcess can also pass the caller's
 /// redirected streams as extra, unused handles. Those copies keep a shell's pipe or file open.
 #[cfg(windows)]
@@ -1691,29 +1711,12 @@ fn start_detached(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const ERROR_ACCESS_DENIED: i32 = 5;
-        // Best effort: a handle that stays inheritable only delays the end of the caller's output; the job is already
-        // stored, so the worker must start anyway.
+        // Best effort: inherited handles do not prevent worker startup.
         let _ = clear_redirected_handle_inheritance();
-        if matches!(lifetime, WorkerLifetime::HostOwned) {
-            command.creation_flags(WORKER_FLAGS & !WORKER_BREAKAWAY);
-            return Ok(command.spawn()?);
-        }
-        command.creation_flags(WORKER_FLAGS);
-        match command.spawn() {
-            // The job object of the caller forbids breakaway: the worker then starts inside it, as before.
-            Err(e)
-                if e.raw_os_error() == Some(ERROR_ACCESS_DENIED)
-                    && matches!(lifetime, WorkerLifetime::AllowJobFallback) =>
-            {
-                command.creation_flags(WORKER_FLAGS & !WORKER_BREAKAWAY);
-                Ok(command.spawn()?)
-            }
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                fail("Windows did not allow the Flow worker to leave the caller's job object. Resume this run in the foreground or in another terminal.")
-            }
-            spawned => Ok(spawned?),
-        }
+        spawn_windows_worker(lifetime, |flags| {
+            command.creation_flags(flags);
+            command.spawn()
+        })
     }
     #[cfg(unix)]
     {
@@ -2809,3 +2812,6 @@ pub fn check(cfg: &Config, role: &Value) -> Result<Value> {
     server.stop();
     Ok(out)
 }
+
+#[cfg(test)]
+mod detached_windows_tests;

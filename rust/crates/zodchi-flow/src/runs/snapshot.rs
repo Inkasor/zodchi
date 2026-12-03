@@ -71,25 +71,189 @@ impl WorkerReceipt {
 }
 
 pub(crate) fn discard_stale_receipt(id: &str, status: &mut Value) -> Result<()> {
-    if status.get("lastResult").is_none() {
-        return Ok(());
-    }
     let (journal, _) = Journal::open(&Config::new(None)?.home, id)?;
-    let receipt = WorkerReceipt::read(&journal);
-    let records = journal.snapshot()?;
-    if receipt
-        .as_ref()
-        .and_then(|receipt| receipt.current(&journal, &records))
-        != status.get("lastResult")
-    {
-        status
-            .as_object_mut()
-            .expect("status is an object")
-            .remove("lastResult");
-        let last = last_state_event(&records).unwrap_or(&Value::Null);
-        if status["event"] == last["kind"] && status["step"] == last["step"] {
-            status["status"] = json!(status_outcome(last, false, journal.active(), false));
+    reconcile_long_status(&journal, status)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RepairReadiness {
+    Unchanged,
+    BoundFixGrant,
+    BoundScopeAnswer,
+}
+
+pub(super) enum RepairStatusSurface {
+    Long,
+    List,
+    Short,
+}
+
+pub(super) fn project_repair_readiness(
+    row: &mut Value,
+    surface: RepairStatusSurface,
+    readiness: RepairReadiness,
+) {
+    if matches!(readiness, RepairReadiness::Unchanged) {
+        return;
+    }
+    let Some(object) = row.as_object_mut() else {
+        return;
+    };
+    match surface {
+        RepairStatusSurface::Short => {
+            object.insert("state".into(), json!("ready"));
+            object.remove("questions");
         }
+        RepairStatusSurface::List => {
+            object.insert("status".into(), json!("ready"));
+            object.insert("waiting".into(), Value::Null);
+            object.remove("question");
+            object.remove("next");
+        }
+        RepairStatusSurface::Long => {
+            object.insert("status".into(), json!("ready"));
+            for field in ["lastResult", "answerForm", "question", "next"] {
+                object.remove(field);
+            }
+        }
+    }
+}
+
+pub(super) fn repair_readiness(records: &[Value], last: Option<&Value>) -> RepairReadiness {
+    match zodchi_flow_code_package::checked_repair_answer(records, last) {
+        Some(zodchi_flow_code_package::RecordedRepairAnswer::FixGrant) => {
+            RepairReadiness::BoundFixGrant
+        }
+        Some(zodchi_flow_code_package::RecordedRepairAnswer::ScopeApproval) => {
+            RepairReadiness::BoundScopeAnswer
+        }
+        None => RepairReadiness::Unchanged,
+    }
+}
+
+pub(crate) fn current_status_event(records: &[Value]) -> Option<&Value> {
+    let last = last_state_event(records)?;
+    if !matches!(
+        last["kind"].as_str(),
+        Some("rr fix grant" | "rr writer scope approved")
+    ) || !matches!(
+        repair_readiness(records, Some(last)),
+        RepairReadiness::Unchanged
+    ) {
+        return Some(last);
+    }
+    let index = records.iter().position(|row| std::ptr::eq(row, last))?;
+    let wait = last_state_event(&records[..index]);
+    wait.filter(|event| {
+        event["kind"] == "waiting"
+            && matches!(
+                event["reason"].as_str(),
+                Some("rr fix limit" | "rr writer scope")
+            )
+    })
+    .or(Some(last))
+}
+
+pub(super) fn repair_snapshot(snapshot: StageSnapshot<'_>) -> StageSnapshot<'_> {
+    if snapshot.live
+        || snapshot
+            .result
+            .is_some_and(|result| finished_event(snapshot.records, Some(result)).is_some())
+    {
+        return snapshot;
+    }
+    let Some(last) = last_state_event(snapshot.records) else {
+        return snapshot;
+    };
+    if !matches!(
+        last["kind"].as_str(),
+        Some("rr fix grant" | "rr writer scope approved")
+    ) || !matches!(
+        repair_readiness(snapshot.records, Some(last)),
+        RepairReadiness::Unchanged
+    ) {
+        return snapshot;
+    }
+    let Some(index) = snapshot
+        .records
+        .iter()
+        .position(|row| std::ptr::eq(row, last))
+    else {
+        return snapshot;
+    };
+    let before = &snapshot.records[..index];
+    if last_state_event(before).is_some_and(|wait| {
+        wait["kind"] == "waiting"
+            && matches!(
+                wait["reason"].as_str(),
+                Some("rr fix limit" | "rr writer scope")
+            )
+    }) {
+        StageSnapshot {
+            records: before,
+            worker: None,
+            ..snapshot
+        }
+    } else {
+        snapshot
+    }
+}
+
+fn prune_stale_long_receipt(status: &mut Value, current: &Value) {
+    let matches = status["event"] == current["kind"] && status["step"] == current["step"];
+    let Some(object) = status.as_object_mut() else {
+        return;
+    };
+    object.remove("lastResult");
+    if matches {
+        for field in ["question", "next", "answerForm"] {
+            object.remove(field);
+            if let Some(value) = current.get(field).filter(|value| !value.is_null()) {
+                object.insert(field.into(), value.clone());
+            }
+        }
+    }
+}
+
+fn reconcile_long_status(journal: &Journal, status: &mut Value) -> Result<()> {
+    let data = JournalSnapshot::read(journal)?;
+    let live = journal.active();
+    let snapshot = data.view(journal, live, StageView::Snapshot);
+    let last = last_state_event(snapshot.records);
+    let effective = repair_snapshot(snapshot);
+    let current = last_state_event(effective.records).unwrap_or(&Value::Null);
+    if status.get("lastResult").is_some() && snapshot.worker != status.get("lastResult") {
+        prune_stale_long_receipt(status, current);
+        if status["event"] == current["kind"] && status["step"] == current["step"] {
+            status["status"] = json!(status_outcome(current, false, live, false));
+        }
+    }
+    if !live
+        && !snapshot
+            .result
+            .is_some_and(|result| finished_event(snapshot.records, Some(result)).is_some())
+    {
+        if effective.records.len() != snapshot.records.len() {
+            status["status"] = json!("waiting");
+            status["event"] = current["kind"].clone();
+            status["step"] = current["step"].clone();
+            if let Some(object) = status.as_object_mut() {
+                object.remove("lastResult");
+                object.remove("answerForm");
+                object.remove("question");
+                object.remove("next");
+            }
+            for field in ["question", "next"] {
+                if let Some(value) = current.get(field).filter(|value| !value.is_null()) {
+                    status[field] = value.clone();
+                }
+            }
+        }
+        project_repair_readiness(
+            status,
+            RepairStatusSurface::Long,
+            repair_readiness(snapshot.records, last),
+        );
     }
     Ok(())
 }
@@ -113,6 +277,7 @@ pub(super) fn read_state(
     details: bool,
     row: &mut Value,
 ) -> Result<bool> {
+    let snapshot = repair_snapshot(snapshot);
     let StageSnapshot {
         records: events,
         result: stored,
@@ -154,6 +319,13 @@ pub(super) fn read_state(
             }
         }
     }
+    if !live && result.is_none() {
+        project_repair_readiness(
+            row,
+            RepairStatusSurface::List,
+            repair_readiness(events, Some(last)),
+        );
+    }
     Ok(result.is_some_and(|result| finished_approved(&workflow, result)))
 }
 
@@ -189,3 +361,7 @@ impl JournalSnapshot {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_repair_live_status_tests.rs"]
+mod repair_live_status_tests;

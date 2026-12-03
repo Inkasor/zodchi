@@ -15,6 +15,9 @@ pub(crate) use self::reporting::{
     describe_handoff, describe_run, render_handoff, render_run, run_line,
 };
 pub use self::reporting::{handoff, status};
+pub(crate) use self::reporting::{
+    render_operator_view, system_offset_at, OperatorResume, OperatorView,
+};
 pub(crate) use self::shutdown::stop_run;
 use self::shutdown::*;
 pub use self::sign_in::sign_in_required;

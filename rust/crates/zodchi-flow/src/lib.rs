@@ -16,6 +16,7 @@ mod command_help;
 mod control;
 mod guide;
 mod input;
+mod local_offset;
 mod registry;
 mod release_sequence;
 mod runs;
@@ -595,6 +596,16 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
     cleaned.extend(tail);
     let args = cleaned.as_slice();
     let name = &args[0];
+    if name == "status"
+        && args.iter().any(|arg| arg == "--operator")
+        && args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--json" | "--short" | "--handoff"))
+    {
+        return fail(
+            "--operator is a text view; do not combine it with --json, --short, or --handoff.",
+        );
+    }
     if explicit.is_some()
         && (run_options(&args[1..])
             .is_ok_and(|options| options.resume.is_some() || options.rerun.is_some())
@@ -640,6 +651,13 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
             });
         }
         [command, id] if command == "status" => return control::status(id),
+        [command, id, flag] if command == "status" && flag == "--operator" => {
+            let (exit, rendered) = runs::operator_status(id)?;
+            if let Some(text) = text {
+                *text = Some(rendered);
+            }
+            return Ok(exit);
+        }
         [command, id, flag] if command == "status" && flag == "--handoff" => {
             return control::handoff(id)
         }

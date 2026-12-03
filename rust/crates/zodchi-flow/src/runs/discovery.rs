@@ -186,6 +186,15 @@ pub(super) fn attention_rows(
     repo: Option<&Path>,
     short: bool,
 ) -> Result<Vec<AttentionRow>> {
+    attention_rows_view(home, repo, short, false)
+}
+
+fn attention_rows_view(
+    home: &Path,
+    repo: Option<&Path>,
+    short: bool,
+    operator: bool,
+) -> Result<Vec<AttentionRow>> {
     let flows = journal::flows_dir(home);
     let now = SystemTime::now();
     let mut rows = Vec::new();
@@ -306,7 +315,29 @@ pub(super) fn attention_rows(
             }
             _ => cause.split_whitespace().collect::<Vec<_>>().join(" "),
         };
-        let line = short.then(|| summary_line(&id, &run, snapshot, &row));
+        let line = if operator {
+            let mut current = stage_batch(&id, &run, repair_snapshot(snapshot), None)
+                .map(|batch| batch.current)
+                .unwrap_or_else(|_| {
+                    let mut current = row.clone();
+                    current["state"] = row["status"].clone();
+                    current
+                });
+            if !snapshot.live
+                && !snapshot
+                    .result
+                    .is_some_and(|result| finished_event(snapshot.records, Some(result)).is_some())
+            {
+                project_repair_readiness(
+                    &mut current,
+                    RepairStatusSurface::Short,
+                    repair_readiness(snapshot.records, last_state_event(snapshot.records)),
+                );
+            }
+            Some(operator_projection(&current, snapshot.records))
+        } else {
+            short.then(|| summary_line(&id, &run, snapshot, &row))
+        };
         let age_days = age.map(|seconds| seconds / SECONDS_PER_DAY);
         let old = kind == "waiting"
             && elapsed
@@ -357,7 +388,45 @@ pub(super) fn repo_arg(arg: Option<&str>) -> Result<PathBuf> {
 }
 
 pub(crate) fn attention_output(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
-    let options = ListOptions::parse(args, true)?;
+    let operator = args.iter().any(|arg| arg == "--operator");
+    if operator
+        && args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--json" | "--short" | "--handoff"))
+    {
+        return fail(
+            "--operator is a text view; do not combine it with --json, --short, or --handoff.",
+        );
+    }
+    if args.iter().filter(|arg| *arg == "--operator").count() > 1 {
+        return fail(USAGE);
+    }
+    let filtered: Vec<_> = args
+        .iter()
+        .filter(|arg| *arg != "--operator")
+        .cloned()
+        .collect();
+    let options = ListOptions::parse(&filtered, true)?;
+    if operator {
+        let rows = attention_rows_view(
+            &Config::new(None)?.home,
+            options.repo.as_deref(),
+            false,
+            true,
+        )?;
+        if let Some(text) = text {
+            *text = Some(
+                rows.iter()
+                    .filter_map(|item| item.line.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            );
+        }
+        return Ok(Exit {
+            code: if rows.is_empty() { 0 } else { 2 },
+            result: Value::Array(rows.into_iter().map(|item| item.row).collect()),
+        });
+    }
     let text = text.filter(|_| options.short);
     let rows = attention_rows(
         &Config::new(None)?.home,

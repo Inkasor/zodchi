@@ -51,6 +51,10 @@ mod review_repair_prepare_tests;
     reason = "reviewer repairs have no production caller until the opt-in round is wired"
 )]
 mod review_repair_replies;
+#[doc(hidden)]
+pub use review_repair_replies::{checked_repair_answer, RecordedRepairAnswer};
+#[cfg(feature = "repair-status-test-fixtures")]
+pub use review_repair_replies::{checked_repair_answer_observed, status_fixtures};
 #[cfg(test)]
 mod review_repair_request_tests;
 #[cfg(test)]

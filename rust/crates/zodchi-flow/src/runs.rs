@@ -9,11 +9,11 @@ mod status_view;
 use self::discovery::*;
 pub(crate) use self::discovery::{attention_output, list_output, package_isolated, repo_identity};
 pub(crate) use self::polling::wait;
-pub(crate) use self::snapshot::discard_stale_receipt;
 use self::snapshot::*;
+pub(crate) use self::snapshot::{current_status_event, discard_stale_receipt};
 use self::stage_replay::*;
-pub(crate) use self::status_view::short_status;
 use self::status_view::*;
+pub(crate) use self::status_view::{operator_status, short_status};
 
 use crate::{
     control,

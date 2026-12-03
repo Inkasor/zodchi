@@ -1,177 +1,18 @@
 use super::super::owner_io::answer_form;
-use super::super::review_repair_checks::{rr_apply_fix_step, rr_checks_step, RrCheckKey};
-use super::super::review_repair_effects::rr_apply_step;
-use super::super::review_repair_episode::{RrApplyKind, RrEpisodeId, RrReceiptId};
+use super::super::review_repair_checks::{rr_checks_step, RrCheckKey};
 use super::super::review_repair_writer::{
     rr_record_writer_binding, rr_scope_reply, rr_writer_approved, rr_writer_binding, RrWriterSource,
 };
-use super::super::{sha256_hex, Git, Journal};
+use super::status_fixtures::{check_key, done, Fixture, ID};
 use super::{
     rr_fix_grant, rr_fix_reply, rr_fix_wait, rr_parse_fix, rr_reply_action, RrFixGrant,
     RrReplyAction,
 };
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use serde_json::json;
 
-const ID: &str = "rr-replies";
-const REPO: &str = "fixture-repo";
 const FIX_COMMAND: &str = "zodchi flow reply rr-replies --file <answer.txt>";
 const SCOPE_COMMAND: &str = "zodchi flow reply rr-replies --allow-files <file.json>";
 const CLOSE_COMMAND: &str = "zodchi flow close rr-replies --reason <text>";
-
-struct TempRoot(PathBuf);
-
-impl TempRoot {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        loop {
-            let number = NEXT.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir()
-                .join(format!("zodchi-rr-replies-{}-{number}", std::process::id()));
-            match fs::create_dir(&root) {
-                Ok(()) => return Self(root),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("Cannot create fixture: {error}"),
-            }
-        }
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn done(journal: &mut Journal, step: &str, result: Value) -> RrReceiptId {
-    let digest = sha256_hex(result.to_string());
-    journal
-        .append(json!({
-            "kind": "done", "step": step, "round": 1, "attempt": 1, "result": result,
-        }))
-        .unwrap();
-    RrReceiptId {
-        seq: journal.events().last().unwrap()["seq"].as_u64().unwrap(),
-        digest,
-    }
-}
-
-struct Fixture {
-    journal: Journal,
-    episode: RrEpisodeId,
-    tree: String,
-    used: u32,
-    last_fix: Option<RrReceiptId>,
-    failed: RrReceiptId,
-    _root: TempRoot,
-}
-
-impl Fixture {
-    fn new(used: u32, protected: bool) -> Self {
-        let root = TempRoot::new();
-        let repo = root.0.join("repo");
-        fs::create_dir(&repo).unwrap();
-        let git = Git::new(&repo);
-        git.run(&["init"]).unwrap();
-        git.run(&["config", "--local", "user.name", "Fixture"])
-            .unwrap();
-        git.run(&["config", "--local", "user.email", "fixture@localhost"])
-            .unwrap();
-        git.run(&["commit", "--allow-empty", "--no-gpg-sign", "-m", "fixture"])
-            .unwrap();
-        let parent = git.rev("HEAD").unwrap();
-        let before_tree = git.rev("HEAD^{tree}").unwrap();
-        fs::write(repo.join("claimed.txt"), b"failed candidate\n").unwrap();
-        git.run(&["add", "--", "claimed.txt"]).unwrap();
-        let tree = git.run(&["write-tree"]).unwrap().trim().to_string();
-        assert_ne!(tree, before_tree);
-
-        let mut journal = Journal::create(&root.0.join("home"), ID, &json!({})).unwrap();
-        // The reply layer consumes an admitted episode; this is not an admission fixture.
-        let apply = done(
-            &mut journal,
-            &rr_apply_step(1),
-            json!({ "tree": before_tree }),
-        );
-        let last_fix = (used != 0).then(|| {
-            done(
-                &mut journal,
-                &rr_apply_fix_step(1, used),
-                json!({ "tree": tree }),
-            )
-        });
-        let step = rr_checks_step(1, used);
-        let binding = json!({
-            "step": step, "round": 1, "fixesUsed": used, "parent": parent, "tree": tree,
-            "apply": { "seq": apply.seq, "digest": apply.digest },
-            "fix": last_fix.as_ref().map(|id| json!({ "seq": id.seq, "digest": id.digest })),
-        });
-        journal
-            .append(json!({
-                "kind": "rr check bound", "step": step, "round": 1, "attempt": 1,
-                "digest": sha256_hex(binding.to_string()), "binding": binding,
-            }))
-            .unwrap();
-        let result = if protected {
-            json!({
-                "tree": tree, "ok": false, "refused": "protected", "paths": ["claimed.txt"],
-                "evidence": [],
-            })
-        } else {
-            journal
-                .append(json!({
-                    "kind": "intent", "step": step, "round": 1, "attempt": 1,
-                    "effect": "run checks", "digest": sha256_hex(&tree), "tree": tree,
-                }))
-                .unwrap();
-            json!({ "tree": tree, "ok": false, "evidence": [{ "exitCode": 1 }] })
-        };
-        let failed = done(&mut journal, &step, result);
-        Self {
-            journal,
-            episode: RrEpisodeId {
-                kind: RrApplyKind::Reviewer,
-                round: 1,
-                parent,
-                before_tree,
-                repo_norm: REPO.into(),
-                claimed: BTreeMap::from([("claimed.txt".into(), false)]),
-                source_step: "decision".into(),
-                source_seq: 1,
-                intent: RrReceiptId {
-                    seq: 2,
-                    digest: "a".repeat(64),
-                },
-                apply,
-            },
-            tree,
-            used,
-            last_fix,
-            failed,
-            _root: root,
-        }
-    }
-}
-
-fn check_key<'a>(
-    episode: &'a RrEpisodeId,
-    tree: &'a str,
-    used: u32,
-    last_fix: Option<&'a RrReceiptId>,
-) -> RrCheckKey<'a> {
-    RrCheckKey {
-        round: episode.round,
-        fixes_used: used,
-        parent: &episode.parent,
-        tree,
-        apply_seq: episode.apply.seq,
-        apply_digest: &episode.apply.digest,
-        last_fix: last_fix.map(|id| (id.seq, id.digest.as_str())),
-    }
-}
 
 #[test]
 fn a_fix_grant_replays_only_for_the_original_failed_checkpoint() {

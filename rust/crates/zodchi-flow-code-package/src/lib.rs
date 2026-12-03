@@ -15,6 +15,10 @@ mod automatic_branch;
 mod branch_integration;
 mod candidate;
 mod code_package;
+#[doc(hidden)]
+pub use code_package::{checked_repair_answer, RecordedRepairAnswer};
+#[cfg(feature = "repair-status-test-fixtures")]
+pub use code_package::{checked_repair_answer_observed, status_fixtures};
 mod integrate;
 pub mod wave;
 pub use wave::validate_wave;

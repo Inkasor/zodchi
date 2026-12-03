@@ -4,13 +4,18 @@ pub fn status(id: &str) -> Result<Exit> {
     let mut exit = journal::status(id, registry::status_hooks())?;
     crate::runs::discard_stale_receipt(id, &mut exit.result)?;
     let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    if run["workflow"] == "code-package" && exit.result["status"] == "running" {
+        if let Some(startup) = super::execution::worker_startup(&journal) {
+            exit.result["workerStartup"] = json!(startup);
+        }
+    }
     if let Ok(Some(level)) = zodchi_flow_engine::journal::read_project_level(&run) {
         exit.result["projectLevel"] = json!(level.as_str());
     }
     let events = journal.snapshot()?;
     add_check_slot_skips(&events, &mut exit.result);
     if exit.result["status"] == "waiting" {
-        if let Some(event) = journal::last_state_event(&events)
+        if let Some(event) = crate::runs::current_status_event(&events)
             .filter(|event| event["kind"] == "waiting" && event["step"] == exit.result["step"])
         {
             add_workflow_form(id, &run, event, &mut exit.result);
@@ -670,3 +675,217 @@ pub fn handoff(id: &str) -> Result<Exit> {
         result: handoff,
     })
 }
+
+#[allow(dead_code)]
+pub(crate) enum OperatorResume {
+    NotProved,
+    RetryAllowed,
+    UnknownPaidEffect,
+}
+
+pub(crate) struct OperatorView<'a> {
+    pub(crate) row: &'a Value,
+    pub(crate) event: Option<&'a Value>,
+    pub(crate) resume: OperatorResume,
+}
+
+pub(crate) fn system_offset_at(instant_ms: i64) -> Option<i32> {
+    crate::local_offset::offset_at(instant_ms)
+}
+
+fn operator_time(value: &Value, mut offset_at: impl FnMut(i64) -> Option<i32>) -> String {
+    let formatted = (|| {
+        let instant = i64::try_from(zodchi_core::util::parse_iso_ms(value.as_str()?)?).ok()?;
+        let offset = offset_at(instant)?;
+        if offset.unsigned_abs() >= 86_400 || offset % 60 != 0 {
+            return None;
+        }
+        let seconds = instant.div_euclid(1000).checked_add(i64::from(offset))?;
+        let days = seconds.div_euclid(86_400);
+        let clock = seconds.rem_euclid(86_400);
+        let z = days.checked_add(719_468)?;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let mut year = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = mp + if mp < 10 { 3 } else { -9 };
+        year += i64::from(month <= 2);
+        if !(0..=9999).contains(&year) {
+            return None;
+        }
+        let sign = if offset < 0 { '-' } else { '+' };
+        let magnitude = offset.unsigned_abs();
+        Some(format!(
+            "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}{sign}{:02}:{:02}",
+            clock / 3600,
+            clock % 3600 / 60,
+            clock % 60,
+            magnitude / 3600,
+            magnitude % 3600 / 60
+        ))
+    })();
+    formatted.unwrap_or_else(|| "unknown local time".into())
+}
+
+pub(crate) fn render_operator_view(
+    view: OperatorView<'_>,
+    offset_at: impl FnMut(i64) -> Option<i32>,
+) -> String {
+    let row = view.row;
+    let id = row["runId"].as_str().unwrap_or("");
+    let safe = id.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
+    let state = row["state"].as_str().unwrap_or("");
+    let event = view.event.unwrap_or(&Value::Null);
+    let stop = &row["stop"];
+    let mut reason = "no_action".to_string();
+    let mut guard = "No retry is advised for the current state.";
+    let mut next = if safe {
+        format!("zodchi flow status {id} --handoff --text")
+    } else {
+        "none".into()
+    };
+    let mut evidence: Option<(&str, &Value)> = None;
+    let mut check = "none".to_string();
+    if matches!(view.resume, OperatorResume::UnknownPaidEffect) {
+        reason = "unknown_paid_effect".into();
+        guard = "Reconcile the paid effect before any retry.";
+        evidence = match event["kind"].as_str() {
+            Some("submitted") => Some(("paid submission", &event["at"])),
+            Some("intent") => Some(("paid intent", &event["at"])),
+            _ => None,
+        };
+    } else if state == "stopped" {
+        if let Some(kind) = stop["failureKind"].as_str().filter(|_| {
+            stop["command"].is_object()
+                || stop["step"].as_str().is_some_and(|step| {
+                    verification_step(step).is_some() || step.starts_with("rr checks ")
+                })
+        }) {
+            let retryable = matches!(
+                kind,
+                "preflight"
+                    | "process_start"
+                    | "shell_start"
+                    | "log_setup"
+                    | "process_wait"
+                    | "infrastructure"
+                    | "timeout"
+            );
+            if retryable || kind == "command_exit" {
+                reason = format!(
+                    "{} ({kind})",
+                    if kind == "timeout" {
+                        "check_timeout"
+                    } else if kind == "command_exit" {
+                        "check_failed"
+                    } else {
+                        "retryable_infrastructure"
+                    }
+                );
+                guard = if kind == "command_exit" {
+                    "Inspect the failed check; no retry is advised."
+                } else if matches!(view.resume, OperatorResume::RetryAllowed)
+                    && row["workflow"] == "code-package"
+                    && safe
+                {
+                    next = format!("zodchi flow code-package --resume {id} --detach");
+                    if kind == "timeout" {
+                        "Inspect the timed-out check log before retrying."
+                    } else {
+                        "Restore the failed infrastructure before retrying."
+                    }
+                } else {
+                    "Safe retry is not established."
+                };
+                if let Some(step) = stop["step"].as_str().filter(|s| {
+                    s.len() <= 128
+                        && !zodchi_flow_engine::checks::credential_line(s)
+                        && s.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'-')
+                        })
+                }) {
+                    check = step.to_string();
+                    let command = &stop["command"];
+                    if let Some(source) = command["source"].as_str().filter(|s| {
+                        s.len() <= 64
+                            && !zodchi_flow_engine::checks::credential_line(s)
+                            && s.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+                            })
+                    }) {
+                        check.push_str(&format!("; {source}"));
+                        if let Some(index) = command["index"].as_u64() {
+                            check.push_str(&format!(" #{index}"));
+                        }
+                    }
+                    if let Some(log) = safe_log_name(command) {
+                        check.push_str(&format!("; log {log}"));
+                    }
+                }
+                if !stop["evidenceAt"].is_null() || event["kind"] == "stop" {
+                    evidence = Some(("verification record", &stop["evidenceAt"]));
+                }
+            }
+        }
+        if evidence.is_none() && (!stop["evidenceAt"].is_null() || event["kind"] == "stop") {
+            evidence = Some(("stop record", &stop["evidenceAt"]));
+        }
+    } else if state == "waiting" {
+        let limit = event["reason"] == "review round limit";
+        let expert = limit && event["expertUsed"] == true;
+        reason = if expert {
+            "expert_round_stop"
+        } else if limit {
+            "review_round_limit"
+        } else {
+            "human_decision"
+        }
+        .into();
+        guard = "No current owner command is established.";
+        if event["kind"] == "waiting" {
+            evidence = Some(("owner wait", &event["at"]));
+        }
+        if safe && event["kind"] == "waiting" {
+            if let Some(form) = row["questions"]
+                .as_array()
+                .and_then(|q| q.first())
+                .map(|q| &q["answerForm"])
+            {
+                let reply = json!(["zodchi", "flow", "reply", id, "--file", "<answer.txt>"]);
+                let close = json!(["zodchi", "flow", "close", id, "--reason", "<text>"]);
+                let exhausted = expert && form["options"].as_array().is_some_and(Vec::is_empty);
+                if exhausted && form["closeCommand"] == close {
+                    next = format!(
+                        "zodchi flow close {id} --reason \"Expert round ended without approval\""
+                    );
+                    guard =
+                        "Only the owner may choose to close; no further expert round is offered.";
+                } else if form["command"] == reply && !exhausted {
+                    next = format!("zodchi flow reply {id} --file answer.txt");
+                    guard = "The owner must put a valid reply in answer.txt.";
+                }
+            }
+        }
+    }
+    if !safe {
+        next = "none".into();
+        guard = "Run identifier is not safe to print.";
+    }
+    let evidence = evidence
+        .map(|(kind, at)| format!("{kind} at {}", operator_time(at, offset_at)))
+        .unwrap_or_else(|| "unrecorded".into());
+    format!(
+        "Operator: {}\nReason: {reason}\nCheck: {check}\nLast evidence: {evidence}\nNext: {next}\nGuard: {guard}",
+        if safe { id } else { "unknown" }
+    )
+}
+
+#[cfg(test)]
+#[path = "operator_view_frozen.rs"]
+mod operator_view_frozen;

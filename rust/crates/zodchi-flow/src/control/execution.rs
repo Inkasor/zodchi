@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "execution/worker_startup.rs"]
+mod worker_startup_support;
+pub(super) use worker_startup_support::worker_startup;
+use worker_startup_support::{launch_if_inactive, record_worker_entry, report_launch};
+
 #[derive(Debug, PartialEq, Eq)]
 enum ResumeDispatch {
     Status,
@@ -95,13 +100,15 @@ pub(super) fn wave_worker(journal: &Journal, id: &str) -> Result<Exit> {
 }
 
 pub(super) fn launch(journal: &Journal, id: &str, rerun: Option<&str>) -> Result<Exit> {
-    boundary::launch(
-        journal,
-        id,
-        rerun,
-        |run| registry::for_run(run).is_some_and(|entry| entry.allows_paid_worker),
-        status,
-    )
+    report_launch(journal, id, rerun, |journal, id, rerun| {
+        boundary::launch(
+            journal,
+            id,
+            rerun,
+            |run| registry::for_run(run).is_some_and(|entry| entry.allows_paid_worker),
+            status,
+        )
+    })
 }
 
 pub fn extend_budget(id: &str, options: &[String]) -> Result<Exit> {
@@ -232,7 +239,13 @@ pub fn resume_with_approval(
         };
         match choose_resume_dispatch(detach, rerun, || journal.active(), || saved) {
             ResumeDispatch::Status => status(id),
-            ResumeDispatch::Detached => launch(&journal, id, rerun),
+            ResumeDispatch::Detached => {
+                match launch_if_inactive(&journal, id, rerun, detach, launch)? {
+                    Some(exit) => Ok(exit),
+                    None if journal.active() => status(id),
+                    None => registry::resume(workflow, id, given, rerun).map(cleanup::after_run),
+                }
+            }
             ResumeDispatch::Foreground if bound && detach => status(id),
             ResumeDispatch::Foreground => {
                 registry::resume(workflow, id, given, rerun).map(cleanup::after_run)
@@ -245,6 +258,12 @@ pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
     zodchi_core::job::mark_flow_worker();
     let home = Config::new(None)?.home;
     let (mut journal, run) = Journal::open(&home, id)?;
+    if run["workflow"] == "code-package" {
+        let pid = std::process::id();
+        if let Some(start) = zodchi_core::process::process_start(pid) {
+            let _ = record_worker_entry(&journal, pid, &start);
+        }
+    }
     if run["workflow"] == "code-package"
         && run["ownerDelivery"]["host"] == "codex"
         && rerun.is_none()
@@ -289,6 +308,9 @@ pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
     })
 }
 
+#[cfg(test)]
+#[path = "detached_startup_tests.rs"]
+mod detached_startup_tests;
 #[cfg(test)]
 #[path = "execution_rr_resume_dispatch_tests.rs"]
 mod execution_rr_resume_dispatch_tests;

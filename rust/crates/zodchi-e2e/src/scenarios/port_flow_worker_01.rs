@@ -1,3 +1,5 @@
+#[path = "port_flow_worker_01_startup.rs"]
+mod startup_confirmation;
 use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{git, FlowWorld, FIXED, STUB},
@@ -1802,6 +1804,7 @@ fn detached(w: &mut World, f: &FlowWorld, exe: &Path, obs: &mut Observations) ->
         json!([3, format!("timeout\ncursor: {cursor}\n")]),
     )?;
     short_status(w, exe, id, "running", "checks", "")?;
+    startup_confirmation::confirms_submitted_worker_entry(w, exe, id)?;
     unchanged(
         w,
         obs,

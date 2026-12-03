@@ -44,8 +44,23 @@ pub(super) fn summary_line(
     snapshot: StageSnapshot<'_>,
     row: &Value,
 ) -> String {
-    match stage_batch(id, run, snapshot, None) {
-        Ok(batch) => control::run_line(&batch.current),
+    let projected = repair_snapshot(snapshot);
+    match stage_batch(id, run, projected, None) {
+        Ok(batch) => {
+            let mut current = batch.current;
+            if !snapshot.live
+                && !snapshot
+                    .result
+                    .is_some_and(|result| finished_event(snapshot.records, Some(result)).is_some())
+            {
+                project_repair_readiness(
+                    &mut current,
+                    RepairStatusSurface::Short,
+                    repair_readiness(snapshot.records, last_state_event(snapshot.records)),
+                );
+            }
+            control::run_line(&current)
+        }
         Err(_) => {
             let mut row = row.clone();
             row["state"] = row["status"].clone();
@@ -55,11 +70,26 @@ pub(super) fn summary_line(
 }
 
 pub(crate) fn short_status(id: &str, handoff: bool) -> Result<Exit> {
-    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    short_status_at(&Config::new(None)?.home, id, handoff)
+}
+
+pub(super) fn short_status_at(home: &Path, id: &str, handoff: bool) -> Result<Exit> {
+    let (journal, run) = Journal::open(home, id)?;
     let live = journal.active();
     let data = JournalSnapshot::read(&journal)?;
     let snapshot = data.view(&journal, live, StageView::Snapshot);
-    let current = stage_batch(id, &run, snapshot, None)?.current;
+    let mut current = stage_batch(id, &run, repair_snapshot(snapshot), None)?.current;
+    if !snapshot.live
+        && !snapshot
+            .result
+            .is_some_and(|result| finished_event(snapshot.records, Some(result)).is_some())
+    {
+        project_repair_readiness(
+            &mut current,
+            RepairStatusSurface::Short,
+            repair_readiness(snapshot.records, last_state_event(snapshot.records)),
+        );
+    }
     Ok(Exit {
         code: 0,
         result: if handoff {
@@ -75,4 +105,83 @@ pub(crate) fn short_status(id: &str, handoff: bool) -> Result<Exit> {
             json!({ "schemaVersion": 1, "run": current })
         },
     })
+}
+
+pub(super) fn operator_projection(row: &Value, records: &[Value]) -> String {
+    let unknown = journal::unknown_model_step(records);
+    let event = if let Some(step) = unknown {
+        let mut settled = std::collections::HashSet::new();
+        records.iter().rev().find(|event| {
+            let Some(attempt) = event["attempt"].as_u64() else {
+                return false;
+            };
+            if event["step"] != step {
+                return false;
+            }
+            if matches!(event["kind"].as_str(), Some("done" | "safety blocked"))
+                || (event["kind"] == "stop"
+                    && event["stoppedAt"].as_str().is_some_and(|at| {
+                        (at.starts_with("gateway ") && !at.starts_with("gateway unknown"))
+                            || at.starts_with("invalid answer at ")
+                    }))
+            {
+                settled.insert(attempt);
+                return false;
+            }
+            !settled.contains(&attempt)
+                && (event["kind"] == "submitted"
+                    || (event["kind"] == "intent"
+                        && (event["model"].is_string()
+                            || matches!(
+                                event["effect"].as_str(),
+                                Some("gateway job" | "acceptor" | "expert job")
+                            ))))
+        })
+    } else {
+        last_state_event(records).filter(|event| {
+            matches!(
+                (row["state"].as_str(), event["kind"].as_str()),
+                (Some("waiting"), Some("waiting")) | (Some("stopped"), Some("stop"))
+            ) && (row["step"].is_null() || row["step"] == event["step"])
+        })
+    };
+    control::render_operator_view(
+        control::OperatorView {
+            row,
+            event,
+            resume: if unknown.is_some() {
+                control::OperatorResume::UnknownPaidEffect
+            } else {
+                control::OperatorResume::NotProved
+            },
+        },
+        control::system_offset_at,
+    )
+}
+
+pub(crate) fn operator_status(id: &str) -> Result<(Exit, String)> {
+    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    let live = journal.active();
+    let data = JournalSnapshot::read(&journal)?;
+    let snapshot = data.view(&journal, live, StageView::Snapshot);
+    let mut current = stage_batch(id, &run, repair_snapshot(snapshot), None)?.current;
+    if !snapshot.live
+        && !snapshot
+            .result
+            .is_some_and(|result| finished_event(snapshot.records, Some(result)).is_some())
+    {
+        project_repair_readiness(
+            &mut current,
+            RepairStatusSurface::Short,
+            repair_readiness(snapshot.records, last_state_event(snapshot.records)),
+        );
+    }
+    let text = operator_projection(&current, snapshot.records);
+    Ok((
+        Exit {
+            code: 0,
+            result: json!({ "schemaVersion": 1, "run": current }),
+        },
+        text,
+    ))
 }
