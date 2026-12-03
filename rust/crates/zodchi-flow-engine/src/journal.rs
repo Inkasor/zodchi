@@ -619,6 +619,8 @@ impl Journal {
 
     /// A new run folder; refuses one that exists.
     pub fn create(home: &Path, id: &str, run: &Value) -> Result<Journal> {
+        let pinned_run = owner_delivery::pin_for_create(run);
+        let run = &pinned_run;
         let dir = flows_dir(home).join(id);
         fs::create_dir_all(flows_dir(home))?;
         // Register source dependencies under the same lock the collector uses to retire a source.

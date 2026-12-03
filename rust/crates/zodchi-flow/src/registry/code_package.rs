@@ -46,7 +46,11 @@ pub(super) const ENTRY: Entry = Entry {
 
 /// Starts a new run from its arguments: the gate, then the journal, the claim and the machine.
 pub fn start(args: &Value) -> Result<Exit> {
-    package::start(args, require_workflow)
+    if zodchi_flow_engine::journal::owner_delivery::owner_start_pending() {
+        start_detached(args)
+    } else {
+        package::start(args, require_workflow)
+    }
 }
 
 pub fn start_detached(args: &Value) -> Result<Exit> {
