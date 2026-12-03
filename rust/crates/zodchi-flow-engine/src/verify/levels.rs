@@ -1,5 +1,6 @@
 //! Committed verification policy and a candidate-specific integration plan.
 mod named;
+mod package_selection;
 pub mod pre_review;
 pub(crate) use named::valid_name;
 pub use named::NamedPhase;
@@ -42,6 +43,9 @@ struct Area {
 
 #[derive(Debug)]
 pub struct Policy {
+    package_selection: bool,
+    package_checks: Vec<String>,
+    package_sources: BTreeMap<String, Vec<String>>,
     trust: String,
     seed: String,
     blob: String,
@@ -507,6 +511,9 @@ impl Policy {
             return fail(format!("The seed {seed} must carry {CONFIG} blob {blob} from the trusted base {trust}. Start with a seed that carries the admitted policy."));
         }
         let (mut policy, checks) = Self::parse(trust, seed, blob, &config["levels"])?;
+        if policy.package_selection {
+            policy.bind_committed_package_manifest(git)?;
+        }
         for (field, commands) in [
             ("setup", &args.setup),
             ("checks", &args.checks),
@@ -552,10 +559,14 @@ impl Policy {
                 "preReview",
                 "namedChecks",
                 "pathChecks",
+                "packageSelection",
             ],
         )?;
         if value["version"].as_u64() != Some(1) {
             return Err(invalid("version", "expected version 1"));
+        }
+        if value.get("packageSelection").is_some_and(|v| v != true) {
+            return Err(invalid("packageSelection", "expected true"));
         }
         let checks = commands(&value["package"], "package")?;
         let integration = &value["integration"];
@@ -622,6 +633,9 @@ impl Policy {
         let named = named::NamedPolicy::parse(value)?;
         Ok((
             Self {
+                package_selection: value.get("packageSelection") == Some(&Value::Bool(true)),
+                package_checks: checks.clone(),
+                package_sources: BTreeMap::new(),
                 pre_review,
                 named,
                 verify_names: Vec::new(),
@@ -669,6 +683,16 @@ impl Policy {
     }
 
     pub fn select(&self, git: &Git, tree: &str) -> Result<Value> {
+        Ok(self.plan(
+            tree,
+            self.diff_paths(git, tree)?
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        ))
+    }
+
+    fn diff_paths(&self, git: &Git, tree: &str) -> Result<Vec<String>> {
         // Disable rename collapsing so a move contributes both its old and new paths.
         let output = git.output(
             &[
@@ -698,8 +722,7 @@ impl Policy {
                 "Cannot select integration coverage for a Git path that is not UTF-8.".into(),
             )
         })?;
-        let paths = diff.split_terminator('\0').collect();
-        Ok(self.plan(tree, paths))
+        Ok(diff.split_terminator('\0').map(str::to_owned).collect())
     }
 
     pub fn replay(&self, tree: &str, saved: &Value) -> Result<Vec<String>> {

@@ -337,6 +337,75 @@ pub fn select_pre_review(touched_paths: &[&str], policy: &Policy) -> Option<PreR
     Some(result)
 }
 
+pub fn select_package_pre_review(
+    policy: &Policy,
+    package_plan: &Value,
+) -> Result<Option<PreReviewSelection>> {
+    let Some(config) = policy.pre_review.as_ref() else {
+        return Ok(None);
+    };
+    let areas = package_plan["packageAreas"]
+        .as_array()
+        .ok_or_else(|| invalid("preReview", "missing package areas"))?;
+    let mut result = PreReviewSelection {
+        checks: config.always.clone(),
+        matched_areas: vec![],
+        areas_without_checks: vec![],
+    };
+    for area in areas {
+        let key = area
+            .as_str()
+            .ok_or_else(|| invalid("preReview", "invalid package area"))?;
+        result.matched_areas.push(key.into());
+        match config.areas.get(key) {
+            Some(checks) if !checks.is_empty() => result.checks.extend(checks.iter().cloned()),
+            _ => result.areas_without_checks.push(key.into()),
+        }
+    }
+    if package_plan["fallback"] != true {
+        let mut packages = BTreeSet::new();
+        if let Some(cargo) = package_plan["cargo"].as_array() {
+            packages.extend(cargo.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        for check in &result.checks {
+            let words: Vec<_> = check.cmd.split_whitespace().collect();
+            if words.first() == Some(&"cargo") {
+                let mut args = words.iter().copied().take_while(|word| *word != "--");
+                while let Some(word) = args.next() {
+                    let package = if word == "-p" || word == "--package" {
+                        args.next()
+                    } else {
+                        word.strip_prefix("--package=").or_else(|| {
+                            word.strip_prefix("-p")
+                                .map(|value| value.strip_prefix('=').unwrap_or(value))
+                        })
+                    };
+                    if let Some(package) = package.filter(|package| !package.is_empty()) {
+                        packages.insert(package.to_owned());
+                    }
+                }
+            }
+        }
+        const CLIPPY: &str = "cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings";
+        result.checks.retain_mut(|check| {
+            if check.id != "rust.clippy" || check.cmd != CLIPPY {
+                return true;
+            }
+            if packages.is_empty() {
+                return false;
+            }
+            let args = packages
+                .iter()
+                .map(|p| format!("-p {p}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            check.cmd = check.cmd.replace("--workspace", &args);
+            true
+        });
+    }
+    Ok(Some(result))
+}
+
 pub fn pin_pre_review(
     journal: &mut Journal,
     policy: &Policy,
@@ -356,7 +425,11 @@ pub fn pin_pre_review(
                 .ok_or_else(|| invalid("preReview", "invalid changed path"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let selected = select_pre_review(&paths, policy).expect("configured preReview");
+    let selected = if integration["version"] == 2 {
+        select_package_pre_review(policy, integration)?.expect("configured preReview")
+    } else {
+        select_pre_review(&paths, policy).expect("configured preReview")
+    };
     let expected = json!({ "kind": "pre-review plan", "phase": "preReview", "step": step, "round": round, "tree": integration["tree"], "policyBlob": policy.blob, "checkIds": selected.checks.iter().map(|c| &c.id).collect::<Vec<_>>(), "matchedAreas": selected.matched_areas, "areasWithoutChecks": selected.areas_without_checks });
     let mut saved = journal
         .events()

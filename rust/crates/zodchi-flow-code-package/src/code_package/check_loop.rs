@@ -474,7 +474,7 @@ impl Run {
             {
                 return fail("Invalid integration plan.");
             }
-            let commands = levels.replay(tree, &plans[0]["plan"])?;
+            let commands = levels.replay_package(tree, &plans[0]["plan"])?;
             (
                 plans[0]["digest"].clone(),
                 if self.args.wave { 0 } else { commands.len() },
@@ -1072,15 +1072,15 @@ impl Run {
             {
                 return fail(format!("The saved integration plan for {step} is inconsistent. Recover the original journal before resuming."));
             }
-            return Ok((plan.clone(), policy.replay(tree, plan)?));
+            return Ok((plan.clone(), policy.replay_package(tree, plan)?));
         }
         if events.iter().any(|event| {
             event["step"] == step && (event["effect"] == "run checks" || event["kind"] == "done")
         }) {
             return fail(format!("The saved integration plan for {step} is missing. Recover the original journal before resuming."));
         }
-        let plan = policy.select(&self.git, tree)?;
-        let commands = policy.replay(tree, &plan)?;
+        let plan = policy.select_package(&self.git, tree)?;
+        let commands = policy.replay_package(tree, &plan)?;
         self.journal.append(
             json!({ "kind": "integration plan", "step": step, "round": round,
             "digest": sha256_hex(plan.to_string()), "plan": plan }),
