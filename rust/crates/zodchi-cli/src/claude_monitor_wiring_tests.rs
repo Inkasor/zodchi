@@ -132,7 +132,7 @@ fn default_mcp_pins_a_real_start_and_only_monitor_offers_it() {
         zodchi_flow::journal::owner_delivery::operation_key(home, "actual-a", &owner(SESSION))
             .unwrap()
             .as_deref(),
-        Some("start-one")
+        Some(zodchi_core::util::sha256_hex("start-one").as_str())
     );
     ep.poll(|_| panic!("default MCP must not send a notice"))
         .unwrap();

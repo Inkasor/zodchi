@@ -1,4 +1,4 @@
-mod binding;
+pub(crate) mod binding;
 #[cfg(test)]
 mod delivery;
 mod operations;

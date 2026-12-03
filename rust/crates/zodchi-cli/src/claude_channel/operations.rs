@@ -145,19 +145,38 @@ fn pending_candidate(binding: &LiveBinding, pending: &Value) -> Result<Option<St
         })
         .collect::<Result<_>>()?;
     let mut matches = Vec::new();
+    let mut inconclusive = false;
     for id in run_directories(binding)?.difference(&before) {
-        let Some(_run) = owned_descriptor(binding, id)? else {
-            if !flows_dir(&binding.home).join(id).join("run.json").exists() {
-                return fail("Start outcome is unresolved; inspect Flow status.");
+        let run = match owned_descriptor(binding, id) {
+            Ok(Some(run)) => run,
+            Ok(None) if flows_dir(&binding.home).join(id).join("run.json").exists() => continue,
+            _ => {
+                inconclusive = true;
+                continue;
             }
-            continue;
         };
-        if owner_delivery::operation_key(&binding.home, id, &binding.owner)?.as_deref()
-            == pending["operation"].as_str()
-            && pending["operation"].as_str().is_some()
-        {
+        let operation = match owner_delivery::operation_key(&binding.home, id, &binding.owner) {
+            Ok(operation) => operation,
+            Err(_) => {
+                inconclusive = true;
+                continue;
+            }
+        };
+        let matched = if let Some(expected) = pending["operation"].as_str() {
+            operation.as_deref() == Some(expected)
+        } else if operation.is_none() {
+            let mut args = run["inputs"]["args"].clone();
+            args.sort_all_objects();
+            pending["argsFingerprint"].as_str() == Some(sha256_hex(args.to_string()).as_str())
+        } else {
+            false
+        };
+        if matched {
             matches.push(id.clone());
         }
+    }
+    if pending["operation"].as_str().is_none() && inconclusive {
+        return Ok(None);
     }
     if matches.len() != 1 {
         return Ok(None);
@@ -186,12 +205,7 @@ pub(super) fn call(
     let operation = obj
         .get("operationId")
         .and_then(Value::as_str)
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 128
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        })
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| GatewayError("An operationId is required.".into()))?;
     let allowed: &[&str] = match name {
         "start_code_package" => &["operationId", "args"],
@@ -267,17 +281,16 @@ pub(super) fn call(
         let mut canonical = native_args.clone();
         canonical.sort_all_objects();
         let before = run_directories(binding)?;
-        let pending = json!({"key": key, "operation": operation, "request": request, "argsFingerprint": sha256_hex(canonical.to_string()), "before": before});
+        let pending = json!({"key": key, "operation": key, "request": request, "argsFingerprint": sha256_hex(canonical.to_string()), "before": before});
         create_pending(&pending_path, &pending)?;
         if let Err(error) = binding.validate() {
             fs::remove_file(&pending_path)?;
             return Err(error);
         }
-        let (outcome, unconsumed) =
-            with_package_owner_operation(&binding.owner, operation, || {
-                let outcome = native.start(native_args);
-                (outcome, owner_delivery::owner_start_pending())
-            })?;
+        let (outcome, unconsumed) = with_package_owner_operation(&binding.owner, &key, || {
+            let outcome = native.start(native_args);
+            (outcome, owner_delivery::owner_start_pending())
+        })?;
         let result = match outcome {
             Ok(result) => result,
             Err(error) if unconsumed => {
@@ -369,6 +382,32 @@ mod claude_channel_tests {
         refuse: bool,
     }
 
+    #[test]
+    fn legacy_receipt_replays_public_operation_id_without_native_start() {
+        let home = tempfile::tempdir().unwrap();
+        let binding = super::super::provision_original(home.path(), "original").unwrap();
+        let public_id = "start:1";
+        let args = json!({"operationId": public_id, "args": {}});
+        let request = json!({"tool": "start_code_package", "args": {}, "runId": null});
+        let result = json!({"runId": "legacy-run", "status": "running"});
+        create(
+            &binding
+                .dir
+                .join(format!("operation-{}.json", sha256_hex(public_id))),
+            &json!({"request": request, "result": result}),
+        )
+        .unwrap();
+        let mut native = FailedStart {
+            home: home.path(),
+            refuse: false,
+        };
+        assert_eq!(
+            call(&binding, "start_code_package", &args, &mut native).unwrap(),
+            result
+        );
+        assert!(!flows_dir(home.path()).join("failed-start-fixture").exists());
+    }
+
     impl NativePackage for FailedStart<'_> {
         fn start(&mut self, _: &Value) -> Result<Value> {
             if self.refuse {
@@ -417,5 +456,63 @@ mod claude_channel_tests {
         assert!(start("second").is_err());
         assert!(run.join("run.json").is_file());
         assert!(pending.is_file());
+    }
+    #[test]
+    fn collision_is_replayed_and_pending_is_retired() {
+        let home = tempfile::tempdir().unwrap();
+        let binding = super::super::provision_original(home.path(), "original").unwrap();
+        let _endpoint = super::super::Endpoint::open(&binding).unwrap();
+        let run = flows_dir(home.path()).join("failed-start-fixture");
+        fs::create_dir_all(&run).unwrap();
+        let mut native = FailedStart {
+            home: home.path(),
+            refuse: false,
+        };
+        let args = json!({"operationId": "start:1", "args": {}});
+        let first = call(&binding, "start_code_package", &args, &mut native).unwrap();
+        assert!(first["refused"].is_string());
+        assert!(!binding.dir.join("pending-start.json").exists());
+        fs::remove_dir(&run).unwrap();
+        assert_eq!(
+            call(&binding, "start_code_package", &args, &mut native).unwrap(),
+            first
+        );
+        assert!(!run.exists());
+    }
+
+    #[test]
+    fn recovery_handles_legacy_and_inconclusive_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let binding = super::super::provision_original(home.path(), "original").unwrap();
+        let args = json!({"example": 1});
+        let pending = json!({"before": [], "argsFingerprint": sha256_hex(args.to_string())});
+        owner_delivery::with_package_owner(&binding.owner, || {
+            Journal::create(
+                home.path(),
+                "legacy-run",
+                &json!({"workflow":"code-package", "inputs":{"args": args}}),
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            pending_candidate(&binding, &pending).unwrap().as_deref(),
+            Some("legacy-run")
+        );
+        let exact = json!({"before": ["legacy-run"], "operation": "safe"});
+        with_package_owner_operation(&binding.owner, "safe", || {
+            Journal::create(
+                home.path(),
+                "exact-run",
+                &json!({"workflow":"code-package"}),
+            )
+            .unwrap();
+        })
+        .unwrap();
+        fs::create_dir_all(flows_dir(home.path()).join("unreadable-run")).unwrap();
+        assert_eq!(
+            pending_candidate(&binding, &exact).unwrap().as_deref(),
+            Some("exact-run")
+        );
+        assert!(pending_candidate(&binding, &pending).unwrap().is_none());
     }
 }

@@ -32,17 +32,11 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         let mut binding_failed = false;
         let mut broken = false;
+        let session = host.session().to_owned();
+        let cwd = host.cwd().to_owned();
         let result = monitor.tick(
             || {
-                let authorized = host.authorize()
-                    && std::fs::read(
-                        home.join("claude-channel")
-                            .join(zodchi_core::util::sha256_hex(host.session()))
-                            .join("project.json"),
-                    )
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<std::path::PathBuf>(&bytes).ok())
-                    .is_some_and(|project| project.as_path() == host.cwd());
+                let authorized = authorize_binding(&home, &session, &cwd, || host.authorize());
                 binding_failed |= !authorized;
                 authorized
             },
@@ -67,6 +61,13 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
     }
 }
 
+fn authorize_binding(home: &Path, session: &str, cwd: &Path, check: impl FnOnce() -> bool) -> bool {
+    let dir = home
+        .join("claude-channel")
+        .join(zodchi_core::util::sha256_hex(session));
+    check() && dir.is_dir() && crate::claude_channel::binding::ensure_project(&dir, cwd).is_ok()
+}
+
 pub(super) struct Monitor(Cursor);
 
 impl Monitor {
@@ -89,5 +90,59 @@ impl Monitor {
             }
             write(&line)
         })
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use serde_json::json;
+    use zodchi_flow::journal::{owner_delivery::with_package_owner, Journal};
+
+    #[test]
+    fn monitor_authenticates_before_migrating_and_offering() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let session = "legacy-session";
+        let owner = Owner::new(Host::ClaudeCode, session).unwrap();
+        let dir = home
+            .join("claude-channel")
+            .join(zodchi_core::util::sha256_hex(session));
+        std::fs::create_dir_all(&dir).unwrap();
+        with_package_owner(&owner, || {
+            let mut journal =
+                Journal::create(home, "legacy-run", &json!({"workflow":"code-package"})).unwrap();
+            let _lock = journal.lock().unwrap();
+            journal.load().unwrap();
+            journal
+                .append(json!({"kind":"waiting", "question":"Continue?"}))
+                .unwrap();
+        });
+        let mut monitor = Monitor::new(home, owner);
+        let mut offered = Vec::new();
+        monitor
+            .tick(
+                || authorize_binding(home, session, home, || false),
+                |line| {
+                    offered.push(line.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(!dir.join("project.json").exists());
+        assert!(offered.is_empty());
+        monitor
+            .tick(
+                || authorize_binding(home, session, home, || true),
+                |line| {
+                    offered.push(line.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(dir.join("project.json").exists());
+        assert_eq!(offered.len(), 1);
+        let notice: serde_json::Value = serde_json::from_slice(&offered[0]).unwrap();
+        assert_eq!(notice["kind"], "question");
     }
 }
