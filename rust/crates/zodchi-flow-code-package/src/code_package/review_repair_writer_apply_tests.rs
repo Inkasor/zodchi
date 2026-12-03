@@ -279,3 +279,6 @@ fn fix_resumes_from_its_failed_tree_without_using_the_parent_tree_as_preimage() 
     assert_eq!(fs::read(fixture.git.root.join("left.txt")).unwrap(), b"new");
     assert!(fixture.journal.unknown_file_step().is_none());
 }
+
+#[path = "review_repair_writer_4w_tests.rs"]
+mod frozen_4w;

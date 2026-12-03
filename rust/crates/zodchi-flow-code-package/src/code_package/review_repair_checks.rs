@@ -1,6 +1,54 @@
 use super::review_repair_episode::RrReceiptId;
 use super::*;
 
+pub(super) fn rr_candidate_tree(
+    git: &Git,
+    parent: &str,
+    tree: &str,
+    claimed: &[String],
+    exec: &[String],
+    scratch: &Path,
+) -> Result<String> {
+    let _ = exec;
+    rr_verify_tree_modes(git, tree, claimed)?;
+    let mut executable = Vec::new();
+    let mut non_exec = Vec::new();
+    for path in claimed {
+        match git.entry_at(tree, path)? {
+            Some((mode, _, _)) if mode == "100755" => executable.push(path.clone()),
+            Some((mode, _, _)) if mode == "100644" => non_exec.push(path.clone()),
+            _ => {}
+        }
+    }
+    git.candidate_tree_exact(parent, claimed, &executable, &non_exec, scratch)
+}
+
+pub(super) fn rr_verify_tree_modes(git: &Git, tree: &str, paths: &[String]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in paths {
+            if let Some((mode, _, _)) = git.entry_at(tree, path)? {
+                if mode == "100644" || mode == "100755" {
+                    match std::fs::symlink_metadata(git.root.join(path)) {
+                        Ok(metadata) if metadata.file_type().is_file() => {
+                            if (metadata.permissions().mode() & 0o100 != 0) != (mode == "100755") {
+                                return fail("Repair candidate mode differs.");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (git, tree, paths);
+    Ok(())
+}
+
 pub(super) const RR_CHECKS: &str = "rr checks";
 pub(super) const RR_FIX: &str = "rr fix";
 pub(super) const RR_APPLY_FIX: &str = "rr apply fix";
@@ -827,8 +875,10 @@ impl RrCheckLog for RunCheckLog<'_> {
         if self.run.head != parent || self.run.git.rev("HEAD")? != parent {
             return Err(GatewayError("Repair check parent changed.".into()).into());
         }
-        let candidate = self.run.git.candidate_tree(
+        let candidate = super::worktree::rr_candidate_tree(
+            &self.run.git,
             parent,
+            tree,
             &self.run.claimed,
             &self.run.exec,
             &self.run.journal.file("tmp"),

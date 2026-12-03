@@ -330,43 +330,47 @@ pub(super) fn check_boundary(
         let pinned = match entry {
             None => None,
             Some((mode, kind, id)) if kind == "blob" && (mode == "100644" || mode == "100755") => {
-                #[cfg(unix)]
-                if live
-                    .as_ref()
-                    .and_then(|(_, bits)| *bits)
-                    .is_some_and(|bits| (bits & 0o100 != 0) != (mode == "100755"))
-                {
-                    return fail("executable mode changed");
-                }
                 Some(id)
             }
             _ => return fail("unsafe claimed tree path"),
         };
         #[cfg(unix)]
-        if plan.writes.contains_key(path)
-            && live
-                .as_ref()
-                .and_then(|(_, bits)| *bits)
-                .is_some_and(|bits| {
-                    (bits & 0o100 != 0) != plan.exec.contains(path)
-                        || (plan.before.get(path) == Some(&None) && bits & 0o111 != 0)
-                })
-        {
-            return fail("repair executable mode changed");
-        }
-        if let Some(want) = plan.modes.get(path) {
-            if live
-                .as_ref()
-                .and_then(|(_, mode)| *mode)
-                .is_some_and(|mode| mode != *want)
-            {
-                return fail("file mode changed");
+        let (before_mode, after_mode) = match live.as_ref().and_then(|(_, bits)| *bits) {
+            Some(bits) => {
+                let pinned_exec =
+                    tree_entry(git, input.tree, path)?.is_some_and(|entry| entry.0 == "100755");
+                let pre = (bits & 0o100 != 0) == pinned_exec
+                    && plan
+                        .modes
+                        .get(path)
+                        .is_none_or(|mode| bits == (*mode & 0o7777));
+                let post = if let Some(mode) = plan.modes.get(path) {
+                    let mode = mode & 0o7777;
+                    let expected = if plan.exec.contains(path) {
+                        if mode & 0o100 == 0 {
+                            mode | 0o111
+                        } else {
+                            mode
+                        }
+                    } else if mode & 0o100 != 0 {
+                        mode & !0o111
+                    } else {
+                        mode
+                    };
+                    bits == expected
+                } else {
+                    (bits & 0o100 != 0) == plan.exec.contains(path)
+                };
+                (pre, post)
             }
-        }
+            None => (true, true),
+        };
+        #[cfg(not(unix))]
+        let (before_mode, after_mode) = (true, true);
         if let Some(expected_after) = plan.after.get(path) {
-            before &= actual == pinned;
-            after &= &actual == expected_after;
-        } else if actual != pinned {
+            before &= actual == pinned && before_mode;
+            after &= &actual == expected_after && after_mode;
+        } else if actual != pinned || !before_mode {
             return fail("claimed worktree path changed");
         }
     }
@@ -376,13 +380,16 @@ pub(super) fn check_boundary(
 pub(super) fn replace_files(git: &Git, plan: &patch::Plan) -> Result<()> {
     use std::io::Write;
     for (path, bytes) in &plan.writes {
-        if plan.before.get(path) == plan.after.get(path) {
+        if unchanged_effect(plan, path) {
             continue;
         }
-        let bytes = bytes
-            .as_ref()
-            .ok_or_else(|| GatewayError("repair deletion is unsupported".into()))?;
         let destination = git.root.join(path);
+        let Some(bytes) = bytes.as_ref() else {
+            if destination.exists() {
+                fs::remove_file(&destination)?;
+            }
+            continue;
+        };
         let parent = destination
             .parent()
             .ok_or_else(|| GatewayError("missing parent".into()))?;
@@ -408,9 +415,25 @@ pub(super) fn replace_files(git: &Git, plan: &patch::Plan) -> Result<()> {
         let result = (|| -> Result<()> {
             file.write_all(bytes)?;
             #[cfg(unix)]
-            if let Some(mode) = plan.modes.get(path) {
+            {
                 use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(*mode))?;
+                let mode = plan
+                    .modes
+                    .get(path)
+                    .copied()
+                    .unwrap_or(file.metadata()?.permissions().mode());
+                let mode = if plan.exec.contains(path) {
+                    if mode & 0o100 == 0 {
+                        mode | 0o111
+                    } else {
+                        mode
+                    }
+                } else if mode & 0o100 != 0 {
+                    mode & !0o111
+                } else {
+                    mode
+                };
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
             }
             file.sync_all()?;
             drop(file);
@@ -427,17 +450,19 @@ pub(super) fn replace_files(git: &Git, plan: &patch::Plan) -> Result<()> {
 
 pub(super) fn sync_postimages(git: &Git, plan: &patch::Plan) -> Result<()> {
     for path in plan.writes.keys() {
-        if plan.before.get(path) == plan.after.get(path) {
+        if unchanged_effect(plan, path) {
             continue;
         }
         let destination = git.root.join(path);
-        #[cfg(windows)]
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&destination)?
-            .sync_all()?;
-        #[cfg(not(windows))]
-        fs::File::open(&destination)?.sync_all()?;
+        if plan.after.get(path).is_some_and(Option::is_some) {
+            #[cfg(windows)]
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&destination)?
+                .sync_all()?;
+            #[cfg(not(windows))]
+            fs::File::open(&destination)?.sync_all()?;
+        }
         #[cfg(unix)]
         {
             let mut directory = destination.parent();
@@ -451,6 +476,21 @@ pub(super) fn sync_postimages(git: &Git, plan: &patch::Plan) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn unchanged_effect(plan: &patch::Plan, path: &str) -> bool {
+    plan.before.get(path) == plan.after.get(path) && {
+        #[cfg(unix)]
+        {
+            plan.modes
+                .get(path)
+                .is_none_or(|mode| (mode & 0o100 != 0) == plan.exec.iter().any(|item| item == path))
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 pub(super) fn rr_apply_effect(

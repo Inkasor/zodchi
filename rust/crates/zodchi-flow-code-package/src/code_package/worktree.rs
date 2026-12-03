@@ -109,6 +109,42 @@ pub(super) fn claim_keys(files: &[String]) -> Vec<String> {
     files.iter().map(|file| file.to_lowercase()).collect()
 }
 
+pub(super) fn rr_claim_transition(
+    dir: &Path,
+    label: &str,
+    run: &str,
+    original: &[String],
+    added: &[String],
+    action: claims::ExactClaimAction,
+) -> Result<bool> {
+    let original_keys = claim_keys(original);
+    let added_keys = claim_keys(added);
+    let mut seen = HashSet::new();
+    if original
+        .iter()
+        .chain(added)
+        .any(|path| !patch::plain(path) || claims::norm(path).ok().as_deref() != Some(path))
+        || original_keys
+            .iter()
+            .chain(&added_keys)
+            .any(|key| !seen.insert(key))
+    {
+        return fail("Repair writer claim membership differs.");
+    }
+    claims::exact_claim(dir, label, run, &original_keys, &added_keys, action)
+}
+
+pub(super) fn rr_replay_exec(exec: &mut Vec<String>, paths: &[String], post_exec: &[String]) {
+    exec.retain(|path| !paths.contains(path));
+    for path in post_exec {
+        if !exec.contains(path) {
+            exec.push(path.clone());
+        }
+    }
+}
+
+pub(super) use super::review_repair_checks::{rr_candidate_tree, rr_verify_tree_modes};
+
 pub(super) fn claim_refusal(dir: &Path, conflicts: &[String]) -> String {
     format!(
         "Open packages claim the same files: {}. Finish them, or close a stale one (status \"closed\" in {}).",

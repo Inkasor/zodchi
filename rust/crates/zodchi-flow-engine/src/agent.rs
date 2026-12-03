@@ -65,6 +65,18 @@ pub fn prepare(
     exec: &[String],
     scratch: &Path,
 ) -> Result<Value> {
+    prepare_with_tree(source, root, head, files, exec, scratch, None)
+}
+
+pub fn prepare_with_tree(
+    source: &Git,
+    root: &Path,
+    head: &str,
+    files: &[String],
+    exec: &[String],
+    scratch: &Path,
+    pinned_tree: Option<&str>,
+) -> Result<Value> {
     let mut original = BTreeMap::new();
     for path in files {
         if !patch::plain(path)
@@ -75,12 +87,74 @@ pub fn prepare(
         }
         original.insert(path, source.blob_of_file(path)?);
     }
-    let tree = source.candidate_tree(head, files, exec, scratch)?;
+    let tree = if let Some(pinned) = pinned_tree {
+        let mut executable = Vec::new();
+        let mut non_exec = Vec::new();
+        for path in files {
+            match source.entry_at(pinned, path)? {
+                Some((mode, _, _)) if mode == "100755" || mode == "100644" => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        match fs::symlink_metadata(source.root.join(path)) {
+                            Ok(metadata) if metadata.file_type().is_file() => {
+                                if (metadata.permissions().mode() & 0o100 != 0)
+                                    != (mode == "100755")
+                                {
+                                    return fail("Repair writer baseline differs.");
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    if mode == "100755" {
+                        executable.push(path.clone());
+                    } else {
+                        non_exec.push(path.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        source.candidate_tree_exact(head, files, &executable, &non_exec, scratch)?
+    } else {
+        source.candidate_tree(head, files, exec, scratch)?
+    };
     source.export(&tree, root, scratch)?;
     let writer = Git::new(root);
     writer.run(&["init", "-q", "--template=", "-b", "flow-writer"])?;
     source.copy_fork_marker(&writer)?;
     writer.run(&["add", "-f", "-A", "--", "."])?;
+    #[cfg(windows)]
+    if pinned_tree.is_some() {
+        let listing = source.output(&["ls-tree", "-r", "-z", &tree], &[], None)?;
+        if !listing.status.success() {
+            return fail("Cannot list writer snapshot modes.");
+        }
+        let listing = std::str::from_utf8(&listing.stdout)
+            .map_err(|_| GatewayError("Writer snapshot has a non-UTF-8 path.".into()))?;
+        let mut executable = Vec::new();
+        let mut non_exec = Vec::new();
+        for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
+            let (header, path) = entry
+                .split_once('\t')
+                .ok_or_else(|| GatewayError("Invalid writer snapshot entry.".into()))?;
+            match header.split_whitespace().next() {
+                Some("100755") => executable.push(path),
+                Some("100644") => non_exec.push(path),
+                _ => continue,
+            }
+        }
+        for (chmod, paths) in [("--chmod=+x", executable), ("--chmod=-x", non_exec)] {
+            for group in paths.chunks(100) {
+                let mut args = vec!["update-index", chmod, "--"];
+                args.extend_from_slice(group);
+                writer.run(&args)?;
+            }
+        }
+    }
     writer.run(&[
         "-c",
         "user.name=Zodchi",
@@ -191,6 +265,26 @@ pub enum Changes {
 }
 
 pub fn changes(root: &Path, source: &Git, snapshot: &Value, files: &[String]) -> Result<Changes> {
+    changes_inner(root, source, snapshot, files, false).map(|(changes, _)| changes)
+}
+
+/// Capture executable postimages for repair writers alongside their byte changes.
+pub fn repair_changes(
+    root: &Path,
+    source: &Git,
+    snapshot: &Value,
+    files: &[String],
+) -> Result<(Changes, BTreeMap<String, bool>)> {
+    changes_inner(root, source, snapshot, files, true)
+}
+
+fn changes_inner(
+    root: &Path,
+    source: &Git,
+    snapshot: &Value,
+    files: &[String],
+    repair: bool,
+) -> Result<(Changes, BTreeMap<String, bool>)> {
     let git = Git::new(root);
     let outside: Vec<_> = git
         .dirty()?
@@ -198,9 +292,12 @@ pub fn changes(root: &Path, source: &Git, snapshot: &Value, files: &[String]) ->
         .filter(|path| patch::claimed_as(files, path).is_none())
         .collect();
     if !outside.is_empty() {
-        return Ok(Changes::Outside(outside));
+        return Ok((Changes::Outside(outside), BTreeMap::new()));
     }
     let mut changes = Vec::new();
+    let mut modes = BTreeMap::new();
+    #[cfg(windows)]
+    let mut rename_candidates: BTreeMap<String, (Vec<bool>, Vec<&str>)> = BTreeMap::new();
     let mut source_dirty = None;
     for path in files {
         if !patch::no_links(root, path) {
@@ -218,8 +315,34 @@ pub fn changes(root: &Path, source: &Git, snapshot: &Value, files: &[String]) ->
             .as_ref()
             .map(|bytes| source.blob_of(bytes))
             .transpose()?;
+        let tree = snapshot["tree"].as_str().unwrap_or("");
+        let prior_exec = repair
+            && source
+                .entry_at(tree, path)?
+                .is_some_and(|entry| entry.0 == "100755");
+        let current_exec = if repair && after.is_some() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(root.join(path))?.permissions().mode() & 0o100 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                let indexed = git.index_mode(path)?;
+                let baseline = git.entry_at("HEAD", path)?.map(|entry| entry.0);
+                if indexed != baseline {
+                    indexed.as_deref() == Some("100755")
+                } else {
+                    prior_exec
+                }
+            }
+        } else {
+            false
+        };
         let original = if before.is_object() {
-            if after.as_deref() == before["exported"].as_str() {
+            if after.as_deref() == before["exported"].as_str()
+                && (!repair || current_exec == prior_exec)
+            {
                 continue;
             }
             before["original"].as_str().map(String::from)
@@ -247,6 +370,21 @@ pub fn changes(root: &Path, source: &Git, snapshot: &Value, files: &[String]) ->
             (Some(_), Some(_)) => "modify",
             (None, None) => continue,
         };
+        #[cfg(windows)]
+        if repair {
+            match (&original, &after) {
+                (Some(base), None) => {
+                    let blob = before["exported"].as_str().unwrap_or(base);
+                    let (sources, _) = rename_candidates.entry(blob.to_owned()).or_default();
+                    sources.push(prior_exec);
+                }
+                (None, Some(blob)) => {
+                    let (_, destinations) = rename_candidates.entry(blob.clone()).or_default();
+                    destinations.push(path);
+                }
+                _ => {}
+            }
+        }
         changes.push(patch::Change {
             op: op.into(),
             path: path.clone(),
@@ -255,17 +393,32 @@ pub fn changes(root: &Path, source: &Git, snapshot: &Value, files: &[String]) ->
             content: bytes,
             edits: None,
         });
+        if repair && after.is_some() {
+            modes.insert(path.clone(), current_exec);
+        }
     }
-    if git
-        .run(&["diff", "HEAD", "--summary", "--no-renames"])?
-        .lines()
-        .any(|line| line.starts_with(" mode change "))
+    // An unstaged Windows move leaves no mode at the destination. Only pair
+    // identical bytes with a single deleted source and a single created path.
+    #[cfg(windows)]
+    for (sources, destinations) in rename_candidates.into_values() {
+        if let ([source_exec], [destination]) = (sources.as_slice(), destinations.as_slice()) {
+            let executable = git
+                .index_mode(destination)?
+                .map_or(*source_exec, |mode| mode == "100755");
+            modes.insert((*destination).to_owned(), executable);
+        }
+    }
+    if !repair
+        && git
+            .run(&["diff", "HEAD", "--summary", "--no-renames"])?
+            .lines()
+            .any(|line| line.starts_with(" mode change "))
     {
         return fail(
             "The agent changed a file mode. Set permissions as a separate reviewed change.",
         );
     }
-    Ok(Changes::Scoped(changes))
+    Ok((Changes::Scoped(changes), modes))
 }
 
 pub fn validate(value: &Value) -> std::result::Result<(), String> {
@@ -277,4 +430,57 @@ pub fn validate(value: &Value) -> std::result::Result<(), String> {
         }
         _ => Err("the agent report requires status, summary and questions".into()),
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn unstaged_repair_rename_inherits_mode_until_destination_is_staged() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("repair-rename-{:016x}", rand::random::<u64>()));
+    let source = Git::new(&root.join("source"));
+    fs::create_dir_all(&source.root)?;
+    source.run(&["init", "-q", "--template="])?;
+    fs::write(source.root.join("old.sh"), b"exit 0")?;
+    source.run(&["add", "--chmod=+x", "--", "old.sh"])?;
+    source.run(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@localhost",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "baseline",
+    ])?;
+
+    let writer = root.join("writer");
+    let paths = ["new.sh".to_owned(), "old.sh".to_owned()];
+    let tree = source.rev("HEAD^{tree}")?;
+    let snapshot = prepare_with_tree(
+        &source,
+        &writer,
+        &source.rev("HEAD")?,
+        &paths,
+        &[],
+        &root.join("scratch"),
+        Some(&tree),
+    )?;
+    fs::rename(writer.join("old.sh"), writer.join("new.sh"))?;
+    let capture = || Git::with_preview(|| repair_changes(&writer, &source, &snapshot, &paths));
+    let (changes, modes) = capture()?;
+    let Changes::Scoped(changes) = changes else {
+        panic!("both rename endpoints are claimed");
+    };
+    let endpoints: Vec<_> = changes
+        .iter()
+        .map(|change| (change.op.as_str(), change.path.as_str()))
+        .collect();
+    assert_eq!(endpoints, [("create", "new.sh"), ("delete", "old.sh")]);
+    assert_eq!(modes, BTreeMap::from([("new.sh".into(), true)]));
+
+    Git::new(&writer).run(&["add", "--chmod=-x", "--", "new.sh"])?;
+    assert_eq!(capture()?.1, BTreeMap::from([("new.sh".into(), false)]));
+    drop(source);
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

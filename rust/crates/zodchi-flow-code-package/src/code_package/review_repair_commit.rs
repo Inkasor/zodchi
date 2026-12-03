@@ -369,8 +369,14 @@ fn live_gate(
     if input.head != parent.as_str()
         || git.branch()?.as_deref() != Some(input.branch)
         || git.rev("HEAD")? != *parent
-        || git.candidate_tree(parent, input.claimed, input.exec, &journal.file("tmp"))?
-            != checked.proof().tree
+        || super::worktree::rr_candidate_tree(
+            git,
+            parent,
+            &checked.proof().tree,
+            input.claimed,
+            input.exec,
+            &journal.file("tmp"),
+        )? != checked.proof().tree
     {
         return fail("Repair candidate changed.");
     }

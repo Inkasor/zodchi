@@ -244,13 +244,14 @@ impl Run {
         let id = format!("{}-{:08x}", gateway::slug(step), rand::random::<u32>());
         let workspace = self.cfg.home.join("flow-writers").join(&self.id).join(id);
         let scratch = self.journal.file("tmp");
-        let prepared = agent::prepare(
+        let prepared = agent::prepare_with_tree(
             &self.git,
             &workspace,
             &self.head,
             &self.claimed,
             &self.exec,
             &scratch,
+            expected_tree,
         );
         let prepared = self.infra(step, prepared)?;
         if let Some(tree) = expected_tree {
@@ -862,7 +863,12 @@ impl Run {
                     if !(same_turn && prior["result"]["status"] == "done") {
                         self.check_tests_first_writer_workspace(&turn, &root)?;
                         match Git::with_preview(|| {
-                            agent::changes(&root, &self.git, &snapshot, &scope)
+                            if repair.is_some() {
+                                agent::repair_changes(&root, &self.git, &snapshot, &scope)
+                                    .map(|(changes, _)| changes)
+                            } else {
+                                agent::changes(&root, &self.git, &snapshot, &scope)
+                            }
                         }) {
                             Ok(agent::Changes::Scoped(_)) => {}
                             Ok(agent::Changes::Outside(paths)) => {
@@ -1231,11 +1237,50 @@ impl Run {
                         self.scope_allows(&approval, path)
                     }
                 }));
-                let observed =
-                    Git::with_preview(|| agent::changes(&root, &self.git, &snapshot, &paths));
+                let observed = Git::with_preview(|| {
+                    if repair.is_some() {
+                        agent::repair_changes(&root, &self.git, &snapshot, &paths)
+                    } else {
+                        agent::changes(&root, &self.git, &snapshot, &paths)
+                            .map(|changes| (changes, Default::default()))
+                    }
+                });
                 match observed {
-                    Ok(agent::Changes::Scoped(scoped)) => changes = scoped,
-                    Ok(agent::Changes::Outside(paths)) => {
+                    Ok((agent::Changes::Scoped(scoped), modes)) => {
+                        if let Some(binding) = repair {
+                            let writer = receipt.as_ref().expect("terminal repair receipt");
+                            let evidence = json!({ "kind": "rr writer modes", "step": turn,
+                                "round": round, "attempt": attempt, "bindingDigest": binding.digest,
+                                "writerSeq": writer.id.seq, "modes": modes });
+                            let existing: Vec<_> = self
+                                .journal
+                                .events()
+                                .iter()
+                                .filter(|row| {
+                                    row["kind"] == "rr writer modes"
+                                        && row["writerSeq"] == writer.id.seq
+                                })
+                                .collect();
+                            if existing.is_empty() {
+                                let saved = self.journal.append(evidence);
+                                self.rr_writer_evidence(&turn, saved)?;
+                            } else if existing.len() != 1
+                                || existing[0]["modes"] != evidence["modes"]
+                                || existing[0]["bindingDigest"] != binding.digest
+                                || existing[0]["step"] != turn
+                                || existing[0]["round"] != round
+                                || existing[0]["attempt"] != attempt
+                                || existing[0]["seq"].as_u64().unwrap_or(0) <= writer.id.seq
+                            {
+                                return self.rr_writer_evidence(
+                                    &turn,
+                                    fail("Repair writer mode evidence differs."),
+                                );
+                            }
+                        }
+                        changes = scoped;
+                    }
+                    Ok((agent::Changes::Outside(paths), _)) => {
                         return if let Some(binding) = repair {
                             self.rr_writer_scope_wait(binding, &turn, &paths)
                         } else {

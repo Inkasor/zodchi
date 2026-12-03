@@ -110,6 +110,29 @@ impl Git {
         exec: &[String],
         scratch: &Path,
     ) -> Result<String> {
+        self.candidate_tree_with_modes(parent, paths, exec, &[], scratch)
+    }
+
+    /// Build a candidate with explicit executable removals for repair postimages.
+    pub fn candidate_tree_exact(
+        &self,
+        parent: &str,
+        paths: &[String],
+        exec: &[String],
+        non_exec: &[String],
+        scratch: &Path,
+    ) -> Result<String> {
+        self.candidate_tree_with_modes(parent, paths, exec, non_exec, scratch)
+    }
+
+    fn candidate_tree_with_modes(
+        &self,
+        parent: &str,
+        paths: &[String],
+        exec: &[String],
+        non_exec: &[String],
+        scratch: &Path,
+    ) -> Result<String> {
         let (setting, _) = self.validated_attributes_sources()?;
         std::fs::create_dir_all(scratch)?;
         let index = scratch.join(format!("index-{}", rand::random::<u32>()));
@@ -140,6 +163,20 @@ impl Git {
         let moded = added.and_then(|_| {
             if chmod.len() > 3 {
                 self.run_env(&chmod, &env, None)
+            } else {
+                Ok(String::new())
+            }
+        });
+        let mut unchmod = vec!["update-index", "--chmod=-x", "--"];
+        unchmod.extend(
+            non_exec
+                .iter()
+                .filter(|p| paths.contains(p) && self.root.join(p).is_file())
+                .map(String::as_str),
+        );
+        let moded = moded.and_then(|_| {
+            if unchmod.len() > 3 {
+                self.run_env(&unchmod, &env, None)
             } else {
                 Ok(String::new())
             }

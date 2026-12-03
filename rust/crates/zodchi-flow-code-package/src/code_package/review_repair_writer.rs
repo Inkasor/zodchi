@@ -25,7 +25,7 @@ pub(super) struct RrWriterBinding<'a> {
     pub(super) parent: &'a str,
     pub(super) tree: &'a str,
     pub(super) repo_norm: &'a str,
-    pub(super) claimed: &'a BTreeMap<String, bool>,
+    pub(super) claimed: BTreeMap<String, bool>,
     data: Value,
     pub(super) digest: String,
 }
@@ -83,6 +83,10 @@ pub(super) fn rr_writer_binding<'a>(
     journal: &Journal,
     source: RrWriterSource<'a>,
 ) -> Result<RrWriterBinding<'a>> {
+    let (prior_fixes, prior_limit) = match &source {
+        RrWriterSource::Fix { number, failed, .. } => (number.saturating_sub(1), failed.seq),
+        RrWriterSource::Fallback { .. } => (0, 0),
+    };
     let (step, apply_step, round, parent, tree, repo_norm, claimed, source_data) = match source {
         RrWriterSource::Fix {
             episode,
@@ -141,6 +145,78 @@ pub(super) fn rr_writer_binding<'a>(
             )
         }
     };
+    let mut claimed = claimed.clone();
+    for number in 1..=prior_fixes {
+        let prior_step = rr_apply_fix_step(round, number);
+        let intents = journal.all("intent", &prior_step, 1);
+        let dones = journal.all("done", &prior_step, 1);
+        if intents.len() != 1 || dones.len() != 1 {
+            return fail("Missing prior repair apply evidence.");
+        }
+        let intent = intents[0];
+        let done = dones[0];
+        let intent_seq = intent["seq"].as_u64().unwrap_or(0);
+        let done_seq = done["seq"].as_u64().unwrap_or(0);
+        let mut intent_body = intent.clone();
+        if let Some(object) = intent_body.as_object_mut() {
+            object.remove("seq");
+            object.remove("at");
+        }
+        let name = intent["plan"].as_str().unwrap_or("");
+        let raw = journal
+            .read_value(name)
+            .ok_or_else(|| GatewayError("Missing plan artifact.".into()))?;
+        let plan = patch::Plan::from_json(&raw)
+            .ok_or_else(|| GatewayError("Invalid apply intent.".into()))?;
+        let added = strings(&intent["claimAdded"]);
+        let derived: Vec<_> = plan
+            .after
+            .keys()
+            .filter(|path| !claimed.contains_key(*path))
+            .cloned()
+            .collect();
+        if intent_seq == 0
+            || done_seq <= intent_seq
+            || done_seq >= prior_limit
+            || intent["digest"] != sha256_hex(raw.to_string())
+            || raw != plan.to_json()
+            || done["result"]["intentSeq"] != intent_seq
+            || done["result"]["intentDigest"] != sha256_hex(intent_body.to_string())
+            || done["result"]["claimAdded"] != intent["claimAdded"]
+            || intent["claimAdded"] != json!(derived)
+            || added
+                .iter()
+                .any(|path| !plan.after.contains_key(path) || claimed.contains_key(path))
+        {
+            return fail("Invalid prior repair apply evidence.");
+        }
+        if !added.is_empty() {
+            let approval_seq = intent["scopeApproval"]["seq"].as_u64().unwrap_or(0);
+            let approvals: Vec<_> = journal
+                .events()
+                .iter()
+                .filter(|row| {
+                    row["kind"] == "rr writer scope approved" && row["seq"] == approval_seq
+                })
+                .collect();
+            if approvals.len() != 1 || approval_seq >= intent_seq {
+                return fail("Invalid prior repair scope evidence.");
+            }
+            let approval = approvals[0];
+            let mut body = approval.clone();
+            if let Some(object) = body.as_object_mut() {
+                object.remove("seq");
+                object.remove("at");
+            }
+            if approval["files"] != intent["claimAdded"]
+                || approval["bindingDigest"] != intent["rrWriter"]["bindingDigest"]
+                || intent["scopeApproval"]["digest"] != sha256_hex(body.to_string())
+            {
+                return fail("Invalid prior repair scope evidence.");
+            }
+        }
+        claimed.extend(added.into_iter().map(|path| (path, false)));
+    }
     let data = json!({ "step": step, "applyStep": apply_step, "round": round, "parent": parent,
         "tree": tree, "repoNorm": repo_norm, "claimed": claimed, "source": source_data });
     let digest = sha256_hex(data.to_string());
@@ -244,7 +320,12 @@ fn rr_verify_writer_baseline(
 ) -> Result<()> {
     full_id(git, parent, "commit")?;
     full_id(git, tree, "tree")?;
-    if git.rev("HEAD")? != parent || git.candidate_tree(parent, claimed, exec, scratch)? != tree {
+    if git.rev("HEAD")? != parent {
+        return fail("Repair writer baseline differs.");
+    }
+    let actual = super::worktree::rr_candidate_tree(git, parent, tree, claimed, exec, scratch)
+        .map_err(|_| GatewayError("Repair writer baseline differs.".into()))?;
+    if actual != tree {
         return fail("Repair writer baseline differs.");
     }
     Ok(())
@@ -397,7 +478,7 @@ pub(super) fn rr_scope_reply(journal: &Journal, waiting: &Value, files: &Value) 
         parent: string("parent")?,
         tree: string("tree")?,
         repo_norm: string("repoNorm")?,
-        claimed: &claimed,
+        claimed,
         data: data.clone(),
         digest,
     };
@@ -514,6 +595,9 @@ impl Run {
         turn: &str,
         paths: &[String],
     ) -> Step<T> {
+        let mut canonical = paths.to_vec();
+        canonical.sort();
+        let paths = canonical.as_slice();
         let valid = valid_paths(binding, &json!(paths));
         self.rr_writer_evidence(&binding.step, valid)?;
         if !valid_turn(binding, turn) {
