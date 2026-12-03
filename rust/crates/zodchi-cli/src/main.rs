@@ -7,6 +7,8 @@ mod claude_channel_tests;
 mod claude_monitor;
 #[cfg(test)]
 mod claude_monitor_tests;
+#[cfg(test)]
+mod claude_monitor_wiring_tests;
 mod expert;
 mod release;
 

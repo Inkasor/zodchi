@@ -15,7 +15,7 @@ struct ProcessIdentity {
     epoch: u64,
 }
 
-pub(super) struct HostBinding {
+pub(crate) struct HostBinding {
     session: String,
     cwd: PathBuf,
     ancestry: Vec<ProcessIdentity>,
@@ -24,7 +24,7 @@ pub(super) struct HostBinding {
 }
 
 impl HostBinding {
-    pub(super) fn capture() -> Option<Self> {
+    pub(crate) fn capture() -> Option<Self> {
         let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok()?;
         if session.is_empty() {
             return None;
@@ -61,7 +61,7 @@ impl HostBinding {
         })
     }
 
-    pub(super) fn session(&self) -> &str {
+    pub(crate) fn session(&self) -> &str {
         &self.session
     }
 
@@ -69,7 +69,7 @@ impl HostBinding {
         ancestors().is_some_and(|current| current == self.ancestry)
     }
 
-    pub(super) fn authorize(&mut self) -> bool {
+    pub(crate) fn authorize(&mut self) -> bool {
         let Some(current) = ancestors() else {
             return false;
         };
@@ -134,6 +134,10 @@ impl HostBinding {
         }
         self.pinned = Some(found);
         true
+    }
+
+    pub(crate) fn cwd(&self) -> &std::path::Path {
+        &self.cwd
     }
 }
 

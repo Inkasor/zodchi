@@ -1,4 +1,5 @@
 mod binding;
+#[cfg(test)]
 mod delivery;
 mod operations;
 mod protocol;
@@ -26,15 +27,22 @@ pub(super) struct Endpoint {
     binding: LiveBinding,
     _lease: std::fs::File,
     initialized: bool,
+    tools_only: bool,
 }
 
 impl Endpoint {
+    pub(crate) fn open_tools_only(binding: &LiveBinding) -> zodchi_core::util::Result<Self> {
+        let mut endpoint = Self::open(binding)?;
+        endpoint.tools_only = true;
+        Ok(endpoint)
+    }
     pub(super) fn open(binding: &LiveBinding) -> Result<Self> {
         let lease = binding.lease()?;
         Ok(Self {
             binding: binding.clone(),
             _lease: lease,
             initialized: false,
+            tools_only: false,
         })
     }
 
@@ -48,7 +56,7 @@ impl Endpoint {
 
     #[cfg(test)]
     pub(super) fn poll(&mut self, mut output: impl FnMut(&Value) -> io::Result<()>) -> Result<()> {
-        if self.initialized {
+        if self.initialized && !self.tools_only {
             delivery::poll(&self.binding, |frame, notice| {
                 delivery::mark_possible(&self.binding, notice)?;
                 output(frame)

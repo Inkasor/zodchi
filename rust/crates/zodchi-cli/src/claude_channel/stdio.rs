@@ -2,10 +2,7 @@ use super::{binding::LiveBinding, protocol, Endpoint, NativePackage};
 use serde_json::{json, Value};
 use std::{
     io::{self, BufRead, Write},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
-    },
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -32,46 +29,22 @@ impl NativePackage for Native {
 enum Output {
     Control(Value),
     Tool(Value),
-    Notice(
-        Value,
-        zodchi_flow::journal::owner_delivery::Notice,
-        mpsc::Sender<()>,
-    ),
 }
 
 pub(crate) fn run() -> Result<()> {
     let home = Config::new(None)?.home;
     let binding = LiveBinding::from_host(&home)
         .or_else(|_| super::provision_original(&home, "unavailable"))?;
-    let mut endpoint = Endpoint::open(&binding)?;
+    let mut endpoint = Endpoint::open_tools_only(&binding)?;
     let (out, output) = mpsc::sync_channel::<Output>(32);
-    let writer_binding = binding.clone();
     let writer = thread::spawn(move || {
         let stdout = io::stdout();
         let mut stdout = stdout.lock();
         for item in output {
-            let (frame, ack) = match item {
-                Output::Control(frame) => (frame, None),
-                Output::Tool(frame) => {
-                    if writer_binding.validate().is_err() {
-                        continue;
-                    }
-                    (frame, None)
-                }
-                Output::Notice(frame, notice, ack) => {
-                    if writer_binding.validate().is_err()
-                        || super::delivery::mark_possible(&writer_binding, &notice).is_err()
-                    {
-                        let _ = ack.send(());
-                        continue;
-                    }
-                    (frame, Some(ack))
-                }
+            let frame = match item {
+                Output::Control(frame) | Output::Tool(frame) => frame,
             };
             let result = writeln!(stdout, "{frame}").and_then(|_| stdout.flush());
-            if let Some(ack) = ack {
-                let _ = ack.send(());
-            }
             if result.is_err() {
                 break;
             }
@@ -92,40 +65,13 @@ pub(crate) fn run() -> Result<()> {
             }
         }
     });
-    let running = Arc::new(AtomicBool::new(true));
-    let initialized = Arc::new(AtomicBool::new(false));
-    let polling = Arc::clone(&running);
-    let poll_initialized = Arc::clone(&initialized);
-    let poll_binding = binding.clone();
-    let poll_out = out.clone();
-    let poller = thread::spawn(move || {
-        while polling.load(Ordering::Acquire) {
-            if poll_initialized.load(Ordering::Acquire) {
-                let _ = super::delivery::poll(&poll_binding, |frame, notice| {
-                    let (ack, received) = mpsc::channel();
-                    poll_out
-                        .try_send(Output::Notice(frame.clone(), notice.clone(), ack))
-                        .map_err(|_| {
-                            io::Error::new(io::ErrorKind::WouldBlock, "channel unavailable")
-                        })?;
-                    received.recv().map_err(|_| {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "writer unavailable")
-                    })
-                });
-            }
-            thread::park_timeout(Duration::from_secs(1));
-        }
-    });
-    let input = read_requests(&mut endpoint, &initialized, &requests, &out);
-    running.store(false, Ordering::Release);
-    poller.thread().unpark();
+    let input = read_requests(&mut endpoint, &requests, &out);
     drop(requests);
     drop(out);
 
     let (done, drained) = mpsc::channel();
     thread::spawn(move || {
         let _ = worker.join();
-        let _ = poller.join();
         let _ = writer.join();
         let _ = done.send(());
     });
@@ -139,7 +85,6 @@ pub(crate) fn run() -> Result<()> {
 
 fn read_requests(
     endpoint: &mut Endpoint,
-    initialized: &AtomicBool,
     requests: &mpsc::SyncSender<Value>,
     out: &mpsc::SyncSender<Output>,
 ) -> io::Result<()> {
@@ -147,9 +92,6 @@ fn read_requests(
     for line in io::stdin().lock().lines() {
         let line = line?;
         if let Ok(request) = serde_json::from_str::<Value>(&line) {
-            if request["method"] == "notifications/initialized" {
-                initialized.store(true, Ordering::Release);
-            }
             if request["method"] == "tools/call"
                 && endpoint.initialized
                 && request.get("id").is_some()

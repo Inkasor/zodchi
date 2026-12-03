@@ -7,7 +7,7 @@ use std::{
 use zodchi_core::util::{fail, Result};
 use zodchi_flow::journal::owner_delivery::{monitor::Cursor, Host, Owner};
 
-mod host;
+pub(crate) mod host;
 mod output;
 
 pub(super) fn run(args: &[String]) -> Result<u8> {
@@ -34,7 +34,15 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         let mut broken = false;
         let result = monitor.tick(
             || {
-                let authorized = host.authorize();
+                let authorized = host.authorize()
+                    && std::fs::read(
+                        home.join("claude-channel")
+                            .join(zodchi_core::util::sha256_hex(host.session()))
+                            .join("project.json"),
+                    )
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<std::path::PathBuf>(&bytes).ok())
+                    .is_some_and(|project| project.as_path() == host.cwd());
                 binding_failed |= !authorized;
                 authorized
             },

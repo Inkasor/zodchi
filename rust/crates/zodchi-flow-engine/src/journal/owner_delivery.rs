@@ -325,6 +325,71 @@ fn receipt(journal: &Journal, name: &str, seq: u64) -> Result<bool> {
     Ok(true)
 }
 
+/// Offer notices through the same durable reservation used by the native monitor.
+pub fn dispatch_channel(
+    home: &Path,
+    run_id: &str,
+    caller: &Owner,
+    mut authorize: impl FnMut() -> bool,
+    mut offer: impl FnMut(&Notice) -> std::io::Result<()>,
+) -> Result<()> {
+    let _local = DELIVERY_LOCK.lock().map_err(|_| storage())?;
+    let journal = authorized(home, run_id, caller)?;
+    let _lock =
+        Journal::lock_directory(journal.file("owner-delivery-lock")).map_err(|_| storage())?;
+    authorized(home, run_id, caller)?;
+    for notice in project(&journal, run_id)? {
+        let seq = notice.seq;
+        let pending = format!("owner-delivery-{seq}-pending.json");
+        let delivered = format!("owner-delivery-{seq}-delivered.json");
+        let prepared = format!("owner-delivery-{seq}-prepared.json");
+        let uncertain = format!("owner-delivery-{seq}-possibly-written.json");
+        let has_pending = receipt(&journal, &pending, seq)?;
+        let has_delivered = receipt(&journal, &delivered, seq)?;
+        let has_prepared = receipt(&journal, &prepared, seq)?;
+        let has_uncertain = receipt(&journal, &uncertain, seq)?;
+        if has_delivered || has_uncertain || (has_pending && !has_prepared) {
+            continue;
+        }
+        if !authorize() {
+            return Ok(());
+        }
+        let marker = serde_json::json!({"seq": seq});
+        if !has_prepared {
+            journal
+                .write_value(&prepared, &marker)
+                .map_err(|_| storage())?;
+            sync_delivery_directory(&journal)?;
+        }
+        if !has_pending {
+            journal
+                .write_value(&pending, &marker)
+                .map_err(|_| storage())?;
+            sync_delivery_directory(&journal)?;
+        }
+        journal
+            .write_value(&uncertain, &marker)
+            .map_err(|_| storage())?;
+        sync_delivery_directory(&journal)?;
+        let _ = offer(&notice);
+    }
+    Ok(())
+}
+
+fn sync_delivery_directory(journal: &Journal) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(&journal.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| storage())?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = journal;
+    }
+    Ok(())
+}
+
 pub fn dispatch(
     home: &Path,
     run_id: &str,

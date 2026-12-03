@@ -19,7 +19,12 @@ pub(super) fn receive(
     let id = request.get("id")?.clone();
     let result = match method {
         "initialize" => {
-            json!({"protocolVersion": "2024-11-05", "capabilities": {"tools": {}, "experimental": {"claude/channel": {}}}, "serverInfo": {"name": "zodchi-flow", "version": env!("CARGO_PKG_VERSION")}})
+            let capabilities = if endpoint.tools_only {
+                json!({"tools": {}})
+            } else {
+                json!({"tools": {}, "experimental": {"claude/channel": {}}})
+            };
+            json!({"protocolVersion": "2024-11-05", "capabilities": capabilities, "serverInfo": {"name": "zodchi-flow", "version": env!("CARGO_PKG_VERSION")}})
         }
         "tools/list" if endpoint.initialized => json!({"tools": [
             {"name":"start_code_package", "description":"Start a code package in this conversation.", "inputSchema":{"type":"object", "properties":{"operationId":{"type":"string"}, "args":{"type":"object"}}, "required":["operationId", "args"], "additionalProperties":false}},

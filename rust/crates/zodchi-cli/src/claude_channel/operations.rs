@@ -9,7 +9,7 @@ use std::{
 use zodchi_core::util::{fail, sha256_hex, GatewayError, Result};
 use zodchi_flow::journal::{
     flows_dir,
-    owner_delivery::{self, with_package_owner},
+    owner_delivery::{self, with_package_owner_operation},
     Journal,
 };
 
@@ -19,6 +19,31 @@ fn read(path: &Path) -> Result<Value> {
 }
 
 fn create(path: &Path, value: &Value) -> Result<()> {
+    create_with_sync(path, value, false, sync_parent)
+}
+
+fn create_pending(path: &Path, value: &Value) -> Result<()> {
+    create_with_sync(path, value, true, sync_parent)
+}
+
+fn sync_parent(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(parent)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Ok(())
+    }
+}
+
+fn create_with_sync(
+    path: &Path,
+    value: &Value,
+    pending: bool,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| GatewayError("Invalid operation path.".into()))?;
@@ -30,8 +55,12 @@ fn create(path: &Path, value: &Value) -> Result<()> {
     )?;
     file.as_file().sync_all()?;
     file.persist_noclobber(path).map_err(|error| error.error)?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)?.sync_all()?;
+    if let Err(error) = sync(parent) {
+        if pending {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -76,17 +105,6 @@ fn owned_descriptor(binding: &LiveBinding, id: &str) -> Result<Option<Value>> {
     Ok(ours.then_some(run))
 }
 
-fn start_unpublished(binding: &LiveBinding, before: &BTreeSet<String>) -> Result<bool> {
-    // Journal::create requires a fresh directory. A new directory alone can
-    // survive a failed create, but an unreadable descriptor is inconclusive.
-    for id in run_directories(binding)?.difference(before) {
-        if owned_descriptor(binding, id)?.is_some() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 fn finish_pending(binding: &LiveBinding, pending: &Value, result: &Value) -> Result<()> {
     let id = result["runId"]
         .as_str()
@@ -118,17 +136,25 @@ fn pending_candidate(binding: &LiveBinding, pending: &Value) -> Result<Option<St
         .as_array()
         .ok_or_else(|| GatewayError("Invalid pending start.".into()))?
         .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|id| zodchi_flow::journal::is_run_id(id))
+                .map(str::to_owned)
+                .ok_or_else(|| GatewayError("Invalid pending start.".into()))
+        })
+        .collect::<Result<_>>()?;
     let mut matches = Vec::new();
     for id in run_directories(binding)?.difference(&before) {
-        let Ok(Some(run)) = owned_descriptor(binding, id) else {
+        let Some(_run) = owned_descriptor(binding, id)? else {
+            if !flows_dir(&binding.home).join(id).join("run.json").exists() {
+                return fail("Start outcome is unresolved; inspect Flow status.");
+            }
             continue;
         };
-        if run["inputs"]["argsSha256"] == pending["argsFingerprint"]
-            || (run["inputs"].get("argsSha256").is_none()
-                && run["inputs"]["args"] == pending["request"]["args"])
+        if owner_delivery::operation_key(&binding.home, id, &binding.owner)?.as_deref()
+            == pending["operation"].as_str()
+            && pending["operation"].as_str().is_some()
         {
             matches.push(id.clone());
         }
@@ -160,7 +186,12 @@ pub(super) fn call(
     let operation = obj
         .get("operationId")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
         .ok_or_else(|| GatewayError("An operationId is required.".into()))?;
     let allowed: &[&str] = match name {
         "start_code_package" => &["operationId", "args"],
@@ -236,19 +267,20 @@ pub(super) fn call(
         let mut canonical = native_args.clone();
         canonical.sort_all_objects();
         let before = run_directories(binding)?;
-        let prior_owned: Vec<_> = before
-            .iter()
-            .filter(|id| matches!(owned_descriptor(binding, id), Ok(Some(_))))
-            .collect();
-        let pending = json!({"key": key, "request": request, "argsFingerprint": sha256_hex(canonical.to_string()), "before": prior_owned});
-        create(&pending_path, &pending)?;
-        let (outcome, unconsumed) = with_package_owner(&binding.owner, || {
-            let outcome = native.start(native_args);
-            (outcome, owner_delivery::owner_start_pending())
-        });
+        let pending = json!({"key": key, "operation": operation, "request": request, "argsFingerprint": sha256_hex(canonical.to_string()), "before": before});
+        create_pending(&pending_path, &pending)?;
+        if let Err(error) = binding.validate() {
+            fs::remove_file(&pending_path)?;
+            return Err(error);
+        }
+        let (outcome, unconsumed) =
+            with_package_owner_operation(&binding.owner, operation, || {
+                let outcome = native.start(native_args);
+                (outcome, owner_delivery::owner_start_pending())
+            })?;
         let result = match outcome {
             Ok(result) => result,
-            Err(error) if unconsumed || start_unpublished(binding, &before).unwrap_or(false) => {
+            Err(error) if unconsumed => {
                 json!({"refused": error.0})
             }
             Err(error) => return Err(error),
@@ -266,8 +298,10 @@ pub(super) fn call(
             .and_then(Value::as_str)
             .ok_or_else(|| GatewayError("A runId is required.".into()))?;
         owner_delivery::resume_owned(&binding.home, id, &binding.owner, |_| Ok(()))?;
+        binding.validate()?;
         create(&path, &json!({"request": request}))?;
         let mut result = owner_delivery::resume_owned(&binding.home, id, &binding.owner, |id| {
+            binding.validate()?;
             native.resume(id)
         })?;
         if let Some(object) = result.as_object_mut() {
@@ -281,6 +315,7 @@ pub(super) fn call(
     }
 }
 
+#[cfg(test)]
 pub(super) fn registered(binding: &LiveBinding) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     let pending_path = binding.dir.join("pending-start.json");
@@ -314,11 +349,37 @@ pub(super) fn registered(binding: &LiveBinding) -> Result<BTreeSet<String>> {
 mod claude_channel_tests {
     use super::*;
 
-    struct FailedStart<'a>(&'a Path);
+    #[test]
+    fn pending_publication_sync_failure_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-start.json");
+        let record = json!({"request": {}});
+        assert!(
+            create_with_sync(&path, &record, true, |_| Err(std::io::Error::other(
+                "sync failed"
+            )))
+            .is_err()
+        );
+        assert!(!path.exists());
+        create_pending(&path, &record).unwrap();
+    }
+
+    struct FailedStart<'a> {
+        home: &'a Path,
+        refuse: bool,
+    }
 
     impl NativePackage for FailedStart<'_> {
         fn start(&mut self, _: &Value) -> Result<Value> {
-            Journal::create(self.0, "fixture", &json!({"workflow":"code-package"}))?;
+            if self.refuse {
+                self.refuse = false;
+                return fail("Start refused before publication.");
+            }
+            Journal::create(
+                self.home,
+                "failed-start-fixture",
+                &json!({"workflow":"code-package"}),
+            )?;
             fail("Lost start result.")
         }
 
@@ -332,9 +393,12 @@ mod claude_channel_tests {
         let home = tempfile::tempdir().unwrap();
         let binding = super::super::provision_original(home.path(), "original").unwrap();
         let _endpoint = super::super::Endpoint::open(&binding).unwrap();
-        let run = flows_dir(home.path()).join("fixture");
+        let run = flows_dir(home.path()).join("failed-start-fixture");
         let pending = binding.dir.join("pending-start.json");
-        let mut native = FailedStart(home.path());
+        let mut native = FailedStart {
+            home: home.path(),
+            refuse: true,
+        };
         let mut start = |operation: &str| {
             call(
                 &binding,
@@ -344,11 +408,9 @@ mod claude_channel_tests {
             )
         };
 
-        fs::create_dir_all(&run).unwrap();
         let refused = start("first").unwrap();
         assert!(refused["refused"].is_string());
         assert!(!pending.exists());
-        fs::remove_dir(&run).unwrap();
         assert_eq!(start("first").unwrap(), refused);
         assert!(!run.exists());
 
