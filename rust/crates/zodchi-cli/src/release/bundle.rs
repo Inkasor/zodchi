@@ -319,7 +319,17 @@ fn write_marketplace(
         "author": { "name": "Zodchi" }, "license": "MIT",
         "repository": env!("CARGO_PKG_REPOSITORY")
     });
-    write_json(&plugin.join(".claude-plugin/plugin.json"), &metadata)?;
+    let mut claude = metadata.clone();
+    claude["mcpServers"] = json!({
+        "zodchi-flow": { "command": "zodchi", "args": ["claude-channel", "stdio"] }
+    });
+    claude["experimental"] = json!({ "monitors": [{
+        "name": "zodchi-flow-notices",
+        "command": "zodchi claude-monitor",
+        "when": "always",
+        "description": "Show Zodchi flow notices."
+    }] });
+    write_json(&plugin.join(".claude-plugin/plugin.json"), &claude)?;
     let mut codex = metadata.clone();
     codex["skills"] = json!("./skills/");
     write_json(&plugin.join(".codex-plugin/plugin.json"), &codex)?;
@@ -689,3 +699,6 @@ pub(super) fn load_archive(path: &Path, digest: &str) -> Result<Archive> {
         None,
     )
 }
+
+#[cfg(test)]
+mod marketplace_tests;
