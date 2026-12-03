@@ -202,6 +202,22 @@ fn read_prefix(log: File) -> io::Result<(Vec<u8>, bool)> {
 }
 
 impl CheckBatch<'_> {
+    /// Read a small, validated prefix for the starting-check diagnostic.
+    pub fn read_starting_log(logs_root: &Path, log: &Path) -> Option<String> {
+        let file = Self::open_failure_log(logs_root, log)?;
+        let mut bytes = Vec::new();
+        file.take(8192).read_to_end(&mut bytes).ok()?;
+        if bytes.len() == 8192 && !bytes.ends_with(b"\n") {
+            bytes.truncate(
+                bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |i| i + 1),
+            );
+        }
+        valid_failure_text(bytes)
+    }
+
     pub fn read_failure_log(
         logs_root: &Path,
         log: &Path,

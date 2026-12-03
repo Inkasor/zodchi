@@ -52,7 +52,8 @@ impl<'a> PinnedClaim<'a> {
 
     pub fn close(&self, id: &str) -> Result<()> {
         let cfg = Config::new(None)?;
-        let (journal, _) = Journal::open(&cfg.home, id)?;
+        let (journal, run) = Journal::open(&cfg.home, id)?;
+        super::launch::starting_check::settle_for_shutdown(&journal, &run, id)?;
         accept_writer_jobs(&cfg, &journal, &journal.snapshot()?, None)?;
         if self.dir.try_exists()? {
             claims::close(&self.dir, self.label, id, "closed")?;
@@ -129,6 +130,12 @@ pub(super) fn finish_result(
 
 impl Run {
     pub(super) fn machine(mut self) -> Result<Exit> {
+        if self.levels.is_some()
+            && !self.verify_plan.checks.is_empty()
+            && super::launch::starting_check::preserve_before_body(&self.journal)
+        {
+            self.keep_claim = true;
+        }
         if self.rr_refuse_legacy_recovery().is_err() {
             return self.finish(false);
         }
@@ -242,6 +249,9 @@ impl Run {
     }
 
     pub(super) fn body(&mut self) -> Step<()> {
+        self.keep_claim = true;
+        let starting_attachments = self.starting_check_attachments()?;
+        self.keep_claim = false;
         if self.args.fixes > 3
             && !self
                 .journal
@@ -253,7 +263,7 @@ impl Run {
             self.infra("check fix limit", recorded)?;
         }
         let write = WRITE.to_string();
-        let patch = self.writer_turn("write", 0, &write, vec![], vec![], None)?;
+        let patch = self.writer_turn("write", 0, &write, vec![], starting_attachments, None)?;
         self.out.insert("write".into(), json!({
             "done": patch.status == "done", "summary": patch.summary, "changed": [], "unverified": patch.unverified, "questions": patch.questions,
         }));

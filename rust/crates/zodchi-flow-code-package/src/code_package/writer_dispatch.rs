@@ -111,7 +111,9 @@ pub(super) fn agent_preamble(
 ) -> String {
     let checks = check_rules(args, plan);
     let rules = agent_rules(args.wave);
-    let mut text = format!("Step: {turn} (code-package v1, run {id})\n\n{rules}\nAllowed files:\n{boundary}\n\n{checks}\n\n{notes}");
+    let mut text = format!(
+        "Step: {turn} (code-package v1, run {id})\n\n{rules}\nAllowed files:\n{boundary}\n\n{checks}\n\n{notes}"
+    );
     if !plan.setup.is_empty() {
         text.push_str("\n\nThe engine completed the configured setup in this workspace.");
     }
@@ -966,7 +968,9 @@ pub(super) fn tests_first_red(
         if !red_identity(&author) || !red_identity(&committer) {
             return Err(red_error());
         }
-        let payload = format!("tree {tree}\nparent {parent}\nauthor {author}\ncommitter {committer}\n\nzodchi tests-first red {id}\n");
+        let payload = format!(
+            "tree {tree}\nparent {parent}\nauthor {author}\ncommitter {committer}\n\nzodchi tests-first red {id}\n"
+        );
         let oid = red_text(
             git,
             &["hash-object", "-t", "commit", "--stdin"],
@@ -1197,7 +1201,9 @@ impl Run {
             for check in checks {
                 let result = check["result"].as_str().unwrap_or("");
                 let hint = if result.contains("ERR_MODULE_NOT_FOUND") {
-                    Some("A recorded writer check reported ERR_MODULE_NOT_FOUND. Install the project's Node dependencies using its configured setup, then reply to the blocked writer before resuming, or use the candidate acceptance runner.")
+                    Some(
+                        "A recorded writer check reported ERR_MODULE_NOT_FOUND. Install the project's Node dependencies using its configured setup, then reply to the blocked writer before resuming, or use the candidate acceptance runner.",
+                    )
                 } else if result.lines().any(|line| {
                     line.split_once("browserType.launch:")
                         .is_some_and(|(_, diagnostic)| {
@@ -1206,7 +1212,9 @@ impl Run {
                                 .starts_with("Executable doesn't exist at ")
                         })
                 }) {
-                    Some("A recorded writer check reports a missing browser executable. Restore the configured executable, then reply to the blocked writer before resuming, or use the candidate acceptance runner.")
+                    Some(
+                        "A recorded writer check reports a missing browser executable. Restore the configured executable, then reply to the blocked writer before resuming, or use the candidate acceptance runner.",
+                    )
                 } else {
                     None
                 };
@@ -1327,6 +1335,7 @@ impl Run {
             ));
         }
         if self.args.agent && expert.is_none() && !step.starts_with("privacy revise ") {
+            extra.retain(|(name, _)| name != "starting-check-failure.txt");
             return if repair.is_some() {
                 self.agent_turn_inner(step, round, vars, extra, repair)
             } else {
@@ -1388,8 +1397,11 @@ impl Run {
                                 Scrubber::redact_lines(&String::from_utf8_lossy(&bytes), &withheld)
                                     .into_bytes()
                             };
-                            (preview, " (screened preview. Use only visible text in exact old fragments. \
-                            Give complete replacement content to remove or replace withheld lines.)")
+                            (
+                                preview,
+                                " (screened preview. Use only visible text in exact old fragments. \
+                            Give complete replacement content to remove or replace withheld lines.)",
+                            )
                         };
                         lines.push(writer_file_line(path, Some(&id), note));
                         attached.push((path.clone(), bytes));
@@ -1516,6 +1528,13 @@ impl Run {
         validate: impl Fn(&Value) -> std::result::Result<(), String>,
     ) -> Step<Value> {
         self.step = step.to_string();
+        if role == agent::ROLE && step == "write" && round == 0 {
+            let attachments = self.starting_check_attachments()?;
+            if !attachments.is_empty() {
+                let composed = compose_prompt(&prompt, &attachments);
+                prompt = self.infra(step, composed)?;
+            }
+        }
         let attached = self.attach_remarks(step, round, role, &mut prompt);
         self.infra(step, attached)?;
         let call = gateway::Call {

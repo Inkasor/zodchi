@@ -115,7 +115,14 @@ pub(crate) fn start_run(
         && top.as_deref().map(|t| claims::fold(&args.repo_norm, t))
             != Some(claims::fold(&args.repo_norm, &args.repo_norm))
     {
-        return Ok(refused(&label, Some(args.mode()), format!("{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.", args.repo)));
+        return Ok(refused(
+            &label,
+            Some(args.mode()),
+            format!(
+                "{} is not the top folder of a Git work tree: code-package reads the protected checks and REVIEW.md from the base commit.",
+                args.repo
+            ),
+        ));
     }
     if git.rev("HEAD^{commit}").is_err() {
         return Ok(refused(
@@ -143,7 +150,7 @@ pub(crate) fn start_run(
                     &label,
                     Some(args.mode()),
                     format!("args.base {base} is not a commit of {}.", args.repo),
-                ))
+                ));
             }
         },
         None => target_tip.clone(),
@@ -216,10 +223,33 @@ pub(crate) fn start_run(
     let automatic_context =
         plan_automatic_context(&git, &args, &target_tip, &base, &explicit_context)?;
     // check-ignore takes path names, and refuses the literal pathspec mode the engine's other calls run in.
-    match git.output(&["check-ignore", "-q", "--", ".agent-tmp/gateway/"], &[("GIT_LITERAL_PATHSPECS", "0".into())], None)?.status.code() {
+    match git
+        .output(
+            &["check-ignore", "-q", "--", ".agent-tmp/gateway/"],
+            &[("GIT_LITERAL_PATHSPECS", "0".into())],
+            None,
+        )?
+        .status
+        .code()
+    {
         Some(0) => {}
-        Some(1) => return Ok(refused(&label, Some(args.mode()), format!("{} does not ignore .agent-tmp/, so the gateway would refuse this package's calls. Add \".agent-tmp/\" to its .gitignore and commit it first.", args.repo))),
-        _ => return Ok(refused(&label, Some(args.mode()), "Git could not check the ignore rules of the repository.".into())),
+        Some(1) => {
+            return Ok(refused(
+                &label,
+                Some(args.mode()),
+                format!(
+                    "{} does not ignore .agent-tmp/, so the gateway would refuse this package's calls. Add \".agent-tmp/\" to its .gitignore and commit it first.",
+                    args.repo
+                ),
+            ));
+        }
+        _ => {
+            return Ok(refused(
+                &label,
+                Some(args.mode()),
+                "Git could not check the ignore rules of the repository.".into(),
+            ));
+        }
     }
     let dirty = if tests_first {
         Git::with_preview(|| git.dirty())?
@@ -252,7 +282,13 @@ pub(crate) fn start_run(
                 .entry_at(&base, f)?
                 .is_some_and(|(_, kind, _)| kind == "tree");
         if folder {
-            return Ok(refused(&label, Some(args.mode()), format!("args.files names files only; {f} is a folder. List the files of the package one by one.")));
+            return Ok(refused(
+                &label,
+                Some(args.mode()),
+                format!(
+                    "args.files names files only; {f} is a folder. List the files of the package one by one."
+                ),
+            ));
         }
     }
     let review_md = git
@@ -282,13 +318,13 @@ pub(crate) fn start_run(
     ) {
         Ok(p) => p,
         Err(models::ResolveError::Unavailable(why)) => {
-            return Ok(refused(&label, Some(args.mode()), why))
+            return Ok(refused(&label, Some(args.mode()), why));
         }
         Err(models::ResolveError::PreflightRequired(why)) => {
             return Ok(Exit {
                 code: 1,
                 ..refused(&label, Some(args.mode()), why)
-            })
+            });
         }
     };
     let writer_gateway_role = if args.agent {
@@ -402,7 +438,7 @@ pub(crate) fn start_run(
         if let Some(receipts) = allowances {
             inputs["allowInputLines"] = json!(receipts);
         }
-        let pending = json!({
+        let mut pending = json!({
             "runId": id, "workflow": WORKFLOW, "version": VERSION, "mode": args.mode(),
             "patchSchema": 2, "release": env!("CARGO_PKG_VERSION"), "createdAt": iso(),
             "repo": args.repo, "branch": branch, "isolated": true,
@@ -420,6 +456,7 @@ pub(crate) fn start_run(
                 "parentTree": parent_tree, "preparationInput": preparation_input,
                 "artifacts": artifacts },
         });
+        starting_check::pin_new(&mut pending, true);
         let mut journal = Journal::create(&cfg.home, &id, &pending)?;
         cut("tests-first bootstrap");
         journal.write_text("brief.md", &brief)?;
@@ -600,6 +637,7 @@ pub(crate) fn start_run(
             "checkTimeoutMin": args.check_timeout_min, "continuations": args.continuations,
             "executors": executors, "checksEnvironment": "exported candidate tree, reduced environment" },
     });
+    starting_check::pin_new(&mut run, levels.is_some() && !verify_plan.checks.is_empty());
     if let Some(policy) = levels {
         run["verificationPolicy"] = policy.pin();
     }
@@ -654,7 +692,9 @@ pub(super) fn restore_child_context(
         .as_str()
         .ok_or_else(|| GatewayError(format!("Run {id} has no brief path in its run.json.")))?;
     let brief_problem = || {
-        format!("The brief of run {id} ({brief_path}) has changed or gone missing since the run started")
+        format!(
+            "The brief of run {id} ({brief_path}) has changed or gone missing since the run started"
+        )
     };
     let brief = std::fs::read_to_string(brief_path)
         .map_err(|error| GatewayError(format!("{} ({error}).", brief_problem())))?;
@@ -725,6 +765,11 @@ fn classify_manual_rerun<'a>(journal: &'a Journal, run: &Value, step: &str) -> M
 }
 
 fn record_manual_rerun(journal: &mut Journal, run: &Value, step: &str) -> Result<()> {
+    if step == starting_check::STEP {
+        return Err(GatewayError(
+            "Resume starting checks without --rerun to reconcile the saved attempt.".into(),
+        ));
+    }
     match classify_manual_rerun(journal, run, step) {
         ManualRerun::Append => {
             journal.append(json!({ "kind": "rerun", "step": step }))?;
@@ -753,7 +798,9 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     if run.get("testsFirstReceipt").is_none()
         && given.is_some_and(|value| !args_match(&run["inputs"], value))
     {
-        return Err(GatewayError(format!("The args differ from those run {id} started with; resume without --args, or start a new run.")));
+        return Err(GatewayError(format!(
+            "The args differ from those run {id} started with; resume without --args, or start a new run."
+        )));
     }
     let lock = journal.lock()?;
     journal.load()?;
@@ -779,7 +826,9 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
             return Ok(exit);
         }
         if given.is_some_and(|value| !args_match(&run["inputs"], value)) {
-            return Err(GatewayError(format!("The args differ from those run {id} started with; resume without --args, or start a new run.")));
+            return Err(GatewayError(format!(
+                "The args differ from those run {id} started with; resume without --args, or start a new run."
+            )));
         }
         let repo = run["repo"]
             .as_str()
@@ -844,6 +893,13 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     pinned["repo"] = json!(repo);
     let args = args::parse(&pinned).map_err(GatewayError)?;
     if let Some(done) = journal.read_value("result.json") {
+        if !journal
+            .events()
+            .iter()
+            .any(|event| event["kind"] == "finished")
+        {
+            starting_check::guard_saved_result(&journal, &run)?;
+        }
         if rerun.is_some() {
             return Err(GatewayError(format!(
                 "Run {id} has finished; there is nothing to run again."

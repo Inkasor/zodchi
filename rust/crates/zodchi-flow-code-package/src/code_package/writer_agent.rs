@@ -329,8 +329,11 @@ impl Run {
             }
             let paths = git.dirty()?;
             if !paths.is_empty() {
-                return fail(format!("Writer setup must leave tracked files unchanged and write generated files to ignored paths. Git reports {} changed or unignored path(s), including {}.",
-                    paths.len(), paths.iter().take(5).cloned().collect::<Vec<_>>().join(", ")));
+                return fail(format!(
+                    "Writer setup must leave tracked files unchanged and write generated files to ignored paths. Git reports {} changed or unignored path(s), including {}.",
+                    paths.len(),
+                    paths.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                ));
             }
             Ok(())
         };
@@ -470,7 +473,7 @@ impl Run {
                     turn,
                     round,
                     Some("Reply with continue or rerun, or close the run with flow close."),
-                )
+                );
             }
             None => {
                 let note = waiting["note"].as_str().map(String::from);
@@ -924,7 +927,16 @@ impl Run {
                             .unwrap_or("");
                         let mut prompt = format!(
                             "Step: {turn} (code-package v1, run {})\n\nContinue the assigned writer task in the same conversation. Workspace root: {}. Files changed outside the writer since the last turn: {}. Preserve completed work and report the remaining work.\n\n{turn_budget}\n\nPrevious summary: {}",
-                            self.id, root.display(), scrubber.text(&if outside.is_empty() { "none".into() } else { outside.join(", ") }, &self.private_places()),
+                            self.id,
+                            root.display(),
+                            scrubber.text(
+                                &if outside.is_empty() {
+                                    "none".into()
+                                } else {
+                                    outside.join(", ")
+                                },
+                                &self.private_places()
+                            ),
                             scrubber.text(summary, &self.private_places())
                         );
                         if let Some(feedback) = &draft_feedback {
@@ -1228,7 +1240,7 @@ impl Run {
                             self.rr_writer_scope_wait(binding, &turn, &paths)
                         } else {
                             self.scope_decision(&apply_step, &turn, round, &paths)
-                        }
+                        };
                     }
                     Err(error) => {
                         return self.wait_apply_refusal(
@@ -1237,7 +1249,7 @@ impl Run {
                             "patch refused",
                             &error.0,
                             None,
-                        )
+                        );
                     }
                 }
             }

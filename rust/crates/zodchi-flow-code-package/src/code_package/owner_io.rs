@@ -113,6 +113,9 @@ pub(super) fn resume_command(id: &str) -> String {
 }
 
 pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+    if let Some(form) = super::launch::starting_check::choice(id, waiting) {
+        return Some(form);
+    }
     if waiting["reason"] == CHECK_FIX_LIMIT {
         let action = check_fix_snapshot(run, waiting, None).0;
         return Some(AnswerForm {
@@ -293,7 +296,9 @@ pub(super) fn answer_form(
         });
         if waiting["reason"] == "protected change" {
             form["textTemplate"] = json!("drop");
-            form["instruction"] = json!(format!("Choose either --allow-files with a JSON file containing exactly the listed distinct relative paths (at most {SCOPE_MAX_BYTES} bytes), or --file with the single word drop to discard the protected changes. The answer file is limited to {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."));
+            form["instruction"] = json!(format!(
+                "Choose either --allow-files with a JSON file containing exactly the listed distinct relative paths (at most {SCOPE_MAX_BYTES} bytes), or --file with the single word drop to discard the protected changes. The answer file is limited to {max_chars} Unicode characters and {max_bytes} bytes, including whitespace and line endings."
+            ));
         }
         return Some(form);
     }
@@ -395,12 +400,23 @@ fn handle_reply_inner(
             ));
         }
         ReplyBoundary::UnsupportedRepairWait => {
-            return fail(format!("Run {id} is waiting at an unsupported repair boundary and is not accepting an owner answer."));
+            return fail(format!(
+                "Run {id} is waiting at an unsupported repair boundary and is not accepting an owner answer."
+            ));
         }
         ReplyBoundary::NoRepairWait => {
             return fail(format!("Run {id} has no current repair owner question."));
         }
         ReplyBoundary::Legacy | ReplyBoundary::LegacyInRepair => {}
+    }
+    if let Some(waiting) = wait.filter(|event| {
+        event["step"] == super::launch::starting_check::STEP
+            && event["reason"] == super::launch::starting_check::FAILED
+    }) {
+        if matches!(boundary, ReplyBoundary::Legacy) {
+            check_repair_reply_open(journal, id, input)?;
+        }
+        return super::launch::starting_check::proceed(journal, &reply, input, context, waiting);
     }
     if !context.is_empty() && reply.file.is_none() {
         return fail("Reply needs --file <answer.txt> when using --context.");
@@ -524,11 +540,15 @@ fn handle_reply_inner(
     };
     if let Some(waiting) = protected_wait {
         if reply.answered.is_some() || reply.no_new_decisions || reply.allow_files.is_some() {
-            return fail("Reply needs either drop in the answer file or --allow-files with the proposed paths.");
+            return fail(
+                "Reply needs either drop in the answer file or --allow-files with the proposed paths.",
+            );
         }
         let answer = (input.read_input)(file, false)?.trim().to_ascii_lowercase();
         if answer != "drop" {
-            return fail("Reply needs drop in the answer file. You can also approve the proposed paths with --allow-files or close the run.");
+            return fail(
+                "Reply needs drop in the answer file. You can also approve the proposed paths with --allow-files or close the run.",
+            );
         }
         journal.load()?;
         journal.append(json!({
@@ -699,7 +719,9 @@ fn handle_reply_inner(
                 waiting, run, &events, context, &scrubber, &places,
             )?)
         } else {
-            return fail("Reply needs at least one 'attach context or verification' decision when using --context.");
+            return fail(
+                "Reply needs at least one 'attach context or verification' decision when using --context.",
+            );
         };
         let step = &waiting["step"];
         journal.load()?;
