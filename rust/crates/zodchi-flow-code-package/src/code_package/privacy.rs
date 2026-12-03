@@ -734,7 +734,7 @@ impl Run {
             candidate,
             paths: &self.claimed,
         };
-        let (diff, raw) = comparison.read_material()?;
+        let (diff, raw, added) = comparison.read_material_and_added_lines()?;
         // --no-renames gives one path per raw record, in the same order as the patch.
         let mut fields = raw.split_terminator('\0');
         let files: Vec<_> = std::iter::from_fn(|| {
@@ -745,7 +745,6 @@ impl Run {
             Some(review_source::File { path, regular })
         })
         .collect();
-        let added = comparison.candidate_added_lines()?;
         let (attachments, binary, mut locations, choices) =
             self.review_files(candidate, &files, &added, scrubber, places)?;
         if !locations.is_empty() || !choices.is_empty() {

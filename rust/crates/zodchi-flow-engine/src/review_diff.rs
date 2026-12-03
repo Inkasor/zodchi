@@ -115,6 +115,8 @@ pub struct PackageReviewDiff<'a> {
     pub paths: &'a [String],
 }
 
+pub type ReviewMaterialAndAddedLines = (String, String, HashSet<(String, usize)>);
+
 impl PackageReviewDiff<'_> {
     pub fn read_material(&self) -> Result<(String, String)> {
         let mut args = DIFF_ARGS.to_vec();
@@ -137,6 +139,33 @@ impl PackageReviewDiff<'_> {
             &[],
             alignment_error,
         )?;
+        Self::added_lines(&diff, &raw, &stats)
+    }
+
+    pub fn read_material_and_added_lines(&self) -> Result<ReviewMaterialAndAddedLines> {
+        if self.base != self.seed {
+            let (diff, raw) = self.read_material()?;
+            return Ok((diff, raw, self.candidate_added_lines()?));
+        }
+        let (diff, raw, stats) = read_review_diff(
+            self.git,
+            self.base,
+            self.candidate,
+            &["--no-renames"],
+            self.paths,
+            &[],
+            "The candidate diff cannot be aligned for privacy screening.",
+        )?;
+        let added = Self::added_lines(&diff, &raw, &stats)?;
+        Ok((diff, raw, added))
+    }
+
+    fn added_lines(
+        diff: &str,
+        raw: &str,
+        stats: &ReviewNumstat<'_>,
+    ) -> Result<HashSet<(String, usize)>> {
+        let alignment_error = "The candidate diff cannot be aligned for privacy screening.";
         let mut fields = raw.split_terminator('\0');
         let files: Vec<_> = std::iter::from_fn(|| {
             let mut header = fields.next()?.split_ascii_whitespace();
@@ -146,7 +175,7 @@ impl PackageReviewDiff<'_> {
             Some(File { path, regular })
         })
         .collect();
-        let added = review_source::added_candidate_lines(&diff, &files, &raw, &stats)
+        let added = review_source::added_candidate_lines(diff, &files, raw, stats)
             .ok_or_else(|| GatewayError(alignment_error.into()))?;
         Ok(added
             .into_iter()
