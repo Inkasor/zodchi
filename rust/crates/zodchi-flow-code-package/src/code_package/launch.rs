@@ -784,6 +784,38 @@ fn record_manual_rerun(journal: &mut Journal, run: &Value, step: &str) -> Result
     }
 }
 
+pub(super) enum ResumeDispatch {
+    Saved(Value),
+    Machine,
+}
+
+pub(super) fn resume_dispatch(
+    journal: &mut Journal,
+    run: &Value,
+    id: &str,
+    rerun: Option<&str>,
+) -> Result<ResumeDispatch> {
+    if let Some(done) = journal.read_value("result.json") {
+        if !journal
+            .events()
+            .iter()
+            .any(|event| event["kind"] == "finished")
+        {
+            starting_check::guard_saved_result(journal, run)?;
+        }
+        if rerun.is_some() {
+            return Err(GatewayError(format!(
+                "Run {id} has finished; there is nothing to run again."
+            )));
+        }
+        return Ok(ResumeDispatch::Saved(done));
+    }
+    if let Some(step) = rerun {
+        record_manual_rerun(journal, run, step)?;
+    }
+    Ok(ResumeDispatch::Machine)
+}
+
 /// Resumes a run from its journal. `args`, when given, must be the arguments the run started with; `rerun` names the
 /// step the run stopped at, to run it again under a new key.
 pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Exit> {
@@ -892,19 +924,75 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
     };
     pinned["repo"] = json!(repo);
     let args = args::parse(&pinned).map_err(GatewayError)?;
-    if let Some(done) = journal.read_value("result.json") {
-        if !journal
-            .events()
-            .iter()
-            .any(|event| event["kind"] == "finished")
-        {
-            starting_check::guard_saved_result(&journal, &run)?;
-        }
+    if journal
+        .events()
+        .iter()
+        .any(|event| event["kind"] == "rerun" && event["answerType"] == "post-expert")
+    {
         if rerun.is_some() {
-            return Err(GatewayError(format!(
-                "Run {id} has finished; there is nothing to run again."
-            )));
+            return fail("Post-expert owner answer is invalid.");
         }
+        let cfg = Config::new(Some(Path::new(repo)))?;
+        let project = Git::new(Path::new(repo));
+        let stage = Git::new(&candidate_workspace(&home, id));
+        let writer = if args.agent {
+            let prepared = journal
+                .events()
+                .iter()
+                .rev()
+                .find(|event| event["kind"] == "writer prepared" && event["step"] == "expert round")
+                .ok_or_else(|| {
+                    GatewayError("Post-expert workspace baseline does not match.".into())
+                })?;
+            let root = prepared["snapshot"]["workspace"]
+                .as_str()
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    GatewayError("Post-expert workspace baseline does not match.".into())
+                })?;
+            if root.parent() != Some(cfg.home.join("flow-writers").join(id).as_path()) {
+                return fail("Post-expert workspace baseline does not match.");
+            }
+            Some(Git::new(&root))
+        } else {
+            None
+        };
+        let mut workspaces = vec![super::run_loop::post_expert::Workspace {
+            name: "stage",
+            git: &stage,
+        }];
+        if let Some(writer) = writer.as_ref() {
+            workspaces.push(super::run_loop::post_expert::Workspace {
+                name: "writer",
+                git: writer,
+            });
+        }
+        let exit = super::run_loop::post_expert::resume_post_expert(
+            &mut journal,
+            &run,
+            id,
+            &project,
+            &workspaces,
+            |journal| accept_writer_jobs(&cfg, journal, journal.events(), None),
+            |point| {
+                match point {
+                    super::run_loop::post_expert::Point::SnapshotDurable => {
+                        cut("post-expert snapshot")
+                    }
+                    super::run_loop::post_expert::Point::ClaimReleased => {
+                        cut("post-expert claim released")
+                    }
+                    super::run_loop::post_expert::Point::ProbePath
+                    | super::run_loop::post_expert::Point::ReadPath => {}
+                }
+                Ok(())
+            },
+        )?
+        .ok_or_else(|| GatewayError("Post-expert preservation records conflict.".into()))?;
+        drop(lock);
+        return Ok(exit);
+    }
+    if let ResumeDispatch::Saved(done) = resume_dispatch(&mut journal, &run, id, rerun)? {
         let exit = finish_result(&mut journal, &args, id, done);
         drop(lock);
         return if run.get("testsFirstReceipt").is_some() {
@@ -912,9 +1000,6 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
         } else {
             automatic_branch::finish(&home, &run, id, exit?)
         };
-    }
-    if let Some(step) = rerun {
-        record_manual_rerun(&mut journal, &run, step)?;
     }
     let repo = PathBuf::from(&args.repo);
     let cfg = Config::new(Some(&repo))?;

@@ -1,3 +1,5 @@
+#[path = "post_expert.rs"]
+pub(super) mod post_expert;
 use super::*;
 
 #[allow(
@@ -17,6 +19,10 @@ pub(super) fn exit_of(result: Value) -> Exit {
 }
 
 impl<'a> PinnedClaim<'a> {
+    pub fn path(&self) -> PathBuf {
+        claims::file(&self.dir, self.label)
+    }
+
     /// Resolve the claim from the journal even if the checkout or brief is gone.
     pub fn for_shutdown(run: &'a Value, id: &str) -> Result<Option<Self>> {
         if run["workflow"] != WORKFLOW {
@@ -75,7 +81,33 @@ pub(super) fn finish_result(
     journal: &mut Journal,
     args: &Args,
     id: &str,
+    result: Value,
+) -> Result<Exit> {
+    finish_result_with(
+        journal,
+        result,
+        |status| {
+            let dir = claims::claims_dir(&args.repo_norm);
+            let path = claims::file(&dir, &args.label);
+            let displayed = path.display().to_string();
+            match claims::close(&dir, &args.label, id, status) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err((
+                    displayed.clone(),
+                    format!("claim {displayed} belongs to another run"),
+                )),
+                Err(error) => Err((displayed, error.0)),
+            }
+        },
+        gateway::finish_writer_threads,
+    )
+}
+
+fn finish_result_with(
+    journal: &mut Journal,
     mut result: Value,
+    close_claim: impl FnOnce(&str) -> std::result::Result<(), (String, String)>,
+    finish_threads: impl FnOnce(&mut Journal),
 ) -> Result<Exit> {
     let finished = journal
         .events()
@@ -94,20 +126,13 @@ pub(super) fn finish_result(
         .find(|entry| entry["kind"] == json!("closing"))
     {
         if closing["close"] == json!(true) {
-            let dir = claims::claims_dir(&args.repo_norm);
-            let path = claims::file(&dir, &args.label);
             let status = closing["status"].as_str().unwrap_or("stopped");
-            let failure = match claims::close(&dir, &args.label, id, status) {
-                Ok(true) => None,
-                Ok(false) => Some(format!("claim {} belongs to another run", path.display())),
-                Err(error) => Some(error.0),
-            };
-            if let Some(why) = failure {
+            if let Err((path, why)) = close_claim(status) {
                 result["approved"] = json!(false);
                 result["verdict"] = json!("blocked");
                 result["stoppedAt"] = json!("infrastructure at close claim");
                 result["infra"] = json!(why);
-                result["claimLeftOpen"] = json!(path.display().to_string());
+                result["claimLeftOpen"] = json!(path);
                 result["next"] =
                     json!("Resolve the claim error, then resume this run to finish closing it.");
                 return Ok(exit_of(result));
@@ -124,8 +149,21 @@ pub(super) fn finish_result(
     if !finished {
         journal.append(json!({ "kind": "finished", "verdict": result["verdict"], "stoppedAt": result["stoppedAt"] }))?;
     }
-    gateway::finish_writer_threads(journal);
+    finish_threads(journal);
     Ok(exit_of(result))
+}
+
+fn dispatch_before_claim<S>(
+    mut state: S,
+    legacy_guard: impl FnOnce(&mut S) -> bool,
+    refused: impl FnOnce(S) -> Result<Exit>,
+    proceed: impl FnOnce(S) -> Result<Exit>,
+) -> Result<Exit> {
+    if legacy_guard(&mut state) {
+        proceed(state)
+    } else {
+        refused(state)
+    }
 }
 
 impl Run {
@@ -136,9 +174,15 @@ impl Run {
         {
             self.keep_claim = true;
         }
-        if self.rr_refuse_legacy_recovery().is_err() {
-            return self.finish(false);
-        }
+        dispatch_before_claim(
+            self,
+            |run| run.rr_refuse_legacy_recovery().is_ok(),
+            |run| run.finish(false),
+            Run::machine_after_legacy_guard,
+        )
+    }
+
+    fn machine_after_legacy_guard(mut self) -> Result<Exit> {
         self.step = "claim".into();
         let conflicts = match self.claim() {
             Ok(c) => c,
@@ -467,7 +511,42 @@ impl Run {
             let mut expert_answer = None;
             let approved = match action {
                 ReviewAction::Wait { expert_used } => {
-                    return self.wait_round_limit(n, &review, expert_used);
+                    let binding = if expert_used && !self.args.wave && self.project.is_some() {
+                        let review_step = format!("review {}", self.review_number);
+                        let decision =
+                            self.journal.events().iter().rev().find(|event| {
+                                event["kind"] == "done" && event["step"] == review_step
+                            });
+                        decision.and_then(|decision| {
+                            let candidate = self.out.get("candidate")?;
+                            let root = std::fs::canonicalize(&self.git.root).ok()?;
+                            let head = self.git.rev("HEAD").ok()?;
+                            let run = self.journal.read_value("run.json")?;
+                            let mut workspaces = vec![json!({"name": "stage", "root": root, "head": head})];
+                            if self.args.agent {
+                                let prepared = self.journal.events().iter().rev().find(|event| {
+                                    event["kind"] == "writer prepared" && event["step"] == "expert round"
+                                })?;
+                                let writer_root = agent::workspace(&prepared["snapshot"]).ok()?;
+                                let parent = std::fs::canonicalize(self.cfg.home.join("flow-writers").join(&self.id)).ok()?;
+                                let writer_root = std::fs::canonicalize(writer_root).ok()?;
+                                if writer_root.parent() != Some(parent.as_path()) { return None; }
+                                let writer = Git::new(&writer_root);
+                                let writer_head = writer.rev("HEAD").ok()?;
+                                if writer.rev("HEAD^{tree}").ok().as_deref() != prepared["snapshot"]["tree"].as_str() { return None; }
+                                workspaces.push(json!({"name": "writer", "root": writer_root, "head": writer_head,
+                                    "preparationRoot": prepared["snapshot"]["workspace"],
+                                    "preparationSeq": prepared["seq"], "preparationDigest": sha256_hex(prepared.to_string())}));
+                            }
+                            Some(json!({"version": 1, "mode": "isolated", "writerMode": "expert",
+                                "base": self.base, "branch": run["branch"], "candidate": candidate, "privacyCycle": privacy_cycle,
+                                "reviewSeq": decision["seq"], "reviewDigest": sha256_hex(decision.to_string()),
+                                "paths": self.claimed, "workspaces": workspaces}))
+                        })
+                    } else {
+                        None
+                    };
+                    return self.wait_round_limit(n, &review, expert_used, binding);
                 }
                 ReviewAction::Accept => {
                     accepted_open = true;
@@ -950,6 +1029,28 @@ pub(super) fn rr_finish_repair_shutdown(
 }
 
 impl PinnedClaim<'_> {
+    pub fn resume_repair_shutdown(
+        journal: &mut Journal,
+        run: &Value,
+        id: &str,
+        claim_path: Option<&Path>,
+        request: &Value,
+        stored: Option<&Value>,
+    ) -> Result<Option<Exit>> {
+        rr_finish_repair_shutdown(
+            journal,
+            &RrCloseInput {
+                run,
+                id,
+                claim_path,
+                request,
+                stored,
+                target: None,
+            },
+            |_| fail("Repair shutdown claim release did not settle."),
+        )
+    }
+
     #[allow(dead_code, reason = "repair shutdown is not wired in this package")]
     pub fn rr_release_retained(&self, id: &str) -> Result<()> {
         if !self.dir.try_exists()? || !claims::close(&self.dir, self.label, id, "closed")? {
@@ -958,3 +1059,7 @@ impl PinnedClaim<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "rr_resume_dispatch_tests.rs"]
+mod rr_resume_dispatch_tests;

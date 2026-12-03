@@ -1,5 +1,48 @@
 use super::*;
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResumeDispatch {
+    Status,
+    Detached,
+    Foreground,
+}
+
+fn choose_resume_dispatch(
+    detach: bool,
+    rerun: Option<&str>,
+    mut active: impl FnMut() -> bool,
+    has_saved_result: impl FnOnce() -> bool,
+) -> ResumeDispatch {
+    if active() && rerun.is_none() {
+        ResumeDispatch::Status
+    } else if detach && !has_saved_result() && !active() {
+        ResumeDispatch::Detached
+    } else {
+        ResumeDispatch::Foreground
+    }
+}
+
+pub(super) fn dispatch_shutdown_locked<S>(
+    state: &mut S,
+    repair: impl FnOnce(&mut S) -> Result<Option<Exit>>,
+    legacy: impl FnOnce(&mut S) -> Result<Option<Exit>>,
+) -> Result<Option<Exit>> {
+    match repair(state)? {
+        Some(exit) => Ok(Some(exit)),
+        None => legacy(state),
+    }
+}
+
+fn after_shutdown(
+    shutdown: Result<Option<Exit>>,
+    next: impl FnOnce() -> Result<Exit>,
+) -> Result<Exit> {
+    match shutdown? {
+        Some(exit) => Ok(exit),
+        None => next(),
+    }
+}
+
 pub(crate) fn launch_start(journal: &Journal, id: &str) -> Result<Exit> {
     let pinned = crate::codex_origin::pin_launch(&Config::new(None)?.home, id)?;
     let mut exit = launch(journal, id, None)?;
@@ -146,56 +189,56 @@ pub fn resume_with_approval(
     }
     let delivery_only =
         bound && detach && rerun.is_none() && journal.finished(&journal.snapshot()?);
-    if !delivery_only {
-        if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
+    let shutdown = if delivery_only {
+        Ok(None)
+    } else {
+        resume_shutdown(&mut journal, &run, id, rerun)
+    };
+    after_shutdown(shutdown, || {
+        if approval.is_some()
+            || (!delivery_only
+                && zodchi_flow_engine::external_wait::checkpoint(&journal.snapshot()?)
+                    .is_some_and(|wait| wait["stopReason"] == "timed_out"))
+        {
+            let still_expired = {
+                let _lock = journal.lock()?;
+                journal.load()?;
+                if let Some(approval) = approval {
+                    zodchi_flow_engine::external_wait::approve_extension(
+                        &mut journal,
+                        &run,
+                        id,
+                        approval,
+                        now_ms(),
+                    )?;
+                }
+                zodchi_flow_engine::external_wait::checkpoint(journal.events())
+                    .is_some_and(|wait| wait["stopReason"] == "timed_out")
+            };
+            if still_expired {
+                return status(id);
+            }
+        }
+        if delivery_only {
+            return launch(&journal, id, None);
+        }
+        if let Some(exit) = refused_rerun(&journal, id, rerun)? {
             return Ok(exit);
         }
-    }
-    if approval.is_some()
-        || (!delivery_only
-            && zodchi_flow_engine::external_wait::checkpoint(&journal.snapshot()?)
-                .is_some_and(|wait| wait["stopReason"] == "timed_out"))
-    {
-        let still_expired = {
-            let _lock = journal.lock()?;
-            journal.load()?;
-            if let Some(approval) = approval {
-                zodchi_flow_engine::external_wait::approve_extension(
-                    &mut journal,
-                    &run,
-                    id,
-                    approval,
-                    now_ms(),
-                )?;
-            }
-            zodchi_flow_engine::external_wait::checkpoint(journal.events())
-                .is_some_and(|wait| wait["stopReason"] == "timed_out")
+        let saved = if bound {
+            rerun.is_none() && journal.finished(&journal.snapshot()?)
+        } else {
+            journal.file("result.json").is_file()
         };
-        if still_expired {
-            return status(id);
+        match choose_resume_dispatch(detach, rerun, || journal.active(), || saved) {
+            ResumeDispatch::Status => status(id),
+            ResumeDispatch::Detached => launch(&journal, id, rerun),
+            ResumeDispatch::Foreground if bound && detach => status(id),
+            ResumeDispatch::Foreground => {
+                registry::resume(workflow, id, given, rerun).map(cleanup::after_run)
+            }
         }
-    }
-    if delivery_only {
-        return launch(&journal, id, None);
-    }
-    if let Some(exit) = refused_rerun(&journal, id, rerun)? {
-        return Ok(exit);
-    }
-    if journal.active() && rerun.is_none() {
-        return status(id);
-    }
-    let needs_worker = if bound {
-        rerun.is_some() || !journal.finished(&journal.snapshot()?)
-    } else {
-        !journal.file("result.json").is_file()
-    };
-    if detach && needs_worker && !journal.active() {
-        return launch(&journal, id, rerun);
-    }
-    if bound && detach {
-        return status(id);
-    }
-    registry::resume(workflow, id, given, rerun).map(cleanup::after_run)
+    })
 }
 
 pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
@@ -223,25 +266,29 @@ pub fn worker(id: &str, rerun: Option<&str>) -> Result<Exit> {
     if run["workflow"] == "wave" && rerun.is_none() {
         return wave_worker(&journal, id);
     }
-    if let Some(exit) = resume_shutdown(&mut journal, &run, id, rerun)? {
-        return Ok(exit);
-    }
-    if let Some(exit) = refused_rerun(&journal, id, rerun)? {
-        return Ok(exit);
-    }
-    let exit = match registry::resume(run["workflow"].as_str().unwrap_or(""), id, None, rerun) {
-        Ok(exit) => cleanup::after_run(exit),
-        Err(error) => {
-            let infra = registry::for_run(&run)
-                .and_then(|entry| entry.worker_error)
-                .map(str::to_owned)
-                .unwrap_or(error.0);
-            Exit {
-                result: json!({ "runId": id, "status": "stopped", "stoppedAt": "worker", "infra": infra }),
-                code: 2,
-            }
+    let shutdown = resume_shutdown(&mut journal, &run, id, rerun);
+    after_shutdown(shutdown, || {
+        if let Some(exit) = refused_rerun(&journal, id, rerun)? {
+            return Ok(exit);
         }
-    };
-    journal.write_value("worker-result.json", &exit.result)?;
-    Ok(exit)
+        let exit = match registry::resume(run["workflow"].as_str().unwrap_or(""), id, None, rerun) {
+            Ok(exit) => cleanup::after_run(exit),
+            Err(error) => {
+                let infra = registry::for_run(&run)
+                    .and_then(|entry| entry.worker_error)
+                    .map(str::to_owned)
+                    .unwrap_or(error.0);
+                Exit {
+                    result: json!({ "runId": id, "status": "stopped", "stoppedAt": "worker", "infra": infra }),
+                    code: 2,
+                }
+            }
+        };
+        journal.write_value("worker-result.json", &exit.result)?;
+        Ok(exit)
+    })
 }
+
+#[cfg(test)]
+#[path = "execution_rr_resume_dispatch_tests.rs"]
+mod execution_rr_resume_dispatch_tests;

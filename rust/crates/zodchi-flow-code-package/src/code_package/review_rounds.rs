@@ -903,7 +903,13 @@ impl ReviewGap {
 }
 
 impl Run {
-    pub(super) fn wait_round_limit(&mut self, round: u32, review: &Value, used: bool) -> Step<()> {
+    pub(super) fn wait_round_limit(
+        &mut self,
+        round: u32,
+        review: &Value,
+        used: bool,
+        post_expert: Option<Value>,
+    ) -> Step<()> {
         let step = format!(
             "stop rule: {} review rounds without approval",
             self.args.rounds
@@ -933,9 +939,13 @@ impl Run {
             }
         } else {
             let attempt = self.attempt(&step);
-            let record = self.journal.append(json!({ "kind": "waiting", "step": step, "round": round,
+            let mut waiting = json!({ "kind": "waiting", "step": step, "round": round,
                 "attempt": attempt, "reason": REVIEW_ROUND_LIMIT, "question": question,
-                "findings": open, "expertUsed": used, "expertModel": model, "modelNote": model_note }));
+                "findings": open, "expertUsed": used, "expertModel": model, "modelNote": model_note });
+            if let Some(binding) = post_expert {
+                waiting["postExpert"] = binding;
+            }
+            let record = self.journal.append(waiting);
             self.infra(&step, record)?;
         }
         self.out.insert("status".into(), json!("waiting"));

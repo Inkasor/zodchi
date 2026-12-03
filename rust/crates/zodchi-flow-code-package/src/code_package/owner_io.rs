@@ -114,6 +114,35 @@ pub(super) fn resume_command(id: &str) -> String {
 }
 
 pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm> {
+    if super::run_loop::post_expert::bound_wait(run, waiting) {
+        let mut unbound = waiting.clone();
+        unbound.as_object_mut()?.remove("postExpert");
+        let mut form = choice_form(id, run, &unbound)?;
+        form.choices.extend([
+            Choice {
+                name: "preserve".into(),
+                description: "Preserve the reviewed candidate and workspace".into(),
+                argument: None,
+                fields: vec![],
+            },
+            Choice {
+                name: "correct".into(),
+                description: "Preserve and prepare a correction draft".into(),
+                argument: None,
+                fields: ["label", "brief", "path"]
+                    .into_iter()
+                    .map(|name| Field {
+                        name: name.into(),
+                        description: name.into(),
+                        kind: FieldType::Text,
+                        required: true,
+                        repeated: name == "path",
+                    })
+                    .collect(),
+            },
+        ]);
+        return Some(form);
+    }
     if waiting["reason"] == CHECK_TIMEOUT {
         return Some(AnswerForm {
             choices: vec![Choice {
@@ -520,6 +549,33 @@ fn handle_reply_inner(
     let protected_wait = wait.filter(|event| event["reason"] == "protected change");
     if matches!(boundary, ReplyBoundary::Legacy) {
         (input.check_reply_open)(journal, id)?;
+    }
+    if wait.is_some_and(|waiting| super::run_loop::post_expert::bound_wait(run, waiting)) {
+        let text = reply
+            .file
+            .map(|file| (input.read_input)(file, false))
+            .transpose()?;
+        let is_post_expert = text.as_deref().is_some_and(|text| {
+            matches!(text.split_whitespace().next(), Some("preserve" | "correct"))
+        });
+        if is_post_expert {
+            if reply.allow_files.is_some()
+                || reply.answered.is_some()
+                || reply.no_new_decisions
+                || !context.is_empty()
+            {
+                return fail("Post-expert owner answer is invalid.");
+            }
+            journal.load()?;
+            return super::run_loop::post_expert::record_post_expert_answer(
+                journal,
+                run,
+                id,
+                text.as_deref().unwrap_or_default(),
+                input.max_chars,
+                input.max_bytes,
+            );
+        }
     }
     if let Some(waiting) = wait.filter(|event| is_apply_refusal(event)) {
         let reason = waiting["reason"]

@@ -1,12 +1,27 @@
 use super::*;
 
+fn post_expert_authorized(events: &[Value]) -> bool {
+    events
+        .iter()
+        .any(|event| event["kind"] == "rerun" && event["answerType"] == "post-expert")
+}
+
+fn guard_post_expert(events: &[Value]) -> Result<()> {
+    if post_expert_authorized(events) {
+        return fail("Resume the authorized post-expert preservation before closing this run.");
+    }
+    Ok(())
+}
+
 pub(crate) fn stop_run(id: &str, reason: &str, cancel: bool) -> Result<Exit> {
     if reason.trim().is_empty() || reason.chars().count() > 500 {
         return fail("--reason must contain between 1 and 500 characters of text.");
     }
     let cfg = Config::new(None)?;
     let (mut journal, run) = Journal::open(&cfg.home, id)?;
-    if journal.finished(&journal.snapshot()?) {
+    let events = journal.snapshot()?;
+    guard_post_expert(&events)?;
+    if journal.finished(&events) {
         return fail(format!("run {id} has finished"));
     }
     let live_error =
@@ -57,6 +72,7 @@ pub(crate) fn stop_run(id: &str, reason: &str, cancel: bool) -> Result<Exit> {
         }
     };
     journal.load_for_shutdown()?;
+    guard_post_expert(journal.events())?;
     let stored = journal.read_value("result.json");
     if journal::finished_event(journal.events(), stored.as_ref()).is_some() {
         return fail(format!("run {id} has finished"));
@@ -98,6 +114,7 @@ pub(super) fn cancel_worker(
             ))
         })?;
     let events = journal.snapshot()?;
+    guard_post_expert(&events)?;
     if journal.finished(&events) {
         return fail(format!("run {id} has finished"));
     }
@@ -125,7 +142,9 @@ pub(super) fn cancel_worker(
     } else {
         None
     };
-    if journal.finished(&journal.snapshot()?) {
+    let events = journal.snapshot()?;
+    guard_post_expert(&events)?;
+    if journal.finished(&events) {
         return fail(format!("run {id} has finished"));
     }
     if journal::live_pid(owner).is_none() {
@@ -172,6 +191,7 @@ pub(super) fn finish_shutdown(
     request: &Value,
     stored: Option<&Value>,
 ) -> Result<Value> {
+    guard_post_expert(journal.events())?;
     if request["kind"] == "cancel requested"
         && !journal
             .events()
@@ -284,6 +304,32 @@ pub(super) fn resume_shutdown(
     id: &str,
     rerun: Option<&str>,
 ) -> Result<Option<Exit>> {
+    resume_shutdown_with_claim(
+        journal,
+        run,
+        id,
+        rerun,
+        |_, id| {
+            let claim = registry::shutdown_claim(run, id)?;
+            let path = claim.as_ref().map(|claim| claim.path());
+            Ok((claim, path))
+        },
+        |claim| claim.1.as_deref(),
+        |journal, claim, request, stored| {
+            finish_shutdown(journal, run, id, claim.0.as_ref(), request, stored)
+        },
+    )
+}
+
+fn resume_shutdown_with_claim<C>(
+    journal: &mut Journal,
+    run: &Value,
+    id: &str,
+    rerun: Option<&str>,
+    pin_claim: impl FnOnce(&Value, &str) -> Result<C>,
+    claim_path: impl FnOnce(&C) -> Option<&std::path::Path>,
+    finish_legacy: impl FnOnce(&mut Journal, &C, &Value, Option<&Value>) -> Result<Value>,
+) -> Result<Option<Exit>> {
     let Some(request) = shutdown_request(journal)? else {
         return Ok(None);
     };
@@ -293,6 +339,9 @@ pub(super) fn resume_shutdown(
         2
     };
     let events = journal.snapshot()?;
+    if post_expert_authorized(&events) {
+        return Ok(None);
+    }
     let stored = journal.read_value("result.json");
     if journal::finished_event(&events, stored.as_ref()).is_some() {
         return saved_shutdown(id, stored, rerun, code);
@@ -309,14 +358,43 @@ pub(super) fn resume_shutdown(
         return status(id).map(Some);
     }
     journal.load_for_shutdown()?;
+    if post_expert_authorized(journal.events()) {
+        return Ok(None);
+    }
     let stored = journal.read_value("result.json");
     if journal::finished_event(journal.events(), stored.as_ref()).is_some() {
         return saved_shutdown(id, stored, rerun, code);
     }
-    let claim = registry::shutdown_claim(run, id)?;
-    let result = finish_shutdown(journal, run, id, claim.as_ref(), &request, stored.as_ref())?;
-    drop(lock);
-    Ok(Some(cleanup::after_run(Exit { code, result })))
+    let claim = pin_claim(run, id)?;
+    let path = claim_path(&claim);
+    let mut state = (journal, Some(lock));
+    super::execution::dispatch_shutdown_locked(
+        &mut state,
+        |state| {
+            let lock = state.1.take().expect("run lock");
+            match finish_repair_shutdown_locked(state.0, lock, |journal| {
+                ShutdownClaim::resume_repair_shutdown(
+                    journal,
+                    run,
+                    id,
+                    path,
+                    &request,
+                    stored.as_ref(),
+                )
+            })? {
+                RepairShutdown::Handled(exit) => Ok(Some(exit)),
+                RepairShutdown::Legacy(lock) => {
+                    state.1 = Some(lock);
+                    Ok(None)
+                }
+            }
+        },
+        |state| {
+            let result = finish_legacy(state.0, &claim, &request, stored.as_ref())?;
+            drop(state.1.take());
+            Ok(Some(cleanup::after_run(Exit { code, result })))
+        },
+    )
 }
 
 #[allow(dead_code, reason = "repair shutdown is not wired in this package")]
@@ -343,3 +421,7 @@ pub(super) fn finish_repair_shutdown_locked(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shutdown_rr_resume_tests.rs"]
+mod shutdown_rr_resume_tests;
