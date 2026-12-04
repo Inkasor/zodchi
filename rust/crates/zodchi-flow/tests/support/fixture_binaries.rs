@@ -1,14 +1,14 @@
 use serde_json::Value;
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
-pub(super) struct FixtureBinaries {
+pub(crate) struct FixtureBinaries {
     // Shared by several test targets; not every target starts the CLI.
     #[allow(dead_code)]
-    pub(super) cli: PathBuf,
-    pub(super) flow_codex: PathBuf,
+    pub(crate) cli: PathBuf,
+    pub(crate) flow_codex: PathBuf,
 }
 
-pub(super) fn binaries() -> &'static FixtureBinaries {
+pub(crate) fn binaries() -> &'static FixtureBinaries {
     static BINARIES: OnceLock<FixtureBinaries> = OnceLock::new();
     BINARIES.get_or_init(|| {
         if let Some(file) = std::env::var_os("ZODCHI_TEST_BINARIES") {

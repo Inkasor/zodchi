@@ -2,8 +2,7 @@ use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 use zodchi_core::util::sha256_hex;
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 
 use harness::{git, Out, Scenario, Template};
 

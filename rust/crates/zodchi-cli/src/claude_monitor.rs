@@ -36,7 +36,9 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         let cwd = host.cwd().to_owned();
         let result = monitor.tick(
             || {
-                let authorized = authorize_binding(&home, &session, &cwd, || host.authorize());
+                let authorized = authorize_binding(&home, &session, &cwd, || {
+                    host.authorize() && host.session() == session
+                });
                 binding_failed |= !authorized;
                 authorized
             },

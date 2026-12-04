@@ -7,10 +7,8 @@ use zodchi_flow_code_package::CUT_EXIT;
 use zodchi_flow_engine::{args, verify::CONFIG};
 
 #[allow(dead_code, clippy::duplicate_mod)]
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
-#[path = "support/harness.rs"]
-mod harness;
+use crate::fixture_binaries;
+use crate::harness;
 
 // `fixture_binaries` builds the fixture programs from the checkout of its parent module.
 fn checkout() -> &'static Path {

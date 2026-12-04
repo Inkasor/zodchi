@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { browserShardCount, ciShardPlan, loadCoverage, loadDurations, parseJobs, phasePlan, phaseShardLabel, runE2e, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
+import { browserShardCount, ciShardPlan, loadCoverage, loadDurations, parseJobs, phasePlan, phaseShardLabel, runE2e, scenarioSummary, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
 
 const skip = { mode: "skip", scenarios: [] };
 const full = { mode: "full", scenarios: [] };
@@ -421,6 +421,7 @@ test("full CI shards run the complete union once and keep browser shards first",
   assert.equal(trace.commands[0].stdout, "zs_<redacted>");
   assert.equal(trace.commands[0].stdoutBytes, undefined);
   assert.deepEqual(trace.assertions, [{ name: "stub", passed: true }]);
+  assert.ok(Number.isInteger(trace.elapsedMs) && trace.elapsedMs >= 0);
 
   const plan = selected(browserCase, retired, migrating, retired);
   for (const i of shardDirs.keys()) {
@@ -441,8 +442,43 @@ test("selected routing uses only the requested names and never invokes an empty 
   stubs.settings.node = [];
   assert.equal(await stubs.run(selected(retired)), 0);
   assert.deepEqual(stubs.calls().map(({ kind, names }) => [kind, names.sort()]), [
-    ["node", [migrating, addition]], ["rust", [retired]], ["rust", [retired]], ["node", [migrating]], ["rust", [retired]],
+    ["node", [migrating]], ["node", [addition]], ["rust", [retired]], ["rust", [retired]], ["node", [migrating]], ["rust", [retired]],
   ]);
+});
+
+test("scenario result lines and slowest summary include elapsed seconds", async t => {
+  const stubs = stubRunners(t);
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => lines.push(args.join(" "));
+  try {
+    stubs.settings.codes = { [migrating]: 2 };
+    assert.equal(await stubs.run(selected(retired, migrating, addition)), 2);
+  } finally {
+    console.log = original;
+  }
+  assert.match(lines.join("\n"), new RegExp(`Rust ${retired}: exit 0 in \\d+\\.\\d s`));
+  assert.match(lines.join("\n"), new RegExp(`Node ${migrating}: exit 2 in \\d+\\.\\d s`));
+  const summary = lines.find(line => line.startsWith("Scenario summary:"));
+  assert.match(summary, /^Scenario summary: 3 scenarios, total \d+\.\d s; slowest: /);
+  const entries = summary.split("slowest: ")[1].split(", ");
+  assert.equal(entries.length, 3);
+  assert.deepEqual(entries.map(entry => entry.split(" ")[0]).sort(), [retired, migrating, addition].sort());
+  const seconds = entries.map(entry => Number(entry.split(" ")[1]));
+  assert.deepEqual(seconds, [...seconds].sort((a, b) => b - a));
+});
+
+test("blocked Node scenario without a trace keeps the blocked status", async t => {
+  const stubs = stubRunners(t);
+  stubs.settings.codes = { [migrating]: 2 };
+  stubs.settings.missingTrace = migrating;
+  assert.equal(await stubs.run(selected(migrating, addition)), 2);
+});
+
+test("summary totals all scenarios and lists only the five slowest in order", () => {
+  const timings = [3, 6, 1, 5, 2, 4].map(value => ({ name: `case-${value}`, elapsedMs: value * 1000 }));
+  assert.equal(scenarioSummary(timings),
+    "Scenario summary: 6 scenarios, total 21.0 s; slowest: case-6 6.0 s, case-5 5.0 s, case-4 4.0 s, case-3 3.0 s, case-2 2.0 s");
 });
 
 test("the host lifetime opt-in reaches only Windows Rust scenario invocations", async t => {
@@ -531,7 +567,7 @@ test("a Rust-only manifest checks both directions and never invokes the Node reg
   await assert.rejects(stubs.run(full), /unmapped is missing from the coverage manifest/);
 });
 
-test("single Rust recording preserves the native receipt bytes at the requested path", async t => {
+test("single Rust recording preserves native receipt fields at the requested path", async t => {
   const stubs = stubRunners(t);
   const record = path.join(stubs.dir, "raw record.json");
   const scratchRoot = fs.mkdtempSync(path.join(stubs.dir, "world-"));
@@ -539,6 +575,7 @@ test("single Rust recording preserves the native receipt bytes at the requested 
   const receipt = JSON.parse(fs.readFileSync(record));
   assert.equal(receipt.scenario, retired);
   assert.deepEqual(receipt.commands[0].stdoutBytes, [1]);
+  assert.ok(Number.isInteger(receipt.elapsedMs) && receipt.elapsedMs >= 0);
   await assert.rejects(stubs.run(full, {}, { record, scratchRoot }), /requires one selected scenario/);
 });
 

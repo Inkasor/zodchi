@@ -537,8 +537,14 @@ pub(crate) fn list_output(args: &[String], text: Option<&mut Option<String>>) ->
             .map(|(_, id, ..)| id.clone())
             .collect::<Vec<_>>(),
     );
+    let (stamp, printed_at) = control::current_printed_at();
+    for (_, _, row, _) in &mut rows {
+        row["printedAt"] = printed_at.clone();
+    }
     if let Some(text) = text {
-        *text = Some(
+        *text = Some(format!(
+            "{}\n{}",
+            stamp,
             rows.iter()
                 .map(|(_, _, row, line)| {
                     line.clone().unwrap_or_else(|| {
@@ -548,8 +554,8 @@ pub(crate) fn list_output(args: &[String], text: Option<&mut Option<String>>) ->
                     })
                 })
                 .collect::<Vec<_>>()
-                .join("\n"),
-        );
+                .join("\n")
+        ));
     }
     Ok(Exit {
         code: 0,

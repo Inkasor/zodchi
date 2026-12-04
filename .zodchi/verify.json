@@ -411,8 +411,13 @@
         ],
         "rust/crates/zodchi-flow/": [
           {
+            "id": "flow.lib",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib",
+            "timeoutSec": 600
+          },
+          {
             "id": "flow.unit",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --tests",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test flow -- project_level_launch:: round_limit_project_level:: tests_first_replay:: scenario_retention:: template_git_maintenance:: owner_scope_prompt::",
             "timeoutSec": 600
           }
         ],
@@ -426,7 +431,7 @@
         "rust/crates/zodchi-flow-code-package/": [
           {
             "id": "flow.approved-package-batch-landing",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --tests",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test flow -- approved_package_batch_landing::",
             "timeoutSec": 600
           },
           {
@@ -436,7 +441,12 @@
           },
           {
             "id": "flow.repair-scenarios",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --tests",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test flow -- round_limit_owner:: named_loop_checks:: check_timeout_owner:: named_review_gap:: writer_draft_checks:: rust_test_check_gate::",
+            "timeoutSec": 600
+          },
+          {
+            "id": "flow.review-repair",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test review_repair_gate --test review_repair_public",
             "timeoutSec": 600
           }
         ],
@@ -455,7 +465,7 @@
           },
           {
             "id": "package.turn-selection",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --tests",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test package_turn_selection",
             "timeoutSec": 600
           },
           {

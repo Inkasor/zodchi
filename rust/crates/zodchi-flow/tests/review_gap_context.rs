@@ -2,8 +2,7 @@ use serde_json::{json, Value};
 use std::{fs, path::Path};
 use zodchi_core::job::LIMIT_PROMPT;
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{git, Out, Scenario, Template};
 
 const LIMIT: usize = LIMIT_PROMPT / 2;

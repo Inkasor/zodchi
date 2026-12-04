@@ -4,8 +4,7 @@ use serde_json::{json, Value};
 use std::{fs, path::Path};
 use zodchi_flow_engine::verify::levels::{pre_review::select_pre_review, Policy};
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{Scenario, Template};
 
 fn check(id: &str, cmd: &str, timeout_sec: u64) -> Value {

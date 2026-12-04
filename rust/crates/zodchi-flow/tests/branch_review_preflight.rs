@@ -9,15 +9,13 @@ use zodchi_flow_branch_review::{
 };
 use zodchi_flow_engine::models::CLAUDE_ENTRY;
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{Scenario, Template};
 
 // The shared harness has no environment override for the one missing-Bash invocation,
 // so this file loads the fixture module a second time, next to the harness that owns it.
 #[allow(dead_code, clippy::duplicate_mod)]
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 // `fixture_binaries` builds the fixture programs from the checkout of its parent module.
 fn checkout() -> &'static Path {

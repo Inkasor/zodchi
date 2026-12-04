@@ -36,8 +36,9 @@ function Check-Tree($file) {
 foreach ($tree in (ConvertFrom-Json -InputObject $env:ZODCHI_PAIR_CLEANUP_TREES)) { Check-Tree $tree }
 `], {
     env: { ...process.env, ZODCHI_PAIR_CLEANUP_PATHS: JSON.stringify(paths), ZODCHI_PAIR_CLEANUP_TREES: JSON.stringify(trees) },
-    encoding: 'utf8', windowsHide: true, timeout: 10000,
+    encoding: 'utf8', windowsHide: true, timeout: 60000,
   });
+  if (result.error?.code === 'ETIMEDOUT') throw new Error('reparse point check timed out after 60 s');
   if (result.status !== 0) throw new Error(result.error?.message || result.stderr?.trim() || 'reparse point check failed');
 }
 

@@ -21,6 +21,8 @@ pub(crate) struct HostBinding {
     ancestry: Vec<ProcessIdentity>,
     pinned: Option<ProcessIdentity>,
     program: PathBuf,
+    #[cfg(test)]
+    fixture: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
 }
 
 impl HostBinding {
@@ -52,12 +54,17 @@ impl HostBinding {
         if programs.any(|path| path != program) {
             return None;
         }
+        let pinned = *ancestry
+            .iter()
+            .find(|identity| executable(identity.pid).as_ref() == Some(&program))?;
         Some(Self {
             session,
             cwd,
             ancestry,
-            pinned: None,
+            pinned: Some(pinned),
             program,
+            #[cfg(test)]
+            fixture: None,
         })
     }
 
@@ -70,6 +77,13 @@ impl HostBinding {
     }
 
     pub(crate) fn authorize(&mut self) -> bool {
+        #[cfg(test)]
+        if let Some(fixture) = self.fixture.clone() {
+            let records = fixture.lock().unwrap();
+            let current = self.ancestry.clone();
+            let program = self.program.clone();
+            return self.authorize_records(&records, &current, |_| Some(program.clone()));
+        }
         let Some(current) = ancestors() else {
             return false;
         };
@@ -85,6 +99,56 @@ impl HostBinding {
         else {
             return false;
         };
+        if !self.alive() {
+            return false;
+        }
+        self.authorize_records(records, &current, executable) && self.alive()
+    }
+
+    fn authorize_records(
+        &mut self,
+        records: &[Value],
+        current: &[ProcessIdentity],
+        executable_for: impl Fn(u32) -> Option<PathBuf>,
+    ) -> bool {
+        let Some((found, session)) = self.match_records(records, current, &executable_for) else {
+            return false;
+        };
+        if executable_for(found.pid).as_ref() != Some(&self.program) {
+            return false;
+        }
+        self.pinned = Some(found);
+        self.session = session;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        cwd: PathBuf,
+        records: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) -> Self {
+        let pinned = ProcessIdentity {
+            pid: 11,
+            parent: 0,
+            start: 50,
+            epoch: 100,
+        };
+        Self {
+            session: "conversation-a".into(),
+            program: cwd.join("claude"),
+            cwd,
+            ancestry: vec![pinned],
+            pinned: Some(pinned),
+            fixture: Some(records),
+        }
+    }
+
+    fn match_records(
+        &self,
+        records: &[Value],
+        current: &[ProcessIdentity],
+        executable_for: impl Fn(u32) -> Option<PathBuf>,
+    ) -> Option<(ProcessIdentity, String)> {
         let mut matches = Vec::new();
         for record in records {
             let Some(pid) = record
@@ -98,12 +162,17 @@ impl HostBinding {
             let Some(identity) = current.iter().find(|item| item.pid == pid) else {
                 continue;
             };
-            if executable(pid).as_ref() != Some(&self.program) {
+            if self.pinned != Some(*identity) || executable_for(pid).as_ref() != Some(&self.program)
+            {
                 continue;
             }
-            if record.get("sessionId").and_then(Value::as_str) != Some(self.session.as_str()) {
+            let Some(session) = record
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
-            }
+            };
             let Some(path) = record
                 .get("cwd")
                 .and_then(Value::as_str)
@@ -120,20 +189,12 @@ impl HostBinding {
             if identity.epoch.abs_diff(start) > 2 {
                 continue;
             }
-            matches.push(*identity);
+            matches.push((*identity, session.to_owned()));
         }
         if matches.len() != 1 {
-            return false;
+            return None;
         }
-        let found = matches[0];
-        if !self.alive() || executable(found.pid).as_ref() != Some(&self.program) {
-            return false;
-        }
-        if self.pinned.is_some_and(|pinned| pinned != found) {
-            return false;
-        }
-        self.pinned = Some(found);
-        true
+        matches.pop()
     }
 
     pub(crate) fn cwd(&self) -> &std::path::Path {
@@ -434,4 +495,50 @@ fn is_claude(pid: u32) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resumed_session_belongs_only_to_pinned_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let pinned = ProcessIdentity {
+            pid: 11,
+            parent: 0,
+            start: 50,
+            epoch: 100,
+        };
+        let other = ProcessIdentity {
+            pid: 12,
+            parent: 0,
+            start: 51,
+            epoch: 100,
+        };
+        let program = cwd.join("claude");
+        let host = HostBinding {
+            session: "conversation-a".into(),
+            cwd: cwd.clone(),
+            ancestry: vec![pinned, other],
+            pinned: Some(pinned),
+            program: program.clone(),
+            fixture: None,
+        };
+        let record =
+            |pid| json!({"pid": pid, "sessionId": "conversation-b", "cwd": cwd, "startedAt": 100});
+        let resolve = |_| Some(program.clone());
+        let found = host
+            .match_records(&[record(11)], &host.ancestry, resolve)
+            .unwrap();
+        assert_eq!(found, (pinned, "conversation-b".to_owned()));
+        assert!(host
+            .match_records(&[record(12)], &host.ancestry, resolve)
+            .is_none());
+        assert!(host
+            .match_records(&[record(11), record(11)], &host.ancestry, resolve)
+            .is_none());
+    }
 }

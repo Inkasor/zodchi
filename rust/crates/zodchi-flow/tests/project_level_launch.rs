@@ -2,8 +2,7 @@ use serde_json::{json, Value};
 use std::{fs, path::Path};
 use zodchi_flow_engine::journal::{read_project_level, with_project_level, Journal, ProjectLevel};
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{Scenario, Template};
 
 fn seed(repo: &Path) {

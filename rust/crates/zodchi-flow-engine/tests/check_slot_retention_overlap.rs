@@ -321,7 +321,7 @@ fn relative_nonexistent_selections_use_the_startup_directory() {
         .args([
             "--ignored",
             "--exact",
-            "relative_overlap_child",
+            "check_slot_retention_overlap::relative_overlap_child",
             "--nocapture",
         ])
         .output()

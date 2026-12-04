@@ -4,8 +4,7 @@ use serde_json::{json, Value};
 use std::{fs, path::Path};
 use zodchi_flow_code_package::{check_fix_decision, CheckFixAction, CheckFixReply};
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{Scenario, Template};
 
 fn private_key_boundary(which: &str) -> String {

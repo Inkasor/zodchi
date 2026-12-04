@@ -302,16 +302,23 @@ pub fn safety_block(events: &[Value]) -> Option<Value> {
     })
 }
 
+pub type JournalDetailsHook = fn(&Journal, &Value, &[Value], &mut Value);
+
 /// Optional workflow projections applied at the same points as the common status fields.
 #[derive(Default)]
 pub struct StatusHooks {
     pub check_result: Option<fn(&Value, Value) -> Value>,
     pub details: Option<fn(&Value, &[Value], &mut Value)>,
+    pub journal_details: Option<JournalDetailsHook>,
     pub stop_details: Option<fn(&Value, &Value, &mut Value)>,
 }
 
 pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
-    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    status_at(&Config::new(None)?.home, id, hooks)
+}
+
+pub fn status_at(home: &Path, id: &str, hooks: StatusHooks) -> Result<Exit> {
+    let (journal, run) = Journal::open(home, id)?;
     // The finished event precedes the completion receipt. Sample worker state first
     // so that a completion receipt cannot be paired with a pre-finish snapshot.
     let active = journal.active();
@@ -347,6 +354,9 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     }
     if let Some(details) = hooks.details {
         details(&run, &events, &mut result);
+    }
+    if let Some(details) = hooks.journal_details {
+        details(&journal, &run, &events, &mut result);
     }
     if let Some(block) = safety_block(&events) {
         result["safetyBlock"] = block;

@@ -325,16 +325,34 @@ if (fs.existsSync(policyFile)) {
     }
     return selection.broad || !selection.targeted || selection.tests.some(pattern => pattern.test(target));
   };
+  const crates = new Map();
   for (const file of tracked) {
     const rel = path.relative(ROOT, file).replace(/\\/g, "/");
+    const manifestMatch = rel.match(/^(rust\/crates\/[^/]+)\/Cargo\.toml$/);
+    if (manifestMatch && !crates.has(manifestMatch[1])) crates.set(manifestMatch[1], []);
     const match = rel.match(/^(rust\/crates\/[^/]+)\/tests\/([^/]+)(?:\.rs|\/main\.rs)$/);
     if (!match) continue;
-    const manifest = path.join(ROOT, match[1], "Cargo.toml");
+    if (!crates.has(match[1])) crates.set(match[1], []);
+    crates.get(match[1]).push({ file, target: match[2] });
+  }
+  for (const [crate, discovered] of crates) {
+    const manifest = path.join(ROOT, crate, "Cargo.toml");
     if (!fs.existsSync(manifest)) continue;
     const text = fs.readFileSync(manifest, "utf8");
-    const name = text.match(/\[package\][\s\S]*?^name\s*=\s*["']([^"']+)["']/m)?.[1];
+    const packageSection = text.match(/^[ \t]*\[package\][ \t]*(?:#.*)?\r?$([\s\S]*?)(?=^[ \t]*\[|$(?![\s\S]))/m)?.[1] || "";
+    const name = packageSection.match(/^[ \t]*name\s*=\s*["']([^"']+)["']/m)?.[1];
+    const auto = !/^[ \t]*autotests\s*=\s*false\s*(?:#.*)?$/m.test(packageSection);
+    const targets = new Map(auto ? discovered.map(({ file, target }) => [target, file]) : []);
+    for (const section of text.split(/^[ \t]*\[\[test\]\][ \t]*(?:#.*)?\r?$/m).slice(1)) {
+      const body = section.split(/^[ \t]*\[/m)[0];
+      const target = body.match(/^[ \t]*name\s*=\s*["']([^"']+)["']/m)?.[1];
+      const targetPath = body.match(/^[ \t]*path\s*=\s*["']([^"']+)["']/m)?.[1];
+      if (target) targets.set(target, targetPath ? path.join(ROOT, crate, targetPath) : path.join(ROOT, crate, "tests", `${target}.rs`));
+    }
     const memberManifest = fs.realpathSync.native(manifest);
-    if (name && !validCommands.some(cmd => runsTarget(cmd, name, match[2], memberManifest))) bad(file, "Cargo integration target has no verification command that runs it");
+    for (const [target, file] of targets) {
+      if (name && !validCommands.some(cmd => runsTarget(cmd, name, target, memberManifest))) bad(file, "Cargo integration target has no verification command that runs it");
+    }
   }
 }
 

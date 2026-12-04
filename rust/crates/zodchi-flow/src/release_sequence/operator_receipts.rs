@@ -5,6 +5,16 @@ pub(crate) fn status(run: &Value, events: &[Value], out: &mut Value) {
     out["releaseSummary"] = operator_summary(run, events.iter());
 }
 
+pub(crate) fn status_with_journal(
+    journal: &Journal,
+    run: &Value,
+    events: &[Value],
+    out: &mut Value,
+) {
+    status(run, events, out);
+    add_linux_attachment_to_status(journal, out);
+}
+
 pub(super) fn status_details(run: &Value, events: &[Value], out: &mut Value) {
     for key in ["repository", "releaseVersion", "head", "base"] {
         out[key] = run[key].clone();

@@ -1,5 +1,49 @@
 use super::*;
 
+pub(crate) fn printed_at(
+    instant: time::OffsetDateTime,
+    offset: Option<time::UtcOffset>,
+) -> (String, Value) {
+    let utc = instant.to_offset(time::UtcOffset::UTC);
+    let format = &time::format_description::well_known::Rfc3339;
+    let utc_text = utc
+        .format(format)
+        .expect("current UTC time is RFC3339 representable");
+    let utc_clock = format!("{:02}:{:02} UTC", utc.hour(), utc.minute());
+    let local_formatted = offset.and_then(|offset| {
+        let local = instant.to_offset(offset);
+        local
+            .format(format)
+            .ok()
+            .map(|formatted| (offset, local, formatted))
+    });
+    let (line, local) = if let Some((offset, local, formatted)) = local_formatted {
+        let seconds = offset.whole_seconds();
+        let sign = if seconds < 0 { '-' } else { '+' };
+        let magnitude = seconds.unsigned_abs();
+        (
+            format!(
+                "at {:02}:{:02} local (UTC{}{:02}:{:02}) · {}",
+                local.hour(),
+                local.minute(),
+                sign,
+                magnitude / 3600,
+                magnitude / 60 % 60,
+                utc_clock
+            ),
+            Some(formatted),
+        )
+    } else {
+        (format!("at {utc_clock}"), None)
+    };
+    (line, json!({ "utc": utc_text, "local": local }))
+}
+
+pub(crate) fn current_printed_at() -> (String, Value) {
+    let now = time::OffsetDateTime::now_utc();
+    printed_at(now, time::UtcOffset::local_offset_at(now).ok())
+}
+
 pub fn status(id: &str) -> Result<Exit> {
     let mut exit = journal::status(id, registry::status_hooks())?;
     crate::runs::discard_stale_receipt(id, &mut exit.result)?;
@@ -297,7 +341,26 @@ pub(super) fn render_stop(text: &mut String, stop: &Value) {
 }
 
 pub(crate) fn render_run(row: &Value) -> String {
-    let mut text = run_line(row);
+    let stamp = row["printedAt"]["utc"]
+        .as_str()
+        .and_then(|utc| {
+            let instant =
+                time::OffsetDateTime::parse(utc, &time::format_description::well_known::Rfc3339)
+                    .ok()?;
+            let offset = row["printedAt"]["local"]
+                .as_str()
+                .and_then(|local| {
+                    time::OffsetDateTime::parse(
+                        local,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()
+                })
+                .map(|local| local.offset());
+            Some(printed_at(instant, offset).0)
+        })
+        .unwrap_or_else(|| current_printed_at().0);
+    let mut text = format!("{stamp}\n{}", run_line(row));
     render_questions(&mut text, row);
     render_stop(&mut text, &row["stop"]);
     let finish = &row["finish"];

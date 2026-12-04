@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "zodchi-flow-engine"
 description = "Shared journal, execution and verification services for Zodchi workflows"
 version.workspace = true
@@ -23,3 +24,7 @@ gix = { version = "=0.91.0", default-features = false, features = ["sha1", "revi
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "engine"
+path = "tests/engine/main.rs"

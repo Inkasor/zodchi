@@ -5,8 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{Scenario, Template};
 
 #[path = "../../zodchi-flow-code-package/src/code_package/automatic_context_selection.rs"]

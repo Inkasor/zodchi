@@ -21,8 +21,8 @@ use zodchi_core::{
 use zodchi_flow_engine::verify::{self, release::Target};
 
 mod operator_receipts;
+pub(crate) use operator_receipts::status_with_journal;
 use operator_receipts::*;
-pub(crate) use operator_receipts::{add_linux_attachment_to_status, status};
 
 pub(crate) const NAME: &str = "release-sequence";
 pub(crate) const VERSION: &str = "1";
@@ -1807,6 +1807,7 @@ impl Adapter for Native<'_> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use zodchi_flow_engine::journal;
     include!("release_sequence_operator_tests.rs");
 
     const BASE: &str = "1111111111111111111111111111111111111111";

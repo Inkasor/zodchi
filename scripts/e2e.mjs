@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -18,9 +19,9 @@ Run the native E2E suite, or only the named scenarios.
   --bin-dir DIR         Use a separate candidate directory with --no-build
   --out DIR             Store traces in a new run directory under DIR
                         (default: .agent-tmp/e2e-traces)
-  --jobs 1-8            Parallel shards (default: 1)
+  --jobs 1-8            Parallel shards (default: automatic; ZODCHI_E2E_JOBS overrides)
   --keep                Keep native scratch directories after a pass
-  --record FILE         Save the raw native receipt for one scenario with --jobs 1
+  --record FILE         Save the raw native receipt for one scenario (implies one job)
   --scratch-root DIR    With --record, use this existing empty scratch directory
   -h, --help            Show this message`;
 
@@ -93,13 +94,14 @@ async function main() {
   if (!/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(profile)) throw new Error("--cargo-profile requires a Cargo profile name");
   const buildProfile = profile === "check" || profile === "debug" ? "dev" : profile;
   const cargoDir = ["dev", "test"].includes(buildProfile) ? "debug" : buildProfile === "bench" ? "release" : buildProfile;
-  const jobs = parseJobs(values.jobs);
+  const jobs = values.record ? 1 : parseJobs(values.jobs ?? process.env.ZODCHI_E2E_JOBS ?? String(Math.min(4, Math.max(1, Math.floor(os.availableParallelism() / 2)))));
+  console.log(`Jobs: ${jobs}`);
   const noBuild = values["no-build"];
   const customBinDir = values["bin-dir"];
   if (customBinDir && !noBuild) throw new Error("--bin-dir requires --no-build");
   if (values["scratch-root"] && !values.record) throw new Error("--scratch-root requires --record");
-  if (values.record && (positionals.length !== 1 || jobs !== 1)) {
-    throw new Error("--record requires a single scenario and --jobs 1");
+  if (values.record && positionals.length !== 1) {
+    throw new Error("--record requires a single scenario");
   }
 
   const record = values.record && path.resolve(values.record);

@@ -12,7 +12,7 @@ use self::owner_questions::*;
 #[cfg(test)]
 use self::reporting::*;
 pub(crate) use self::reporting::{
-    describe_handoff, describe_run, render_handoff, render_run, run_line,
+    current_printed_at, describe_handoff, describe_run, render_handoff, render_run, run_line,
 };
 pub use self::reporting::{handoff, status};
 pub(crate) use self::reporting::{
@@ -47,6 +47,23 @@ use zodchi_core::{
 #[cfg(test)]
 mod rendering_tests {
     use super::*;
+
+    #[test]
+    fn printed_at_formats_local_and_unknown_offsets() {
+        let instant = time::OffsetDateTime::parse(
+            "2026-12-04T04:44:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let offset = time::UtcOffset::from_hms(1, 0, 0).unwrap();
+        let (text, row) = printed_at(instant, Some(offset));
+        assert_eq!(text, "at 05:44 local (UTC+01:00) · 04:44 UTC");
+        assert_eq!(row["utc"], "2026-12-04T04:44:00Z");
+        assert_eq!(row["local"], "2026-12-04T05:44:00+01:00");
+        let (text, row) = printed_at(instant, None);
+        assert_eq!(text, "at 04:44 UTC");
+        assert!(row["local"].is_null());
+    }
 
     #[test]
     fn empty_form_flags_receive_default_decision_flags_in_json_and_text() {

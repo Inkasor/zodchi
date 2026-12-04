@@ -50,13 +50,37 @@ pub(crate) fn run() -> Result<()> {
             }
         }
     });
-    let (requests, incoming) = mpsc::sync_channel::<Value>(32);
-    let worker_binding = binding.clone();
+    let (requests, incoming) = mpsc::sync_channel::<(Value, Option<LiveBinding>)>(32);
+    let mut lease = endpoint._lease.take().expect("endpoint lease");
+    let mut lease_dir = binding.dir.clone();
     let worker_out = out.clone();
     let worker = thread::spawn(move || {
         let mut native = Native;
-        for request in incoming {
-            let reply = match protocol::tool_call(&worker_binding, &request, &mut native) {
+        for (request, accepted) in incoming {
+            let current = accepted
+                .as_ref()
+                .filter(|binding| binding.validate().is_ok());
+            let ready = current.is_some_and(|binding| {
+                if binding.dir != lease_dir {
+                    match binding.lease() {
+                        Ok(next) => {
+                            lease = next;
+                            lease_dir = binding.dir.clone();
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                true
+            });
+            let reply = match current.filter(|_| ready) {
+                Some(binding) => protocol::tool_call(binding, &request, &mut native),
+                None => protocol::ToolReply::Denied(
+                    json!({"jsonrpc":"2.0", "id":request["id"], "result":{
+                        "isError":true, "content":[{"type":"text", "text":"Conversation unavailable. This tool call was denied before execution."}]
+                    }}),
+                ),
+            };
+            let reply = match reply {
                 protocol::ToolReply::Denied(frame) => Output::Control(frame),
                 protocol::ToolReply::Owner(frame) => Output::Tool(frame),
             };
@@ -64,6 +88,7 @@ pub(crate) fn run() -> Result<()> {
                 break;
             }
         }
+        drop(lease);
     });
     let input = read_requests(&mut endpoint, &requests, &out);
     drop(requests);
@@ -85,7 +110,7 @@ pub(crate) fn run() -> Result<()> {
 
 fn read_requests(
     endpoint: &mut Endpoint,
-    requests: &mpsc::SyncSender<Value>,
+    requests: &mpsc::SyncSender<(Value, Option<LiveBinding>)>,
     out: &mpsc::SyncSender<Output>,
 ) -> io::Result<()> {
     let mut native = Native;
@@ -96,8 +121,8 @@ fn read_requests(
                 && endpoint.initialized
                 && request.get("id").is_some()
             {
-                if let Err(error) = requests.try_send(request) {
-                    let request = match error {
+                if let Err(error) = requests.try_send((request, endpoint.binding.current().ok())) {
+                    let (request, _) = match error {
                         mpsc::TrySendError::Full(request)
                         | mpsc::TrySendError::Disconnected(request) => request,
                     };

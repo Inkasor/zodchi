@@ -37,8 +37,7 @@ fn baseline() -> Value {
     serde_json::from_str(include_str!("fixtures/pre_split/journals.json")).unwrap()
 }
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 use fixture_binaries::binaries;
 
 struct World {

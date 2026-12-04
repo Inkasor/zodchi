@@ -368,15 +368,28 @@ function runChild([program, ...prefix], args, env = process.env, stdio = "inheri
   });
 }
 
-async function runNodeShard(names, out, { node, binDir }) {
+async function runNodeShard(names, out, { node, binDir, timings }) {
   if (!names.length) return 0;
   for (const name of names) fs.rmSync(path.join(out, `${name}.log`), { force: true });
-  const { status: code, error } = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, ...names]);
-  if (error) console.error(shortDiagnostic(redact(error)));
-  if (code !== 0) return code;
-  const missing = names.filter(name => !fs.existsSync(path.join(out, `${name}.log`)));
+  const codes = [];
+  const missing = [];
+  for (const name of names) {
+    const start = performance.now();
+    const result = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, name]);
+    const elapsedMs = Math.round(performance.now() - start);
+    timings.push({ name, elapsedMs });
+    console.log(`Node ${name}: exit ${result.exitCode ?? result.signal ?? "unavailable"} in ${(elapsedMs / 1000).toFixed(1)} s`);
+    if (result.error) console.error(shortDiagnostic(redact(result.error)));
+    codes.push(result.status);
+    if (result.status === 0 && !fs.existsSync(path.join(out, `${name}.log`))) missing.push(name);
+  }
   if (missing.length) console.error(`Missing Node traces: ${missing.join(", ")}`);
-  return missing.length ? 1 : 0;
+  return combinedStatus([...codes, ...(missing.length ? [1] : [])]);
+}
+
+export function scenarioSummary(timings) {
+  const slowest = [...timings].sort((a, b) => b.elapsedMs - a.elapsedMs).slice(0, 5);
+  return `Scenario summary: ${timings.length} scenarios, total ${(timings.reduce((sum, item) => sum + item.elapsedMs, 0) / 1000).toFixed(1)} s; slowest: ${slowest.map(item => `${item.name} ${(item.elapsedMs / 1000).toFixed(1)} s`).join(", ")}`;
 }
 
 const homePaths = [os.homedir(), process.env.HOME, process.env.USERPROFILE].filter(home => home && home.length > 3);
@@ -425,7 +438,7 @@ function expectedPlatformSkip(name, record) {
   ].includes(record.skip);
 }
 
-function publishRustTrace(name, raw, trace, code) {
+function publishRustTrace(name, raw, trace, code, elapsedMs) {
   const receipt = path.join(raw, `${name}.json`);
   if (!fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory() ||
       !fs.lstatSync(receipt, { throwIfNoEntry: false })?.isFile()) {
@@ -445,6 +458,7 @@ function publishRustTrace(name, raw, trace, code) {
   }
   // Keep raw byte arrays and input snapshots for the local parity oracle.
   const rawFields = new Set(["stdoutBytes", "stderrBytes", "inputBytes", "waveInputs"]);
+  record.elapsedMs = elapsedMs;
   const sanitized = JSON.stringify(record, (key, value) => {
     if (rawFields.has(key)) return undefined;
     return typeof value === "string" ? redact(value) : value;
@@ -558,7 +572,7 @@ const standardUserCases = new Set([
   "flow-ops-script-no-repair-on-tools", "flow-ops-script-recovery",
 ]);
 
-async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot, hostOwnsFlowWorkers, ordinaryNativeScratch = false }) {
+async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot, hostOwnsFlowWorkers, timings, ordinaryNativeScratch = false }) {
   const raw = path.join(scratch, name, "out");
   const world = scratchRoot || path.join(scratch, name, "world");
   const trace = path.join(out, `${name}.json`);
@@ -581,6 +595,7 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
         env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS = "1";
       }
       const handles = ["inherit", stdout, stderr];
+      const start = performance.now();
       if (process.platform === "win32" && hostOwnsFlowWorkers &&
           env.CI_E2E_WINDOWS_STANDARD_USER === "1" && standardUserCases.has(name)) {
         result = await runChild(["pwsh"], ["-NoProfile", "-NonInteractive", "-File",
@@ -590,6 +605,8 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
         result = await runChild(rust, ["--bin-dir", binDir, "--out", raw, "--scratch-root", world, name],
           env, handles);
       }
+      result.elapsedMs = Math.round(performance.now() - start);
+      timings.push({ name, elapsedMs: result.elapsedMs });
     } finally {
       fs.closeSync(stderr);
     }
@@ -600,11 +617,15 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
   const { status: code } = result;
   let receiptError = null;
   try {
-    publishRustTrace(name, raw, trace, code);
+    publishRustTrace(name, raw, trace, code, result.elapsedMs);
     if (ordinaryNativeScratch) {
       try { syncNativeTrace(trace); } catch { throw new Error("could not sync native trace"); }
     }
-    if (record) fs.copyFileSync(path.join(raw, name + ".json"), record);
+    if (record) {
+      const nativeRecord = JSON.parse(fs.readFileSync(path.join(raw, name + ".json"), "utf8"));
+      nativeRecord.elapsedMs = result.elapsedMs;
+      fs.writeFileSync(record, JSON.stringify(nativeRecord, null, 2) + "\n");
+    }
   } catch (error) {
     receiptError = shortDiagnostic(redact(error.message));
   }
@@ -616,7 +637,7 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
       if (ordinaryNativeScratch) console.error(`Retained native scratch: ${scratch}`);
     }
   }
-  console.log(`Rust ${name}: exit ${result.exitCode ?? result.signal ?? "unavailable"}`);
+  console.log(`Rust ${name}: exit ${result.exitCode ?? result.signal ?? "unavailable"} in ${(result.elapsedMs / 1000).toFixed(1)} s`);
   return code === 0 && receiptError !== null ? 1 : code;
 }
 
@@ -715,7 +736,7 @@ async function openNativeScratch([program, ...prefix], names) {
   };
 }
 
-async function runOrdinaryRustShard(names, out, { rust, binDir, hostOwnsFlowWorkers }) {
+async function runOrdinaryRustShard(names, out, { rust, binDir, hostOwnsFlowWorkers, timings }) {
   let owner;
   let runBinDir;
   try {
@@ -734,7 +755,7 @@ async function runOrdinaryRustShard(names, out, { rust, binDir, hostOwnsFlowWork
   for (const [index, name] of names.entries()) {
     try {
       const result = await runRustScenario(name, owner.root, out, rust, runBinDir,
-        { hostOwnsFlowWorkers, ordinaryNativeScratch: true });
+        { hostOwnsFlowWorkers, timings, ordinaryNativeScratch: true });
       results.push(result);
       if (result === 0) completed.push(index);
     } catch {
@@ -763,10 +784,10 @@ async function runOrdinaryRustShard(names, out, { rust, binDir, hostOwnsFlowWork
   return combinedStatus(results);
 }
 
-async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers, ordinaryNativeScratch = false }) {
+async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers, timings, ordinaryNativeScratch = false }) {
   if (!names.length) return 0;
   if (ordinaryNativeScratch && !keep && !record && !scratchRoot) {
-    return runOrdinaryRustShard(names, out, { rust, binDir, hostOwnsFlowWorkers });
+    return runOrdinaryRustShard(names, out, { rust, binDir, hostOwnsFlowWorkers, timings });
   }
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-rust-"));
   let status = 1;
@@ -775,7 +796,7 @@ async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoo
     const runBinDir = stageRustBin(scratch, binDir);
     const results = [];
     for (const name of names) {
-      const result = await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot, hostOwnsFlowWorkers });
+      const result = await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot, hostOwnsFlowWorkers, timings });
       results.push(result);
       if (result === 0 && !keep) removeScratchCopy(path.join(scratch, name));
     }
@@ -814,7 +835,10 @@ export async function runE2e(plan, out, {
   hostOwnsFlowWorkers = false,
   keep = false, record, scratchRoot, ordinaryNativeScratch = false,
 } = {}) {
-  if (plan.mode === "skip") return 0;
+  if (plan.mode === "skip") {
+    console.log("Scenario summary: 0 scenarios, total 0.0 s; slowest: ");
+    return 0;
+  }
   if (!["full", "selected"].includes(plan.mode) || !Array.isArray(plan.scenarios)) {
     throw new Error("Invalid CI e2e plan");
   }
@@ -839,7 +863,11 @@ export async function runE2e(plan, out, {
   const count = shardCount(env.CI_E2E_SHARDS, os.availableParallelism?.() ?? os.cpus().length);
   const seconds = loadDurations();
   const duration = durationLookup(seconds);
-  const runners = { node, rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers, ordinaryNativeScratch };
+  const timings = [];
+  const runners = { node, rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers, ordinaryNativeScratch, timings };
+  const summary = () => {
+    console.log(scenarioSummary(timings));
+  };
   const traces = path.resolve(out);
   const index = env.CI_E2E_SHARD;
   if (index !== undefined) {
@@ -849,7 +877,9 @@ export async function runE2e(plan, out, {
     }
     const shard = ciShardPlan(names, count, seconds, browserCount)[Number(index)];
     console.log(`CI shard ${index}: ${shard.length} scenarios: ${shard.join(", ")}`);
-    return await runShard(shard, path.join(traces, `shard-${index}`), runners, ports);
+    const result = await runShard(shard, path.join(traces, `shard-${index}`), runners, ports);
+    summary();
+    return result;
   }
   const phases = phasePlan(names, count, seconds);
   for (const { number, shards } of phases) for (const [i, shard] of shards.entries()) {
@@ -861,6 +891,7 @@ export async function runE2e(plan, out, {
     results.push(...await Promise.all(shards.map((shard, i) =>
       runShard(shard, path.join(traces, phaseShardLabel(number, i).trace), runners, ports))));
   }
+  summary();
   return combinedStatus(results);
 }
 

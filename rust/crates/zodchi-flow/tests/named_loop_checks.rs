@@ -5,8 +5,7 @@ use zodchi_flow_engine::verify::levels::{
     Policy,
 };
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{Scenario, Template};
 
 const SOURCE: &str = "project.levels.namedChecks";

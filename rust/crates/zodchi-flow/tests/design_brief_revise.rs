@@ -9,8 +9,7 @@ use std::{
 use zodchi_flow_design_brief::{design_review_action, DesignReviewAction as Action};
 use zodchi_flow_engine::checks;
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 // `fixture_binaries` builds the fixture programs from the checkout of its parent module.
 fn checkout() -> &'static Path {

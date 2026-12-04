@@ -4,8 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{Scenario, Template};
 
 const PREFIX: &str = "printf '%s\\n' prefix > retry-prefix";

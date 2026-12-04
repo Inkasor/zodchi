@@ -1,5 +1,4 @@
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 
 use harness::{git, Scenario, Template};
 use std::{fs, path::Path};

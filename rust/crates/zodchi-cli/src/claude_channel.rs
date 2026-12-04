@@ -25,7 +25,7 @@ pub(super) fn provision_original(home: &Path, conversation: &str) -> Result<Live
 
 pub(super) struct Endpoint {
     binding: LiveBinding,
-    _lease: std::fs::File,
+    _lease: Option<std::fs::File>,
     initialized: bool,
     tools_only: bool,
 }
@@ -40,7 +40,7 @@ impl Endpoint {
         let lease = binding.lease()?;
         Ok(Self {
             binding: binding.clone(),
-            _lease: lease,
+            _lease: Some(lease),
             initialized: false,
             tools_only: false,
         })

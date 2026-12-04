@@ -16,8 +16,12 @@ pub(super) fn observe(
         let snapshot = data.view(&journal, live, StageView::Snapshot);
         let approved = read_state(id, snapshot, details, &mut row)?;
         if details && run["workflow"] == crate::release_sequence::NAME {
-            crate::release_sequence::status(&run, snapshot.records, &mut row);
-            crate::release_sequence::add_linux_attachment_to_status(&journal, &mut row);
+            crate::release_sequence::status_with_journal(
+                &journal,
+                &run,
+                snapshot.records,
+                &mut row,
+            );
         }
         if short {
             line = Some(summary_line(id, &run, snapshot, &row));
@@ -79,6 +83,7 @@ pub(super) fn short_status_at(home: &Path, id: &str, handoff: bool) -> Result<Ex
     let data = JournalSnapshot::read(&journal)?;
     let snapshot = data.view(&journal, live, StageView::Snapshot);
     let mut current = stage_batch(id, &run, repair_snapshot(snapshot), None)?.current;
+    current["printedAt"] = control::current_printed_at().1;
     if !snapshot.live
         && !snapshot
             .result

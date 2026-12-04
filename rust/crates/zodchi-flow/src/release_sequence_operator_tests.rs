@@ -283,6 +283,7 @@ fn operator_linux_attachment_is_exact_durable_and_does_not_change_sequence_recor
     let mut fixture = Fixture::new();
     let run = operator_run();
     let rows = operator_rows();
+    fixture.journal.write_value("run.json", &run).unwrap();
     {
         let _lock = fixture.journal.lock().unwrap();
         fixture.journal.load().unwrap();
@@ -347,6 +348,19 @@ fn operator_linux_attachment_is_exact_durable_and_does_not_change_sequence_recor
             exit.result,
             json!({ "status": "attached", "commit": FINAL, "verificationRunId": OP_LINUX_RUN })
         );
+    }
+    let engine_status = journal::status_at(&fixture.home, OP_SEQUENCE_RUN, crate::registry::status_hooks()).unwrap();
+    assert_eq!(engine_status.result["releaseSummary"]["linux"]["state"], "passed");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let native_home = fixture.home.with_file_name(std::ffi::OsString::from_vec(
+            [journal::new_run_id().into_bytes(), vec![0xff]].concat(),
+        ));
+        fs::rename(&fixture.home, &native_home).unwrap();
+        let native_status = journal::status_at(&native_home, OP_SEQUENCE_RUN, crate::registry::status_hooks());
+        fs::rename(&native_home, &fixture.home).unwrap();
+        assert_eq!(native_status.unwrap().result["releaseSummary"]["linux"]["state"], "passed");
     }
     let mut replacement = receipt;
     replacement["runId"] = json!("20260103-000000-00000000");

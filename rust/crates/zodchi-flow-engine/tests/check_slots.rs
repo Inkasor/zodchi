@@ -475,7 +475,7 @@ impl OrphanChild {
     fn spawn(fixture: &Fixture) -> Self {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "check_slot_orphan_process_fixture"])
+            .args(["--exact", "check_slots::check_slot_orphan_process_fixture"])
             .env(ORPHAN_HELPER, "1")
             .current_dir(&fixture.home)
             .stdin(Stdio::piped())

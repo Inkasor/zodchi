@@ -1,8 +1,7 @@
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 use harness::{Scenario, Template};
 
 const LINE: &str = "cargo test --offline --test a --test b selected";

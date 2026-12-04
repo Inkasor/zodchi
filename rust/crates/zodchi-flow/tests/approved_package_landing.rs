@@ -1,5 +1,4 @@
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 
 use harness::{git, Scenario, Template};
 use serde_json::{json, Value};
@@ -161,7 +160,7 @@ impl Fixture {
         child
             .args([
                 "--exact",
-                "checked_out_target_replays_from_a_clean_expected_worktree",
+                "approved_package_landing::checked_out_target_replays_from_a_clean_expected_worktree",
                 "--nocapture",
             ])
             .current_dir(self.scenario.repo())

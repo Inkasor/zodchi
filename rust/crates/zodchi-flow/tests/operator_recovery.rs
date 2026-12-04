@@ -28,7 +28,11 @@ fn operator_command_child() {
 
 fn command(home: &Path, id: &str, mode: &str) -> String {
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "operator_command_child", "--nocapture"])
+        .args([
+            "--exact",
+            "operator_recovery::operator_command_child",
+            "--nocapture",
+        ])
         .env(CHILD, mode)
         .env("ZODCHI_OPERATOR_RECOVERY_ID", id)
         .env("ZODCHI_HOME", home)

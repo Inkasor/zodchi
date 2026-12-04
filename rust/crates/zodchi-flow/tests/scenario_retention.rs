@@ -1,6 +1,5 @@
 //! Scenario directories remain available for diagnosis when the test unwinds.
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 
 use harness::{Scenario, Template};
 use std::{env, fs, path::Path, process::Command};
@@ -29,7 +28,11 @@ fn failing_child() {
 #[test]
 fn failed_drop_preserves_evidence_and_reports_the_directory() {
     let child = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "failing_child", "--nocapture"])
+        .args([
+            "--exact",
+            "scenario_retention::failing_child",
+            "--nocapture",
+        ])
         .env("FLOW_FIXTURE_PANIC_CHILD", "1")
         .output()
         .unwrap();

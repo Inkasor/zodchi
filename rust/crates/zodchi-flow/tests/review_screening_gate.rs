@@ -7,8 +7,7 @@ use std::{
 };
 use zodchi_flow_engine::checks;
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 const FIRST: &str = "// fixture-private-asteroid";
 const SECOND: &str = "// fixture-private-nebula";

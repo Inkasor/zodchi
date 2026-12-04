@@ -17,7 +17,7 @@ use zodchi_flow::journal::new_run_id;
 use zodchi_flow_engine::checks;
 
 #[path = "fixture_binaries.rs"]
-mod fixture_binaries;
+pub(crate) mod fixture_binaries;
 
 fn checkout() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -120,7 +120,7 @@ fn command(repo: &Path, program: &Path) -> Command {
     command
 }
 
-pub(super) fn git(repo: &Path, args: &[&str]) -> String {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> String {
     let output = command(repo, Path::new("git")).args(args).output().unwrap();
     Out::from(output)
         .expect_code(0)
@@ -129,15 +129,22 @@ pub(super) fn git(repo: &Path, args: &[&str]) -> String {
         .to_owned()
 }
 
-pub(super) struct Template {
+pub(crate) struct Template {
     repo: PathBuf,
 }
 
 impl Template {
-    pub(super) fn prepared(seed: &str, build: fn(&Path)) -> &'static Self {
-        static TEMPLATES: OnceLock<Mutex<HashMap<String, &'static Template>>> = OnceLock::new();
-        let mut templates = TEMPLATES.get_or_init(Mutex::default).lock().unwrap();
-        templates.entry(seed.to_owned()).or_insert_with(|| {
+    pub(crate) fn prepared(seed: &str, build: fn(&Path)) -> &'static Self {
+        static TEMPLATES: OnceLock<Mutex<HashMap<String, &'static OnceLock<Template>>>> =
+            OnceLock::new();
+        let slot = {
+            let map = TEMPLATES.get_or_init(Mutex::default);
+            let mut templates = map.lock().unwrap();
+            *templates
+                .entry(seed.to_owned())
+                .or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+        };
+        slot.get_or_init(|| {
             let repo = private_root("template").join("repo");
             fs::create_dir(&repo).unwrap();
             fs::write(
@@ -146,19 +153,19 @@ impl Template {
             )
             .unwrap();
             build(&repo);
-            Box::leak(Box::new(Self { repo }))
+            Self { repo }
         })
     }
 }
 
-pub(super) struct Scenario {
+pub(crate) struct Scenario {
     root: PathBuf,
     repo: PathBuf,
     brief: PathBuf,
 }
 
 impl Scenario {
-    pub(super) fn copy_from(template: &Template, brief: &str) -> Self {
+    pub(crate) fn copy_from(template: &Template, brief: &str) -> Self {
         let root = private_root("scenario");
         let scenario = Self {
             repo: root.join("repo"),
@@ -172,23 +179,23 @@ impl Scenario {
         scenario
     }
 
-    pub(super) fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 
-    pub(super) fn repo(&self) -> &Path {
+    pub(crate) fn repo(&self) -> &Path {
         &self.repo
     }
 
-    pub(super) fn brief(&self) -> &Path {
+    pub(crate) fn brief(&self) -> &Path {
         &self.brief
     }
 
-    pub(super) fn git(&self, args: &[&str]) -> String {
+    pub(crate) fn git(&self, args: &[&str]) -> String {
         git(self.repo(), args)
     }
 
-    pub(super) fn answer(&self, step: &str, response: Value) {
+    pub(crate) fn answer(&self, step: &str, response: Value) {
         let filename = format!("{}.json", step.replace(' ', "-"));
         fs::write(
             self.root.join("codex/fake-flow").join(filename),
@@ -197,7 +204,7 @@ impl Scenario {
         .unwrap();
     }
 
-    pub(super) fn writer(&self, step: &str, text: &str) {
+    pub(crate) fn writer(&self, step: &str, text: &str) {
         self.answer(
             step,
             json!({"status":"done", "flowWrites":{"code.txt":text}, "summary":"Edited",
@@ -205,7 +212,7 @@ impl Scenario {
         );
     }
 
-    pub(super) fn patch(&self, step: &str, before: &str, after: &str) {
+    pub(crate) fn patch(&self, step: &str, before: &str, after: &str) {
         let mut child = command(self.repo(), Path::new("git"))
             .args(["hash-object", "--no-filters", "--stdin"])
             .stdin(Stdio::piped())
@@ -226,7 +233,7 @@ impl Scenario {
             "changes":[{"op":"modify", "path":"code.txt", "from":null, "baseBlob":blob.trim(), "content":after, "edits":null}]}));
     }
 
-    pub(super) fn review(&self, round: u32, approved: bool) {
+    pub(crate) fn review(&self, round: u32, approved: bool) {
         let (verdict, findings) = if approved {
             ("approved", vec![])
         } else {
@@ -245,34 +252,34 @@ impl Scenario {
         );
     }
 
-    pub(super) fn cli(&self) -> Command {
+    pub(crate) fn cli(&self) -> Command {
         let binaries = fixture_binaries::binaries();
         let mut cli = command(self.repo(), &binaries.cli);
         cli.env("ZODCHI_CODEX_BIN", &binaries.flow_codex);
         cli
     }
 
-    pub(super) fn invoke(&self, args: &[&str]) -> Out {
+    pub(crate) fn invoke(&self, args: &[&str]) -> Out {
         self.cli().args(args).output().unwrap().into()
     }
 
-    pub(super) fn start(&self, workflow: &str, args: Value) -> Out {
+    pub(crate) fn start(&self, workflow: &str, args: Value) -> Out {
         let file = self.root.join("args.json");
         fs::write(&file, args.to_string()).unwrap();
         self.invoke(&["flow", workflow, "--args", file.to_str().unwrap()])
     }
 
-    pub(super) fn reply(&self, id: &str, text: &str) -> Out {
+    pub(crate) fn reply(&self, id: &str, text: &str) -> Out {
         let file = self.root.join("reply.txt");
         fs::write(&file, text).unwrap();
         self.invoke(&["flow", "reply", id, "--file", file.to_str().unwrap()])
     }
 
-    pub(super) fn resume(&self, id: &str) -> Out {
+    pub(crate) fn resume(&self, id: &str) -> Out {
         self.invoke(&["flow", "code-package", "--resume", id])
     }
 
-    pub(super) fn resume_with_cut(&self, id: &str, point: &str) -> Out {
+    pub(crate) fn resume_with_cut(&self, id: &str, point: &str) -> Out {
         self.cli()
             .args(["flow", "code-package", "--resume", id])
             .env("ZODCHI_FLOW_CUT", point)
@@ -281,21 +288,21 @@ impl Scenario {
             .into()
     }
 
-    pub(super) fn status(&self, id: &str) -> Out {
+    pub(crate) fn status(&self, id: &str) -> Out {
         self.invoke(&["flow", "status", id])
     }
 
-    pub(super) fn events(&self, id: &str) -> Vec<Value> {
+    pub(crate) fn events(&self, id: &str) -> Vec<Value> {
         rows(&self.root.join("zodchi/flows").join(id).join("events.jsonl"))
     }
 
-    pub(super) fn turns(&self) -> Vec<Value> {
+    pub(crate) fn turns(&self) -> Vec<Value> {
         rows(&self.root.join("codex/fake-turns.jsonl"))
     }
 
     /// Git processes the engine has started in this scenario so far. A request to the long-lived object reader
     /// is not a start.
-    pub(super) fn git_starts(&self) -> usize {
+    pub(crate) fn git_starts(&self) -> usize {
         rows(&self.root.join("git-trace.jsonl"))
             .iter()
             .filter(|row| row.get("via").is_none())
@@ -344,10 +351,10 @@ impl Drop for Scenario {
     }
 }
 
-pub(super) struct Out {
-    pub(super) code: i32,
-    pub(super) stdout: String,
-    pub(super) stderr: String,
+pub(crate) struct Out {
+    pub(crate) code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 impl From<Output> for Out {
@@ -361,7 +368,7 @@ impl From<Output> for Out {
 }
 
 impl Out {
-    pub(super) fn expect_code(self, expected: i32) -> Self {
+    pub(crate) fn expect_code(self, expected: i32) -> Self {
         assert_eq!(
             self.code, expected,
             "stdout: {}\nstderr: {}",
@@ -370,7 +377,7 @@ impl Out {
         self
     }
 
-    pub(super) fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.stdout).unwrap_or_else(|error| {
             panic!(
                 "invalid JSON: {error}\nstdout: {}\nstderr: {}",
