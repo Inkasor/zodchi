@@ -3483,7 +3483,6 @@ dependencies = [
 name = "zodchi-flow-design-brief"
 version = "1.0.10"
 dependencies = [
- "rand 0.8.8",
  "serde_json",
  "zodchi-core",
  "zodchi-flow-engine",
@@ -3617,7 +3616,6 @@ dependencies = [
  "hex",
  "rand 0.8.8",
  "serde_json",
- "sha2",
  "tiny_http",
  "zodchi-core",
 ]
