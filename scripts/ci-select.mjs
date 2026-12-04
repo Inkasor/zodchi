@@ -622,9 +622,8 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
       try { syncNativeTrace(trace); } catch { throw new Error("could not sync native trace"); }
     }
     if (record) {
-      const nativeRecord = JSON.parse(fs.readFileSync(path.join(raw, name + ".json"), "utf8"));
-      nativeRecord.elapsedMs = result.elapsedMs;
-      fs.writeFileSync(record, JSON.stringify(nativeRecord, null, 2) + "\n");
+      // The recording is the native receipt byte for byte; the elapsed time goes to the trace.
+      fs.copyFileSync(path.join(raw, name + ".json"), record);
     }
   } catch (error) {
     receiptError = shortDiagnostic(redact(error.message));

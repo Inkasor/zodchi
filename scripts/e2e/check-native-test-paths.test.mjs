@@ -270,10 +270,14 @@ for (const indent of ["", "  ", "\t"]) test(`explicit aggregate targets replace 
   const aggregate = ["rust", "crates", "fixture", "tests", "engine", "main.rs"];
   write(root, manifest, `[package]\n${indent}name = "fixture"\n${indent}version = "0.0.0"\n${indent}autotests = false\n[[test]]\n${indent}name = "engine"\n${indent}path = "tests/engine/main.rs"\n`);
   write(root, integration, "#[test]\nfn example() {}\n");
-  write(root, aggregate, "// aggregate\n");
+  write(root, aggregate, "// aggregate without modules\n");
   const policy = (command) => write(root, [".zodchi", "verify.json"], json({ levels: { package: [command] } }));
   policy("cargo test -p fixture --test engine");
   let result = check(root);
+  assert.equal(result.status, 1, "a test file no target includes is reported\n" + result.stdout + result.stderr);
+  assert.ok(result.stderr.includes(id(integration)), result.stderr);
+  write(root, aggregate, '#[path = "../lanes.rs"]\nmod lanes;\n');
+  result = check(root);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   policy("cargo test -p fixture --lib");
   result = check(root);

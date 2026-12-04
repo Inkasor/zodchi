@@ -575,7 +575,7 @@ test("single Rust recording preserves native receipt fields at the requested pat
   const receipt = JSON.parse(fs.readFileSync(record));
   assert.equal(receipt.scenario, retired);
   assert.deepEqual(receipt.commands[0].stdoutBytes, [1]);
-  assert.ok(Number.isInteger(receipt.elapsedMs) && receipt.elapsedMs >= 0);
+  assert.equal(receipt.elapsedMs, undefined, "the recording stays the unchanged native receipt");
   await assert.rejects(stubs.run(full, {}, { record, scratchRoot }), /requires one selected scenario/);
 });
 

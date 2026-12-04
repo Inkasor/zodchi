@@ -47,6 +47,8 @@ pub(crate) fn current_printed_at() -> (String, Value) {
 pub fn status(id: &str) -> Result<Exit> {
     let mut exit = journal::status(id, registry::status_hooks())?;
     crate::runs::discard_stale_receipt(id, &mut exit.result)?;
+    // The structured result and its text view carry the same printed-at stamp.
+    exit.result["printedAt"] = current_printed_at().1;
     let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
     if run["workflow"] == "code-package" && exit.result["status"] == "running" {
         if let Some(startup) = super::execution::worker_startup(&journal) {

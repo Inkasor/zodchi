@@ -349,6 +349,21 @@ if (fs.existsSync(policyFile)) {
       const targetPath = body.match(/^[ \t]*path\s*=\s*["']([^"']+)["']/m)?.[1];
       if (target) targets.set(target, targetPath ? path.join(ROOT, crate, targetPath) : path.join(ROOT, crate, "tests", `${target}.rs`));
     }
+    if (!auto) {
+      // Without automatic targets a test file runs only as an explicit target or as a module
+      // that an explicit target includes with #[path]; anything else is silently skipped.
+      const key = file => path.resolve(file).toLowerCase();
+      const covered = new Set([...targets.values()].map(key));
+      for (const file of targets.values()) {
+        if (!fs.existsSync(file)) continue;
+        for (const m of fs.readFileSync(file, "utf8").matchAll(/#\[path\s*=\s*"([^"]+)"\]/g)) {
+          covered.add(key(path.join(path.dirname(file), m[1])));
+        }
+      }
+      for (const { file } of discovered) {
+        if (!covered.has(key(file))) bad(file, "Integration test file is neither a Cargo test target nor included by one");
+      }
+    }
     const memberManifest = fs.realpathSync.native(manifest);
     for (const [target, file] of targets) {
       if (name && !validCommands.some(cmd => runsTarget(cmd, name, target, memberManifest))) bad(file, "Cargo integration target has no verification command that runs it");
