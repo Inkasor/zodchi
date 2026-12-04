@@ -143,6 +143,11 @@ impl HostBinding {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_fixture_session(&mut self, session: &str) {
+        self.session = session.to_owned();
+    }
+
     fn match_records(
         &self,
         records: &[Value],
@@ -520,7 +525,7 @@ mod tests {
         };
         let program = cwd.join("claude");
         let host = HostBinding {
-            session: "conversation-a".into(),
+            session: "conversation-env".into(),
             cwd: cwd.clone(),
             ancestry: vec![pinned, other],
             pinned: Some(pinned),

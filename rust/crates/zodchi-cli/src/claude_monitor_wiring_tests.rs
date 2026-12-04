@@ -201,3 +201,81 @@ fn only_exact_owner_data_wakes_the_host_and_uncertain_write_survives_restart() {
     assert_eq!(lines[0]["event_id"], "actual-a:2");
     assert_eq!(lines[0]["kind"], "stopped");
 }
+
+#[test]
+fn resumed_host_selects_authorized_conversation_and_rejects_foreign_records() {
+    use super::{
+        claude_channel::LiveBinding,
+        claude_monitor::{host::HostBinding, tick_host},
+    };
+    use std::sync::{Arc, Mutex};
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let cwd = home.canonicalize().unwrap();
+    let resumed = ["conversation", "a"].join("-");
+    let next = ["conversation", "b"].join("-");
+    let record = |pid: u32, id: &str, dir: &Path| json!({"pid": pid, "sessionId": id, "cwd": dir, "startedAt": 100});
+    let records = Arc::new(Mutex::new(vec![record(11, &resumed, &cwd)]));
+    let fixture = || {
+        let mut host = HostBinding::fixture(cwd.clone(), Arc::clone(&records));
+        host.set_fixture_session(&["conversation", "env"].join("-"));
+        host
+    };
+    let mut host = fixture();
+    let mut channel_host = fixture();
+    assert!(channel_host.authorize());
+    let binding = LiveBinding::from_fixture(home, channel_host).unwrap();
+    let mut ep = Endpoint::open_tools_only(&binding).unwrap();
+    let mut native = Native(home);
+    ep.receive(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2024-11-05","capabilities":{},
+            "clientInfo":{"name":"fixture","version":"1"}}}),
+        &mut native,
+    )
+    .unwrap();
+    assert!(ep
+        .receive(
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            &mut native,
+        )
+        .is_none());
+    let response = ep
+        .receive(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"start_code_package",
+                "arguments":{"operationId":"start-one","args":{}}}}),
+            &mut native,
+        )
+        .unwrap();
+    assert_ne!(response["result"]["isError"], true);
+    let mut current = None;
+    let mut tick = || {
+        let mut events = Vec::new();
+        tick_host(home, &mut host, &mut current, |line| {
+            events.push(check_line(line)["event_id"].as_str().unwrap().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        events
+    };
+    records.lock().unwrap().clear();
+    assert!(tick().is_empty(), "missing agent record allowed a write");
+    *records.lock().unwrap() = vec![record(11, &resumed, &cwd)];
+    assert_eq!(tick(), ["actual-a:1"]);
+
+    provision_original(home, &next).unwrap();
+    with_package_owner(&owner(&next), || create(home, "actual-b"));
+    *records.lock().unwrap() = vec![record(11, &next, &cwd)];
+    assert_eq!(tick(), ["actual-b:1"]);
+
+    with_package_owner(&owner(&next), || create(home, "actual-c"));
+    *records.lock().unwrap() = vec![record(12, &next, &cwd)];
+    assert!(tick().is_empty(), "foreign process wrote");
+    let other = home.join("other");
+    std::fs::create_dir(&other).unwrap();
+    *records.lock().unwrap() = vec![record(11, &next, &other)];
+    assert!(tick().is_empty(), "foreign directory wrote");
+    *records.lock().unwrap() = vec![record(11, &next, &cwd)];
+    assert_eq!(tick(), ["actual-c:1"]);
+}

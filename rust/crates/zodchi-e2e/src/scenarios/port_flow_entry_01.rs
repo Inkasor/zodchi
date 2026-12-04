@@ -598,7 +598,8 @@ fn check_skill_contract(w: &mut World, root: &Path) -> io::Result<()> {
         w,
         "the skill preserves the package review boundary and detached wait behavior",
         skill.contains("review boundary")
-            && skill.contains("start waiting immediately")
+            && skill.contains("Save the run ID and follow the wait instructions")
+            && skill.contains("Once a run ID exists, wait or check status on that run instead of starting another package")
             && skill.contains("background tool call")
             && skill.contains("Repeat on timeout (exit 3)")
     )?;

@@ -17,43 +17,25 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
     let Some(mut host) = host::HostBinding::capture() else {
         return Ok(0);
     };
-    let Ok(owner) = Owner::new(Host::ClaudeCode, host.session()) else {
-        return Ok(0);
-    };
     let home = std::env::var_os("ZODCHI_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| zodchi_core::config::user_home().join(".zodchi"));
-    let mut monitor = Monitor::new(&home, owner);
+    let mut current: Option<(String, Monitor)> = None;
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     loop {
         if !host.alive() {
             return Ok(0);
         }
-        let mut binding_failed = false;
         let mut broken = false;
-        let session = host.session().to_owned();
-        let cwd = host.cwd().to_owned();
-        let result = monitor.tick(
-            || {
-                let authorized = authorize_binding(&home, &session, &cwd, || {
-                    host.authorize() && host.session() == session
-                });
-                binding_failed |= !authorized;
-                authorized
-            },
-            |line| {
-                let result = stdout.write_all(line).and_then(|_| stdout.flush());
-                if result
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
-                {
-                    broken = true;
-                }
-                result
-            },
-        );
-        if broken || binding_failed {
+        let result = tick_host(&home, &mut host, &mut current, |line| {
+            let result = stdout.write_all(line).and_then(|_| stdout.flush());
+            broken = result
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe);
+            result
+        });
+        if broken {
             return Ok(0);
         }
         if let Err(error) = result {
@@ -61,6 +43,31 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+pub(super) fn tick_host(
+    home: &Path,
+    host: &mut host::HostBinding,
+    current: &mut Option<(String, Monitor)>,
+    write: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<()> {
+    if !host.authorize() {
+        return Ok(());
+    }
+    let session = host.session().to_owned();
+    if current.as_ref().is_none_or(|(id, _)| id != &session) {
+        let owner = Owner::new(Host::ClaudeCode, &session)?;
+        *current = Some((session.clone(), Monitor::new(home, owner)));
+    }
+    let cwd = host.cwd().to_owned();
+    current.as_mut().unwrap().1.tick(
+        || {
+            host.authorize()
+                && host.session() == session
+                && authorize_binding(home, &session, &cwd, || true)
+        },
+        write,
+    )
 }
 
 fn authorize_binding(home: &Path, session: &str, cwd: &Path, check: impl FnOnce() -> bool) -> bool {

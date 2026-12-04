@@ -379,14 +379,7 @@ fn protected_decision(
         &report("done", json!({(MATH): FIXED, (CHECK): amended})),
     )?;
     approve(&f)?;
-    let (code, waiting) = start(
-        w,
-        &f,
-        exe,
-        observations,
-        json!({"files": [MATH]}),
-        &[],
-    )?;
+    let (code, waiting) = start(w, &f, exe, observations, json!({"files": [MATH]}), &[])?;
     equal(
         w,
         "the protected change requires a decision",
