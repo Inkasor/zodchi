@@ -276,9 +276,16 @@ for (const indent of ["", "  ", "\t"]) test(`explicit aggregate targets replace 
   let result = check(root);
   assert.equal(result.status, 1, "a test file no target includes is reported\n" + result.stdout + result.stderr);
   assert.ok(result.stderr.includes(id(integration)), result.stderr);
-  write(root, aggregate, '#[path = "../lanes.rs"]\nmod lanes;\n');
-  result = check(root);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
+  for (const disabled of ['// #[path = "../lanes.rs"]\n// mod lanes;\n', '/* #[path = "../lanes.rs"] mod lanes; */\n', '#[path = "../lanes.rs"]\n']) {
+    write(root, aggregate, disabled);
+    result = check(root);
+    assert.equal(result.status, 1, "an include that is not a module declaration does not count\n" + disabled);
+  }
+  for (const included of ['#[path = "../lanes.rs"]\nmod lanes;\n', '#[ path = "../lanes.rs" ]\npub(crate) mod lanes ;\n']) {
+    write(root, aggregate, included);
+    result = check(root);
+    assert.equal(result.status, 0, included + result.stdout + result.stderr);
+  }
   policy("cargo test -p fixture --lib");
   result = check(root);
   assert.equal(result.status, 1, result.stdout + result.stderr);

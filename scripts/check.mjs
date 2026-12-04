@@ -356,7 +356,10 @@ if (fs.existsSync(policyFile)) {
       const covered = new Set([...targets.values()].map(key));
       for (const file of targets.values()) {
         if (!fs.existsSync(file)) continue;
-        for (const m of fs.readFileSync(file, "utf8").matchAll(/#\[path\s*=\s*"([^"]+)"\]/g)) {
+        // Only #[path] attributes on real `mod x;` declarations count; comments are removed first.
+        const source = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+        const include = /#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;/g;
+        for (const m of source.matchAll(include)) {
           covered.add(key(path.join(path.dirname(file), m[1])));
         }
       }
