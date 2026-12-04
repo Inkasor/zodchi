@@ -359,7 +359,7 @@ fn protected_apply_proofs<'a>(
             Some("scope allowed") => {
                 if let Some((wait, approved, _)) = active.get_mut(step) {
                     *approved = row["attempt"] == wait["attempt"]
-                        && row["round"] == wait["round"]
+                        && row["round"].as_u64() == Some(crate::journal::scope_round(wait))
                         && row["awaitingReply"] == false
                         && row["files"] == wait["scope"]
                         && row["allowCheckChanges"] == wait["scope"];
@@ -539,6 +539,26 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_write_proof_matches_normalized_approval_round() {
+        let mut events = vec![
+            json!({"kind": "waiting", "step": "apply write", "writerStep": "write", "attempt": 1, "round": 0,
+                "reason": "protected change", "scope": ["guard.txt"], "seq": 6}),
+            json!({"kind": "scope allowed", "step": "apply write", "attempt": 1, "round": 1,
+                "awaitingReply": false, "files": ["guard.txt"], "allowCheckChanges": ["guard.txt"], "seq": 7}),
+            json!({"kind": "intent", "step": "apply write", "attempt": 1, "round": 0,
+                "effect": "apply patch", "plan": "plans/apply-write.json", "paths": ["guard.txt", "preallowed.txt"], "seq": 8}),
+            json!({"kind": "done", "step": "apply write", "attempt": 1, "round": 0,
+                "result": {"paths": ["guard.txt", "preallowed.txt"], "claimAdded": ["guard.txt", "preallowed.txt"], "exec": []}, "seq": 9}),
+        ];
+        assert_eq!(protected_apply_proofs(&events).len(), 1);
+        events[1]["round"] = json!(2);
+        assert!(protected_apply_proofs(&events).is_empty());
+        events[1]["round"] = json!(1);
+        events[2]["round"] = json!(1);
+        assert!(protected_apply_proofs(&events).is_empty());
+    }
 
     fn source(result: Value, events: &[Value]) -> Source {
         let repo = std::env::current_dir().unwrap();
