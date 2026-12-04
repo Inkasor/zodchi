@@ -20,7 +20,8 @@ pub(super) fn with_cli_owner<T>(
     if let Some(host) = host {
         if host.authorize() {
             if let Ok(binding) = crate::claude_channel::provision_original(home, host.session()) {
-                if crate::claude_channel::binding::ensure_project(&binding.dir, host.cwd()).is_ok() {
+                if crate::claude_channel::binding::ensure_project(&binding.dir, host.cwd()).is_ok()
+                {
                     return zodchi_flow::journal::owner_delivery::with_package_owner(
                         &binding.owner,
                         start,
@@ -32,7 +33,11 @@ pub(super) fn with_cli_owner<T>(
     start()
 }
 
-pub(super) fn mark_owner_delivery(home: &Path, host: Option<&mut host::HostBinding>, result: &mut serde_json::Value) {
+pub(super) fn mark_owner_delivery(
+    home: &Path,
+    host: Option<&mut host::HostBinding>,
+    result: &mut serde_json::Value,
+) {
     let Some(id) = result.get("runId").and_then(serde_json::Value::as_str) else {
         return;
     };
@@ -47,8 +52,9 @@ pub(super) fn mark_owner_delivery(home: &Path, host: Option<&mut host::HostBindi
             .and_then(|id| Owner::new(Host::ClaudeCode, id).ok())
             .is_some()
     {
-        let delivered = host.is_some_and(|host| host.authorize()
-            && pin["conversationId"].as_str() == Some(host.session()));
+        let delivered = host.is_some_and(|host| {
+            host.authorize() && pin["conversationId"].as_str() == Some(host.session())
+        });
         result["ownerDelivery"] = serde_json::json!(if delivered {
             "claude-code"
         } else {
