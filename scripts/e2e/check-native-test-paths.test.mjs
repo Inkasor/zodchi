@@ -276,12 +276,23 @@ for (const indent of ["", "  ", "\t"]) test(`explicit aggregate targets replace 
   let result = check(root);
   assert.equal(result.status, 1, "a test file no target includes is reported\n" + result.stdout + result.stderr);
   assert.ok(result.stderr.includes(id(integration)), result.stderr);
-  for (const disabled of ['// #[path = "../lanes.rs"]\n// mod lanes;\n', '/* #[path = "../lanes.rs"] mod lanes; */\n', '#[path = "../lanes.rs"]\n']) {
+  for (const disabled of [
+    '// #[path = "../lanes.rs"]\n// mod lanes;\n',
+    '/* #[path = "../lanes.rs"] mod lanes; */\n',
+    '/* outer /* inner */ #[path = "../lanes.rs"] mod lanes; */\n',
+    'const TEXT: &str = "#[path = \\"../lanes.rs\\"] mod lanes;";\n',
+    '#[path = "../lanes.rs"]\n',
+  ]) {
     write(root, aggregate, disabled);
     result = check(root);
     assert.equal(result.status, 1, "an include that is not a module declaration does not count\n" + disabled);
   }
-  for (const included of ['#[path = "../lanes.rs"]\nmod lanes;\n', '#[ path = "../lanes.rs" ]\npub(crate) mod lanes ;\n']) {
+  for (const included of [
+    '#[path = "../lanes.rs"]\nmod lanes;\n',
+    '#[ path = "../lanes.rs" ]\npub(crate) mod lanes ;\n',
+    '#[path = "../lanes.rs"]\n#[doc = "See [lanes]."]\nmod lanes;\n',
+    '#[path = "../lanes.rs"]\nmod r#type;\n',
+  ]) {
     write(root, aggregate, included);
     result = check(root);
     assert.equal(result.status, 0, included + result.stdout + result.stderr);

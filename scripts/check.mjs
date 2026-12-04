@@ -34,6 +34,59 @@ function failIfProblems() {
   if (problems.length) { console.error(problems.join("\n")); console.error(`\n${problems.length} problem(s)`); process.exit(1); }
 }
 
+// The `#[path = "..."]` values that sit on real `mod name;` declarations of a Rust source.
+// Comments (nested block comments included) are dropped and string/char literals are replaced
+// by numbered placeholders before matching, so text inside them cannot look like code.
+function rustPathIncludes(source) {
+  const strings = [];
+  let out = "";
+  for (let i = 0; i < source.length;) {
+    const rest = source.slice(i);
+    if (rest.startsWith("//")) {
+      const end = source.indexOf("\n", i);
+      i = end < 0 ? source.length : end;
+      continue;
+    }
+    if (rest.startsWith("/*")) {
+      let depth = 0;
+      while (i < source.length) {
+        if (source.startsWith("/*", i)) { depth++; i += 2; }
+        else if (source.startsWith("*/", i)) { depth--; i += 2; if (depth === 0) break; }
+        else i++;
+      }
+      out += " ";
+      continue;
+    }
+    const raw = /^b?r(#*)"/.exec(rest);
+    if (raw && !/[A-Za-z0-9_]/.test(source[i - 1] || "")) {
+      const close = '"' + raw[1];
+      const end = source.indexOf(close, i + raw[0].length);
+      const stop = end < 0 ? source.length : end;
+      strings.push(source.slice(i + raw[0].length, stop));
+      out += `"\u0000${strings.length - 1}"`;
+      i = stop + close.length;
+      continue;
+    }
+    if (source[i] === '"' || (source[i] === "b" && source[i + 1] === '"' && !/[A-Za-z0-9_]/.test(source[i - 1] || ""))) {
+      let j = source[i] === "b" ? i + 2 : i + 1;
+      let value = "";
+      while (j < source.length && source[j] !== '"') {
+        if (source[j] === "\\") { value += source[j + 1] ?? ""; j += 2; } else value += source[j++];
+      }
+      strings.push(value);
+      out += `"\u0000${strings.length - 1}"`;
+      i = j + 1;
+      continue;
+    }
+    const char = /^'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\}|.)|[^\\'\n])'/.exec(rest);
+    if (char) { out += "' '"; i += char[0].length; continue; }
+    out += source[i++];
+  }
+  const attr = String.raw`#\s*\[[^\]]*\]\s*`;
+  const include = new RegExp(String.raw`#\s*\[\s*path\s*=\s*"\u0000(\d+)"\s*\]\s*(?:${attr})*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*;`, "g");
+  return [...out.matchAll(include)].map(m => strings[Number(m[1])]);
+}
+
 // 8. Ratchet slash-joined native test paths without admitting new occurrences.
 function isNativeTestSource(rel) {
   const parts = rel.split("/");
@@ -356,11 +409,8 @@ if (fs.existsSync(policyFile)) {
       const covered = new Set([...targets.values()].map(key));
       for (const file of targets.values()) {
         if (!fs.existsSync(file)) continue;
-        // Only #[path] attributes on real `mod x;` declarations count; comments are removed first.
-        const source = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
-        const include = /#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;/g;
-        for (const m of source.matchAll(include)) {
-          covered.add(key(path.join(path.dirname(file), m[1])));
+        for (const include of rustPathIncludes(fs.readFileSync(file, "utf8"))) {
+          covered.add(key(path.join(path.dirname(file), include)));
         }
       }
       for (const { file } of discovered) {
