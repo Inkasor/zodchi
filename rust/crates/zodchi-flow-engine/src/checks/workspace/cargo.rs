@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use zodchi_core::util::{fail, read_stored, write_json_atomic, Result};
+use zodchi_core::util::{fail, read_stored, write_json_atomic, GatewayError, Result};
 
 use super::{clear_export, directory_path, ensure_ordinary_dirs, ordinary_directory};
 use crate::checks::slots::ordinary_file;
@@ -167,6 +167,21 @@ impl CargoTarget {
         &self.root
     }
 
+    pub(in crate::checks) fn explicit(env: &BTreeMap<String, String>) -> bool {
+        env.keys().any(|name| {
+            name == "CARGO_TARGET_DIR"
+                || (cfg!(windows) && name.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
+        })
+    }
+
+    pub(in crate::checks) fn bind(&self, env: &mut BTreeMap<String, String>) -> Result<()> {
+        let path = self.path().to_str().ok_or_else(|| {
+            GatewayError("The managed Cargo target path is not valid UTF-8.".into())
+        })?;
+        env.insert("CARGO_TARGET_DIR".into(), path.to_owned());
+        Ok(())
+    }
+
     fn owner(&self, base: &Path) -> Result<Option<Value>> {
         if !directory_path(base, &self.root, false)? {
             return Ok(None);
@@ -204,6 +219,7 @@ impl CargoTarget {
     fn write_owner(
         &self,
         workspace: &Value,
+        entries: &Value,
         settled: Option<SystemTime>,
         prior: Option<SystemTime>,
     ) -> Result<()> {
@@ -212,69 +228,68 @@ impl CargoTarget {
         };
         write_json_atomic(
             &self.root.join(OWNER),
-            &json!({ "version": 1, "root": [id.0, id.1], "workspace": { "id": workspace["id"], "tree": workspace["tree"] }, "settledAt": settled, "priorFence": prior }),
+            &json!({ "version": 1, "root": [id.0, id.1], "workspace": workspace,
+                "entries": entries, "settledAt": settled, "priorFence": prior }),
         )
     }
 
-    pub(in crate::checks) fn warm_fence(
-        &self,
-        base: &Path,
-        previous_workspace: &Value,
-    ) -> Result<Option<SystemTime>> {
-        let Some(owner) = self.owner(base)? else {
-            return Ok(None);
-        };
-        if owner["workspace"] != *previous_workspace
-            || inspect_artifact_tree(&self.root, |_| Ok(()))?.is_none()
-        {
-            return Ok(None);
-        }
-        Ok(serde_json::from_value(owner["settledAt"].clone()).ok())
-    }
-
-    pub(in crate::checks) fn usable_for_prefix(
+    /// An unsettled receipt belongs only to the round still holding the checkout.
+    /// Inspect at reuse time: Cargo can write artifacts after the receipt was opened.
+    pub(in crate::checks) fn reusable(
         &self,
         base: &Path,
         workspace: &Value,
-    ) -> Result<bool> {
-        Ok(self
-            .owner(base)?
-            .is_some_and(|owner| owner["workspace"] == *workspace)
-            && inspect_artifact_tree(&self.root, |_| Ok(()))?.is_some())
+        continuing: bool,
+    ) -> Result<Option<(SystemTime, Value)>> {
+        let Some(owner) = self.owner(base)? else {
+            return Ok(None);
+        };
+        if owner["workspace"] != *workspace || (owner["settledAt"].is_null() && !continuing) {
+            return Ok(None);
+        }
+        let Some((_, newest)) = walk(&self.root, |_| Ok(()))? else {
+            return Ok(None);
+        };
+        let fence = Self::recorded_fence(&owner).max(newest);
+        Ok(Some((fence, owner["entries"].clone())))
+    }
+
+    fn recorded_fence(owner: &Value) -> SystemTime {
+        serde_json::from_value(owner["settledAt"].clone())
+            .or_else(|_| serde_json::from_value(owner["priorFence"].clone()))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
     }
 
     pub(in crate::checks) fn activate(
         &self,
         base: &Path,
         workspace: &Value,
-        reuse: bool,
+        entries: &Value,
+        fence: Option<SystemTime>,
     ) -> Result<()> {
-        let parent = self.root.parent().expect("target parent");
-        ensure_ordinary_dirs(base, parent)?;
-        let prior = if reuse {
-            let Some(owner) = self.owner(base)? else {
-                return fail("The managed Cargo target is unsafe.");
-            };
-            if inspect_artifact_tree(&self.root, |_| Ok(()))?.is_none() {
-                return fail("The managed Cargo target is unsafe.");
-            }
-            serde_json::from_value::<SystemTime>(owner["settledAt"].clone())
-                .ok()
-                .or_else(|| serde_json::from_value(owner["priorFence"].clone()).ok())
-        } else {
+        ensure_ordinary_dirs(base, self.root.parent().expect("target parent"))?;
+        if fence.is_none() {
             clear_export(&self.root)?;
             ensure_ordinary_dirs(base, &self.root)?;
-            None
-        };
-        self.write_owner(workspace, None, prior)
+        }
+        self.write_owner(
+            workspace,
+            entries,
+            None,
+            Some(SystemTime::now().max(fence.unwrap_or(SystemTime::UNIX_EPOCH))),
+        )
     }
 
-    pub(in crate::checks) fn settle(
-        &self,
-        base: &Path,
-        workspace: &Value,
-        fence: SystemTime,
-    ) -> Result<()> {
+    /// Resuming commands needs the original target, including any prefix output.
+    pub(in crate::checks) fn resume(&self, base: &Path, workspace: &Value) -> Result<bool> {
+        let Some((fence, entries)) = self.reusable(base, workspace, true)? else {
+            return Ok(false);
+        };
+        self.write_owner(workspace, &entries, None, Some(fence))?;
+        Ok(true)
+    }
+
+    pub(in crate::checks) fn settle(&self, base: &Path, workspace: &Value) -> Result<()> {
         let Some(owner) = self.owner(base)? else {
             return fail("The managed Cargo target is unsafe.");
         };
@@ -284,10 +299,10 @@ impl CargoTarget {
         let Some((_, newest)) = walk(&self.root, |_| Ok(()))? else {
             return fail("The managed Cargo target is unsafe.");
         };
-        let prior = serde_json::from_value::<SystemTime>(owner["priorFence"].clone())
-            .ok()
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        self.write_owner(workspace, Some(fence.max(newest).max(prior)), None)
+        let fence = SystemTime::now()
+            .max(newest)
+            .max(Self::recorded_fence(&owner));
+        self.write_owner(workspace, &owner["entries"], Some(fence), None)
     }
 
     pub(in crate::checks) fn sweep(&self, base: &Path, limit: u64) -> Result<Option<(u64, u64)>> {

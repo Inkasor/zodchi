@@ -1,4 +1,4 @@
-use super::cargo::{inspect_artifact_tree, CargoTreeOp};
+use super::cargo::{inspect_artifact_tree, CargoTarget, CargoTreeOp};
 use super::{clear_export, temp_dir, ProjectPaths};
 use crate::{
     checks::{live_slot_owners_in, CheckBatch, CheckOutcome, CommandEnvironment},
@@ -305,6 +305,7 @@ fn cargo_run(fixture: &Fixture, git: &Git, id: &str) -> (Completed, Value) {
         Request {
             checks: &[CARGO],
             extra: Some(&extra),
+            slots: Some(OsStr::new("2")),
             ..Request::default()
         },
     ));
@@ -677,6 +678,7 @@ fn unowned_unsafe_active_and_future_fenced_targets_go_cold_in_place() {
         ("unsafe", "escape"),
         ("active", "payload"),
         ("future", "payload"),
+        ("future-artifact", "payload"),
     ] {
         match id {
             "unsafe" => fs::hard_link(&outside, target.join("escape")).unwrap(),
@@ -690,6 +692,16 @@ fn unowned_unsafe_active_and_future_fenced_targets_go_cold_in_place() {
                 record["settledAt"] = json!(SystemTime::now() + Duration::from_secs(3600));
                 write_json_atomic(&owner, &record).unwrap();
                 fs::write(fixture.repo.join("input"), "new after clock rollback\n").unwrap();
+                fixture.commit();
+            }
+            "future-artifact" => {
+                fs::File::options()
+                    .write(true)
+                    .open(&payload)
+                    .unwrap()
+                    .set_modified(SystemTime::now() + Duration::from_secs(3600))
+                    .unwrap();
+                fs::write(fixture.repo.join("input"), "changed after settlement\n").unwrap();
                 fixture.commit();
             }
             _ => {}
@@ -775,18 +787,7 @@ fn overlap(slots: Option<&'static OsStr>) {
             ))
         })
     };
-    if slots.is_some() {
-        let second = contender.join().unwrap();
-        assert_target(&second, 0);
-        assert!(second.target.join("payload").is_file());
-        assert_eq!(live_slot_owners_in(&fixture.dirs).unwrap().len(), 1);
-        drop(release);
-        let first = holder.join().unwrap();
-        assert_target(&first, 0);
-        assert_ne!(first.checkout, second.checkout);
-        assert_ne!(first.target, second.target);
-        assert!(!second.target.exists());
-    } else {
+    {
         wait_for(
             || {
                 observer.snapshot().unwrap().iter().any(|event| {
@@ -818,7 +819,7 @@ fn default_admission_waits_and_sweeps_only_after_settlement() {
 }
 
 #[test]
-fn opted_in_lanes_overlap_without_aliasing_or_trimming_live_storage() {
+fn opted_in_lanes_wait_for_the_shared_workspace() {
     overlap(Some(OsStr::new("2")));
 }
 
@@ -861,4 +862,427 @@ fn artifact_validation_is_bounded_per_operation_and_allows_internal_hard_links()
     fs::hard_link(sub.join("0"), &outside).unwrap();
     assert_eq!(inspect_artifact_tree(&root, |_| Ok(())).unwrap(), None);
     assert_eq!(fs::read_to_string(outside).unwrap(), "data");
+}
+
+fn handoff_plan(cache: &[&str]) -> crate::verify::Plan {
+    crate::verify::Plan::from_pin(
+        &json!({
+            "checks": [], "checkSource": "checks", "verify": [],
+            "verifySource": "args.verify", "fullLocal": [], "fullInCi": false,
+            "checkEnvTemplate": {}, "cache": cache,
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn successful_preparation_preserves_warm_cargo_artifacts() {
+    let fixture = Fixture::new();
+    fixture.install_workspace();
+    let git = fixture.git();
+    let (first, _) = cargo_run(&fixture, &git, "before-preparation");
+    let source_time = mtime(dep_source(&first.checkout));
+    let tree = git.rev("HEAD^{tree}").unwrap();
+    let parent = git.rev("HEAD^").unwrap();
+    let paths = ProjectPaths::new(&fixture.home, &git).unwrap();
+    let mut journal = fixture.journal("preparation");
+    let logs = journal.file("logs");
+    let commands = vec![String::from(":")];
+    let batch = CheckBatch {
+        step: "preparation",
+        round: 1,
+        attempt: 1,
+        tree: &tree,
+        head: None,
+        logs: &logs,
+        limit: Duration::from_secs(8),
+        environment: CommandEnvironment {
+            repo: None,
+            extra: None,
+        },
+        checks: ("checks", &commands),
+        verify: ("verify", &[]),
+    };
+    batch
+        .run_preparation_admitted(
+            &mut journal,
+            (&fixture.home, &paths, &handoff_plan(&[])),
+            |stage| {
+                git.checkout_for_checks(&tree, stage)?;
+                Git::new(stage).run(&["update-ref", "HEAD", &parent])?;
+                Ok(())
+            },
+            |checkout, evidence| {
+                assert_eq!(evidence[0]["exitCode"], 0);
+                assert_eq!(Git::new(checkout).rev("HEAD")?, parent);
+                assert_eq!(
+                    fs::read(checkout.join(".git").join("zodchi-check-cache.json"))?,
+                    b"[]"
+                );
+                assert!(!checkout
+                    .join(".git")
+                    .join("zodchi-check-inventory.json")
+                    .exists());
+                Ok(json!({}))
+            },
+        )
+        .unwrap();
+    let (after, _) = cargo_run(&fixture, &git, "after-preparation");
+    assert_eq!(first.target, after.target);
+    assert_eq!(source_time, mtime(dep_source(&after.checkout)));
+    assert!(artifacts(&after).values().all(|fresh| *fresh));
+}
+
+#[test]
+fn preparation_build_from_edited_source_is_rebuilt_for_the_pinned_tree() {
+    use std::cell::Cell;
+
+    fn app_freshness_stamp(target: &CargoTarget) -> Result<PathBuf> {
+        // Cargo's intermediate directory layout varies by version and target triple.
+        let mut dirs = vec![target.path().to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    dirs.push(entry.path());
+                } else if kind.is_file() && entry.file_name() == "dep-lib-fixture_app" {
+                    return Ok(entry.path());
+                }
+            }
+        }
+        fail(format!(
+            "Missing fixture_app source freshness stamp under {}",
+            target.path().display()
+        ))
+    }
+
+    let fixture = Fixture::new();
+    fixture.install_workspace();
+    let git = fixture.git();
+    let tree = git.rev("HEAD^{tree}").unwrap();
+    let paths = ProjectPaths::new(&fixture.home, &git).unwrap();
+    let stamp = Cell::new(None);
+    let export = |stage: &Path| {
+        git.checkout_for_checks(&tree, stage)?;
+        if let Some(time) = stamp.get() {
+            fs::File::options()
+                .write(true)
+                .open(app_source(stage))?
+                .set_modified(time)?;
+        }
+        Ok(())
+    };
+    let mut preparation = fixture.journal("build-edited");
+    let logs = preparation.file("logs");
+    let commands = [format!(
+        "printf 'pub fn value() -> u32 {{ 9 }}\\n' > rust/app/src/lib.rs && {CARGO}"
+    )];
+    let batch = CheckBatch {
+        step: "preparation",
+        round: 1,
+        attempt: 1,
+        tree: &tree,
+        head: None,
+        logs: &logs,
+        limit: Duration::from_secs(8),
+        environment: CommandEnvironment {
+            repo: None,
+            extra: None,
+        },
+        checks: ("checks", &commands),
+        verify: ("verify", &[]),
+    };
+    batch
+        .run_preparation_admitted(
+            &mut preparation,
+            (&fixture.home, &paths, &handoff_plan(&[])),
+            export,
+            |checkout, evidence| {
+                assert_eq!(evidence[0]["exitCode"], 0);
+                assert_eq!(
+                    fs::read_to_string(app_source(checkout))?,
+                    "pub fn value() -> u32 { 9 }\n"
+                );
+                // Stage the restored file at the same clock tick as Cargo's build.
+                let output = fs::read_to_string(evidence[0]["log"].as_str().unwrap())?;
+                output
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .find(|value| {
+                        value["reason"] == "compiler-artifact"
+                            && value["target"]["name"] == "fixture_app"
+                    })
+                    .expect("application artifact");
+                let dep_info = app_freshness_stamp(&CargoTarget::new(&paths.cache))?;
+                fs::File::options()
+                    .write(true)
+                    .open(&dep_info)?
+                    .set_modified(SystemTime::now())?;
+                stamp.set(Some(mtime(dep_info)));
+                Ok(json!({}))
+            },
+        )
+        .unwrap();
+
+    let mut next = fixture.journal("restore-pinned");
+    let restored = finished(run_with_export(
+        &fixture,
+        &git,
+        &mut next,
+        Request {
+            checks: &[CARGO],
+            ..Request::default()
+        },
+        |_, _, stage| export(stage),
+    ));
+    assert_eq!(
+        fs::read(app_source(&restored.checkout)).unwrap(),
+        fs::read(app_source(&fixture.repo)).unwrap()
+    );
+    assert!(!artifacts(&restored)["fixture_app"]);
+    let (unchanged, _) = cargo_run(&fixture, &git, "reuse-pinned");
+    assert!(artifacts(&unchanged).values().all(|fresh| *fresh));
+}
+
+#[test]
+fn formatter_handoff_preserves_warm_artifacts_across_rounds() {
+    let fixture = Fixture::new();
+    fixture.install_workspace();
+    let git = fixture.git();
+    let (first, _) = cargo_run(&fixture, &git, "before-formatter");
+    let tree = git.rev("HEAD^{tree}").unwrap();
+    let paths = ProjectPaths::new(&fixture.home, &git).unwrap();
+    let plan = handoff_plan(&[]);
+    for id in ["formatter-one", "formatter-two"] {
+        let mut journal = fixture.journal(id);
+        let logs = journal.file("logs");
+        let batch = CheckBatch {
+            step: STEP,
+            round: 1,
+            attempt: 1,
+            tree: &tree,
+            head: None,
+            logs: &logs,
+            limit: Duration::from_secs(60),
+            environment: CommandEnvironment {
+                repo: None,
+                extra: None,
+            },
+            checks: ("checks", &[]),
+            verify: ("verify", &[]),
+        };
+        let mut lane = batch
+            .hold_candidate_lane(&fixture.home, &mut journal, &paths, &plan)
+            .unwrap()
+            .unwrap();
+        batch
+            .export_for_candidate_formatter(&mut lane, &plan, |stage| {
+                git.checkout_for_checks(&tree, stage)
+            })
+            .unwrap();
+        let owner = first.target.join("zodchi-cargo-owner.json");
+        let active = read_stored(&owner).unwrap();
+        assert!(active["settledAt"].is_null());
+        let formatter = crate::checks::TimedCheck {
+            id: "format".into(),
+            cmd: PRINT_TARGET.into(),
+            timeout_sec: 8,
+        };
+        let formatted = batch
+            .run_candidate_formatter(&mut lane, &mut journal, &plan, "formatter", &formatter)
+            .unwrap();
+        assert_eq!(formatted["exitCode"], 0);
+        let output = fs::read_to_string(formatted["log"].as_str().unwrap()).unwrap();
+        assert_eq!(Path::new(output.trim()), first.target);
+        let check = crate::checks::TimedCheck {
+            id: "cargo".into(),
+            cmd: CARGO.into(),
+            timeout_sec: 60,
+        };
+        let result = batch.run_on_candidate_lane(
+            lane,
+            &mut journal,
+            &paths,
+            &plan,
+            &[check],
+            |_| Ok(()),
+            |stage| git.checkout_for_checks(&tree, stage),
+        );
+        let completed = finished(result);
+        let settled = read_stored(&owner).unwrap();
+        assert_eq!(settled["workspace"]["id"], active["workspace"]["id"]);
+        assert_eq!(
+            settled["workspace"]["id"],
+            journal.last("intent", STEP, 1).unwrap()["workspaceId"]
+        );
+        assert!(!settled["settledAt"].is_null());
+        assert_eq!(first.target, completed.target);
+        assert!(artifacts(&completed).values().all(|fresh| *fresh));
+    }
+}
+
+#[test]
+fn formatter_cache_reaches_the_check_on_the_rebound_tree() {
+    let fixture = Fixture::new();
+    let git = fixture.git();
+    let input_tree = git.rev("HEAD^{tree}").unwrap();
+    let paths = ProjectPaths::new(&fixture.home, &git).unwrap();
+    let plan = handoff_plan(&["rust/target"]);
+    let mut journal = fixture.journal("formatter-cache");
+    let logs = journal.file("logs");
+    let commands = [String::from("cat rust/target/formatter-output")];
+    let batch = CheckBatch {
+        step: STEP,
+        round: 1,
+        attempt: 1,
+        tree: &input_tree,
+        head: None,
+        logs: &logs,
+        limit: Duration::from_secs(8),
+        environment: CommandEnvironment {
+            repo: None,
+            extra: None,
+        },
+        checks: ("checks", &commands),
+        verify: ("verify", &[]),
+    };
+    let mut lane = batch
+        .hold_candidate_lane(&fixture.home, &mut journal, &paths, &plan)
+        .unwrap()
+        .unwrap();
+    let checkout = batch
+        .export_for_candidate_formatter(&mut lane, &plan, |stage| {
+            git.checkout_for_checks(&input_tree, stage)
+        })
+        .unwrap();
+    let formatter = crate::checks::TimedCheck {
+        id: "format".into(),
+        cmd: "mkdir -p rust/target && printf formatted > input && \
+              cat input > rust/target/formatter-output"
+            .into(),
+        timeout_sec: 8,
+    };
+    let formatted = batch
+        .run_candidate_formatter(&mut lane, &mut journal, &plan, "formatter", &formatter)
+        .unwrap();
+    assert_eq!(formatted["exitCode"], 0);
+
+    fs::copy(checkout.join("input"), fixture.repo.join("input")).unwrap();
+    fixture.commit();
+    let head = git.rev("HEAD").unwrap();
+    let output_tree = git.rev("HEAD^{tree}").unwrap();
+    assert_ne!(input_tree, output_tree);
+    let checks = CheckBatch {
+        tree: &output_tree,
+        ..batch
+    };
+    let completed = finished(checks.run_on_candidate_lane(
+        lane,
+        &mut journal,
+        &paths,
+        &plan,
+        &[],
+        |checkout| {
+            Git::new(checkout).run(&["reset", "--mixed", &head])?;
+            Ok(())
+        },
+        |stage| git.checkout_for_checks(&output_tree, stage),
+    ));
+    assert_eq!(log(&completed, 0), "formatted");
+
+    fs::write(fixture.repo.join("input"), "next round").unwrap();
+    fixture.commit();
+    let mut next = fixture.journal("after-formatter-cache");
+    finished(run(
+        &fixture,
+        &git,
+        &mut next,
+        Request {
+            checks: &["test ! -e rust/target/formatter-output"],
+            ..Request::default()
+        },
+    ));
+}
+
+#[test]
+fn passing_formatter_and_failing_check_leave_the_round_unsettled() {
+    let fixture = Fixture::new();
+    let git = fixture.git();
+    let tree = git.rev("HEAD^{tree}").unwrap();
+    let paths = ProjectPaths::new(&fixture.home, &git).unwrap();
+    let plan = handoff_plan(&[]);
+    let mut journal = fixture.journal("failed-round");
+    let logs = journal.file("logs");
+    let commands = [String::from(
+        "test -f \"$CARGO_TARGET_DIR/payload\" && exit 19",
+    )];
+    let batch = CheckBatch {
+        step: STEP,
+        round: 1,
+        attempt: 1,
+        tree: &tree,
+        head: None,
+        logs: &logs,
+        limit: Duration::from_secs(8),
+        environment: CommandEnvironment {
+            repo: None,
+            extra: None,
+        },
+        checks: ("checks", &commands),
+        verify: ("verify", &[]),
+    };
+    let mut lane = batch
+        .hold_candidate_lane(&fixture.home, &mut journal, &paths, &plan)
+        .unwrap()
+        .unwrap();
+    batch
+        .export_for_candidate_formatter(&mut lane, &plan, |stage| {
+            git.checkout_for_checks(&tree, stage)
+        })
+        .unwrap();
+    let formatter = crate::checks::TimedCheck {
+        id: "format".into(),
+        cmd: MAKE_PAYLOAD.into(),
+        timeout_sec: 8,
+    };
+    let formatted = batch
+        .run_candidate_formatter(&mut lane, &mut journal, &plan, "format", &formatter)
+        .unwrap();
+    assert_eq!(formatted["exitCode"], 0);
+    let owner = paths
+        .cache
+        .join("check")
+        .join("target")
+        .join("zodchi-cargo-owner.json");
+    let active = read_stored(&owner).unwrap();
+    assert!(active["settledAt"].is_null());
+    let (result, _) = batch
+        .run_on_candidate_lane(
+            lane,
+            &mut journal,
+            &paths,
+            &plan,
+            &[],
+            |_| Ok(()),
+            |stage| git.checkout_for_checks(&tree, stage),
+        )
+        .unwrap();
+    let CheckOutcome::Finished { evidence, .. } = result else {
+        panic!("missing check result")
+    };
+    assert_eq!(evidence[0]["exitCode"], 19);
+    assert_eq!(read_stored(&owner).unwrap(), active);
+
+    let mut next = fixture.journal("after-failed-round");
+    finished(run(
+        &fixture,
+        &git,
+        &mut next,
+        Request {
+            checks: &["test ! -e \"$CARGO_TARGET_DIR/payload\""],
+            ..Request::default()
+        },
+    ));
 }

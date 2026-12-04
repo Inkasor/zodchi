@@ -1,10 +1,12 @@
 use super::*;
 use crate::checks::workspace::cargo::{inspect_artifact_tree, CargoTarget};
+use crate::checks::workspace::CheckoutRound;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Component;
 use std::time::{Duration, Instant, SystemTime};
 
-const INVENTORY: &str = ".git/zodchi-check-inventory.json";
+const INVENTORY: &str = "inventory.json";
+const LEGACY_INVENTORY: &str = ".git/zodchi-check-inventory.json";
 const INVALID: &str = "The staged check export does not match its pinned tracked paths.";
 const CACHE_RECEIPT: &str = ".git/zodchi-check-cache.json";
 
@@ -290,29 +292,13 @@ fn scan_stage(
 }
 
 fn previous_inventory(
-    checkout: &Path,
+    inventory: Option<&Value>,
     observe: &mut Observer<'_>,
 ) -> Result<BTreeMap<PathBuf, String>> {
     let empty = BTreeMap::new();
-    let dot_git = checkout.join(".git");
-    if !fs::symlink_metadata(&dot_git).is_ok_and(|meta| ordinary_directory(&meta))
-        || open_old(&checkout.join(CHECK_WORKSPACE)).is_none()
-        || open_old(&checkout.join(INVENTORY)).is_none()
-    {
-        return Ok(empty);
-    }
-    let Some(marker) = read_stored(&checkout.join(CHECK_WORKSPACE)) else {
+    let Some(inventory) = inventory else {
         return Ok(empty);
     };
-    let Some(inventory) = read_stored(&checkout.join(INVENTORY)) else {
-        return Ok(empty);
-    };
-    if inventory["version"] != 1
-        || inventory["tree"] != marker["tree"]
-        || !marker["tree"].is_string()
-    {
-        return Ok(empty);
-    }
     let Some(entries) = inventory["entries"].as_array() else {
         return Ok(empty);
     };
@@ -437,30 +423,30 @@ impl BoundProjectPaths<'_> {
         export: impl FnOnce(&Path) -> Result<()>,
         observe: impl FnMut(CheckoutOp) -> Result<()>,
     ) -> Result<PathBuf> {
-        Ok(self.reconcile_persistent(&[], None, export, observe)?.0)
+        self.reconcile_persistent(&[], None, CheckoutRound::New, export, observe)
     }
 
     pub(in crate::checks) fn checkout_persistent_admitted(
         &self,
         cache: &[String],
         cargo: Option<&CargoTarget>,
+        round: CheckoutRound,
         export: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<(PathBuf, bool)> {
-        if cache.is_empty() && cargo.is_none() {
-            return self
-                .checkout_persistent(export)
-                .map(|checkout| (checkout, false));
+    ) -> Result<PathBuf> {
+        if cache.is_empty() && cargo.is_none() && round == CheckoutRound::New {
+            return self.checkout_persistent(export);
         }
-        self.reconcile_persistent(cache, cargo, export, |_| Ok(()))
+        self.reconcile_persistent(cache, cargo, round, export, |_| Ok(()))
     }
 
     fn reconcile_persistent(
         &self,
         cache: &[String],
         cargo: Option<&CargoTarget>,
+        round: CheckoutRound,
         export: impl FnOnce(&Path) -> Result<()>,
         mut observe: impl FnMut(CheckoutOp) -> Result<()>,
-    ) -> Result<(PathBuf, bool)> {
+    ) -> Result<PathBuf> {
         let base = self.storage_base()?;
         ensure_ordinary_dirs(base, self.parent.parent().expect("workspace parent"))?;
         if !directory_path(base, &self.parent, false)? {
@@ -494,12 +480,18 @@ impl BoundProjectPaths<'_> {
             .as_str()
             .ok_or_else(|| GatewayError(INVALID.into()))?;
         let git = Git::new(staging);
-        if git.rev_once("HEAD^{tree}").ok().as_deref() != Some(tree) {
+        // Tests-first exports pin their overlay in the index while HEAD stays at the parent.
+        let staged_tree = if round == CheckoutRound::Preparation {
+            git.run(&["write-tree"])
+        } else {
+            git.rev_once("HEAD^{tree}")
+        };
+        if staged_tree.as_deref().ok().map(str::trim_end) != Some(tree) {
             return fail("The verification checkout does not match the pinned candidate tree.");
         }
         observe(CheckoutOp::ListTree)?;
         let output = git.output(
-            &["ls-tree", "-r", "-t", "-z", "--full-tree", "HEAD"],
+            &["ls-tree", "-r", "-t", "-z", "--full-tree", tree],
             &[],
             None,
         )?;
@@ -559,64 +551,68 @@ impl BoundProjectPaths<'_> {
             .iter()
             .map(|(path, mode)| json!([hex(&path_bytes(path)), mode]))
             .collect();
-        write_json_atomic(
-            &staging.join(INVENTORY),
-            &json!({"version": 1, "tree": tree, "entries": entries}),
-        )?;
         let checkout = self.parent.join("checkout");
         let checkout_ordinary = directory_path(base, &checkout, false)?;
-        let previous = if checkout_ordinary {
-            previous_inventory(&checkout, &mut observe)?
-        } else {
-            BTreeMap::new()
-        };
         let old_git = checkout_ordinary && directory_path(base, &checkout.join(".git"), false)?;
         let old_marker = if old_git && open_old(&checkout.join(CHECK_WORKSPACE)).is_some() {
             read_stored(&checkout.join(CHECK_WORKSPACE))
         } else {
             None
         };
-        let old_inventory = if old_git && open_old(&checkout.join(INVENTORY)).is_some() {
-            read_stored(&checkout.join(INVENTORY))
+        // Keep the inventory outside the checkout. Preparation compares every Git file
+        // in its staged input with the files visible to the command.
+        let inventory_path = self.parent.join(INVENTORY);
+        let old_inventory = old_marker.as_ref().and_then(|old| {
+            let current = open_old(&inventory_path)
+                .and_then(|_| read_stored(&inventory_path))
+                .filter(|inventory| inventory["workspace"] == *old);
+            current
+                .or_else(|| {
+                    let legacy = checkout.join(LEGACY_INVENTORY);
+                    open_old(&legacy).and_then(|_| read_stored(&legacy))
+                })
+                .filter(|inventory| inventory["tree"] == old["tree"] && inventory["version"] == 1)
+        });
+        let previous = previous_inventory(old_inventory.as_ref(), &mut observe)?;
+        let authoritative = old_inventory.as_ref().is_some_and(|inventory| {
+            inventory["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.len() == previous.len())
+        });
+        let receipt_path = checkout.join(CACHE_RECEIPT);
+        let old_receipt = if old_git && open_old(&receipt_path).is_some() {
+            read_stored(&receipt_path)
         } else {
             None
         };
-        let authoritative =
-            old_marker
+        let continuing = round == CheckoutRound::AfterFormatter
+            && old_marker
                 .as_ref()
-                .zip(old_inventory.as_ref())
-                .is_some_and(|(old, inventory)| {
-                    old["id"].as_str().is_some_and(|id| !id.is_empty())
-                        && old["tree"].as_str().is_some_and(|tree| !tree.is_empty())
-                        && inventory["version"] == 1
-                        && inventory["tree"] == old["tree"]
-                        && inventory["entries"]
-                            .as_array()
-                            .is_some_and(|entries| entries.len() == previous.len())
-                });
-        let old_receipt = if old_git && open_old(&checkout.join(CACHE_RECEIPT)).is_some() {
-            read_stored(&checkout.join(CACHE_RECEIPT))
-        } else {
-            None
-        };
-        let receipt_settled =
-            old_marker
-                .as_ref()
-                .zip(old_receipt.as_ref())
-                .is_some_and(|(old, receipt)| {
-                    receipt["version"] == 1
-                        && receipt["workspace"] == *old
-                        && receipt["settled"] == true
-                        && receipt["entries"].is_array()
-                });
-        let fence = if authoritative && receipt_settled {
-            match (cargo, old_marker.as_ref()) {
-                (Some(target), Some(old)) => target.warm_fence(base, old)?,
-                _ => None,
+                .is_some_and(|old| old["id"] == marker["id"]);
+        let checkout_entries = old_receipt
+            .as_ref()
+            .filter(|receipt| {
+                receipt["version"] == 1
+                    && Some(&receipt["workspace"]) == old_marker.as_ref()
+                    && (receipt["settled"] == true || (continuing && receipt["settled"] == false))
+            })
+            .and_then(|receipt| receipt["entries"].as_array());
+        // Managed rounds keep both the cache entries and settlement in the target
+        // owner. Earlier versions stored the entries in the checkout receipt.
+        let managed_receipt = match old_marker.as_ref() {
+            Some(old) if authoritative && (cargo.is_some() || !cache.is_empty()) => {
+                CargoTarget::new(self.cache()).reusable(base, old, continuing)?
             }
-        } else {
-            None
+            _ => None,
         };
+        let cache_entries = managed_receipt
+            .as_ref()
+            .and_then(|(_, entries)| entries.as_array())
+            .or(checkout_entries);
+        let fence = managed_receipt
+            .as_ref()
+            .filter(|_| cargo.is_some() && cache_entries.is_some())
+            .map(|(fence, _)| *fence);
         let old_identities = if fence.is_some() {
             old_marker
                 .as_ref()
@@ -725,7 +721,10 @@ impl BoundProjectPaths<'_> {
             && old_marker
                 .as_ref()
                 .is_some_and(|old| old["tree"] == marker["tree"]);
-        let sources_unchanged = if same_tree && old_receipt.is_some() && !eligible.is_empty() {
+        let reuse_cache = if continuing {
+            // The formatter produced these outputs in this round, on the way to the rebound tree.
+            authoritative
+        } else if same_tree && cache_entries.is_some() && !eligible.is_empty() {
             let mut unchanged = previous == rows;
             let mut directory_entries = BTreeMap::new();
             for (path, mode) in &rows {
@@ -774,32 +773,27 @@ impl BoundProjectPaths<'_> {
         } else {
             false
         };
-        if sources_unchanged {
-            if let (Some(old), Some(receipt)) = (old_marker.as_ref(), old_receipt.as_ref()) {
-                if receipt["version"] == 1
-                    && receipt["workspace"] == *old
-                    && receipt["settled"] == true
+        if let Some(entries) = cache_entries.filter(|_| reuse_cache) {
+            for entry in entries.iter().filter_map(Value::as_str) {
+                let path = PathBuf::from(entry);
+                if eligible.contains(&path)
+                    && directory_path(&checkout, &checkout.join(&path), false)?
+                    && inspect_artifact_tree(&checkout.join(&path), |_| Ok(()))?.is_some()
                 {
-                    if let Some(entries) = receipt["entries"].as_array() {
-                        for entry in entries.iter().filter_map(Value::as_str) {
-                            let path = PathBuf::from(entry);
-                            if eligible.contains(&path)
-                                && directory_path(&checkout, &checkout.join(&path), false)?
-                                && inspect_artifact_tree(&checkout.join(&path), |_| Ok(()))?
-                                    .is_some()
-                            {
-                                retained.insert(path);
-                            }
-                        }
-                    }
+                    retained.insert(path);
                 }
             }
         }
         let receipt_entries: Vec<_> = eligible.iter().filter_map(|path| path.to_str()).collect();
-        write_json_atomic(
-            &staging.join(CACHE_RECEIPT),
-            &json!({"version": 1, "workspace": marker, "entries": receipt_entries, "settled": false}),
-        )?;
+        let receipt_entries = json!(receipt_entries);
+        if cargo.is_some() || round == CheckoutRound::Preparation {
+            fs::write(staging.join(CACHE_RECEIPT), b"[]")?;
+        } else {
+            write_json_atomic(
+                &staging.join(CACHE_RECEIPT),
+                &json!({"version": 1, "workspace": marker, "entries": receipt_entries, "settled": false}),
+            )?;
+        }
         let mut retained_parents = BTreeSet::new();
         for path in &retained {
             let mut parent = path.parent();
@@ -914,11 +908,36 @@ impl BoundProjectPaths<'_> {
         move_cache(&staging.join(".git"), &dot_git)?;
         clear_repo_check_stage(staging)?;
         clear_export(&self.parent.with_extension("cache"))?;
-        Ok((checkout, warm))
+        write_json_atomic(
+            &inventory_path,
+            &json!({"version": 1, "workspace": marker, "tree": tree, "entries": entries}),
+        )?;
+        if let Some(target) = cargo {
+            let same_receipt = continuing
+                && warm
+                && old_marker.as_ref() == Some(&marker)
+                && managed_receipt
+                    .as_ref()
+                    .is_some_and(|(_, entries)| entries == &receipt_entries);
+            if !same_receipt {
+                target.activate(base, &marker, &receipt_entries, fence.filter(|_| warm))?;
+            }
+        }
+        Ok(checkout)
     }
 
-    pub(in crate::checks) fn settle_persistent_cache(&self, workspace: &Value) -> Result<()> {
-        self.set_persistent_cache_settled(workspace, true)
+    pub(in crate::checks) fn settle_round(
+        &self,
+        workspace: &Value,
+        cargo: Option<&CargoTarget>,
+    ) -> Result<()> {
+        // For older managed receipts this also settles their checkout-side cache list.
+        // Current managed rounds have only the target owner to settle.
+        self.set_persistent_cache_settled(workspace, true)?;
+        if let Some(target) = cargo {
+            target.settle(self.storage_base()?, workspace)?;
+        }
+        Ok(())
     }
 
     pub(in crate::checks) fn activate_persistent_cache(&self, workspace: &Value) -> Result<()> {

@@ -317,21 +317,32 @@ pub fn flow_check_slot(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Re
 fn check_production_orphan(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Result<()> {
     let mut first_world = w.next_fixture("slot-orphan-first")?;
     let first = FlowWorld::create(&mut first_world)?;
-    let (second_world, second) = other_fixture(w, "slot-orphan-second")?;
+    let (mut second_world, second) = other_fixture(w, "slot-orphan-second")?;
+    second_world.zhome = first_world.zhome.clone();
     let selector = w.dir.join("orphan-selector");
     let trace = w.dir.join("orphan-order");
     let release = w.dir.join("orphan-release");
-    for (name, fixture) in [("first", &first), ("younger", &second)] {
-        write_slot_order(&fixture.repo, name, &trace, &release)?;
-        git(&fixture.repo, &["add", "--", "slot-order.mjs"])?;
-        fixture_commit(&fixture.repo, &["-qm", "Add orphan recovery check"])?;
-        answer_write(fixture, true)?;
-    }
+    write_slot_order(&first.repo, "first", &trace, &release)?;
+    git(&first.repo, &["add", "--", "slot-order.mjs"])?;
+    fixture_commit(&first.repo, &["-qm", "Add orphan recovery check"])?;
+    let second_repo = second_world.dir.join("orphan-worktree");
+    git(
+        &first.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "orphan-second",
+            path_text(&second_repo)?,
+        ],
+    )?;
+    answer_write(&first, true)?;
+    answer_write(&second, true)?;
     let overrides = json!({"isolated": true, "checks": ["node slot-order.mjs"], "verify": []});
     let first_args = first_world.dir.join(ARGS);
     let second_args = second_world.dir.join(ARGS);
     first.args(&first_args, &overrides)?;
-    second.args(&second_args, &overrides)?;
+    second.args(&second_args, &json!({"isolated": true, "repo": second_repo, "checks": ["node slot-order.mjs"], "verify": []}))?;
     let env = [
         ("ZODCHI_CHECK_SLOT_DIR", path_text(&selector)?),
         ("ZODCHI_CHECK_SLOTS", "1"),
@@ -358,6 +369,17 @@ fn check_production_orphan(w: &mut World, exe: &Path, obs: &mut Observations) ->
                     .then_some(()))
             },
         )?;
+        let owner = read_json(&selector.join("check-slot.json"))?;
+        let slug = owner["repoSlug"]
+            .as_str()
+            .ok_or_else(|| missing("repository slug"))?;
+        let source = first_world
+            .zhome
+            .join("flow-checks")
+            .join(slug)
+            .join("checkout")
+            .join("slot-order.mjs");
+        let pinned = fs::read(&source)?;
         let child = first_job
             .as_mut()
             .and_then(|job| job.child.as_mut())
@@ -369,6 +391,7 @@ fn check_production_orphan(w: &mut World, exe: &Path, obs: &mut Observations) ->
             "the first engine was interrupted while its check was active".into(),
             killed.code != 0,
         )?;
+        fs::write(&source, "interrupted checkout")?;
         second_job = Some(start_cli(
             &second_world,
             exe,
@@ -383,23 +406,17 @@ fn check_production_orphan(w: &mut World, exe: &Path, obs: &mut Observations) ->
             &mut first_job,
             "successor starts after recovery",
             || {
-                Ok(read_order(&trace)?
+                Ok((read_order(&trace)?
                     .iter()
-                    .any(|line| line == "younger start")
+                    .filter(|line| *line == "first start")
+                    .count()
+                    >= 2)
                     .then_some(()))
             },
         )?;
-        let id = first_entry(&second_world.zhome.join("flows"))?;
-        let rows = read_rows(
-            &second_world
-                .zhome
-                .join("flows")
-                .join(id)
-                .join("events.jsonl"),
-        )?;
         w.assertion(
-            "the successor acquired through production after the interrupted holder".into(),
-            rows.iter().any(|row| row["kind"] == "check slot acquired"),
+            "the successor reconciled the interrupted checkout before starting".into(),
+            fs::read(&source)? == pinned,
         )?;
         observe(w, obs, "orphanRecoveryOrder", json!(read_order(&trace)?));
         Ok::<_, io::Error>(())
@@ -412,7 +429,7 @@ fn check_production_orphan(w: &mut World, exe: &Path, obs: &mut Observations) ->
     let order = read_order(&trace)?;
     w.assertion(
         "the abandoned child cannot finish after the successor starts".into(),
-        second_result.code == 0 && !order.iter().any(|line| line == "first end"),
+        second_result.code == 0 && order.iter().filter(|line| *line == "first end").count() == 1,
     )
 }
 
@@ -424,17 +441,17 @@ fn check_same_repository_overlap(
     let mut first_world = w.next_fixture("slot-overlap-first")?;
     let first = FlowWorld::create(&mut first_world)?;
     let (mut second_world, second) = other_fixture(w, "slot-overlap-second")?;
-    let (mut conflict_world, conflict) = other_fixture(w, "slot-overlap-conflict")?;
     let (nested_world, nested) = other_fixture(w, "slot-overlap-nested")?;
     second_world.zhome = first_world.zhome.clone();
-    conflict_world.zhome = first_world.zhome.clone();
     let selector = w.dir.join("overlap-selector");
     let first_ready = w.dir.join("overlap-first.json");
     let second_ready = w.dir.join("overlap-second.json");
     let release = w.dir.join("overlap-release");
+    let second_release = w.dir.join("overlap-second-release");
     let first_path = serde_json::to_string(&first_ready)?;
     let second_path = serde_json::to_string(&second_ready)?;
     let release_path = serde_json::to_string(&release)?;
+    let second_release_path = serde_json::to_string(&second_release)?;
     answer_write(&nested, true)?;
     let nested_args = nested_world.dir.join(ARGS);
     nested.args(&nested_args, &json!({"isolated": true, "label": "nested-overlap", "checks": ["node -e 1"], "verify": []}))?;
@@ -451,10 +468,9 @@ fn check_same_repository_overlap(
         format!(
             r#"
 import fs from "node:fs";
-import path from "node:path";
 import {{ execFileSync }} from "node:child_process";
-const isolated = process.cwd().split(path.sep).includes("flow-checks-slots");
-if (isolated) {{
+const second = fs.existsSync({first_path});
+if (!second) {{
   execFileSync({nested_exe}, ["flow", "code-package", "--args", {nested_args_text}], {{
     cwd: {nested_repo},
     env: {{ ...process.env, HOME: {nested_home}, USERPROFILE: {nested_home}, ZODCHI_HOME: {nested_zhome},
@@ -462,10 +478,11 @@ if (isolated) {{
     timeout: 30000, windowsHide: true
   }});
 }}
-const ready = isolated ? {second_path} : {first_path};
+const ready = second ? {second_path} : {first_path};
+const release = second ? {second_release_path} : {release_path};
 fs.writeFileSync(ready, JSON.stringify({{ cwd: process.cwd(), target: process.env.CARGO_TARGET_DIR }}));
 const deadline = Date.now() + 45000;
-while (!fs.existsSync({release_path})) {{
+while (!fs.existsSync(release)) {{
   if (Date.now() >= deadline) throw new Error("Timed out waiting for overlap release");
   await new Promise(resolve => setTimeout(resolve, 25));
 }}
@@ -485,19 +502,7 @@ while (!fs.existsSync({release_path})) {{
             path_text(&second_repo)?,
         ],
     )?;
-    let conflict_repo = conflict_world.dir.join("overlap-worktree");
-    git(
-        &first.repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "overlap-conflict",
-            path_text(&conflict_repo)?,
-        ],
-    )?;
     answer_write(&first, true)?;
-    answer_write(&conflict, true)?;
     let other = "src/other.mjs";
     let before = fs::read_to_string(second.repo.join(other))?;
     let edit = second.modify_from(other, &before, "// isolated overlap candidate\n")?;
@@ -507,8 +512,6 @@ while (!fs.existsSync({release_path})) {{
     first.args(&first_args, &json!({"isolated": true, "label": "overlap-first", "checks": ["node slot-overlap.mjs"], "verify": []}))?;
     let second_args = second_world.dir.join(ARGS);
     second.args(&second_args, &json!({"isolated": true, "label": "overlap-second", "repo": second_repo, "files": [other], "checks": ["node slot-overlap.mjs"], "verify": []}))?;
-    let conflict_args = conflict_world.dir.join(ARGS);
-    conflict.args(&conflict_args, &json!({"isolated": true, "label": "overlap-conflict", "repo": conflict_repo, "checks": ["node -e 1"], "verify": []}))?;
     let selector = path_text(&selector)?;
     let first_env = [
         ("ZODCHI_CHECK_SLOT_DIR", selector),
@@ -527,7 +530,6 @@ while (!fs.existsSync({release_path})) {{
         true,
     )?);
     let mut second_job = None;
-    let mut conflict_job = None;
     let overlap = (|| {
         until(
             w,
@@ -544,18 +546,9 @@ while (!fs.existsSync({release_path})) {{
             None,
             true,
         )?);
-        until(
-            w,
-            &mut second_job,
-            &mut first_job,
-            "isolated check starts",
-            || Ok(second_ready.try_exists()?.then_some(())),
-        )?;
         let one = read_json(&first_ready)?;
-        let two = read_json(&second_ready)?;
         let slot = Path::new(selector);
         let first_owner = read_json(&slot.join("check-slot.json"))?;
-        let second_owner = read_json(&slot.join("check-slot-2.json"))?;
         let flows = first_world.zhome.join("flows");
         let mut nested_acquired = false;
         for id in entries(&flows)? {
@@ -568,27 +561,19 @@ while (!fs.existsSync({release_path})) {{
             }
         }
         w.assertion(
-            "a nested production check acquired while its parent held lane two".into(),
+            "a nested production check acquired while its parent held the slot".into(),
             nested_acquired,
         )?;
-        conflict_job = Some(start_cli(
-            &conflict_world,
-            exe,
-            package_args("--args", path_text(&conflict_args)?),
-            &first_env,
-            None,
-            true,
-        )?);
-        let conflict_id = until(
+        let second_id = until(
             w,
-            &mut conflict_job,
+            &mut second_job,
             &mut first_job,
-            "conflicting package journal",
+            "second package journal",
             || {
                 for id in entries(&flows)? {
                     let path = flows.join(&id).join("run.json");
                     if path.exists()
-                        && read_json(&path)?["inputs"]["args"]["label"] == "overlap-conflict"
+                        && read_json(&path)?["inputs"]["args"]["label"] == "overlap-second"
                     {
                         return Ok(Some(id));
                     }
@@ -596,21 +581,20 @@ while (!fs.existsSync({release_path})) {{
                 Ok(None)
             },
         )?;
-        let conflict_journal = flows.join(conflict_id).join("events.jsonl");
+        let second_journal = flows.join(second_id).join("events.jsonl");
         let wait = until(
             w,
-            &mut conflict_job,
+            &mut second_job,
             &mut first_job,
-            "conflicting workspace waits",
-            || wait_event(&conflict_journal),
+            "shared workspace waits",
+            || wait_event(&second_journal),
         )?;
-        let conflict_rows = read_rows(&conflict_journal)?;
+        let second_rows = read_rows(&second_journal)?;
         w.assertion(
-            "the same-repository legacy workspace does not start while its holder runs".into(),
+            "the second same-repository check waits for its holder".into(),
             wait["holder"] == first_owner["runId"]
-                && !conflict_rows
-                    .iter()
-                    .any(|row| row["kind"] == "check started"),
+                && !second_ready.exists()
+                && !second_rows.iter().any(|row| row["kind"] == "check started"),
         )?;
         let slug = first_owner["repoSlug"]
             .as_str()
@@ -618,40 +602,40 @@ while (!fs.existsSync({release_path})) {{
         let home = &first_world.zhome;
         let legacy_checkout = home.join("flow-checks").join(slug).join("checkout");
         let legacy_target = home.join("flow-cache").join(slug).join("check/target");
-        let lane_checkout = home
-            .join("flow-checks-slots/2")
-            .join(slug)
-            .join("workspace/checkout");
-        let lane_target = home
-            .join("flow-cache-slots")
-            .join("2")
-            .join(slug)
-            .join("check")
-            .join("target");
+        fs::write(&release, "")?;
+        until(
+            w,
+            &mut second_job,
+            &mut first_job,
+            "second check starts",
+            || Ok(second_ready.try_exists()?.then_some(())),
+        )?;
+        let two = read_json(&second_ready)?;
         observe(
             w,
             obs,
             "sameRepositoryWorkingPaths",
             json!({"legacy": one, "isolated": two}),
         );
-        w.assertion("concurrent checks use the same repository and separate actual checkout and target paths".into(),
-            first_owner["repoSlug"] == second_owner["repoSlug"]
-                && second_owner["workspaceSlot"] == 2
-                && same_path(&one["cwd"], &legacy_checkout)
+        w.assertion(
+            "same-repository checks use the shared checkout and target".into(),
+            same_path(&one["cwd"], &legacy_checkout)
                 && same_path(&one["target"], &legacy_target)
-                && same_path(&two["cwd"], &lane_checkout)
-                && same_path(&two["target"], &lane_target))
+                && same_path(&two["cwd"], &legacy_checkout)
+                && same_path(&two["target"], &legacy_target),
+        )
     })();
     let released = fs::write(&release, "");
-    settle(w, &mut [&mut first_job, &mut second_job, &mut conflict_job]);
+    let second_released = fs::write(&second_release, "");
+    settle(w, &mut [&mut first_job, &mut second_job]);
     overlap?;
     released?;
+    second_released?;
     let first_result = result(first_job)?;
     let second_result = result(second_job)?;
-    let conflict_result = result(conflict_job)?;
     w.assertion(
-        "both isolated packages complete after the overlap".into(),
-        first_result.code == 0 && second_result.code == 0 && conflict_result.code == 0,
+        "both packages complete after the handoff".into(),
+        first_result.code == 0 && second_result.code == 0,
     )
 }
 

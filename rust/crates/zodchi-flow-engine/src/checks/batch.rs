@@ -160,50 +160,37 @@ impl CheckBatch<'_> {
     }
 
     fn append_intent(&self, journal: &mut Journal, lane: usize) -> Result<String> {
-        self.append_intent_with_cargo(journal, lane, None)
+        self.append_round_intent(journal, lane, None, None, None, false)
     }
 
-    fn append_intent_with_cargo(
+    fn append_round_intent(
         &self,
         journal: &mut Journal,
         lane: usize,
-        cargo_policy: Option<&str>,
+        workspace_id: Option<&str>,
+        check_policy: Option<&Value>,
+        retry: Option<TimeoutRetry>,
+        managed: bool,
     ) -> Result<String> {
-        let id = format!("{:032x}", rand::random::<u128>());
-        let mut event = json!({ "kind": "intent", "step": self.step, "round": self.round, "attempt": self.attempt,
-            "effect": "run checks", "digest": sha256_hex(self.tree), "tree": self.tree, "head": self.head, "workspaceId": id });
-        if lane > 1 {
-            event["workspaceSlot"] = json!(lane);
-        }
-        if let Some(policy) = cargo_policy {
-            event["cargoTargetPolicy"] = json!(policy);
-        }
-        journal.append(event)?;
-        Ok(id)
-    }
-
-    fn append_candidate_intent(
-        &self,
-        journal: &mut Journal,
-        lane: usize,
-        policy: &Value,
-        borrowed: Option<(&str, TimeoutRetry)>,
-    ) -> Result<String> {
-        let id = borrowed.map_or_else(
-            || format!("{:032x}", rand::random::<u128>()),
-            |(id, _)| id.to_string(),
-        );
+        let id =
+            workspace_id.map_or_else(|| format!("{:032x}", rand::random::<u128>()), str::to_owned);
         let mut event = json!({ "kind": "intent", "step": self.step, "round": self.round, "attempt": self.attempt,
             "effect": "run checks", "digest": sha256_hex(self.tree), "tree": self.tree, "head": self.head,
-            "workspaceId": id, "checkPolicy": policy, "policyDigest": sha256_hex(policy.to_string()),
-            "logs": self.logs.display().to_string() });
-        if let Some((_, retry)) = borrowed {
-            event["timeoutRetry"] = json!({ "originAttempt": retry.origin_attempt,
-                "originDoneSeq": retry.origin_done_seq, "questionSeq": retry.question_seq,
-                "answerSeq": retry.answer_seq });
-        }
+            "workspaceId": id });
         if lane > 1 {
             event["workspaceSlot"] = json!(lane);
+        }
+        if let Some(policy) = check_policy {
+            event["checkPolicy"] = policy.clone();
+            event["policyDigest"] = json!(sha256_hex(policy.to_string()));
+            event["logs"] = json!(self.logs.display().to_string());
+        }
+        if let Some(retry) = retry {
+            event["timeoutRetry"] = json!({ "originAttempt": retry.origin_attempt, "originDoneSeq": retry.origin_done_seq,
+                "questionSeq": retry.question_seq, "answerSeq": retry.answer_seq });
+        }
+        if managed {
+            event["cargoTargetPolicy"] = json!(super::workspace::cargo::MANAGED_CARGO_POLICY);
         }
         journal.append(event)?;
         Ok(id)

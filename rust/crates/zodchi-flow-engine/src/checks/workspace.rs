@@ -1,6 +1,13 @@
 pub(super) mod cargo;
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckoutRound {
+    New,
+    Preparation,
+    AfterFormatter,
+}
+
 pub(super) fn repo_slug(top: &str) -> Result<String> {
     let top = claims::norm(top)?;
     let claims_dir = claims::claims_dir(&top);

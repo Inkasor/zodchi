@@ -4,8 +4,7 @@ use std::ffi::OsStr;
 
 use super::super::slot_workspaces::{usable_slug, workspace_dirs_for};
 use super::super::workspace::cargo::{CargoTarget, MANAGED_CARGO_POLICY};
-use super::super::workspace::ensure_ordinary_dirs;
-use std::time::SystemTime;
+use super::super::workspace::CheckoutRound;
 
 type AdmissionSelection<'a> = (&'a [PathBuf], bool, Option<&'a OsStr>, Option<bool>);
 
@@ -29,14 +28,18 @@ impl CheckBatch<'_> {
             RecordedAttempt::Located { lane, .. } => Some(lane),
             RecordedAttempt::Invalid(reason) => return Ok(Err(reason.into())),
         };
-        let slot = match CheckSlot::acquire_production_for(
-            home,
-            journal,
-            self.step,
-            self.attempt,
-            paths,
-            request,
-        ) {
+        let slot = match if request.is_some_and(|lane| lane > 1) {
+            CheckSlot::acquire_production_for(
+                home,
+                journal,
+                self.step,
+                self.attempt,
+                paths,
+                request,
+            )
+        } else {
+            CheckSlot::acquire_for(home, journal, self.step, self.attempt, paths)
+        } {
             Ok(slot) => slot,
             Err(error) if request.is_some_and(|lane| lane > 1) => {
                 return Ok(Err(error.to_string()))
@@ -71,11 +74,13 @@ impl CheckBatch<'_> {
         let env = bound.bind_check_environment(plan)?;
         bound.create_env_cache(&env)?;
         let id = format!("{:032x}", rand::random::<u128>());
-        let checkout = bound.checkout(&plan.project().cache, |staging| {
-            self.export_pinned(staging, &id, export)
-        })?;
-        // A prefix is not a reusable cache source until its output is accepted.
-        write_json_atomic(&checkout.join(".git/zodchi-check-cache.json"), &json!([]))?;
+        let cargo = (!CargoTarget::explicit(&env)).then(|| CargoTarget::new(bound.cache()));
+        let checkout = bound.checkout_persistent_admitted(
+            &plan.project().cache,
+            cargo.as_ref(),
+            CheckoutRound::New,
+            |staging| self.export_pinned(staging, &id, export),
+        )?;
         lane.prefix_workspace_id = Some(id);
         Ok(checkout)
     }
@@ -101,7 +106,10 @@ impl CheckBatch<'_> {
         }) {
             return fail("project.formatter outcome unknown or evidence inconsistent");
         }
-        let env = bound.bind_check_environment(plan)?;
+        let mut env = bound.bind_check_environment(plan)?;
+        if !CargoTarget::explicit(&env) {
+            CargoTarget::new(bound.cache()).bind(&mut env)?;
+        }
         bound.create_env_cache(&env)?;
         let environment = CommandEnvironment {
             repo: self.environment.repo,
@@ -231,65 +239,56 @@ impl CheckBatch<'_> {
                     ));
                 }
             }
+            let mut env = bound.bind_check_environment(plan)?;
+            let explicit = CargoTarget::explicit(&env);
+            let managed = recorded.map_or(!explicit, |row| {
+                row["cargoTargetPolicy"] == MANAGED_CARGO_POLICY && !explicit
+            });
+            let cargo = managed.then(|| CargoTarget::new(bound.cache()));
             let id = match recorded.and_then(|row| row["workspaceId"].as_str()) {
                 Some(id) => id.to_owned(),
-                None => match &policy {
-                    Some(policy) => self.append_cached_candidate_intent(
-                        journal,
-                        lane.slot.workspace_lane(),
-                        policy,
-                        None,
-                        false,
-                    )?,
-                    None => self.append_intent(journal, lane.slot.workspace_lane())?,
-                },
+                None => self.append_round_intent(
+                    journal,
+                    lane.slot.workspace_lane(),
+                    lane.prefix_workspace_id.as_deref(),
+                    policy.as_ref(),
+                    None,
+                    managed,
+                )?,
             };
+            let workspace = json!({ "id": id, "tree": self.tree });
             if !evidence.is_empty() {
                 if !bound.resume_checkout(&id, self.tree)? {
                     return Ok((CheckOutcome::Unknown("the checkout of the completed commands was replaced or no longer matches the candidate; pending commands may need its files".into()), None));
                 }
-            } else if lane.prefix_workspace_id.is_some() {
-                rebind_export(&checkout)?;
-                if Git::new(&checkout).rev("HEAD^{tree}")? != self.tree {
-                    return fail(
-                        "The verification checkout does not match the pinned candidate tree.",
-                    );
-                }
-                let git = Git::new(&checkout);
-                let receipt_path = checkout.join(".git/zodchi-check-cache.json");
-                if read_stored(&receipt_path) != Some(json!([])) {
-                    return fail("project.formatter outcome unknown or evidence inconsistent");
-                }
-                let mut eligible = Vec::new();
-                for entry in &plan.project().cache {
-                    let cache = checkout.join(entry);
-                    let vacant = super::super::workspace::directory_path(&checkout, &cache, true)?;
-                    let present = if vacant {
-                        false
-                    } else {
-                        super::super::workspace::directory_path(&checkout, &cache, false)?
-                    };
-                    if !vacant && !present {
-                        return fail("project.formatter outcome unknown or evidence inconsistent");
-                    }
-                    let tracked = git.run(&["ls-files", "-z", "--", entry])?;
-                    if tracked.is_empty() && super::super::checkout::ignored_cache(&git, entry)? {
-                        eligible.push(entry.clone());
-                    } else if present {
-                        super::super::workspace::clear_export(&cache)?;
+                if let Some(target) = &cargo {
+                    if !target.resume(bound.storage_base()?, &workspace)? {
+                        return Ok((CheckOutcome::Unknown("the managed Cargo target of the completed commands was replaced or is unsafe".into()), None));
                     }
                 }
-                write_json_atomic(&receipt_path, &json!(eligible))?;
-                write_json_atomic(
-                    &checkout.join(CHECK_WORKSPACE),
-                    &json!({ "id": id, "tree": self.tree }),
-                )?;
+                bound.activate_persistent_cache(&workspace)?;
             } else {
-                bound.checkout(&plan.project().cache, |staging| {
-                    self.export_pinned(staging, &id, export)
-                })?;
+                let round = if lane.prefix_workspace_id.is_some() {
+                    rebind_export(&checkout)?;
+                    if Git::new(&checkout).rev("HEAD^{tree}")? != self.tree {
+                        return fail(
+                            "The verification checkout does not match the pinned candidate tree.",
+                        );
+                    }
+                    CheckoutRound::AfterFormatter
+                } else {
+                    CheckoutRound::New
+                };
+                bound.checkout_persistent_admitted(
+                    &plan.project().cache,
+                    cargo.as_ref(),
+                    round,
+                    |staging| self.export_pinned(staging, &id, export),
+                )?;
             }
-            let env = bound.bind_check_environment(plan)?;
+            if let Some(target) = &cargo {
+                target.bind(&mut env)?;
+            }
             bound.create_env_cache(&env)?;
             let environment = CommandEnvironment {
                 repo: self.environment.repo,
@@ -308,6 +307,12 @@ impl CheckBatch<'_> {
                 &mut evidence,
                 false,
             )?;
+            if next_combined(&groups, &evidence).is_none() && passed(&evidence) {
+                if let Err(error) = bound.settle_round(&workspace, cargo.as_ref()) {
+                    let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": lane.slot.workspace_lane(), "error": error.to_string() });
+                    let _ = journal.write_value("check-workspace-usage-note.json", &note);
+                }
+            }
             if let Err(error) = lane.slot.record_settled_use(&bound, None) {
                 let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": lane.slot.workspace_lane(), "error": error.to_string() });
                 let _ = journal.write_value("check-workspace-usage-note.json", &note);
@@ -329,36 +334,6 @@ enum RecordedAttempt<'a> {
 }
 
 impl CheckBatch<'_> {
-    fn append_cached_candidate_intent(
-        &self,
-        journal: &mut Journal,
-        lane: usize,
-        policy: &Value,
-        borrowed: Option<(&str, TimeoutRetry)>,
-        managed: bool,
-    ) -> Result<String> {
-        if !managed {
-            return self.append_candidate_intent(journal, lane, policy, borrowed);
-        }
-        let id = borrowed.map_or_else(
-            || format!("{:032x}", rand::random::<u128>()),
-            |(id, _)| id.to_string(),
-        );
-        let mut event = json!({ "kind": "intent", "step": self.step, "round": self.round, "attempt": self.attempt,
-            "effect": "run checks", "digest": sha256_hex(self.tree), "tree": self.tree, "head": self.head,
-            "workspaceId": id, "checkPolicy": policy, "policyDigest": sha256_hex(policy.to_string()),
-            "logs": self.logs.display().to_string(), "cargoTargetPolicy": MANAGED_CARGO_POLICY });
-        if let Some((_, retry)) = borrowed {
-            event["timeoutRetry"] = json!({ "originAttempt": retry.origin_attempt, "originDoneSeq": retry.origin_done_seq,
-                "questionSeq": retry.question_seq, "answerSeq": retry.answer_seq });
-        }
-        if lane > 1 {
-            event["workspaceSlot"] = json!(lane);
-        }
-        journal.append(event)?;
-        Ok(id)
-    }
-
     pub fn run_preparation_admitted(
         &self,
         journal: &mut Journal,
@@ -374,15 +349,7 @@ impl CheckBatch<'_> {
             .events()
             .iter()
             .any(|event| event["step"] == self.step);
-        let request = plan.requires_legacy_check_paths().then_some(1);
-        let mut slot = CheckSlot::acquire_production_for(
-            home,
-            journal,
-            self.step,
-            self.attempt,
-            paths,
-            request,
-        )?;
+        let mut slot = CheckSlot::acquire_for(home, journal, self.step, self.attempt, paths)?;
         reap_unended(journal)?;
         if !matches!(
             recorded_attempt(journal, self.step, self.attempt, self.tree),
@@ -399,24 +366,23 @@ impl CheckBatch<'_> {
         } else {
             self.environment.extra.cloned().unwrap_or_default()
         };
-        if !bound_env.keys().any(|name| {
-            name == "CARGO_TARGET_DIR"
-                || (cfg!(windows) && name.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
-        }) {
-            bound_env.insert(
-                "CARGO_TARGET_DIR".into(),
-                bound.cache().join("cargo-target").display().to_string(),
-            );
+        let cargo = (!CargoTarget::explicit(&bound_env)).then(|| CargoTarget::new(bound.cache()));
+        if let Some(target) = &cargo {
+            target.bind(&mut bound_env)?;
         }
         bound.create_env_cache(&bound_env)?;
-        let id = self.append_intent(journal, workspace_lane)?;
-        let checkout = bound.checkout(&[], |staging| {
-            export(staging)?;
-            write_json_atomic(
-                &staging.join(CHECK_WORKSPACE),
-                &json!({ "id": id, "tree": self.tree }),
-            )
-        })?;
+        let id =
+            self.append_round_intent(journal, workspace_lane, None, None, None, cargo.is_some())?;
+        let workspace = json!({ "id": id, "tree": self.tree });
+        let checkout = bound.checkout_persistent_admitted(
+            &[],
+            cargo.as_ref(),
+            CheckoutRound::Preparation,
+            |staging| {
+                export(staging)?;
+                write_json_atomic(&staging.join(CHECK_WORKSPACE), &workspace)
+            },
+        )?;
         let environment = CommandEnvironment {
             repo: self.environment.repo,
             extra: Some(&bound_env),
@@ -450,11 +416,13 @@ impl CheckBatch<'_> {
         {
             return fail("tests-first: preparation outcome unknown");
         }
-        super::super::workspace::clear_export(&checkout)
-            .map_err(|_| GatewayError("tests-first: preparation outcome unknown".into()))?;
-        if !fs::symlink_metadata(&checkout).is_err_and(|error| error.kind() == ErrorKind::NotFound)
-        {
-            return fail("tests-first: preparation outcome unknown");
+        if result.is_ok() {
+            // Capture decides success, including a tests-first command expected to fail.
+            // Leave its sources in place so the next checkout fences every restoration.
+            if let Err(error) = bound.settle_round(&workspace, cargo.as_ref()) {
+                let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": workspace_lane, "error": error.to_string() });
+                let _ = journal.write_value("check-workspace-usage-note.json", &note);
+            }
         }
         slot.release_and_sweep(journal, paths);
         result
@@ -749,7 +717,25 @@ impl CheckBatch<'_> {
                 RecordedAttempt::Invalid(reason) => (Some(1), None, Some(reason), false),
             }
         };
+        let slug = paths
+            .parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("repository slug");
         let acquired = match selection {
+            Some((dirs, nested, setting, _)) if !recorded_dedicated => CheckSlot::acquire_in_for(
+                home,
+                journal,
+                self.step,
+                self.attempt,
+                dirs,
+                nested,
+                setting,
+                Some(slug),
+            ),
+            None if !recorded_dedicated => {
+                CheckSlot::acquire_for(home, journal, self.step, self.attempt, paths)
+            }
             Some((dirs, nested, setting, None)) => CheckSlot::acquire_production_selected_for(
                 home,
                 journal,
@@ -881,11 +867,12 @@ impl CheckBatch<'_> {
                     let origin_managed = journal
                         .last("intent", self.step, retry.origin_attempt)
                         .is_some_and(|intent| intent["cargoTargetPolicy"] == MANAGED_CARGO_POLICY);
-                    self.append_cached_candidate_intent(
+                    self.append_round_intent(
                         journal,
                         lane,
-                        policy.as_ref().expect("candidate policy"),
-                        Some((workspace_id.as_deref().unwrap_or(""), retry)),
+                        workspace_id.as_deref(),
+                        policy.as_ref(),
+                        Some(retry),
                         origin_managed,
                     )?;
                 }
@@ -893,7 +880,7 @@ impl CheckBatch<'_> {
                 if journal.last("intent", self.step, self.attempt).is_none()
                     && groups.iter().all(|(_, commands, _)| commands.is_empty())
                 {
-                    self.append_candidate_intent(journal, lane, policy, None)?;
+                    self.append_round_intent(journal, lane, None, Some(policy), None, false)?;
                 }
             }
         }
@@ -921,11 +908,12 @@ impl CheckBatch<'_> {
                     let origin_managed = journal
                         .last("intent", self.step, retry.origin_attempt)
                         .is_some_and(|intent| intent["cargoTargetPolicy"] == MANAGED_CARGO_POLICY);
-                    self.append_cached_candidate_intent(
+                    self.append_round_intent(
                         journal,
                         lane,
-                        policy.as_ref().expect("candidate policy"),
-                        Some((id, retry)),
+                        Some(id),
+                        policy.as_ref(),
+                        Some(retry),
                         origin_managed,
                     )?;
                 }
@@ -983,10 +971,7 @@ impl CheckBatch<'_> {
             } else {
                 self.environment.extra.cloned().unwrap_or_default()
             };
-            let explicit = bound_env.keys().any(|name| {
-                name == "CARGO_TARGET_DIR"
-                    || (cfg!(windows) && name.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
-            });
+            let explicit = CargoTarget::explicit(&bound_env);
             let recorded = journal.last("intent", self.step, self.attempt);
             let managed = match recorded.and_then(|intent| intent.get("cargoTargetPolicy")) {
                 Some(value) if value.as_str() == Some(MANAGED_CARGO_POLICY) && !explicit => true,
@@ -1001,87 +986,47 @@ impl CheckBatch<'_> {
                 None => recorded.is_none() && !explicit,
             };
             let cargo = managed.then(|| CargoTarget::new(bound.cache()));
-            if !evidence.is_empty() {
-                let workspace =
-                    json!({ "id": workspace_id.as_deref().unwrap_or(""), "tree": self.tree });
+            let resuming = retry.is_some() || child_origin.is_some() || !evidence.is_empty();
+            let id = match workspace_id.as_deref() {
+                Some(id) => id.to_owned(),
+                None if resuming => String::new(),
+                None if recorded.is_some() => self.append_intent(journal, lane)?,
+                None => {
+                    self.append_round_intent(journal, lane, None, policy.as_ref(), None, managed)?
+                }
+            };
+            let workspace = json!({ "id": id, "tree": self.tree });
+            if resuming {
                 if let Some(target) = &cargo {
                     if !bound
                         .storage_base()
-                        .and_then(|base| target.usable_for_prefix(base, &workspace))
+                        .and_then(|base| target.resume(base, &workspace))
                         .unwrap_or(false)
                     {
-                        return Ok((
-                            CheckOutcome::Unknown(
-                                "the managed Cargo target of the completed commands was replaced or is unsafe".into(),
-                            ),
-                            None,
-                        ));
+                        return Ok((CheckOutcome::Unknown(
+                            "the managed Cargo target of the completed commands was replaced or is unsafe".into(),
+                        ), None));
                     }
                 }
+                bound.activate_persistent_cache(&workspace)?;
             }
             let budget = check_cpu_budget(paths)?;
             if let Some(target) = &cargo {
-                let target_path = target.path().to_str().ok_or_else(|| {
-                    GatewayError("The managed Cargo target path is not valid UTF-8.".into())
-                })?;
-                bound_env.insert("CARGO_TARGET_DIR".into(), target_path.to_owned());
+                target.bind(&mut bound_env)?;
             }
-            let workspace;
-            let mut prior_fence = None;
-            let reuse = if retry.is_some() || child_origin.is_some() {
-                let id = workspace_id.as_deref().unwrap_or("");
-                workspace = json!({ "id": id, "tree": self.tree });
-                if let Some(target) = &cargo {
-                    prior_fence = target.warm_fence(bound.storage_base()?, &workspace)?;
-                }
-                cargo.is_some()
-            } else if evidence.is_empty() {
-                let id = match workspace_id.as_deref() {
-                    Some(id) => id.to_string(),
-                    None if recorded.is_some() => self.append_intent(journal, lane)?,
-                    None if policy.is_some() => self.append_cached_candidate_intent(
-                        journal,
-                        lane,
-                        policy.as_ref().expect("candidate policy"),
-                        None,
-                        managed,
-                    )?,
-                    None => self.append_intent_with_cargo(
-                        journal,
-                        lane,
-                        managed.then_some(MANAGED_CARGO_POLICY),
-                    )?,
-                };
-                workspace = json!({ "id": id, "tree": self.tree });
-                let (_, warm) =
-                    bound.checkout_persistent_admitted(cache, cargo.as_ref(), |staging| {
-                        self.export_pinned(staging, &id, export)
-                    })?;
-                warm
-            } else {
-                let id = workspace_id.as_deref().unwrap_or("");
-                workspace = json!({ "id": id, "tree": self.tree });
-                if let Some(target) = &cargo {
-                    prior_fence = target.warm_fence(bound.storage_base()?, &workspace)?;
-                }
-                cargo.is_some()
-            };
+            if !resuming {
+                bound.checkout_persistent_admitted(
+                    cache,
+                    cargo.as_ref(),
+                    CheckoutRound::New,
+                    |staging| self.export_pinned(staging, &id, export),
+                )?;
+            }
+            bound.create_env_cache(&bound_env)?;
             let environment = CommandEnvironment {
                 repo: self.environment.repo,
                 extra: Some(&bound_env),
             };
-            if let Some(target) = &cargo {
-                ensure_ordinary_dirs(
-                    bound.storage_base()?,
-                    target.path().parent().expect("target parent"),
-                )?;
-            }
-            bound.create_env_cache(&bound_env)?;
-            if let Some(target) = &cargo {
-                target.activate(bound.storage_base()?, &workspace, reuse)?;
-            }
-            bound.activate_persistent_cache(&workspace)?;
-            let started_at = SystemTime::now();
             if let Some((_, origin_rows)) = &origin {
                 loop {
                     let (recovered, pending) =
@@ -1120,7 +1065,6 @@ impl CheckBatch<'_> {
                     false,
                 )?;
             }
-            let finished_at = SystemTime::now();
             let durable = (if let Some((_, origin_rows)) = &origin {
                 self.retry_recover(journal, &groups, selected, origin_rows)
                     .map(|(rows, _)| rows)
@@ -1133,26 +1077,7 @@ impl CheckBatch<'_> {
                     && passed(&recovered)
             });
             if durable {
-                let maintenance = (|| -> Result<()> {
-                    if let Some(target) = &cargo {
-                        let receipt = checkout.join(".git/zodchi-check-cache.json");
-                        if !read_stored(&receipt).is_some_and(|value| value["version"] == 1) {
-                            return fail("The check cache receipt is missing or obsolete.");
-                        }
-                        target.settle(
-                            bound.storage_base()?,
-                            &workspace,
-                            started_at
-                                .max(finished_at)
-                                .max(prior_fence.unwrap_or(SystemTime::UNIX_EPOCH)),
-                        )?;
-                        bound.settle_persistent_cache(&workspace)?;
-                    } else {
-                        bound.settle_persistent_cache(&workspace)?;
-                    }
-                    Ok(())
-                })();
-                if let Err(error) = maintenance {
+                if let Err(error) = bound.settle_round(&workspace, cargo.as_ref()) {
                     let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": lane, "error": error.to_string() });
                     let _ = journal.write_value("check-workspace-usage-note.json", &note);
                 }

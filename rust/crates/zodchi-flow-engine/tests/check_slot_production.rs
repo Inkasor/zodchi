@@ -20,7 +20,8 @@ const STEP: &str = "verify";
 const ACQUIRED: &str = "check slot acquired";
 const WAITING: &str = "waiting for the check slot";
 const LIMIT: Duration = Duration::from_secs(60);
-const HOLD: &str = r#"printf '%s\n' "$S2B13_CACHE" > observed
+const HOLD: &str = r#"printf '%s\n' "$S2B13_CACHE" > observed.tmp
+mv observed.tmp observed
 while test ! -f release; do sleep 0.05; done"#;
 
 type BatchResult = Result<(CheckOutcome, Option<[PathBuf; 2]>)>;
@@ -192,13 +193,6 @@ impl Pending {
         assert_eq!(checkout, places[0].join("checkout"));
         assert_eq!(evidence.len(), count);
         assert!(checks::passed(&evidence), "{evidence:?}");
-        if count != 0 {
-            assert_eq!(
-                fs::read_to_string(checkout.join("observed")).unwrap(),
-                format!("{}\n", places[1].display())
-            );
-            assert!(places[1].is_dir());
-        }
         (places, journal)
     }
 }
@@ -245,39 +239,38 @@ fn release_commands(storage: &[[PathBuf; 2]]) {
 }
 
 #[test]
-fn production_runs_three_same_repository_commands_on_distinct_lanes() {
+fn production_serializes_same_repository_commands_on_shared_paths() {
     let f = Fixture::new();
     let deadline = Instant::now() + LIMIT;
-    let storage = [f.storage(1), f.storage(2), f.storage(3)];
-    let jobs = ["first", "second", "third"].map(|id| f.start(id, Some("3"), None, true));
-
+    let storage = [f.storage(1)];
+    let first = f.start("first", Some("3"), None, true);
     wait_for_commands(&storage, deadline);
-    assert_eq!(checks::live_slot_owners_in(&f.dirs).unwrap().len(), 3);
+    assert_eq!(
+        fs::read_to_string(storage[0][0].join("checkout").join("observed")).unwrap(),
+        format!("{}\n", storage[0][1].display())
+    );
+    let second = f.start("second", Some("3"), None, true);
+    second.waiting(deadline);
+    assert_eq!(checks::live_slot_owners_in(&f.dirs).unwrap().len(), 1);
     release_commands(&storage);
-
-    let mut lanes = jobs.map(|job| {
-        let (places, journal) = job.finished(deadline, 1);
-        let lane = storage
-            .iter()
-            .position(|expected| expected == &places)
-            .unwrap()
-            + 1;
-        let expected = (lane > 1).then(|| json!(lane));
-        assert_eq!(
-            journal
-                .last("intent", STEP, 1)
-                .unwrap()
-                .get("workspaceSlot"),
-            expected.as_ref()
-        );
-        assert_eq!(
-            journal.last(ACQUIRED, STEP, 1).unwrap().get("slot"),
-            expected.as_ref()
-        );
-        lane
-    });
-    lanes.sort_unstable();
-    assert_eq!(lanes, [1, 2, 3]);
+    let (first_paths, _) = first.finished(deadline, 1);
+    while !second
+        .observer
+        .snapshot()
+        .unwrap()
+        .iter()
+        .any(|row| row["kind"] == "check started")
+    {
+        tick(deadline);
+    }
+    wait_for_commands(&storage, deadline);
+    assert_eq!(
+        fs::read_to_string(storage[0][0].join("checkout").join("observed")).unwrap(),
+        format!("{}\n", storage[0][1].display())
+    );
+    release_commands(&storage);
+    let (second_paths, _) = second.finished(deadline, 1);
+    assert_eq!(first_paths, second_paths);
 }
 
 #[test]
@@ -288,6 +281,10 @@ fn production_unset_and_explicit_one_keep_legacy_admission() {
         let storage = [f.storage(1)];
         let job = f.start("single", setting, None, true);
         wait_for_commands(&storage, deadline);
+        assert_eq!(
+            fs::read_to_string(storage[0][0].join("checkout").join("observed")).unwrap(),
+            format!("{}\n", storage[0][1].display())
+        );
 
         let owners = checks::live_slot_owners_in(&f.dirs).unwrap();
         assert_eq!(owners.len(), 1);

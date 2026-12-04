@@ -479,7 +479,7 @@ fn usage_failure_is_auxiliary_to_a_passing_shared_run() {
 }
 
 #[test]
-fn machine_slot_two_is_a_workspace_lane_only_in_per_slot_mode() {
+fn machine_slot_two_uses_the_shared_repository_workspace() {
     let (send, recv) = mpsc::channel();
     let _worker = thread::spawn(move || {
         for per_slot in [false, true] {
@@ -510,22 +510,15 @@ fn machine_slot_two_is_a_workspace_lane_only_in_per_slot_mode() {
                     Ok(())
                 })
                 .unwrap();
-            finished(result, f.storage(per_slot), 1);
-            f.assert_observed(per_slot);
+            finished(result, f.storage(false), 1);
+            f.assert_observed(false);
             assert_eq!(
                 journal.last("check slot acquired", STEP, 1).unwrap()["slot"],
                 2
             );
             let intent = journal.last("intent", STEP, 1).unwrap();
-            if per_slot {
-                assert_eq!(intent["workspaceSlot"], 2);
-                assert!(!f.paths.cache.exists());
-            } else {
-                assert!(intent.get("workspaceSlot").is_none());
-                assert!(!f.home.join("flow-checks-slots").exists());
-                assert!(!f.home.join("locks/check-slot-2.lock").exists());
-                assert_eq!(f.paths.read_lane_usage(1).unwrap(), None);
-            }
+            assert!(intent.get("workspaceSlot").is_none());
+            assert!(!f.home.join("flow-checks-slots").exists());
         }
         send.send(()).unwrap();
     });
