@@ -112,11 +112,7 @@ pub(super) fn pin_for_create(run: &Value) -> Value {
     let mut pinned = run.clone();
     if let Some(object) = pinned.as_object_mut() {
         object.remove("ownerDelivery");
-        let owner = if object.get("workflow").and_then(Value::as_str) == Some("code-package") {
-            OWNER.with(|slot| slot.borrow_mut().take())
-        } else {
-            None
-        };
+        let owner = OWNER.with(|slot| slot.borrow_mut().take());
         if let Some(scope) = owner {
             let owner = scope.owner;
             let host = match owner.host {
@@ -161,9 +157,6 @@ fn storage() -> GatewayError {
 }
 
 fn pinned_owner(run: &Value) -> Option<Owner> {
-    if run.get("workflow")?.as_str()? != "code-package" {
-        return None;
-    }
     let pin = run.get("ownerDelivery")?.as_object()?;
     if pin.get("pinVersion").and_then(Value::as_u64) != Some(1) {
         return None;
@@ -404,7 +397,6 @@ pub fn dispatch(
             .get("ownerDelivery")
             .and_then(|pin| pin.get("pinVersion"))
             .is_some()
-            && run.get("workflow").and_then(Value::as_str) == Some("code-package")
         {
             return Err(storage());
         }
@@ -534,6 +526,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_workflows_accept_trusted_owner() {
+        let owner = Owner::new(Host::ClaudeCode, "fixture-session").unwrap();
+        let run = with_package_owner(&owner, || {
+            pin_for_create(&serde_json::json!({"workflow":"design-brief"}))
+        });
+        assert_eq!(pinned_owner(&run), Some(owner));
+    }
 
     #[test]
     fn legacy_descriptor_is_unbound() {

@@ -1547,6 +1547,19 @@ fn status(args: &[String], agent: bool) -> CliResult<u8> {
     }
 }
 
+fn flow_command(
+    home: &Path,
+    args: &[String],
+    mut host: Option<&mut claude_monitor::host::HostBinding>,
+) -> Result<(zodchi_flow::Exit, Option<String>)> {
+    let (mut exit, text) = claude_monitor::with_cli_owner(home, host.as_deref_mut(), || {
+        zodchi_flow::terminal_cli(args)
+    })?;
+    if args.iter().any(|arg| arg == "--detach") {
+        claude_monitor::mark_owner_delivery(home, host, &mut exit.result);
+    }
+    Ok((exit, text))
+}
 fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
     if let Some(code) = release::route(args, agent)? {
         return Ok(code);
@@ -1582,7 +1595,17 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
         return Ok(0);
     }
     if command == Some(Command::Flow) {
-        let (exit, text) = zodchi_flow::terminal_cli(&args[1..]).map_err(|error| {
+        let flow_args = &args[1..];
+        let home = std::env::var_os("ZODCHI_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| zodchi_core::config::user_home().join(".zodchi"));
+        let mut host = if zodchi_flow::starts_run(flow_args) {
+            claude_monitor::host::HostBinding::capture()
+        } else {
+            None
+        };
+        let (exit, text) = flow_command(&home, flow_args, host.as_mut()).map_err(|error| {
             if agent {
                 if let Some(provider) = SignIn::for_gate(&error.0) {
                     return Failure::sign_in(provider);

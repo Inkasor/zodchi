@@ -27,13 +27,13 @@ zodchi flow code-package --args "<args-file>" --detach
 zodchi flow code-package --resume <run-id> --detach
 ```
 
-For other hosts and workflows, start with `zodchi flow <workflow> --args "<args-file>" --detach` when supported. Save the run ID and follow the wait instructions.
+For other hosts and workflows, start with `zodchi flow <workflow> --args "<args-file>" --detach` when supported. Save the run ID and follow the delivery instructions below.
 
 ## Wait and inspect
 
-- In Claude Code, if native delivery cannot be established or the MCP tools are unavailable, run `zodchi flow wait <run-id>` as a background tool call and report when it returns. Use background `zodchi flow attention --short` and `zodchi flow status <run-id>` as needed without blocking the main chat.
+- In Claude Code, when the detached start or resume answer has `ownerDelivery` set to `claude-code`, do not run `zodchi flow wait`: the monitor reports questions, stops, and completions. When the answer has `ownerDelivery` set to `other-conversation`, the original conversation retains delivery; consult it or inspect `zodchi flow status <run-id>`. For an unpinned run, run `zodchi flow wait <run-id>` as a background tool call and report when it returns. Use background `zodchi flow attention --short` and `zodchi flow status <run-id>` as needed without blocking the main chat.
 - In Codex, run `zodchi flow wait <run-id> --timeout-min 1` in the foreground. Repeat on timeout (exit 3).
-- For progress by stage, use `zodchi flow wait <run-id> --on stage --after "<cursor>" --timeout-min 1 --json`. Use `start` for earlier transitions and carry the returned cursor forward. See [Watching Flow runs](https://github.com/Inkasor/zodchi/blob/main/docs/watching.md).
+- For unpinned runs or in Codex, for progress by stage use `zodchi flow wait <run-id> --on stage --after "<cursor>" --timeout-min 1 --json`. Use `start` for earlier transitions and carry the returned cursor forward. See [Watching Flow runs](https://github.com/Inkasor/zodchi/blob/main/docs/watching.md).
 - Use `zodchi flow runs --active` to find live and waiting runs, `zodchi flow attention --short` for pending actions, and `zodchi flow status <run-id>` for details after a wait. Keep the owner informed through finishes, questions, and stops.
 
 ## Record a decision and resume

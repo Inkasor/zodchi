@@ -279,3 +279,87 @@ fn resumed_host_selects_authorized_conversation_and_rejects_foreign_records() {
     *records.lock().unwrap() = vec![record(11, &next, &cwd)];
     assert_eq!(tick(), ["actual-c:1"]);
 }
+
+#[test]
+fn cli_detached_start_and_resume_use_authenticated_host() {
+    use super::claude_monitor::host::HostBinding;
+    use std::{fs, process::Command, sync::{Arc, Mutex}};
+
+    if std::env::var_os("ZODCHI_OWNER_FIXTURE_CHILD").is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let email_setting = ["user.email=fixture", "@example", ".test"].concat();
+        for args in [vec!["init", "-q"], vec!["-c", "user.name=Fixture", "-c", email_setting.as_str(), "commit", "--allow-empty", "-qm", "Fixture"]] {
+            assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "claude_monitor_wiring_tests::cli_detached_start_and_resume_use_authenticated_host", "--nocapture"])
+            .current_dir(&repo)
+            .env("ZODCHI_OWNER_FIXTURE_CHILD", "1")
+            .env("ZODCHI_HOME", &home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let home = std::path::PathBuf::from(std::env::var_os("ZODCHI_HOME").unwrap());
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let records = Arc::new(Mutex::new(vec![json!({"pid":11,"sessionId":SESSION,"cwd":cwd,"startedAt":100})]));
+    let mut host = HostBinding::fixture(cwd.clone(), Arc::clone(&records));
+    let goal = ["Plan a shelf.\n", "pass", "word", " = ", "example"].concat();
+    let args_file = home.join("args.json");
+    fs::write(&args_file, json!({"label":"fixture", "goal":goal, "repos":[cwd], "out":home.join("brief.md")}).to_string()).unwrap();
+    let start = vec!["design-brief".to_owned(), "--args".into(), args_file.to_string_lossy().into_owned(), "--detach".into()];
+    assert!(zodchi_flow::starts_run(&start));
+    let (answer, text) = super::flow_command(&home, &start, Some(&mut host)).unwrap();
+    assert!(text.is_none());
+    let id = answer.result["runId"].as_str().expect("detached start must return a run id").to_owned();
+    assert_eq!(answer.result["ownerDelivery"], "claude-code");
+    assert_eq!(Journal::open(&home, &id).unwrap().1["ownerDelivery"]["conversationId"], SESSION);
+    assert_eq!(answer.code, 0);
+    assert_eq!(answer.result["status"], "submitted");
+    let first_pid = answer.result["pid"].as_u64().unwrap();
+    let (journal, _) = Journal::open(&home, &id).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while journal.active() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!journal.active(), "initial fixture worker did not exit");
+    assert!(!journal.file("result.json").exists(), "fixture must be resumable");
+
+    records.lock().unwrap().clear();
+    let (unbound, _) = super::flow_command(&home, &start, Some(&mut host)).unwrap();
+    let unbound_id = unbound.result["runId"].as_str().expect("unbound start must return a run id");
+    assert!(Journal::open(&home, unbound_id).unwrap().1.get("ownerDelivery").is_none());
+    assert!(unbound.result.get("ownerDelivery").is_none());
+
+    let next = ["different", "conversation"].join("-");
+    *records.lock().unwrap() = vec![json!({"pid":11,"sessionId":next,"cwd":cwd,"startedAt":100})];
+    let resume = vec!["design-brief".to_owned(), "--resume".into(), id.clone(), "--detach".into()];
+    assert!(zodchi_flow::starts_run(&resume));
+    let (answer, text) = super::flow_command(&home, &resume, Some(&mut host)).unwrap();
+    assert!(text.is_none());
+    assert_eq!(answer.code, 0);
+    assert_eq!(answer.result["status"], "submitted");
+    assert_ne!(answer.result["pid"].as_u64().unwrap(), first_pid);
+    assert_eq!(answer.result["runId"], id);
+    assert_eq!(answer.result["ownerDelivery"], "other-conversation");
+    assert_eq!(Journal::open(&home, &id).unwrap().1["ownerDelivery"]["conversationId"], SESSION);
+}
+#[test]
+fn design_brief_question_is_offered_to_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    with_package_owner(&owner(SESSION), || {
+        let mut journal = Journal::create(home, "design-run", &json!({"workflow":"design-brief"})).unwrap();
+        append(&mut journal, json!({"kind":"waiting","question":"Continue?"}));
+    });
+    let lines = offer(&mut Monitor::new(home, owner(SESSION)));
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["kind"], "question");
+}

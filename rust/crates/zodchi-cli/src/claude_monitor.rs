@@ -10,6 +10,53 @@ use zodchi_flow::journal::owner_delivery::{monitor::Cursor, Host, Owner};
 pub(crate) mod host;
 mod output;
 
+// Scope only a trusted host identity to a new run. Failed host authentication is
+// intentionally indistinguishable from an ordinary unowned CLI invocation.
+pub(super) fn with_cli_owner<T>(
+    home: &Path,
+    host: Option<&mut host::HostBinding>,
+    start: impl FnOnce() -> T,
+) -> T {
+    if let Some(host) = host {
+        if host.authorize() {
+            if let Ok(binding) = crate::claude_channel::provision_original(home, host.session()) {
+                if crate::claude_channel::binding::ensure_project(&binding.dir, host.cwd()).is_ok() {
+                    return zodchi_flow::journal::owner_delivery::with_package_owner(
+                        &binding.owner,
+                        start,
+                    );
+                }
+            }
+        }
+    }
+    start()
+}
+
+pub(super) fn mark_owner_delivery(home: &Path, host: Option<&mut host::HostBinding>, result: &mut serde_json::Value) {
+    let Some(id) = result.get("runId").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let Ok((_, run)) = zodchi_flow::journal::Journal::open(home, id) else {
+        return;
+    };
+    let pin = &run["ownerDelivery"];
+    if pin["pinVersion"].as_u64() == Some(1)
+        && pin["host"].as_str() == Some("claude-code")
+        && pin["conversationId"]
+            .as_str()
+            .and_then(|id| Owner::new(Host::ClaudeCode, id).ok())
+            .is_some()
+    {
+        let delivered = host.is_some_and(|host| host.authorize()
+            && pin["conversationId"].as_str() == Some(host.session()));
+        result["ownerDelivery"] = serde_json::json!(if delivered {
+            "claude-code"
+        } else {
+            "other-conversation"
+        });
+    }
+}
+
 pub(super) fn run(args: &[String]) -> Result<u8> {
     if !args.is_empty() {
         return fail("Usage: zodchi claude-monitor");
