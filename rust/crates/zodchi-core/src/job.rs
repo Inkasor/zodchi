@@ -1635,7 +1635,10 @@ impl StandardHandleInheritance {
             // SAFETY: the handle belongs to this process and only its inheritance flag is changed.
             unsafe {
                 let handle = GetStdHandle(which as u32);
-                if handle.is_null() || handle as isize == -1 || guard.0.iter().any(|(h, _)| *h == handle) {
+                if handle.is_null()
+                    || handle as isize == -1
+                    || guard.0.iter().any(|(h, _)| *h == handle)
+                {
                     continue;
                 }
                 let mut flags = 0;
@@ -1667,7 +1670,9 @@ impl Drop for StandardHandleInheritance {
         }
         for &(handle, flags) in &self.0 {
             // SAFETY: these are the process-owned handles changed by clear.
-            unsafe { SetHandleInformation(handle, 1, flags & 1); }
+            unsafe {
+                SetHandleInformation(handle, 1, flags & 1);
+            }
         }
     }
 }

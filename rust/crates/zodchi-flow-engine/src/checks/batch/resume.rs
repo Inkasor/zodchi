@@ -307,7 +307,10 @@ impl CheckBatch<'_> {
                 &mut evidence,
                 false,
             )?;
-            if next_combined(&groups, &evidence).is_none() && passed(&evidence) {
+            // A completed round settles the target whether its checks passed or failed: Cargo keeps
+            // fingerprints per artifact and the next checkout fences every changed source. Only an
+            // interrupted round leaves the target unsettled.
+            if next_combined(&groups, &evidence).is_none() {
                 if let Err(error) = bound.settle_round(&workspace, cargo.as_ref()) {
                     let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": lane.slot.workspace_lane(), "error": error.to_string() });
                     let _ = journal.write_value("check-workspace-usage-note.json", &note);
@@ -1072,9 +1075,7 @@ impl CheckBatch<'_> {
                 self.recover_inner(journal, &groups, selected)
             })
             .is_ok_and(|recovered| {
-                recovered == evidence
-                    && next_combined(&groups, &recovered).is_none()
-                    && passed(&recovered)
+                recovered == evidence && next_combined(&groups, &recovered).is_none()
             });
             if durable {
                 if let Err(error) = bound.settle_round(&workspace, cargo.as_ref()) {

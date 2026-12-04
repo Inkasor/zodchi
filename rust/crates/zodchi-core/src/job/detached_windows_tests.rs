@@ -96,7 +96,10 @@ fn detached_pipe_fixture_launcher() {
         }
         let mut flags = 0;
         unsafe {
-            assert_ne!(GetHandleInformation(GetStdHandle(-11_i32 as u32), &mut flags), 0);
+            assert_ne!(
+                GetHandleInformation(GetStdHandle(-11_i32 as u32), &mut flags),
+                0
+            );
         }
         flags & 1 != 0
     }
@@ -141,10 +144,14 @@ fn detached_worker_does_not_hold_callers_stdout_pipe() {
         let result = output.read_to_string(&mut text).map(|_| text);
         let _ = tx.send(result);
     });
-    let text = rx.recv_timeout(Duration::from_secs(5)).expect("caller stdout did not reach EOF").unwrap();
+    let text = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("caller stdout did not reach EOF")
+        .unwrap();
     assert!(launcher.wait().unwrap().success());
-    let pid: u32 = text.lines().find_map(|line| {
-        line.split("fixture-pid:").nth(1)?.trim().parse().ok()
-    }).expect("fixture did not report its worker");
+    let pid: u32 = text
+        .lines()
+        .find_map(|line| line.split("fixture-pid:").nth(1)?.trim().parse().ok())
+        .expect("fixture did not report its worker");
     assert_eq!(crate::process::probe(pid), crate::process::Probe::Alive);
 }

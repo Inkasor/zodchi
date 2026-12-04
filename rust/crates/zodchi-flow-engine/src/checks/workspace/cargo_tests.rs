@@ -1207,7 +1207,7 @@ fn formatter_cache_reaches_the_check_on_the_rebound_tree() {
 }
 
 #[test]
-fn passing_formatter_and_failing_check_leave_the_round_unsettled() {
+fn failing_check_still_settles_the_round_for_reuse() {
     let fixture = Fixture::new();
     let git = fixture.git();
     let tree = git.rev("HEAD^{tree}").unwrap();
@@ -1273,7 +1273,7 @@ fn passing_formatter_and_failing_check_leave_the_round_unsettled() {
         panic!("missing check result")
     };
     assert_eq!(evidence[0]["exitCode"], 19);
-    assert_eq!(read_stored(&owner).unwrap(), active);
+    assert!(!read_stored(&owner).unwrap()["settledAt"].is_null());
 
     let mut next = fixture.journal("after-failed-round");
     finished(run(
@@ -1281,7 +1281,7 @@ fn passing_formatter_and_failing_check_leave_the_round_unsettled() {
         &git,
         &mut next,
         Request {
-            checks: &["test ! -e \"$CARGO_TARGET_DIR/payload\""],
+            checks: &["test -e \"$CARGO_TARGET_DIR/payload\""],
             ..Request::default()
         },
     ));
