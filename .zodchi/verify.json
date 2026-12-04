@@ -413,7 +413,7 @@
           {
             "id": "flow.unit",
             "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --tests",
-            "timeoutSec": 3600
+            "timeoutSec": 600
           }
         ],
         "rust/crates/zodchi-flow-branch-review/": [
@@ -427,7 +427,7 @@
           {
             "id": "flow.approved-package-batch-landing",
             "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --tests",
-            "timeoutSec": 3600
+            "timeoutSec": 600
           },
           {
             "id": "code-package.unit",
@@ -437,7 +437,7 @@
           {
             "id": "flow.repair-scenarios",
             "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --tests",
-            "timeoutSec": 3600
+            "timeoutSec": 600
           }
         ],
         "rust/crates/zodchi-flow-design-brief/": [
@@ -456,7 +456,7 @@
           {
             "id": "package.turn-selection",
             "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib --tests",
-            "timeoutSec": 3600
+            "timeoutSec": 600
           },
           {
             "id": "engine.unit-and-slots",
