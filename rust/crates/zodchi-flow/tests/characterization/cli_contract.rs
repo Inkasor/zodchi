@@ -148,7 +148,9 @@ pub(super) fn workflow_help_matches_observed_stage_labels() {
             "--timeout-min",
             "0",
         ]);
-        let mut lines = replay.code(0).out.lines();
+        // Each printed block opens with the printed-at stamp ("at HH:MM local … · HH:MM UTC").
+        let out = &replay.code(0).out;
+        let mut lines = out.lines().filter(|line| !line.starts_with("at "));
         for event in events {
             let seq = event["seq"].as_u64().unwrap();
             let stage = event["stage"].as_str().unwrap();

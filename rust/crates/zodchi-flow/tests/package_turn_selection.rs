@@ -159,16 +159,18 @@ fn committed_consumers_survive_deduplication_and_fallback_is_bounded() {
         .unwrap();
     assert_eq!(repair.timeout_sec, 600);
     assert!(repair.cmd.starts_with("cargo test --locked "));
+    // The flow scenarios live in one `flow` test target; the line selects them by module.
     assert!(repair
         .cmd
-        .contains("-p zodchi-flow --test round_limit_owner"));
-    assert!(repair.cmd.contains("--test named_loop_checks"));
-    assert!(repair
-        .cmd
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .any(|pair| pair == ["--test", "writer_draft_checks"]));
+        .contains("-p zodchi-flow --test flow -- round_limit_owner::"));
+    let words: Vec<_> = repair.cmd.split_whitespace().collect();
+    for module in ["named_loop_checks::", "writer_draft_checks::"] {
+        assert!(
+            words.contains(&module),
+            "{module} missing in {}",
+            repair.cmd
+        );
+    }
 
     let plan = policy.package_plan(TREE, &[&package]).unwrap();
     let checks = select_package_pre_review(&policy, &plan)
