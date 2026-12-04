@@ -1616,35 +1616,61 @@ fn spawn_windows_worker<T>(
         result => Ok(result?),
     }
 }
-/// Stdio::null gives the child its own streams, but CreateProcess can also pass the caller's
-/// redirected streams as extra, unused handles. Those copies keep a shell's pipe or file open.
+/// Temporarily prevent the caller's standard handles from being inherited as extra handles.
 #[cfg(windows)]
-fn clear_redirected_handle_inheritance() -> std::io::Result<()> {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(which: u32) -> *mut c_void;
-        fn GetFileType(handle: *mut c_void) -> u32;
-        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
-    }
-    const FILE_TYPE_DISK: u32 = 1;
-    const FILE_TYPE_PIPE: u32 = 3;
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE. Leave console and absent handles alone.
-    for which in [-10_i32, -11, -12] {
-        // SAFETY: these calls inspect a process-owned handle and update only its inheritance flag.
-        unsafe {
-            let handle = GetStdHandle(which as u32);
-            if matches!(GetFileType(handle), FILE_TYPE_DISK | FILE_TYPE_PIPE)
-                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
-            {
-                return Err(std::io::Error::last_os_error());
+struct StandardHandleInheritance(Vec<(*mut std::ffi::c_void, u32)>);
+
+#[cfg(windows)]
+impl StandardHandleInheritance {
+    fn clear() -> std::io::Result<Self> {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(which: u32) -> *mut c_void;
+            fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
+            fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+        }
+        let mut guard = Self(Vec::new());
+        for which in [-10_i32, -11, -12] {
+            // SAFETY: the handle belongs to this process and only its inheritance flag is changed.
+            unsafe {
+                let handle = GetStdHandle(which as u32);
+                if handle.is_null() || handle as isize == -1 || guard.0.iter().any(|(h, _)| *h == handle) {
+                    continue;
+                }
+                let mut flags = 0;
+                if GetHandleInformation(handle, &mut flags) == 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(6) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if flags & 1 != 0 {
+                    if SetHandleInformation(handle, 1, 0) == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    guard.0.push((handle, flags));
+                }
             }
         }
+        Ok(guard)
     }
-    Ok(())
 }
 
+#[cfg(windows)]
+impl Drop for StandardHandleInheritance {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        for &(handle, flags) in &self.0 {
+            // SAFETY: these are the process-owned handles changed by clear.
+            unsafe { SetHandleInformation(handle, 1, flags & 1); }
+        }
+    }
+}
 /// Starts this program again with `args`, detached from the caller (its own session or process group, no console, no
 /// stdio, out of the caller's job object on Windows). The OpenAI API key of the caller's environment reaches it only
 /// with `keep_api_key`. A long-lived caller waits on the returned child (on a thread of its own) so that a finished
@@ -1711,8 +1737,9 @@ fn start_detached(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Best effort: inherited handles do not prevent worker startup.
-        let _ = clear_redirected_handle_inheritance();
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _standard_handles = StandardHandleInheritance::clear()?;
         spawn_windows_worker(lifetime, |flags| {
             command.creation_flags(flags);
             command.spawn()
