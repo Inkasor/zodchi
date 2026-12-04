@@ -323,6 +323,8 @@ impl World {
             .env("USERPROFILE", &self.home)
             .env("ZODCHI_HOME", &self.zhome)
             .env("CODEX_HOME", &self.codex)
+            .env_remove("ZODCHI_CHECK_SLOTS")
+            .env_remove("ZODCHI_CHECK_SLOT_DIR")
             .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
             .env_remove("ZODCHI_CODEX_BIN")
             .env(

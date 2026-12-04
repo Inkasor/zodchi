@@ -1,3 +1,4 @@
+use super::port_flow_writer_env_01::{write_slot_check, write_slot_order, STAGE_FIXTURES};
 use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{fixture_commit, git, FlowWorld, FIXED, STUB},
@@ -15,7 +16,7 @@ use std::{
 
 const ARGS: &str = "args-00000000-0000-4000-8000-000000000001.json";
 const WAITING: &str = "waiting for the check slot";
-const STAGE_FIXTURES: [&str; 2] = [".p-fixture", ".p-deadbeef"];
+
 const POLL: Duration = Duration::from_millis(25);
 
 pub fn flow_check_slot(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
@@ -30,7 +31,10 @@ pub fn flow_check_slot(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Re
             let (mut second_world, second) = other_fixture(w, "slot-second")?;
             second_world.zhome = w.zhome.clone();
             let slot = w.dir.join("slot");
-            let slot_env = [("ZODCHI_CHECK_SLOT_DIR", path_text(&slot)?)];
+            let slot_env = [
+                ("ZODCHI_CHECK_SLOT_DIR", path_text(&slot)?),
+                ("ZODCHI_CHECK_SLOTS", "1"),
+            ];
             let trace = w.dir.join("check-times.jsonl");
             let release = w.dir.join("release-verify");
             let background_ready = w.dir.join("background-ready");
@@ -72,6 +76,7 @@ pub fn flow_check_slot(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Re
                 &args,
                 &[
                     slot_env[0],
+                    slot_env[1],
                     ("ZODCHI_FLOW_CUT", "checks 1 project.checks #1"),
                 ],
             )?;
@@ -469,6 +474,28 @@ while (!fs.existsSync({release_path})) {{
     )?;
     git(&first.repo, &["add", "--", "slot-overlap.mjs"])?;
     fixture_commit(&first.repo, &["-qm", "Add overlap check"])?;
+    let second_repo = second_world.dir.join("overlap-worktree");
+    git(
+        &first.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "overlap-second",
+            path_text(&second_repo)?,
+        ],
+    )?;
+    let conflict_repo = conflict_world.dir.join("overlap-worktree");
+    git(
+        &first.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "overlap-conflict",
+            path_text(&conflict_repo)?,
+        ],
+    )?;
     answer_write(&first, true)?;
     answer_write(&conflict, true)?;
     let other = "src/other.mjs";
@@ -479,9 +506,9 @@ while (!fs.existsSync({release_path})) {{
     let first_args = first_world.dir.join(ARGS);
     first.args(&first_args, &json!({"isolated": true, "label": "overlap-first", "checks": ["node slot-overlap.mjs"], "verify": []}))?;
     let second_args = second_world.dir.join(ARGS);
-    second.args(&second_args, &json!({"isolated": true, "label": "overlap-second", "repo": first.repo, "files": [other], "checks": ["node slot-overlap.mjs"], "verify": []}))?;
+    second.args(&second_args, &json!({"isolated": true, "label": "overlap-second", "repo": second_repo, "files": [other], "checks": ["node slot-overlap.mjs"], "verify": []}))?;
     let conflict_args = conflict_world.dir.join(ARGS);
-    conflict.args(&conflict_args, &json!({"isolated": true, "label": "overlap-conflict", "repo": first.repo, "checks": ["node -e 1"], "verify": []}))?;
+    conflict.args(&conflict_args, &json!({"isolated": true, "label": "overlap-conflict", "repo": conflict_repo, "checks": ["node -e 1"], "verify": []}))?;
     let selector = path_text(&selector)?;
     let first_env = [
         ("ZODCHI_CHECK_SLOT_DIR", selector),
@@ -902,7 +929,7 @@ fn check_cross_home_bypass(w: &mut World, exe: &Path, obs: &mut Observations) ->
         let status_result = result(status)?;
         w.assertion(
             "short status shows the live slot wait".into(),
-            status_result.code == 0 && text.contains("waiting for a check slot"),
+            status_result.code == 0 && text.contains(&format!("queued behind {holder_id}")),
         )?;
         let young_args = younger_world.dir.join(ARGS);
         younger.args(&young_args, &overrides)?;
@@ -981,7 +1008,7 @@ fn check_cross_home_bypass(w: &mut World, exe: &Path, obs: &mut Observations) ->
         let status_result = result(status)?;
         w.assertion(
             "live short status clears the wait after acquisition".into(),
-            status_result.code == 0 && !text.contains("waiting for a check slot"),
+            status_result.code == 0 && !text.contains("queued behind"),
         )
     })();
     let old_released = fs::write(&old_release, "");
@@ -1025,8 +1052,8 @@ fn check_different_homes(
         !same_path(&json!(w.zhome), &second_world.zhome),
     )?;
 
-    let mut first_env = Vec::new();
-    let mut second_env = Vec::new();
+    let mut first_env = vec![("ZODCHI_CHECK_SLOTS", "1")];
+    let mut second_env = vec![("ZODCHI_CHECK_SLOTS", "1")];
     let second_local_app_data = second_world.dir.join("local-appdata");
     if cfg!(windows) {
         first_env.extend([
@@ -1379,6 +1406,8 @@ fn start_cli(
         .env("CODEX_HOME", &w.codex)
         .env("ZODCHI_CODEX_BIN", selected_codex_fixture(true)?)
         .env("ZODCHI_ROLES", checkout.join("roles"))
+        .env_remove("ZODCHI_CHECK_SLOTS")
+        .env_remove("ZODCHI_CHECK_SLOT_DIR")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ZODCHI_DENYLIST")
         .env_remove("ZODCHI_FLOW_CUT")
@@ -1554,111 +1583,4 @@ fn exit_detail(result: &Value, stderr: &str) -> String {
     } else {
         format!(" ({reason})")
     }
-}
-
-fn write_slot_check(
-    repo: &Path,
-    project: &str,
-    trace: &Path,
-    release: &Path,
-    background_ready: &Path,
-    background_release: &Path,
-    background_write: &Path,
-) -> io::Result<()> {
-    let project = serde_json::to_string(project)?;
-    let stage_like_fixtures = serde_json::to_string(&STAGE_FIXTURES)?;
-    let trace = serde_json::to_string(trace)?;
-    let release = serde_json::to_string(release)?;
-    let background_ready = serde_json::to_string(background_ready)?;
-    let background_release = serde_json::to_string(background_release)?;
-    let background_write = serde_json::to_string(background_write)?;
-    // Node is the check tool under test, including its inherited background process on Windows.
-    fs::write(
-        repo.join("slot-check.mjs"),
-        format!(
-            r#"
-import fs from "node:fs";
-import {{ spawn }} from "node:child_process";
-const phase = process.argv[2];
-const project = {project};
-const stageLikeFixtures = {stage_like_fixtures};
-const backgroundReady = {background_ready};
-const backgroundRelease = {background_release};
-const waitFor = async (file) => {{
-  const deadline = Date.now() + 45000;
-  while (!fs.existsSync(file)) {{
-    if (Date.now() >= deadline) throw new Error("Timed out waiting for " + file);
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }}
-}};
-if (phase === "background") {{
-  const ready = backgroundReady + ".tmp";
-  fs.writeFileSync(ready, String(process.pid));
-  fs.renameSync(ready, backgroundReady);
-  await waitFor(backgroundRelease);
-  fs.writeFileSync({background_write}, "a previous check is still running");
-  process.exit(0);
-}}
-const cache = process.env.CHECK_SLOT_CACHE;
-if (!cache || !fs.statSync(cache).isDirectory()) throw new Error("Expected the declared cache directory");
-const record = event => fs.appendFileSync({trace}, JSON.stringify({{ project, phase, event, at: Date.now() }}) + "\n");
-record("start");
-if (project === "first" && phase === "check") {{
-  fs.writeFileSync("../fixture", "created by the cheap check");
-  for (const fixture of stageLikeFixtures) {{
-    fs.mkdirSync("../" + fixture);
-    fs.writeFileSync("../" + fixture + "/input", fixture);
-  }}
-}}
-if (project === "first" && phase === "verify") {{
-  if (fs.readFileSync("../fixture", "utf8") !== "created by the cheap check") throw new Error("The original checkout was lost");
-  for (const fixture of stageLikeFixtures) {{
-    if (fs.readFileSync("../" + fixture + "/input", "utf8") !== fixture) throw new Error("The sibling fixture was lost");
-  }}
-  if (process.platform === "win32") {{
-    spawn(process.execPath, [process.argv[1], "background"], {{ stdio: "ignore", windowsHide: true }}).unref();
-    await waitFor(backgroundReady);
-  }}
-  await waitFor({release});
-}}
-if (project === "second" && phase === "check" && process.platform === "win32") {{
-  // The previous command has exited. Its worker must be gone before this holder can use the slot.
-  const pid = Number(fs.readFileSync(backgroundReady, "utf8"));
-  if (!Number.isInteger(pid) || pid <= 0) throw new Error("The background worker did not record its PID");
-  try {{
-    process.kill(pid, 0);
-    throw new Error("The previous check's background process is still alive");
-  }} catch (error) {{
-    if (error.code !== "ESRCH") throw error;
-  }}
-  fs.writeFileSync(backgroundRelease, "");
-}}
-record("end");
-"#
-        ),
-    )
-}
-
-fn write_slot_order(repo: &Path, name: &str, trace: &Path, release: &Path) -> io::Result<()> {
-    let trace = serde_json::to_string(trace)?;
-    let release = serde_json::to_string(release)?;
-    let first = name == "first" || name == "younger" || name == "older";
-    fs::write(
-        repo.join("slot-order.mjs"),
-        format!(
-            r#"
-import fs from "node:fs";
-const trace = {trace};
-fs.appendFileSync(trace, "{name} start\n");
-if ({first}) {{
-  const deadline = Date.now() + 45000;
-  while (!fs.existsSync({release})) {{
-    if (Date.now() >= deadline) throw new Error("Timed out waiting for the check release");
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }}
-}}
-fs.appendFileSync(trace, "{name} end\n");
-"#
-        ),
-    )
 }
