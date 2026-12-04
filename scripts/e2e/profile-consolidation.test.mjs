@@ -64,11 +64,11 @@ function fixture(t) {
   return { work, calls, launch };
 }
 
-test("intermediate aliases share dev and explicit release remains a true release build", t => {
+test("check and debug use their respective profiles and release remains a true release build", t => {
   const { work, calls, launch } = fixture(t);
   const cases = [
-    [[], "dev"],
-    [["--cargo-profile", "check"], "dev"],
+    [[], "e2e-check"],
+    [["--cargo-profile", "check"], "e2e-check"],
     [["--cargo-profile", "debug"], "dev"],
     [["--cargo-profile", "release"], "release"],
     [["--cargo-profile", "flow-check"], "flow-check"],
@@ -91,14 +91,15 @@ test("intermediate aliases share dev and explicit release remains a true release
 
 test("no-build follows the same alias and does not spawn Cargo", t => {
   const { work, calls, launch } = fixture(t);
-  for (const directory of ["debug", "release", "flow-check"]) {
+  for (const directory of ["e2e-check", "debug", "release", "flow-check"]) {
     const dir = path.join(work, "rust", "target", directory);
     fs.mkdirSync(dir, { recursive: true });
     for (const name of binaries) fs.writeFileSync(path.join(dir, exe(name)), "");
   }
   for (const [flags, directory] of [
-    [[], "debug"],
-    [["--cargo-profile", "check"], "debug"],
+    [[], "e2e-check"],
+    [["--cargo-profile", "check"], "e2e-check"],
+    [["--cargo-profile", "debug"], "debug"],
     [["--cargo-profile", "dev"], "debug"],
     [["--cargo-profile", "release"], "release"],
     [["--cargo-profile", "flow-check"], "flow-check"],

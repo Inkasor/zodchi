@@ -14,7 +14,7 @@ const usage = `Usage: npm run e2e -- [options] [scenario ...]
 
 Run the native E2E suite, or only the named scenarios.
 
-  --cargo-profile NAME  check (default, builds dev), debug (dev), or release
+  --cargo-profile NAME  check (default, builds e2e-check), debug (dev), or release
   --no-build            Use previously built binaries
   --bin-dir DIR         Use a separate candidate directory with --no-build
   --out DIR             Store traces in a new run directory under DIR
@@ -92,7 +92,7 @@ async function main() {
 
   const profile = values["cargo-profile"];
   if (!/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(profile)) throw new Error("--cargo-profile requires a Cargo profile name");
-  const buildProfile = profile === "check" || profile === "debug" ? "dev" : profile;
+  const buildProfile = profile === "check" ? "e2e-check" : profile === "debug" ? "dev" : profile;
   const cargoDir = ["dev", "test"].includes(buildProfile) ? "debug" : buildProfile === "bench" ? "release" : buildProfile;
   const jobs = values.record ? 1 : parseJobs(values.jobs ?? process.env.ZODCHI_E2E_JOBS ?? String(Math.min(4, Math.max(1, Math.floor(os.availableParallelism() / 2)))));
   console.log(`Jobs: ${jobs}`);
