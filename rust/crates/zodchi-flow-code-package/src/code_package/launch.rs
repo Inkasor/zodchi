@@ -814,6 +814,13 @@ pub(crate) fn start_run(
     automatic_branch::finish(&home, &run, &id, exit?)
 }
 
+fn resume_scrubber(cfg: &Config, git: &Git, run: &Value) -> Result<Scrubber> {
+    match run.get("privateWordsBinding") {
+        Some(binding) => Ok(Scrubber::for_code_package(cfg, git, Some(binding))?.0),
+        None => Scrubber::new(cfg),
+    }
+}
+
 pub(super) fn restore_child_context(
     journal: &Journal,
     run: &Value,
@@ -998,8 +1005,7 @@ pub fn resume(id: &str, given: Option<&Value>, rerun: Option<&str>) -> Result<Ex
         .ok_or_else(|| GatewayError("The workflow private-words binding is invalid.".into()))?;
     let source_git = Git::new(Path::new(source_repo));
     let source_cfg = Config::new(Some(Path::new(source_repo)))?;
-    let (scrubber, _) =
-        Scrubber::for_code_package(&source_cfg, &source_git, run.get("privateWordsBinding"))?;
+    let scrubber = resume_scrubber(&source_cfg, &source_git, &run)?;
     let lifecycle = journal.events().iter().any(|event| {
         event["kind"]
             .as_str()
@@ -1564,3 +1570,27 @@ mod rerun_tests;
 
 #[path = "starting_check.rs"]
 pub(super) mod starting_check;
+
+#[cfg(test)]
+mod resume_scrubber_tests {
+    use super::*;
+
+    #[test]
+    fn unbound_resume_uses_legacy_owner_selection() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.agent-tmp")
+            .join(format!("resume-screen-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config::new(Some(&root)).unwrap();
+        cfg.home = root.clone();
+        let git = Git::new(&root);
+        let run = json!({});
+        let resumed = resume_scrubber(&cfg, &git, &run).unwrap();
+        let owner = Scrubber::for_owner_input(&cfg, &run).unwrap();
+        assert_eq!(
+            resumed.private("ordinary text"),
+            owner.private("ordinary text")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

@@ -405,7 +405,7 @@ impl Plan {
         let setup = commands(value.get("setup"), "setup")?;
         let checks = commands(value.get("checks"), "checks")?;
         let verify = commands(value.get("verify"), "verify")?;
-        if package.is_some() && (!checks.is_empty() || !verify.is_empty()) {
+        if package.is_some() {
             self.candidate_formatter = parse_candidate_formatter(value.get("candidateFormatter"))?;
         }
         self.project = ProjectSettings::from_json(&value)?;
@@ -1413,6 +1413,37 @@ mod tests {
             assert_eq!(settings.env[name], "other");
             assert!(settings.cache.is_none());
         }
+    }
+
+    #[test]
+    fn package_args_checks_keep_project_formatter() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.agent-tmp")
+            .join(format!("formatter-plan-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".zodchi")).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "--quiet", "--template="]).unwrap();
+        std::fs::write(
+            repo.join(CONFIG),
+            json!({
+                "candidateFormatter": { "cmd": "format", "timeoutSec": 30 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git.run(&["add", "--force", "--", CONFIG]).unwrap();
+        let tree = git.run(&["write-tree"]).unwrap();
+        let paths = ProjectPaths::new(&root, &git).unwrap();
+        let args = args::parse(&json!({ "label": "formatter", "mode": "agent",
+            "brief": "brief.md", "repo": repo, "files": ["Cargo.toml"],
+            "checks": ["check"] }))
+        .unwrap();
+        let plan = Plan::load(&git, tree.trim(), &args, &paths).unwrap();
+        assert_eq!(plan.to_json()["candidateFormatter"]["cmd"], "format");
+        assert_eq!(plan.checks, ["check"]);
+        drop(git);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

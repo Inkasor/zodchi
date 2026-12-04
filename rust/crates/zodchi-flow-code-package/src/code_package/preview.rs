@@ -17,62 +17,84 @@ impl Run {
         scrubber: &Scrubber,
         places: &[(String, &str)],
     ) -> Result<FrozenReviewSources> {
-        let mut result = FrozenReviewSources {
-            sources: vec![],
-            omitted: 0,
-        };
-        if run.get("testsFirstReceipt").is_none() {
-            return Ok(result);
-        }
-        let invalid =
-            || GatewayError("tests-first: red evidence is missing or inconsistent".into());
-        let manifest =
-            launch::tests_first_lifecycle::manifest(&self.journal)?.ok_or_else(invalid)?;
-        let items = manifest["frozen"].as_array().ok_or_else(invalid)?;
-        let mut remaining = limit;
-        let mut seen = HashSet::new();
-        for item in items {
-            let path = item["path"]
-                .as_str()
-                .filter(|p| review_request::valid_context_path(p))
-                .ok_or_else(invalid)?;
-            if !seen.insert(path) || already_attached.contains(path) {
-                continue;
-            }
-            let red = self.git.entry_at(&self.seed, path)?.ok_or_else(invalid)?;
-            if self.git.entry_at(candidate, path)? != Some(red.clone()) {
-                return fail(format!("tests-first: frozen path changed: {path}"));
-            }
-            if !matches!(red.0.as_str(), "100644" | "100755") || red.1 != "blob" {
-                return Err(invalid());
-            }
-            let size = self
-                .git
-                .run(&["cat-file", "-s", &red.2])?
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| invalid())?;
-            if size > remaining {
-                result.omitted += 1;
-                continue;
-            }
-            let bytes = self.git.show(&self.seed, path)?.ok_or_else(invalid)?;
-            if bytes.len() != size || item["sha256"] != sha256_hex(&bytes) {
-                return Err(invalid());
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                result.omitted += 1;
-                continue;
-            };
-            if bytes.contains(&0) || !review_request::safe_context(path, text, scrubber, places) {
-                result.omitted += 1;
-                continue;
-            }
-            remaining -= size;
-            result.sources.push((path.to_string(), bytes));
-        }
-        Ok(result)
+        frozen_sources(
+            &self.journal,
+            &self.git,
+            &self.seed,
+            run,
+            candidate,
+            already_attached,
+            limit,
+            scrubber,
+            places,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frozen_sources(
+    journal: &Journal,
+    git: &Git,
+    seed: &str,
+    run: &Value,
+    candidate: &str,
+    already_attached: &HashSet<&str>,
+    limit: usize,
+    scrubber: &Scrubber,
+    places: &[(String, &str)],
+) -> Result<FrozenReviewSources> {
+    let mut result = FrozenReviewSources {
+        sources: vec![],
+        omitted: 0,
+    };
+    if run["testsFirstReceipt"].is_null() {
+        return Ok(result);
+    }
+    let invalid = || GatewayError("tests-first: red evidence is missing or inconsistent".into());
+    let manifest = launch::tests_first_lifecycle::manifest(journal)?.ok_or_else(invalid)?;
+    let items = manifest["frozen"].as_array().ok_or_else(invalid)?;
+    let mut remaining = limit;
+    let mut seen = HashSet::new();
+    for item in items {
+        let path = item["path"]
+            .as_str()
+            .filter(|p| review_request::valid_context_path(p))
+            .ok_or_else(invalid)?;
+        if !seen.insert(path) || already_attached.contains(path) {
+            continue;
+        }
+        let red = git.entry_at(seed, path)?.ok_or_else(invalid)?;
+        if git.entry_at(candidate, path)? != Some(red.clone()) {
+            return fail(format!("tests-first: frozen path changed: {path}"));
+        }
+        if !matches!(red.0.as_str(), "100644" | "100755") || red.1 != "blob" {
+            return Err(invalid());
+        }
+        let size = git
+            .run(&["cat-file", "-s", &red.2])?
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| invalid())?;
+        if size > remaining {
+            result.omitted += 1;
+            continue;
+        }
+        let bytes = git.show(seed, path)?.ok_or_else(invalid)?;
+        if bytes.len() != size || item["sha256"] != sha256_hex(&bytes) {
+            return Err(invalid());
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            result.omitted += 1;
+            continue;
+        };
+        if bytes.contains(&0) || !review_request::safe_context(path, text, scrubber, places) {
+            result.omitted += 1;
+            continue;
+        }
+        remaining -= size;
+        result.sources.push((path.to_string(), bytes));
+    }
+    Ok(result)
 }
 
 pub(super) fn expert_file_sizes(
@@ -738,4 +760,38 @@ pub(super) fn finish_result_with(
     }
     finish_threads(journal);
     Ok(exit_of(result))
+}
+
+#[cfg(test)]
+mod frozen_sources_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_review_with_null_receipt_needs_no_red_evidence() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.agent-tmp")
+            .join(format!("null-receipt-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let run = json!({ "testsFirstReceipt": null });
+        let journal = Journal::create(&root, "null-receipt", &run).unwrap();
+        let git = Git::new(&root);
+        let cfg = Config::new(Some(&root)).unwrap();
+        let scrubber = Scrubber::new(&cfg).unwrap();
+        let result = frozen_sources(
+            &journal,
+            &git,
+            "",
+            &run,
+            "",
+            &HashSet::new(),
+            100,
+            &scrubber,
+            &[],
+        )
+        .unwrap();
+        assert!(result.sources.is_empty());
+        assert_eq!(result.omitted, 0);
+        drop(journal);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
