@@ -56,7 +56,7 @@ impl<'a> WaitOptions<'a> {
     }
 }
 
-pub(crate) fn wait(args: &[String], mut text: Option<&mut Option<String>>) -> Result<Exit> {
+pub(crate) fn wait(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
     let options = WaitOptions::parse(args)?;
     let started = Instant::now();
     if options.on_stage {
@@ -86,42 +86,29 @@ pub(crate) fn wait(args: &[String], mut text: Option<&mut Option<String>>) -> Re
 
     loop {
         let mut rows = Vec::with_capacity(ids.len());
-        let mut lines = Vec::with_capacity(ids.len());
         for id in &ids {
             let live = Journal::active_at(&flows.join(id));
             let Observation {
-                mut row,
-                approved,
-                line,
-            } = observe(&home, id, live, true, true);
+                mut row, approved, ..
+            } = observe(&home, id, live, true, false);
             if row["status"] != "running" {
                 hint(&home, repo, std::slice::from_ref(id));
-                let (stamp, printed_at) = control::current_printed_at();
-                row["printedAt"] = printed_at;
-                if let Some(text) = text.as_deref_mut() {
-                    *text = Some(format!(
-                        "{stamp}\n{}",
-                        line.unwrap_or_else(|| control::run_line(&row))
-                    ));
-                }
+                // Plain wait keeps its JSON result for callers; the stamp travels as printedAt.
+                row["printedAt"] = control::current_printed_at().1;
                 return Ok(Exit {
                     code: if approved { 0 } else { 2 },
                     result: row,
                 });
             }
-            lines.push(line.unwrap_or_else(|| control::run_line(&row)));
             rows.push(row);
         }
         let sleep = if let Some(timeout) = options.timeout {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 hint(&home, repo, &ids);
-                let (stamp, printed_at) = control::current_printed_at();
+                let printed_at = control::current_printed_at().1;
                 for row in &mut rows {
                     row["printedAt"] = printed_at.clone();
-                }
-                if let Some(text) = text.as_deref_mut() {
-                    *text = Some(format!("{stamp}\n{}", lines.join("\n")));
                 }
                 return Ok(Exit {
                     code: 3,

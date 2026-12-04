@@ -371,7 +371,27 @@ fn read_caller_at(
 ) -> io::Result<Reply> {
     let mut env = vec![("ZODCHI_HOME", path_text(home)?)];
     env.extend_from_slice(extra_env);
-    timed(w, exe, cwd, args, &env, SHORT)
+    let mut reply = timed(w, exe, cwd, args, &env, SHORT)?;
+    if args.first() == Some(&"wait") {
+        // wait results carry the printed-at stamp; check its shape, then compare the rest exactly.
+        let mut stamped = true;
+        let mut strip = |row: &mut Value| {
+            if let Some(object) = row.as_object_mut() {
+                match object.remove("printedAt") {
+                    Some(stamp) => stamped &= stamp["utc"].is_string(),
+                    None => stamped = false,
+                }
+            }
+        };
+        if reply.value.get("runId").is_some() {
+            strip(&mut reply.value);
+        }
+        if let Some(runs) = reply.value.get_mut("runs").and_then(Value::as_array_mut) {
+            runs.iter_mut().for_each(&mut strip);
+        }
+        check(w, "wait results carry a printed-at stamp", stamped)?;
+    }
+    Ok(reply)
 }
 
 #[derive(Default)]
@@ -690,13 +710,23 @@ fn scoped_journal_readers(
         None,
     )?;
     let live_status = read_caller(w, exe, home, &["status", "fresh", "--short"], None)?;
-    let lines: Vec<_> = live_text.out.trim_end().lines().collect();
+    // Text views open with the printed-at stamp ("at HH:MM local … · HH:MM UTC").
+    let unstamped = |text: &str| -> Vec<String> {
+        text.trim_end()
+            .lines()
+            .filter(|line| !line.starts_with("at "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let lines = unstamped(&live_text.out);
+    let status_lines = unstamped(&live_status.out);
     check(
         w,
         "runs --short uses the short status line for each selected run",
         live_text.code == 0
             && lines.len() == 2
-            && lines[0] == live_status.out.trim_end()
+            && status_lines.len() == 1
+            && lines[0] == status_lines[0]
             && live_text
                 .out
                 .contains("stale  code-package  running  review r1"),
@@ -1595,6 +1625,15 @@ fn stage_rows(reply: &Reply) -> io::Result<Value> {
     columns(&reply.value["events"], &["kind", "stage", "previousStage"])
 }
 
+/// A JSON reply with its top-level printed-at stamp removed, so two reads compare by content.
+fn unstamped_json(text: &str) -> Option<Value> {
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("printedAt");
+    }
+    Some(value)
+}
+
 fn short_status(
     w: &mut World,
     exe: &Path,
@@ -1618,7 +1657,12 @@ fn short_status(
         ]),
         json!([0, 0, 1, state, stage]),
     )?;
-    let line = text.out.lines().next().unwrap_or("");
+    // Skip the printed-at stamp line ("at HH:MM …") that opens text views.
+    let line = text
+        .out
+        .lines()
+        .find(|line| !line.starts_with("at "))
+        .unwrap_or("");
     let parts: Vec<_> = line.split("  ").collect();
     let state_column = if outcome.is_empty() {
         state.to_owned()
@@ -1917,8 +1961,9 @@ fn detached(w: &mut World, f: &FlowWorld, exe: &Path, obs: &mut Observations) ->
     let handoff_again = reader(w, exe, &["status", id, "--handoff"])?;
     check(
         w,
-        "requesting the new forms preserves every byte of status and handoff JSON",
-        status_again.out == inspected.out && handoff_again.out == handoff.out,
+        "requesting the new forms preserves status and handoff JSON apart from the printed-at stamp",
+        unstamped_json(&status_again.out) == unstamped_json(&inspected.out)
+            && unstamped_json(&handoff_again.out) == unstamped_json(&handoff.out),
     )?;
     let last = reader(
         w,
