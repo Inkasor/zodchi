@@ -206,10 +206,14 @@ fn legacy_matches(
         .iter()
         .map(|path| path.as_str().ok_or_else(receipt_error))
         .collect::<Result<Vec<_>>>()?;
-    let pre_review = pre_review::select_pre_review(&paths, policy);
-    let mut expected: Vec<(&str, &str, Option<&checks::TimedCheck>)> = run
-        .verify_plan
-        .checks
+    let pre_review = if plan["version"] == 2 {
+        pre_review::select_package_pre_review(policy, plan)?
+    } else {
+        pre_review::select_pre_review(&paths, policy)
+    };
+    let (package_checks, _) =
+        verify::levels::Policy::round_package_commands(&run.verify_plan.checks, plan);
+    let mut expected: Vec<(&str, &str, Option<&checks::TimedCheck>)> = package_checks
         .iter()
         .map(|command| (run.verify_plan.check_source, command.as_str(), None))
         .collect();
@@ -222,17 +226,16 @@ fn legacy_matches(
         );
     }
     let gate_len = expected.len();
-    let integration = policy.replay_package(
+    let integration = policy.replay_round_integration(
         selected.event["tree"].as_str().ok_or_else(receipt_error)?,
         plan,
+        run.args.wave,
     )?;
-    if !run.args.wave {
-        expected.extend(
-            integration
-                .iter()
-                .map(|command| (verify::levels::INTEGRATION_SOURCE, command.as_str(), None)),
-        );
-    }
+    expected.extend(
+        integration
+            .iter()
+            .map(|command| (verify::levels::INTEGRATION_SOURCE, command.as_str(), None)),
+    );
     if evidence.len() > expected.len()
         || evidence.len() < gate_len
         || (checks::passed(&evidence[..gate_len]) && evidence.len() != expected.len())
@@ -881,23 +884,20 @@ pub(in crate::code_package) fn validate_completed(
         .levels
         .as_ref()
         .ok_or_else(invalid)?
-        .replay_package(
+        .replay_round_integration(
             selected.event["tree"].as_str().ok_or_else(invalid)?,
             &result["integration"]["plan"],
+            run.args.wave,
         )
         .map_err(|_| invalid())?;
-    let integration_status = if run.args.wave {
-        "deferred"
-    } else if integration.is_empty() {
-        "not_run"
-    } else if integration.len() == commands.len() && checks::passed(&integration) {
-        "passed"
-    } else {
-        "failed"
-    };
-    if result["integration"]["status"] != integration_status
+    let status = super::integration_status(
+        &result["integration"]["plan"],
+        run.args.wave,
+        commands.len(),
+        &integration,
+    );
+    if result["integration"]["status"] != status
         || result["integration"]["evidence"] != json!(integration)
-        || (run.args.wave && !integration.is_empty())
     {
         return Err(invalid());
     }
@@ -967,4 +967,175 @@ pub(super) fn extend_places(
         ],
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+    use std::fs;
+    use verify::levels::Policy;
+
+    const PACKAGE: &str = "cargo test --offline -p other --lib";
+    const DEPENDENT: &str = "cargo test --offline -p consumer --lib";
+    const NAMED: &str = "echo smoke";
+
+    fn wave_run(root: &Path) -> Run {
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "-q", "--template="]).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = ['base', 'consumer', 'other']\nresolver = '2'\n",
+        )
+        .unwrap();
+        let mut lock = String::from("version = 3\n");
+        for name in ["base", "consumer", "other"] {
+            let dir = repo.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "#[test] fn smoke() {}\n").unwrap();
+            let mut manifest =
+                format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n");
+            lock.push_str(&format!(
+                "\n[[package]]\nname = '{name}'\nversion = '0.1.0'\n"
+            ));
+            if name == "consumer" {
+                manifest.push_str("[dev-dependencies]\nbase = { path = '../base' }\n");
+                lock.push_str("dependencies = ['base']\n");
+            }
+            fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        }
+        fs::write(repo.join("Cargo.lock"), lock).unwrap();
+        git.run(&["add", "-f", "."]).unwrap();
+        git.run(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "workspace",
+        ])
+        .unwrap();
+        let base = git.rev("HEAD").unwrap();
+        let cfg = Config {
+            root: Some(root.to_owned()),
+            jobs_dir: Some(root.join("jobs")),
+            home: root.join("home"),
+            roles_dir: root.join("roles"),
+            codex_bin: root.join("unused"),
+            accounts: Vec::new(),
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let args = args::parse(&json!({"label":"wave","repo":repo,"brief":"brief.md",
+            "files":["base/src/lib.rs"],"wave":true,"checks":[PACKAGE]}))
+        .unwrap();
+        let saved = json!({"base": base, "seed": base});
+        let journal = Journal::create(&cfg.home, "wave", &saved).unwrap();
+        let scrubber = Scrubber::new(&cfg).unwrap();
+        let mut run = Run::new(
+            "wave".into(),
+            args,
+            cfg,
+            git,
+            journal,
+            &saved,
+            String::new(),
+            None,
+            scrubber,
+        )
+        .unwrap();
+        let policy = json!({
+            "version": 1, "packageSelection": true, "package": [PACKAGE],
+            "integration": {"areas": [
+                {"paths":["base/"],"cargo":["base"],"e2e":[],"commands":["cargo test --offline -p other", "echo deferred"]},
+                {"paths":["consumer/"],"cargo":["consumer"],"e2e":[],"commands":[DEPENDENT]}
+            ], "fallback":{"cargo":[],"e2e":["smoke"],"commands":["echo fallback"]}},
+            "release":{"run":"ci"},
+            "namedChecks":{"templates":{"say":"echo {target}"},"checks":{
+                "smoke":{"template":"say","target":"smoke","uses":["loop"],"timeoutSec":30}
+            }},
+            "pathChecks":[{"paths":["base/", "README.md"],"loop":["smoke"]}]
+        });
+        run.levels = Some(
+            Policy::parse(&base, &base, "fixture".into(), &policy)
+                .unwrap()
+                .0,
+        );
+        fs::write(repo.join("base/src/lib.rs"), "pub fn changed() {}\n").unwrap();
+        run
+    }
+
+    fn completed_round(run: &mut Run, step: &str, round: u32) -> Value {
+        use crate::code_package::review_repair_checks::CheckTarget;
+        let execute = |run: &mut Run| {
+            run.run_checks_inner(step, round, CheckTarget::Ordinary { retry: None })
+                .unwrap_or_else(|_| panic!("check round stopped: {:?}", run.out))
+        };
+        let result = execute(run);
+        let count = run.journal.events().len();
+        assert_eq!(execute(run), result);
+        assert_eq!(run.journal.events().len(), count);
+        result
+    }
+
+    #[test]
+    fn normal_wave_runs_dependent_before_named_and_replays_the_pinned_rules() {
+        let root = checks::temp_dir("integration", "named-wave").unwrap();
+        let mut run = wave_run(&root);
+        let result = completed_round(&mut run, "checks 1", 1);
+        let integration = &result["integration"];
+        assert_eq!(
+            integration["plan"]["affectedPackages"]["packages"],
+            json!(["base", "consumer"])
+        );
+        assert_eq!(integration["status"], "passed");
+        assert_eq!(result["namedLoop"]["status"], "passed");
+        assert_eq!(result["namedLoop"]["plannedChecks"], 2);
+        assert_eq!(result["evidence"][0]["command"], DEPENDENT);
+        assert_eq!(result["evidence"][1]["command"], NAMED);
+        assert_eq!(result["evidence"].as_array().unwrap().len(), 2);
+
+        // An older pin listed a Cargo test even though its wave deferred integration.
+        let tree = result["tree"].as_str().unwrap();
+        let old = run
+            .levels
+            .as_ref()
+            .unwrap()
+            .select_package(&run.git, tree)
+            .unwrap();
+        assert_eq!(old["commands"][0], "cargo test --offline -p other");
+        run.journal
+            .append(
+                json!({"kind":"integration plan", "step":"checks 2", "round":2,
+            "digest":sha256_hex(old.to_string()), "plan":old}),
+            )
+            .unwrap();
+        let old = completed_round(&mut run, "checks 2", 2);
+        assert_eq!(old["integration"]["status"], "deferred");
+        assert_eq!(old["integration"]["evidence"], json!([]));
+        assert_eq!(old["namedLoop"]["plannedChecks"], 2);
+        assert_eq!(old["evidence"][0]["command"], PACKAGE);
+        assert_eq!(old["evidence"][1]["command"], NAMED);
+
+        // With only documentation changed, the only remaining command is named.
+        run.claimed = vec!["README.md".into()];
+        fs::write(run.git.root.join("README.md"), "Fixture\n").unwrap();
+        let only_named = completed_round(&mut run, "checks 3", 3);
+        assert_eq!(only_named["namedLoop"]["plannedChecks"], 1);
+        assert_eq!(only_named["evidence"][0]["command"], NAMED);
+
+        run.claimed = vec!["guide.md".into()];
+        fs::write(run.git.root.join("guide.md"), "Guide\n").unwrap();
+        let empty = completed_round(&mut run, "checks 4", 4);
+        assert_eq!(empty["ok"], true);
+        assert_eq!(empty["evidence"], json!([]));
+        assert_eq!(empty["skipped"][0]["command"], PACKAGE);
+        assert_eq!(empty["skipped"][0]["status"], "skipped");
+        drop(run);
+        checks::remove(&root);
+    }
 }

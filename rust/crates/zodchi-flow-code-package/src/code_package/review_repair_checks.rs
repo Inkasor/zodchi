@@ -565,10 +565,33 @@ impl Run {
                         false,
                     );
                     self.infra(step, pinned)?;
+                    let (package, _) = verify::levels::Policy::round_package_commands(
+                        &self.verify_plan.checks,
+                        &plan,
+                    );
+                    let legacy_count = package.len()
+                        + pre_review.as_ref().map_or(0, |p| p.checks.len())
+                        + commands.len();
+                    if d["evidence"].as_array().is_some_and(Vec::is_empty)
+                        && (plan["affectedMode"] == verify::levels::Policy::AFFECTED_MODE
+                            || repair_mode == Some(RrCheckMode::Replay))
+                    {
+                        let status = check_loop::integration_status(
+                            &plan,
+                            self.args.wave,
+                            commands.len(),
+                            &[],
+                        );
+                        if legacy_count != 0
+                            || selected.is_some()
+                            || d["ok"] != true
+                            || d["integration"]["status"] != status
+                            || d["integration"]["evidence"] != json!([])
+                        {
+                            return self.infra(step, fail("Invalid empty integration receipt."));
+                        }
+                    }
                     if let Some(selected) = &selected {
-                        let legacy_count = self.verify_plan.checks.len()
-                            + pre_review.as_ref().map_or(0, |p| p.checks.len())
-                            + if self.args.wave { 0 } else { commands.len() };
                         let valid = check_loop::named_loop::validate_completed(
                             self,
                             step,
@@ -585,40 +608,13 @@ impl Run {
                     }
                 }
             }
-            if repair_mode == Some(RrCheckMode::Replay)
+            if self.levels.is_none()
+                && repair_mode == Some(RrCheckMode::Replay)
                 && d["refused"] != "protected"
                 && d["evidence"].as_array().is_some_and(Vec::is_empty)
+                && (!self.verify_plan.checks.is_empty() || !self.verify_plan.verify.is_empty())
             {
-                let has_verify = if self.levels.is_some() {
-                    let selected =
-                        self.integration_plan(step, round, d["tree"].as_str().unwrap_or(""));
-                    let (plan, commands) = self.infra(step, selected)?;
-                    let status = if self.args.wave {
-                        "deferred"
-                    } else {
-                        "not_run"
-                    };
-                    if d["integration"]["status"] != status
-                        || d["integration"]["evidence"] != json!([])
-                    {
-                        return self.infra(step, fail("Invalid empty integration receipt."));
-                    }
-                    let pinned = verify::levels::pre_review::pin_pre_review(
-                        &mut self.journal,
-                        self.levels.as_ref().expect("managed verification"),
-                        step,
-                        round,
-                        &plan,
-                    );
-                    let pre_review = self.infra(step, pinned)?;
-                    (!self.args.wave && !commands.is_empty())
-                        || pre_review.is_some_and(|selection| !selection.checks.is_empty())
-                } else {
-                    !self.verify_plan.verify.is_empty()
-                };
-                if !self.verify_plan.checks.is_empty() || has_verify {
-                    return self.infra(step, fail("Empty repair receipt has selected commands."));
-                }
+                return self.infra(step, fail("Empty repair receipt has selected commands."));
             }
             return self.checks_result(step, d);
         }
@@ -827,6 +823,116 @@ impl Run {
             }
         }
         let full = full_tree.is_some();
+        let pinned = self.journal.events().iter().any(|event| {
+            event["step"] == step
+                && matches!(
+                    event["kind"].as_str(),
+                    Some("affected packages" | "integration plan")
+                )
+        });
+        let new_selection = self
+            .levels
+            .as_ref()
+            .filter(|_| !full && !pinned)
+            .map(|policy| policy.select_package(&self.git, &tree))
+            .transpose();
+        if let Some(plan) = self
+            .infra(step, new_selection)?
+            .filter(|plan| plan["version"] == 2)
+        {
+            let logs = self
+                .journal
+                .file(&format!("logs/{}/metadata", gateway::slug(step)));
+            let repo = self.args.repo.clone();
+            let env = self.verify_plan.project().env.clone();
+            let package_checks = self.verify_plan.checks.clone();
+            let verify_checks = self.verify_plan.verify.clone();
+            let prefix = checks::CheckBatch {
+                step,
+                round,
+                attempt: self.attempt(step),
+                tree: &tree,
+                head: None,
+                logs: &logs,
+                limit: Duration::from_secs_f64(self.args.check_timeout_min * 60.0),
+                environment: checks::CommandEnvironment {
+                    repo: Some(Path::new(&repo)),
+                    extra: Some(&env),
+                },
+                checks: (self.verify_plan.check_source, &package_checks),
+                verify: (self.verify_plan.verify_source, &verify_checks),
+            };
+            if candidate_lane.is_none() {
+                let held = prefix.hold_candidate_lane(
+                    &self.cfg.home,
+                    &mut self.journal,
+                    &self.check_paths,
+                    &self.verify_plan,
+                );
+                let held = self.infra(step, held)?;
+                candidate_lane = Some(match held {
+                    Ok(lane) => lane,
+                    Err(reason) => return self.infra(step, fail(reason)),
+                });
+            }
+            let exported = prefix.export_for_candidate_formatter(
+                candidate_lane.as_mut().unwrap(),
+                &self.verify_plan,
+                |staging| self.git.checkout_for_checks(&tree, staging),
+            );
+            let checkout = self.infra(step, exported)?;
+            let paths: Vec<_> = plan["changedPaths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let manifest = ["rust/Cargo.toml", "Cargo.toml"]
+                .into_iter()
+                .find(|path| checkout.join(path).is_file());
+            let selection = if let Some(manifest_arg) = manifest {
+                let metadata_check = checks::TimedCheck {
+                    id: "cargo-metadata".into(),
+                    cmd: format!("cargo metadata --offline --locked --all-features --format-version 1 --manifest-path {manifest_arg} 2>/dev/null"),
+                    timeout_sec: (self.args.check_timeout_min * 60.0).ceil().max(1.0) as u64,
+                };
+                let child = format!("metadata for {step}");
+                let saved_metadata = self
+                    .journal
+                    .events()
+                    .iter()
+                    .find(|event| {
+                        event["kind"] == "check ended"
+                            && event["step"] == child
+                            && event["tree"] == tree
+                    })
+                    .map(|event| event["result"].clone());
+                let receipt = saved_metadata.or_else(|| {
+                    prefix
+                        .run_candidate_formatter(
+                            candidate_lane.as_mut().unwrap(),
+                            &mut self.journal,
+                            &self.verify_plan,
+                            &child,
+                            &metadata_check,
+                        )
+                        .ok()
+                });
+                receipt
+                    .filter(|row| row["exitCode"] == 0)
+                    .and_then(|row| std::fs::read(row["log"].as_str()?).ok())
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .and_then(|metadata| {
+                        verify::levels::Policy::affected_packages(&metadata, &checkout, &paths).ok()
+                    })
+                    .ok_or("Cargo metadata unavailable; running whole workspace")
+            } else {
+                Err("Cargo workspace manifest unavailable; running whole workspace")
+            };
+            let affected = selection.unwrap_or_else(|reason| json!({"packages": [], "wholeWorkspace": true, "metadataFallback": true, "reasons": [{"reason": reason, "paths": paths}]}));
+            let recorded = self.journal.append(json!({"kind": "affected packages", "step": step, "round": round, "tree": tree, "selection": affected}));
+            self.infra(step, recorded)?;
+        }
         let integration = if self.levels.is_some() {
             let selected = self.integration_plan(step, round, &tree);
             Some(self.infra(step, selected)?)
@@ -849,13 +955,9 @@ impl Run {
         } else {
             None
         };
-        let integration_checks = integration.as_ref().map(|(_, commands)| {
-            if self.args.wave {
-                &[][..]
-            } else {
-                commands.as_slice()
-            }
-        });
+        let integration_checks = integration
+            .as_ref()
+            .map(|(_, commands)| commands.as_slice());
         let named = if !full {
             if let Some((plan, _)) = &integration {
                 let selected = verify::levels::pre_review::select_named_loop(
@@ -879,9 +981,46 @@ impl Run {
         } else {
             None
         };
-        let legacy_count = self.verify_plan.checks.len()
+        let (package_checks, mut skipped_checks) = integration.as_ref().map_or_else(
+            || (self.verify_plan.checks.clone(), Vec::new()),
+            |(plan, _)| {
+                verify::levels::Policy::round_package_commands(&self.verify_plan.checks, plan)
+            },
+        );
+        if let Some(selection) = &pre_review {
+            skipped_checks.extend(selection.skipped.iter().cloned());
+        }
+        if let Some((plan, _)) = &integration {
+            if let Some(affected) = plan.get("affectedPackages") {
+                let policy = self.levels.as_ref().expect("managed verification");
+                skipped_checks.extend(policy.skipped_integration_commands(plan));
+                let paths: Vec<_> = plan["changedPaths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let named_checks = policy.resolve_named(verify::levels::NamedPhase::Loop, &paths);
+                let named_checks = self.infra(step, named_checks)?;
+                let commands: Vec<_> = named_checks.into_iter().map(|check| check.cmd).collect();
+                skipped_checks
+                    .extend(verify::levels::Policy::narrow_cargo_commands(&commands, affected).1);
+            }
+        }
+        if draft_tree.is_some()
+            && integration
+                .as_ref()
+                .is_some_and(|(plan, _)| plan["draftMode"].is_null())
+        {
+            if let Some((_, commands)) = &integration {
+                skipped_checks.extend(commands.iter().map(|command| json!({"command": command, "status": "skipped", "reason": "deferred until round checks"})));
+            }
+        }
+        let legacy_count = package_checks.len()
             + pre_review.as_ref().map_or(0, |p| p.checks.len())
-            + integration_checks.map_or(0, |commands| commands.len());
+            + integration_checks
+                .as_ref()
+                .map_or(0, |commands| commands.len());
         let has_commands = if full {
             !self.verify_plan.full_local.is_empty()
         } else {
@@ -889,7 +1028,7 @@ impl Run {
                 Some(commands) => !commands.is_empty(),
                 None => !self.verify_plan.verify.is_empty(),
             };
-            !self.verify_plan.checks.is_empty()
+            !package_checks.is_empty()
                 || has_verify
                 || pre_review.as_ref().is_some_and(|p| !p.checks.is_empty())
                 || named.as_ref().is_some_and(|p| !p.checks.is_empty())
@@ -902,15 +1041,11 @@ impl Run {
                 return self.infra(step, fail("Pending repair checks have no commands."));
             }
             let mut result = json!({ "ok": true, "tree": tree, "evidence": [] });
-            if let (true, Some((plan, _))) = (
-                repair_mode.is_some() || candidate_lane.is_some(),
-                integration,
-            ) {
-                let status = if self.args.wave {
-                    "deferred"
-                } else {
-                    "not_run"
-                };
+            if !skipped_checks.is_empty() {
+                result["skipped"] = json!(skipped_checks);
+            }
+            if let Some((plan, _)) = integration {
+                let status = check_loop::integration_status(&plan, self.args.wave, 0, &[]);
                 result["integration"] = json!({ "status": status, "plan": plan, "evidence": [] });
             }
             let r = self.record_done(step, round, result.clone());
@@ -951,7 +1086,7 @@ impl Run {
             checks: if full {
                 ("project.full", &self.verify_plan.full_local)
             } else {
-                (self.verify_plan.check_source, &self.verify_plan.checks)
+                (self.verify_plan.check_source, &package_checks)
             },
             verify: match integration_checks {
                 Some(commands) => (verify::levels::INTEGRATION_SOURCE, commands),
@@ -967,7 +1102,13 @@ impl Run {
                 if ["checkPolicy", "policyDigest", "logs", "timeoutRetry"]
                     .iter()
                     .all(|field| intent.get(*field).is_none()));
-        let policy_digest = ordinary.filter(|_| !legacy_attempt).map(|_| {
+        // The named child binds to its parent intent even when narrowing leaves the
+        // parent with zero commands. The admitted batch records that empty parent.
+        let named_only = legacy_count == 0 && named.is_some();
+        if named_only {
+            drop(candidate_lane.take());
+        }
+        let policy_digest = ((ordinary.is_some() && !legacy_attempt) || named_only).then(|| {
             let plans: Vec<_> = self
                 .journal
                 .events()
@@ -1049,21 +1190,17 @@ impl Run {
             }
         };
         let mut result = json!({ "ok": checks::passed(&evidence), "tree": tree, "checkout": checkout, "evidence": evidence });
+        if !skipped_checks.is_empty() {
+            result["skipped"] = json!(skipped_checks);
+        }
         if let Some((plan, commands)) = integration {
             let receipts: Vec<_> = evidence
                 .iter()
                 .filter(|entry| entry["source"] == verify::levels::INTEGRATION_SOURCE)
                 .cloned()
                 .collect();
-            let status = if self.args.wave {
-                "deferred"
-            } else if receipts.is_empty() {
-                "not_run"
-            } else if receipts.len() == commands.len() && checks::passed(&receipts) {
-                "passed"
-            } else {
-                "failed"
-            };
+            let status =
+                check_loop::integration_status(&plan, self.args.wave, commands.len(), &receipts);
             result["integration"] = json!({ "status": status, "plan": plan, "evidence": receipts });
         }
         if let Some(saved) = saved_done {

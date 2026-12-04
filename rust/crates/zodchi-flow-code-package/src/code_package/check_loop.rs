@@ -4,6 +4,28 @@ use std::path::PathBuf;
 pub(super) mod named_loop;
 pub(super) mod timeout_retry;
 
+pub(super) fn integration_status(
+    plan: &Value,
+    wave: bool,
+    selected: usize,
+    receipts: &[Value],
+) -> &'static str {
+    if receipts.is_empty() {
+        if wave
+            && (plan["affectedMode"].is_null() || plan["draftMode"] != "narrow-v1")
+            && (selected == 0 || plan["affectedMode"] != verify::levels::Policy::AFFECTED_MODE)
+        {
+            "deferred"
+        } else {
+            "not_run"
+        }
+    } else if receipts.len() == selected && checks::passed(receipts) {
+        "passed"
+    } else {
+        "failed"
+    }
+}
+
 fn rust_test_failure_note(row: &Value) -> Option<&str> {
     if row["exitCode"] != 1 || row["processExitCode"] != 0 {
         return None;
@@ -475,11 +497,9 @@ impl Run {
             {
                 return fail("Invalid integration plan.");
             }
-            let commands = levels.replay_package(tree, &plans[0]["plan"])?;
-            (
-                plans[0]["digest"].clone(),
-                if self.args.wave { 0 } else { commands.len() },
-            )
+            let commands =
+                levels.replay_round_integration(tree, &plans[0]["plan"], self.args.wave)?;
+            (plans[0]["digest"].clone(), commands.len())
         } else {
             if !plans.is_empty() {
                 return fail("Unexpected integration plan.");
@@ -504,6 +524,16 @@ impl Run {
         } else {
             Vec::new()
         };
+        let package_count = plans
+            .first()
+            .map_or(self.verify_plan.checks.len(), |event| {
+                verify::levels::Policy::round_package_commands(
+                    &self.verify_plan.checks,
+                    &event["plan"],
+                )
+                .0
+                .len()
+            });
         let named = if let Some(levels) = &self.levels {
             let selected = verify::levels::pre_review::select_named_loop(
                 levels,
@@ -522,7 +552,7 @@ impl Run {
                     self,
                     checkpoint,
                     selection,
-                    self.verify_plan.checks.len() + ids.len() + verify_count,
+                    package_count + ids.len() + verify_count,
                     result,
                 )?;
             } else if !result["namedLoop"].is_null() {
@@ -538,7 +568,7 @@ impl Run {
                 .and_then(|count| usize::try_from(count).ok())
                 .ok_or_else(|| GatewayError("Invalid named loop check count.".into()))?
         } else {
-            self.verify_plan.checks.len() + ids.len() + verify_count
+            package_count + ids.len() + verify_count
         };
         let plan_digest = sha256_hex(
             if let Some(selection) = &named {
@@ -1074,15 +1104,30 @@ impl Run {
             {
                 return fail(format!("The saved integration plan for {step} is inconsistent. Recover the original journal before resuming."));
             }
-            return Ok((plan.clone(), policy.replay_package(tree, plan)?));
+            return Ok((
+                plan.clone(),
+                policy.replay_round_integration(tree, plan, self.args.wave)?,
+            ));
         }
         if events.iter().any(|event| {
             event["step"] == step && (event["effect"] == "run checks" || event["kind"] == "done")
         }) {
             return fail(format!("The saved integration plan for {step} is missing. Recover the original journal before resuming."));
         }
-        let plan = policy.select_package(&self.git, tree)?;
-        let commands = policy.replay_package(tree, &plan)?;
+        let mut plan = policy.select_package(&self.git, tree)?;
+        if let Some(event) = self.journal.events().iter().find(|event| {
+            event["kind"] == "affected packages" && event["step"] == step && plan["version"] == 2
+        }) {
+            if event["round"] != round || event["tree"] != tree {
+                return fail("The affected package selection does not match the candidate tree.");
+            }
+            plan["affectedPackages"] = event["selection"].clone();
+            plan["affectedMode"] = json!(verify::levels::Policy::AFFECTED_MODE);
+        }
+        if step.starts_with("draft checks after ") && plan["version"] == 2 {
+            plan["draftMode"] = json!("narrow-v1");
+        }
+        let commands = policy.replay_round_integration(tree, &plan, self.args.wave)?;
         self.journal.append(
             json!({ "kind": "integration plan", "step": step, "round": round,
             "digest": sha256_hex(plan.to_string()), "plan": plan }),

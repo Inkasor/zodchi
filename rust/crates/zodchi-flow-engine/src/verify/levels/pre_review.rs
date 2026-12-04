@@ -26,7 +26,22 @@ pub fn select_named_loop(
                 .ok_or_else(|| invalid("namedChecks", "invalid changed path"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let checks = policy.resolve_named(super::NamedPhase::Loop, &paths)?;
+    let mut checks = policy.resolve_named(super::NamedPhase::Loop, &paths)?;
+    if let Some(affected) = integration.get("affectedPackages") {
+        checks.retain_mut(|check| {
+            let (commands, _) =
+                Policy::narrow_cargo_commands(std::slice::from_ref(&check.cmd), affected);
+            if let Some(command) = commands.into_iter().next() {
+                check.cmd = command;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    if integration["draftMode"] == "narrow-v1" {
+        checks.retain(|check| Policy::draft_command(&check.cmd, integration, true));
+    }
     if checks.is_empty() {
         return Ok(None);
     }
@@ -313,6 +328,7 @@ impl PreReview {
 
 pub struct PreReviewSelection {
     pub checks: Vec<TimedCheck>,
+    pub skipped: Vec<Value>,
     pub matched_areas: Vec<String>,
     pub areas_without_checks: Vec<String>,
 }
@@ -321,6 +337,7 @@ pub fn select_pre_review(touched_paths: &[&str], policy: &Policy) -> Option<PreR
     let config = policy.pre_review.as_ref()?;
     let mut result = PreReviewSelection {
         checks: config.always.clone(),
+        skipped: vec![],
         matched_areas: vec![],
         areas_without_checks: vec![],
     };
@@ -349,6 +366,7 @@ pub fn select_package_pre_review(
         .ok_or_else(|| invalid("preReview", "missing package areas"))?;
     let mut result = PreReviewSelection {
         checks: config.always.clone(),
+        skipped: vec![],
         matched_areas: vec![],
         areas_without_checks: vec![],
     };
@@ -362,7 +380,22 @@ pub fn select_package_pre_review(
             _ => result.areas_without_checks.push(key.into()),
         }
     }
-    if package_plan["fallback"] != true {
+    if package_plan.get("affectedPackages").is_some() {
+        let affected = &package_plan["affectedPackages"];
+        let mut skipped_checks = Vec::new();
+        result.checks.retain_mut(|check| {
+            let (commands, skipped) =
+                Policy::narrow_cargo_commands(std::slice::from_ref(&check.cmd), affected);
+            skipped_checks.extend(skipped);
+            if let Some(command) = commands.into_iter().next() {
+                check.cmd = command;
+                true
+            } else {
+                false
+            }
+        });
+        result.skipped.extend(skipped_checks);
+    } else if package_plan["fallback"] != true {
         let mut packages = BTreeSet::new();
         if let Some(cargo) = package_plan["cargo"].as_array() {
             packages.extend(cargo.iter().filter_map(Value::as_str).map(str::to_owned));
@@ -402,6 +435,11 @@ pub fn select_package_pre_review(
             check.cmd = check.cmd.replace("--workspace", &args);
             true
         });
+    }
+    if package_plan["draftMode"] == "narrow-v1" {
+        result
+            .checks
+            .retain(|check| Policy::draft_command(&check.cmd, package_plan, false));
     }
     Ok(Some(result))
 }

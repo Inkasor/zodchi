@@ -176,6 +176,146 @@ fn parse_levels(value: &Value) -> Policy {
         .0
 }
 
+#[test]
+fn affected_packages_include_reverse_dependency_edges_and_build_fallback() {
+    let root = std::env::current_dir().unwrap();
+    let manifest = |name: &str| root.join("crates").join(name).join("Cargo.toml");
+    let metadata = json!({
+        "workspace_members": ["base", "consumer", "other", "top"],
+        "packages": [
+            {"id": "base", "name": "base", "manifest_path": manifest("base"), "targets": [{"kind": ["custom-build"], "src_path": root.join("tools").join("codegen.rs")}]},
+            {"id": "consumer", "name": "consumer", "manifest_path": manifest("consumer")},
+            {"id": "other", "name": "other", "manifest_path": manifest("other")},
+            {"id": "bridge", "name": "bridge", "manifest_path": manifest("bridge")},
+            {"id": "top", "name": "top", "manifest_path": manifest("top")}
+        ],
+        "resolve": {"nodes": [
+            {"id": "base", "deps": []},
+            {"id": "consumer", "deps": [{"pkg": "base", "dep_kinds": [{"kind": "dev"}, {"kind": "build"}]}]},
+            {"id": "other", "deps": []},
+            {"id": "bridge", "deps": [{"pkg": "consumer"}]},
+            {"id": "top", "deps": [{"pkg": "bridge"}]}
+        ]}
+    });
+    let selected =
+        Policy::affected_packages(&metadata, &root, &["crates/base/src/lib.rs"]).unwrap();
+    assert_eq!(selected["packages"], json!(["base", "consumer", "top"]));
+    assert_eq!(selected["wholeWorkspace"], false);
+    let leaf =
+        Policy::affected_packages(&metadata, &root, &["crates/consumer/src/lib.rs"]).unwrap();
+    assert_eq!(leaf["packages"], json!(["consumer", "top"]));
+    let independent =
+        Policy::affected_packages(&metadata, &root, &["crates/other/src/lib.rs"]).unwrap();
+    assert_eq!(independent["packages"], json!(["other"]));
+    let commands = vec![
+        "cargo clippy --workspace --all-targets -- -D warnings".to_owned(),
+        "cargo.exe test -p other --test smoke".to_owned(),
+        "cargo test -p consumer --test smoke".to_owned(),
+    ];
+    let (selected_commands, skipped) = Policy::narrow_cargo_commands(&commands, &selected);
+    assert_eq!(
+        selected_commands,
+        [
+            "cargo clippy -p base -p consumer -p top --all-targets -- -D warnings",
+            "cargo test -p consumer --test smoke"
+        ]
+    );
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["status"], "skipped");
+    let windows = vec!["cargo.exe clippy --workspace --all-targets".to_owned()];
+    assert_eq!(
+        Policy::narrow_cargo_commands(&windows, &selected).0,
+        ["cargo.exe clippy -p base -p consumer -p top --all-targets"]
+    );
+    let mut draft = json!({"affectedPackages": selected});
+    draft["draftMode"] = json!("narrow-v1");
+    assert!(Policy::draft_command(
+        "cargo test -p base --test smoke",
+        &draft,
+        false
+    ));
+    assert!(!Policy::draft_command(
+        "cargo test -p consumer --test smoke",
+        &draft,
+        false
+    ));
+    assert!(!Policy::draft_command(
+        "cargo test --workspace",
+        &draft,
+        false
+    ));
+    assert!(Policy::draft_command(
+        "cargo.exe clippy --workspace",
+        &draft,
+        false
+    ));
+    for path in ["Cargo.toml", "tools/build.rs", "tools/codegen.rs"] {
+        let all = Policy::affected_packages(&metadata, &root, &[path]).unwrap();
+        assert_eq!(all["packages"], json!(["base", "consumer", "other", "top"]));
+        assert_eq!(all["wholeWorkspace"], true);
+        let (full_commands, full_skips) = Policy::narrow_cargo_commands(&commands, &all);
+        assert_eq!(full_commands, commands);
+        assert!(full_skips.is_empty());
+    }
+}
+
+#[test]
+fn affected_dependent_adds_its_area_test_without_adding_other_area_commands() {
+    let mut config = levels();
+    config["packageSelection"] = json!(true);
+    config["preReview"] =
+        json!({"always":[{"id":"clippy","cmd":"cargo clippy --workspace","timeoutSec":60}]});
+    config["integration"]["areas"] = json!([
+        {"paths": ["a/"], "cargo": ["base"], "e2e": [], "commands": ["cargo test -p base --lib", "cargo test -p base --test frozen"]},
+        {"paths": ["b/"], "cargo": ["consumer"], "e2e": [], "commands": ["cargo test -p consumer --lib", "node check-b.mjs"]},
+        {"paths": ["c/"], "cargo": ["other"], "e2e": [], "commands": ["cargo.exe test -p other --test unrelated", "cargo clippy --workspace"]}
+    ]);
+    let policy = parse_levels(&config);
+    let tree = "0123456789012345678901234567890123456789";
+    let mut plan = policy.package_plan(tree, &["a/src.rs"]).unwrap();
+    plan["affectedPackages"] = json!({"packages": ["base", "consumer"], "wholeWorkspace": false, "reasons": [{"path": "a/src.rs", "package": "base"}, {"package": "consumer", "dependsOn": "base"}]});
+    plan["affectedMode"] = json!(Policy::AFFECTED_MODE);
+    let commands = policy.replay_package(tree, &plan).unwrap();
+    assert!(commands.contains(&"cargo test -p consumer --lib".to_owned()));
+    assert!(!commands.contains(&"node check-b.mjs".to_owned()));
+    plan["draftMode"] = json!("narrow-v1");
+    let draft = policy.replay_package(tree, &plan).unwrap();
+    assert!(draft.contains(&"cargo test -p base --lib".to_owned()));
+    assert!(!draft.contains(&"cargo test -p consumer --lib".to_owned()));
+    let (landing, _) = policy.landing_timed_checks(&["a/src.rs"]).unwrap();
+    assert_eq!(landing[0].cmd, "cargo clippy --workspace");
+    plan["affectedPackages"] =
+        json!({"wholeWorkspace": true, "metadataFallback": true, "packages": [], "reasons": []});
+    assert_eq!(
+        policy.replay_round_integration(tree, &plan, true).unwrap(),
+        [
+            "cargo test -p base --lib",
+            "cargo test -p base --test frozen",
+            "cargo clippy --workspace"
+        ]
+    );
+    assert!(Policy::draft_command(
+        "cargo test -p base --test named",
+        &plan,
+        true
+    ));
+    // Previously recorded drafts replay the selection that produced their receipts.
+    plan["affectedMode"] = json!("dependents-v1");
+    assert!(policy
+        .replay_package(tree, &plan)
+        .unwrap()
+        .contains(&"cargo.exe test -p other --test unrelated".to_owned()));
+    plan.as_object_mut().unwrap().remove("draftMode");
+    assert!(policy
+        .replay_round_integration(tree, &plan, true)
+        .unwrap()
+        .contains(&"cargo.exe test -p other --test unrelated".to_owned()));
+    assert_eq!(
+        policy.replay_round_integration(tree, &plan, false).unwrap(),
+        policy.replay_package(tree, &plan).unwrap()
+    );
+}
+
 fn rejects_at(pointer: &str, replacements: &[Value], error: &str) {
     let expected = format!("{CONFIG}.levels.{error}");
     for replacement in replacements {
