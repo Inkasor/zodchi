@@ -3377,7 +3377,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zodchi-cli"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3390,7 +3390,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-core"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-e2e"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "time",
@@ -3414,7 +3414,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "image",
  "libc",
@@ -3442,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-acceptance"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "image",
  "rand 0.8.8",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-asset-round"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "zodchi-core",
@@ -3462,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-branch-review"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "zodchi-core",
@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-code-package"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "rand 0.8.8",
  "serde_json",
@@ -3481,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-design-brief"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "zodchi-core",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-engine"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3505,7 +3505,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-incident-triage"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "libc",
  "rand 0.8.8",
@@ -3519,7 +3519,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-method-question"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "zodchi-core",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-ops-script"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "rand 0.8.8",
  "serde_json",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-research"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "rand 0.8.8",
  "serde_json",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-rubric-probe"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "image",
  "serde_json",
@@ -3558,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-unity-check"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "zodchi-core",
@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-video"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "zodchi-core",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-voiceover"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "zodchi-core",
@@ -3585,7 +3585,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-workspace-audit"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "rand 0.8.8",
  "serde_json",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-flow-youtube-publish"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "base64 0.22.1",
  "form_urlencoded",
@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-server"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "base64 0.22.1",
  "hex",
