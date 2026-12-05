@@ -59,8 +59,46 @@ fn copy_tree(source: &Path, destination: &Path) {
     }
 }
 
+thread_local! {
+    /// The fixture root of the last command this test thread started, for failure diagnostics.
+    static LAST_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The end of every check log under the fixture's Zodchi home, for a failure message.
+fn check_log_tails() -> String {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "log") {
+                found.push(path);
+            }
+        }
+    }
+    let Some(root) = LAST_ROOT.with(|root| root.borrow().clone()) else {
+        return String::new();
+    };
+    let mut found = Vec::new();
+    walk(&root.join("zodchi").join("flows"), &mut found);
+    found
+        .iter()
+        .map(|path| {
+            let text = fs::read_to_string(path).unwrap_or_default();
+            let skip = text.chars().count().saturating_sub(1500);
+            let tail: String = text.chars().skip(skip).collect();
+            format!("--- {} ---\n{tail}", path.display())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn command(repo: &Path, program: &Path) -> Command {
     let root = repo.parent().unwrap();
+    LAST_ROOT.with(|last| *last.borrow_mut() = Some(root.to_path_buf()));
     let mut command = Command::new(program);
     command.current_dir(repo).env_clear();
     // Keep executable discovery and the platform shell, not the caller's accounts or configuration.
@@ -399,9 +437,12 @@ impl From<Output> for Out {
 impl Out {
     pub(crate) fn expect_code(self, expected: i32) -> Self {
         assert_eq!(
-            self.code, expected,
-            "stdout: {}\nstderr: {}",
-            self.stdout, self.stderr
+            self.code,
+            expected,
+            "stdout: {}\nstderr: {}\ncheck logs:\n{}",
+            self.stdout,
+            self.stderr,
+            check_log_tails()
         );
         self
     }

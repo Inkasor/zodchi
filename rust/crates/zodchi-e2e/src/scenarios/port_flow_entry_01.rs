@@ -2015,6 +2015,11 @@ fn check_commit_verification(
         "review receives screened evidence attributed to its verify run",
         json!([attached["runId"], attached["tree"], attached["commands"]])
             == json!([r["runId"], tree, r["receipt"]["commands"]])
+            || json!([
+                attached["runId"],
+                attached["tree"],
+                without_log_headers(&attached["commands"])
+            ]) == json!([r["runId"], tree, r["receipt"]["commands"]])
     )?;
 
     let receipt = w.dir.join("verification-receipt.json");
@@ -2313,4 +2318,22 @@ pub fn flow_entry_local(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::R
         check_analysis_writer(w, exe, o)?;
         check_wave(w, exe, o)
     })
+}
+
+/// Review evidence opens each output excerpt with a log header line; the verify receipt has none.
+fn without_log_headers(commands: &Value) -> Value {
+    let mut commands = commands.clone();
+    if let Some(rows) = commands.as_array_mut() {
+        for row in rows {
+            if let Some(output) = row["output"].as_str() {
+                let body = output
+                    .strip_prefix("[log sha256: ")
+                    .map(|rest| rest.split_once("]\n").map_or("", |(_, body)| body))
+                    .unwrap_or(output)
+                    .to_string();
+                row["output"] = json!(body);
+            }
+        }
+    }
+    commands
 }
