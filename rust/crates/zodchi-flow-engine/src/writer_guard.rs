@@ -738,7 +738,9 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 permissions.set_mode(0o600);
             }
+            // Windows has only the read-only flag; this is the intended reset there.
             #[cfg(windows)]
+            #[allow(clippy::permissions_set_readonly_false)]
             permissions.set_readonly(false);
             fs::set_permissions(path, permissions).unwrap();
         };
