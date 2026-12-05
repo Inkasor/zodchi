@@ -22,6 +22,13 @@ impl Run {
         scrubber: &Scrubber,
         places: &[(String, &str)],
     ) -> Result<()> {
+        if self.journal.events().iter().any(|event| {
+            event["kind"] == "rerun"
+                && event["actor"] == "program"
+                && event["answerType"] == "check timeout"
+        }) {
+            text.push_str("\n\nDuring this run, the program automatically authorized a retry of timed-out checks. The journal records each authorization.");
+        }
         if let GapReviewTrigger::NamedCheck { evidence, .. } = trigger {
             let mut number = 0usize;
             let name = loop {
@@ -39,7 +46,9 @@ impl Run {
                 }
                 number += 1;
             };
-            text.push_str(&format!("\n\nNamed check evidence is attached as {name}."));
+            text.push_str(&format!(
+                "\n\nProgram-produced named check evidence is attached as {name}."
+            ));
             required.push((name, evidence.to_string().into_bytes()));
             return Ok(());
         }
@@ -676,6 +685,9 @@ impl Run {
         } else {
             None
         };
+        if reason.is_none() && checks.iter().any(|item| item["status"] == "failed") {
+            reason = Some("A named gap check failed.");
+        }
         if reason.is_none() {
             let number = self.review_number + 1;
             let next_step = format!("review {number}");
@@ -699,7 +711,7 @@ impl Run {
                 reason = Some("The named gap evidence does not fit a screened review request.");
             }
         }
-        let mut receipt = json!({ "kind": "named gap receipt", "step": step, "round": round.n, "attempt": self.attempt(step), "planSeq": plan["seq"], "planDigest": plan["digest"],
+        let mut receipt = json!({ "kind": "named gap receipt", "actor": "program", "step": step, "round": round.n, "attempt": self.attempt(step), "planSeq": plan["seq"], "planDigest": plan["digest"],
             "rawDigest": sha256_hex(json!(rows).to_string()), "outcome": if reason.is_some() { "owner" } else { "attached" }, "evidence": evidence });
         if let Some(reason) = reason {
             receipt["reason"] = json!(reason);
@@ -821,12 +833,15 @@ impl Run {
                     && matches!(
                         receipt["reason"].as_str(),
                         Some(
-                            "The reserved named gap batch has no complete recorded result."
+                            "A named gap check failed."
+                                | "The reserved named gap batch has no complete recorded result."
                                 | "A named gap check could not start or finish with a known result."
                                 | "The named gap evidence does not fit a screened review request."
                         )
                     )
-                    && if receipt["reason"]
+                    && if receipt["reason"] == "A named gap check failed." {
+                        evidence.iter().any(|item| item["status"] == "failed")
+                    } else if receipt["reason"]
                         == "The named gap evidence does not fit a screened review request."
                     {
                         evidence.len() == selected.len()

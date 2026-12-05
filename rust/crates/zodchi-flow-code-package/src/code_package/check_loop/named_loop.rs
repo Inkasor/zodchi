@@ -166,7 +166,8 @@ fn legacy_row_has_receipt(
         || wait["originDoneSeq"] != done["seq"]
         || answer["kind"] != "rerun"
         || answer["answerType"] != "check timeout"
-        || answer["ownerAnswer"] != "retry"
+        || !(answer["ownerAnswer"] == "retry"
+            || (answer["actor"] == "program" && answer["ownerAnswer"].is_null()))
         || answer["step"] != step
         || answer["questionSeq"] != wait["seq"]
         || answer["originDoneSeq"] != done["seq"]

@@ -121,8 +121,18 @@ impl Run {
                         answer_seq: answer["seq"].as_u64().unwrap_or(0),
                     })
                 }
-                (Some(origin_attempt), Some(_), None) if self.attempt(step) == origin_attempt => {
-                    return self.wait_check_timeout(step, round, privacy_cycle, waiting.clone());
+                (Some(origin_attempt), Some(question_seq), None)
+                    if self.attempt(step) == origin_attempt =>
+                {
+                    self.retain_timeout_candidate(step, round, privacy_cycle, waiting)?;
+                    let authorization = json!({ "kind": "rerun", "actor": "program", "answerType": CHECK_TIMEOUT,
+                        "step": step, "round": waiting["round"], "privacyCycle": waiting["privacyCycle"],
+                        "originAttempt": origin_attempt, "tree": waiting["tree"],
+                        "originDoneSeq": waiting["originDoneSeq"], "policyDigest": waiting["policyDigest"],
+                        "questionSeq": question_seq });
+                    let saved = self.journal.append(authorization);
+                    self.infra(step, saved)?;
+                    return self.run_ordinary_checks(step, round, privacy_cycle);
                 }
                 _ => return self.timeout_inconsistent(step),
             }
@@ -161,6 +171,23 @@ impl Run {
         let rows = result["evidence"].as_array().cloned().unwrap_or_default();
         if !rows.iter().any(checks::command_timed_out) {
             return Ok(result);
+        }
+        if let Some(previous) = retry {
+            let origin =
+                self.journal.events().iter().find(|event| {
+                    event["kind"] == "done" && event["seq"] == previous.origin_done_seq
+                });
+            if origin
+                .and_then(|event| event["result"]["evidence"].as_array())
+                .is_some_and(|prior| {
+                    rows.iter().enumerate().any(|(index, row)| {
+                        checks::command_timed_out(row)
+                            && prior.get(index).is_some_and(checks::command_timed_out)
+                    })
+                })
+            {
+                return Ok(result);
+            }
         }
         let attempt = self.attempt(step);
         let done = self.journal.last("done", step, attempt).cloned();
@@ -204,56 +231,7 @@ impl Run {
         self.retain_timeout_candidate(step, round, privacy_cycle, &waiting)?;
         let recorded = self.journal.append(waiting.clone());
         self.infra(step, recorded)?;
-        self.wait_check_timeout(step, round, privacy_cycle, waiting)
-    }
-
-    fn wait_check_timeout(
-        &mut self,
-        step: &str,
-        round: u32,
-        privacy_cycle: u32,
-        waiting: Value,
-    ) -> Step<Value> {
-        let valid = waiting["round"] == round
-            && waiting["privacyCycle"] == privacy_cycle
-            && waiting["attempt"] == waiting["originAttempt"]
-            && self.journal.events().iter().any(|event| {
-                event["kind"] == "done"
-                    && event["step"] == step
-                    && event["round"] == round
-                    && event["attempt"] == waiting["originAttempt"]
-                    && event["seq"] == waiting["originDoneSeq"]
-                    && event["result"]["tree"] == waiting["tree"]
-            })
-            && self.journal.events().iter().any(|event| {
-                event["kind"] == "intent"
-                    && event["step"] == step
-                    && event["attempt"] == waiting["originAttempt"]
-                    && event["tree"] == waiting["tree"]
-                    && event["policyDigest"] == waiting["policyDigest"]
-                    && event["policyDigest"].is_string()
-            });
-        if !valid {
-            return self.timeout_inconsistent(step);
-        }
-        self.retain_timeout_candidate(step, round, privacy_cycle, &waiting)?;
-        self.keep_claim = true;
-        self.out.insert("status".into(), json!("waiting"));
-        self.out.insert("reason".into(), json!(CHECK_TIMEOUT));
-        self.out.insert(
-            "stoppedAt".into(),
-            json!(format!("{CHECK_TIMEOUT} at {step}")),
-        );
-        self.out
-            .insert("question".into(), waiting["question"].clone());
-        self.out.insert(
-            "next".into(),
-            json!(format!(
-                "Reply retry and run {}.",
-                owner_io::resume_command(&self.id)
-            )),
-        );
-        Err(Halt)
+        self.run_ordinary_checks(step, round, privacy_cycle)
     }
 
     fn retain_timeout_candidate(

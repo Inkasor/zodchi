@@ -220,7 +220,8 @@ fn area_timeout_reaches_writer_before_review_and_fix_checks_the_new_tree() {
     f.writer("fix 1.1", "green\n");
     f.review(1, true);
     let model = |name| json!({"provider": "codex", "model": name, "effort": "medium"});
-    let waiting = f
+    // The program retries a timed-out check once by itself; no owner stop.
+    let out = f
         .start(
             "code-package",
             json!({
@@ -233,16 +234,8 @@ fn area_timeout_reaches_writer_before_review_and_fix_checks_the_new_tree() {
                 }
             }),
         )
-        .expect_code(2)
+        .expect_code(0)
         .json();
-    assert!(waiting["question"]
-        .as_str()
-        .unwrap()
-        .contains("Checks reached their time limit"));
-    let id = waiting["runId"].as_str().unwrap();
-    assert_eq!(f.turns().len(), 1);
-    f.reply(id, "retry").expect_code(0);
-    let out = f.resume(id).expect_code(0).json();
     assert_eq!(out["approved"], true);
 
     let turns = f.turns();

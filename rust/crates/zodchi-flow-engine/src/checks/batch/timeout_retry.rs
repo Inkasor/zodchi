@@ -52,7 +52,8 @@ impl CheckBatch<'_> {
             || wait["reason"] != "check timeout"
             || answer["kind"] != "rerun"
             || answer["answerType"] != "check timeout"
-            || answer["ownerAnswer"] != "retry"
+            || !(answer["ownerAnswer"] == "retry"
+                || (answer["actor"] == "program" && answer["ownerAnswer"].is_null()))
             || wait["step"] != self.step
             || answer["step"] != self.step
             || wait["round"] != self.round

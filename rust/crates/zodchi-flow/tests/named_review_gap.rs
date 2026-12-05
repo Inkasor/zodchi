@@ -314,6 +314,7 @@ fn named_gap_reuses_the_checked_tree_and_receipt_across_cuts() {
     let saved = receipts(&events, 1);
     let receipt = saved[0];
     assert_eq!(receipt["outcome"], "attached");
+    assert_eq!(receipt["actor"], "program");
     assert_eq!(receipt["nextReview"], 2);
     assert_eq!(receipt["evidence"]["checks"][0]["exitCode"], 0);
     let intents = budget(&events, "gap re-review intent", 1, |row| {
@@ -327,7 +328,8 @@ fn named_gap_reuses_the_checked_tree_and_receipt_across_cuts() {
         .any(|row| row["kind"] == "waiting" && row["reason"] == "review gaps"));
 
     let review = prompt(&f, "review 2");
-    assert!(review.contains("gap-check-evidence.json"));
+    assert!(review
+        .contains("Program-produced named check evidence is attached as gap-check-evidence.json"));
     assert!(review.contains("named gap observed green candidate"));
     assert!(!review.contains("- check:"));
     assert!(!review.contains("fixture-withheld-value"));
@@ -356,20 +358,18 @@ fn assert_red(result: &Value) {
 }
 
 #[test]
-fn named_gap_attaches_red_then_green_and_vetoes_reviewer_approval() {
+fn named_gap_failure_asks_the_owner() {
     let f = opted_in();
     f.writer("write", "candidate\n");
     blocked(&f, 1, &[RED, GREEN]);
-    f.review(2, true);
     let result = f.start("code-package", args(&f)).expect_code(2).json();
-    assert_red(&result);
-    assert_eq!(result["rounds"].as_array().unwrap().len(), 1);
-    assert_eq!(f.turns().len(), 3);
-
+    assert_wait(&result);
     let events = f.events(run_id(&result));
     assert_eq!(check_starts(&events, 2).len(), 2);
     let saved = receipts(&events, 1);
-    assert_eq!(saved[0]["outcome"], "attached");
+    assert_eq!(saved[0]["actor"], "program");
+    assert_eq!(saved[0]["outcome"], "owner");
+    assert_eq!(saved[0]["reason"], "A named gap check failed.");
     let checks = saved[0]["evidence"]["checks"].as_array().unwrap();
     assert_eq!(checks.len(), 2);
     assert_eq!(checks[0]["id"], "fixture.b-red");
@@ -378,9 +378,7 @@ fn named_gap_attaches_red_then_green_and_vetoes_reviewer_approval() {
     assert_eq!(checks[1]["id"], "fixture.a-green");
     assert_eq!(checks[1]["status"], "passed");
     assert_eq!(checks[1]["exitCode"], 0);
-    let review = prompt(&f, "review 2");
-    assert!(review.contains("named gap observed red candidate"));
-    assert!(review.contains("named gap observed green candidate"));
+    assert_eq!(f.turns().len(), 2);
 }
 
 #[test]

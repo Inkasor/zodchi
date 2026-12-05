@@ -143,13 +143,8 @@ fn named_only_timeout_offers_retry_and_preserves_settled_receipts() {
     end["result"]["note"] = json!("stopped at its time limit of 30 s");
     end["result"]["ms"] = json!(30088);
     write_rows(&f, id, &events);
-    assert_eq!(
-        f.resume(id).expect_code(2).json()["reason"],
-        "check timeout"
-    );
-    let original = result_at(&f.events(id), "checks 1", 1).clone();
-    f.reply(id, "retry").expect_code(0);
     f.resume(id);
+    let original = result_at(&f.events(id), "checks 1", 1).clone();
     let events = f.events(id);
     let retried = result_at(&events, "checks 1", 2);
     let previous = original["evidence"].as_array().unwrap();
@@ -199,11 +194,8 @@ fn named_loop_timeout_retries_only_the_unsettled_command() {
     end["result"]["note"] = json!("stopped at its time limit of 30 s");
     end["result"]["ms"] = json!(30088);
     write_rows(&f, id, &events);
-    let waiting = f.resume(id).expect_code(2).json();
-    assert_eq!(waiting["reason"], "check timeout");
-    let original = result_at(&f.events(id), step, 1).clone();
-    f.reply(id, "retry").expect_code(0);
     f.resume(id);
+    let original = result_at(&f.events(id), step, 1).clone();
     let events = f.events(id);
     let retried = result_at(&events, step, 2);
     let previous = original["evidence"].as_array().unwrap();
@@ -299,16 +291,12 @@ fn timeout_variant(wave: bool, isolated: bool) {
     let step = "checks 1";
     check_starts(&f.events(&id), step, &[(1, 1), (1, 2), (1, 3)]);
     substitute_timeout(&f, &id, step);
-    let waiting = f.resume(&id).expect_code(2).json();
-    assert_eq!(waiting["status"], "waiting", "{waiting}");
-    assert_eq!(waiting["reason"], "check timeout", "{waiting}");
+    f.resume(&id);
     let original = result_at(&f.events(&id), step, 1).clone();
     assert_eq!(
         original["integration"]["status"],
         if wave { "deferred" } else { "not_run" }
     );
-    f.reply(&id, "retry").expect_code(0);
-    f.resume(&id);
     let events = f.events(&id);
     let retried = result_at(&events, step, 2);
     if wave {
@@ -392,18 +380,6 @@ fn check_starts(events: &[Value], step: &str, expected: &[(u32, u32)]) {
     assert_eq!(actual, expected.len());
 }
 
-fn refuse(f: &Scenario, id: &str, text: &str, why: &str) {
-    let events = f.events(id);
-    let out = f.reply(id, text).expect_code(1);
-    assert!(
-        out.stdout.contains(why) || out.stderr.contains(why),
-        "{}\n{}",
-        out.stdout,
-        out.stderr
-    );
-    assert_eq!(f.events(id), events);
-}
-
 #[test]
 fn retry_preserves_the_candidate_and_receipts_then_reaches_the_next_review_once() {
     let f = scenario();
@@ -417,54 +393,11 @@ fn retry_preserves_the_candidate_and_receipts_then_reaches_the_next_review_once(
     assert_eq!(turns[2]["step"], "close 1");
     substitute_timeout(&f, id, step);
 
-    let waiting = f.resume(id).expect_code(2).json();
-    assert_eq!(waiting["status"], "waiting");
-    assert_ne!(waiting["approved"], true);
-    let status = f.status(id).expect_code(0).json();
-    assert_eq!(status["reason"], "check timeout");
-    assert_eq!(status["answerForm"]["options"], json!(["retry"]));
-    assert_eq!(
-        status["answerForm"]["commandArgs"],
-        json!(["zodchi", "flow", "reply", id, "--file", "<answer.txt>"])
-    );
-    let resume = format!("zodchi flow code-package --resume {id} --detach");
-    assert_eq!(status["answerForm"]["resumeCommand"], resume);
-    assert!(status["findings"].as_array().is_some_and(|findings| {
-        findings.iter().any(|finding| {
-            finding["firstRound"] == 1
-                && finding["history"]
-                    .as_array()
-                    .and_then(|history| history.last())
-                    .is_some_and(|entry| entry["state"] != "closed")
-        })
-    }));
-
-    let events = f.events(id);
-    let original = result_at(&events, step, 1).clone();
-    assert_eq!(original["evidence"].as_array().unwrap().len(), 3);
-    assert_eq!(original["integration"]["status"], "not_run");
-    let reference = waiting["candidate"]["ref"].as_str().unwrap();
-    assert_eq!(
-        f.git(&["rev-parse", &format!("{reference}^{{tree}}")]),
-        original["tree"].as_str().unwrap()
-    );
-    f.resume(id).expect_code(2);
-    assert_eq!(f.events(id), events);
-    assert_eq!(f.turns(), turns);
-    refuse(&f, id, "fix 1", "Reply needs retry in the answer file.");
-
-    let answer = f.reply(id, "retry").expect_code(0).json();
-    assert_eq!(answer["status"], "ready");
-    assert_eq!(answer["resumeCommand"], resume);
-    refuse(
-        &f,
-        id,
-        "retry",
-        "This check timeout already has a retry answer.",
-    );
-
     f.resume_with_cut(id, &format!("{step} {FAST} #1"))
         .expect_code(75);
+    let original = result_at(&f.events(id), step, 1).clone();
+    assert_eq!(original["evidence"].as_array().unwrap().len(), 3);
+    assert_eq!(original["integration"]["status"], "not_run");
     check_starts(&f.events(id), step, &[(1, 1), (1, 2), (1, 3), (2, 2)]);
     assert_eq!(f.turns(), turns);
 
@@ -473,6 +406,12 @@ fn retry_preserves_the_candidate_and_receipts_then_reaches_the_next_review_once(
     let events = f.events(id);
     check_starts(&events, step, &[(1, 1), (1, 2), (1, 3), (2, 2), (2, 4)]);
     assert_eq!(result_at(&events, step, 1), &original);
+    let authorization = events
+        .iter()
+        .find(|row| row["kind"] == "rerun" && row["answerType"] == "check timeout")
+        .unwrap();
+    assert_eq!(authorization["actor"], "program");
+    assert!(authorization["ownerAnswer"].is_null());
     let retried = result_at(&events, step, 2);
     assert_eq!(retried["tree"], original["tree"]);
     assert_eq!(retried["checkout"], original["checkout"]);
@@ -506,6 +445,10 @@ fn retry_preserves_the_candidate_and_receipts_then_reaches_the_next_review_once(
     assert_eq!(final_turns.len(), turns.len() + 1);
     assert_eq!(&final_turns[..turns.len()], &turns);
     assert_eq!(final_turns.last().unwrap()["step"], "review 2");
+    assert!(final_turns.last().unwrap()["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("program automatically authorized a retry of timed-out checks"));
     f.resume(id).expect_code(0);
     assert_eq!(f.turns(), final_turns);
     assert_eq!(f.events(id), events);
@@ -519,8 +462,6 @@ fn a_reaped_only_retry_is_unknown_and_never_starts_remaining_work() {
     let step = "checks 1";
     let turns = f.turns();
     substitute_timeout(&f, id, step);
-    assert_eq!(f.resume(id).expect_code(2).json()["status"], "waiting");
-    f.reply(id, "retry").expect_code(0);
     f.resume_with_cut(id, &format!("{step} {FAST} #1"))
         .expect_code(75);
 
@@ -562,25 +503,130 @@ fn mixed_failure_is_reported_before_timeout_retry() {
     sibling["result"]["exitCode"] = json!(23);
     write_rows(&f, id, &events);
 
-    let waiting = f.resume(id).expect_code(2).json();
-    assert_eq!(waiting["reason"], "check timeout");
-    assert!(waiting["question"].as_str().unwrap().contains("23"));
-    assert!(waiting["question"]
-        .as_str()
-        .unwrap()
-        .contains("failures remain"));
-    assert!(waiting["question"]
-        .as_str()
-        .unwrap()
-        .contains("only timed-out"));
-    let origin = result_at(&f.events(id), step, 1).clone();
-    f.reply(id, "retry").expect_code(0);
     let stopped = f.resume(id).expect_code(2).json();
-    assert_ne!(stopped["reason"], "check timeout");
+    assert_ne!(stopped["approved"], true);
+    let origin = result_at(&f.events(id), step, 1).clone();
     let events = f.events(id);
     check_starts(&events, step, &[(1, 1), (1, 2), (1, 3), (2, 2)]);
     let retried = result_at(&events, step, 2);
     assert_eq!(retried["evidence"][2], origin["evidence"][2]);
     assert_eq!(retried["evidence"][1]["exitCode"], 0);
     assert_eq!(retried["evidence"][2]["exitCode"], 23);
+}
+
+#[test]
+fn a_second_timeout_uses_the_ordinary_failure_path() {
+    let f = scenario();
+    let initial = start(&f, false);
+    let id = initial["runId"].as_str().unwrap();
+    let step = "checks 1";
+    substitute_timeout(&f, id, step);
+    f.resume_with_cut(id, &format!("{step} {FAST} #1"))
+        .expect_code(75);
+    let mut events = f.events(id);
+    let end = events
+        .iter_mut()
+        .find(|row| row["kind"] == "check ended" && row["step"] == step && row["attempt"] == 2)
+        .unwrap();
+    end["result"]["exitCode"] = Value::Null;
+    end["result"]["runnerOutcome"] = json!("timeout");
+    end["result"]["note"] = json!("stopped at its time limit of 30 s");
+    end["result"]["ms"] = json!(30088);
+    write_rows(&f, id, &events);
+    let stopped = f.resume(id).expect_code(2).json();
+    assert_ne!(stopped["reason"], "check timeout");
+    assert_ne!(stopped["approved"], true);
+    let events = f.events(id);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| {
+                row["kind"] == "rerun" && row["actor"] == "program" && row["step"] == step
+            })
+            .count(),
+        1
+    );
+    check_starts(&events, step, &[(1, 1), (1, 2), (1, 3), (2, 2)]);
+    assert_eq!(
+        result_at(&events, step, 2)["evidence"][1]["runnerOutcome"],
+        "timeout"
+    );
+}
+
+#[test]
+fn newly_reached_integration_timeout_gets_its_own_retry() {
+    let f = scenario();
+    let initial = start(&f, true);
+    let id = initial["runId"].as_str().unwrap();
+    let step = "checks 2";
+    substitute_timeout(&f, id, step);
+    f.resume_with_cut(id, &format!("{step} project.levels.integration.verify #1"))
+        .expect_code(75);
+
+    let mut events = f.events(id);
+    let end = events
+        .iter_mut()
+        .find(|row| {
+            row["kind"] == "check ended"
+                && row["step"] == step
+                && row["attempt"] == 2
+                && row["result"]["command"] == INTEGRATION
+        })
+        .unwrap();
+    end["result"]["exitCode"] = Value::Null;
+    end["result"]["runnerOutcome"] = json!("timeout");
+    end["result"]["note"] = json!("stopped at its time limit");
+    write_rows(&f, id, &events);
+
+    let finished = f.resume(id).expect_code(0).json();
+    assert_eq!(finished["approved"], true);
+    let events = f.events(id);
+    check_starts(
+        &events,
+        step,
+        &[(1, 1), (1, 2), (1, 3), (2, 2), (2, 4), (3, 4)],
+    );
+    let first = result_at(&events, step, 1);
+    let second = result_at(&events, step, 2);
+    let third = result_at(&events, step, 3);
+    assert_eq!(first["tree"], third["tree"]);
+    assert_eq!(first["checkout"], third["checkout"]);
+    assert_eq!(second["evidence"][0], third["evidence"][0]);
+    assert_eq!(second["evidence"][1], third["evidence"][1]);
+    assert_eq!(second["evidence"][2], third["evidence"][2]);
+    assert_eq!(second["evidence"][3]["runnerOutcome"], "timeout");
+    assert_eq!(third["evidence"][3]["exitCode"], 0);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| {
+                row["kind"] == "rerun" && row["actor"] == "program" && row["step"] == step
+            })
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_failed_automatic_retry_uses_the_ordinary_failure_path() {
+    let f = scenario();
+    let initial = start(&f, false);
+    let id = initial["runId"].as_str().unwrap();
+    let step = "checks 1";
+    substitute_timeout(&f, id, step);
+    f.resume_with_cut(id, &format!("{step} {FAST} #1"))
+        .expect_code(75);
+    let mut events = f.events(id);
+    let end = events
+        .iter_mut()
+        .find(|row| row["kind"] == "check ended" && row["step"] == step && row["attempt"] == 2)
+        .unwrap();
+    end["result"]["exitCode"] = json!(23);
+    write_rows(&f, id, &events);
+    let stopped = f.resume(id).expect_code(2).json();
+    assert_ne!(stopped["approved"], true);
+    assert_ne!(stopped["reason"], "check timeout");
+    let events = f.events(id);
+    assert_eq!(result_at(&events, step, 2)["evidence"][1]["exitCode"], 23);
+    check_starts(&events, step, &[(1, 1), (1, 2), (1, 3), (2, 2)]);
 }
