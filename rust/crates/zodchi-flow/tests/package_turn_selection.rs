@@ -149,27 +149,9 @@ fn committed_consumers_survive_deduplication_and_fallback_is_bounded() {
         );
     }
     assert_eq!(ids, expected_ids);
-    for required in ["flow.unit", "code-package.unit", "flow.repair-scenarios"] {
+    // Package rounds keep only library unit tests; the heavy flow suites run in CI and before an alpha.
+    for required in ["flow.lib", "code-package.unit"] {
         assert!(ids.contains(&required));
-    }
-    let repair = selected
-        .checks
-        .iter()
-        .find(|row| row.id == "flow.repair-scenarios")
-        .unwrap();
-    assert_eq!(repair.timeout_sec, 600);
-    assert!(repair.cmd.starts_with("cargo test --locked "));
-    // The flow scenarios live in one `flow` test target; the line selects them by module.
-    assert!(repair
-        .cmd
-        .contains("-p zodchi-flow --test flow -- round_limit_owner::"));
-    let words: Vec<_> = repair.cmd.split_whitespace().collect();
-    for module in ["named_loop_checks::", "writer_draft_checks::"] {
-        assert!(
-            words.contains(&module),
-            "{module} missing in {}",
-            repair.cmd
-        );
     }
 
     let plan = policy.package_plan(TREE, &[&package]).unwrap();
