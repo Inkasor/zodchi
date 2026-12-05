@@ -7,6 +7,9 @@
 //! call by polling its key), or runs. An outcome that none of them can settle stops the run with
 //! `stoppedAt: "unknown outcome at <step>"` and keeps the claim.
 
+mod auto_scope;
+#[cfg(test)]
+mod auto_scope_tests;
 mod check_failure;
 mod check_loop;
 mod launch;
@@ -103,7 +106,6 @@ pub use self::step_io::queue_remark;
 use self::step_io::*;
 pub use self::worktree::shutdown_candidate;
 use self::worktree::*;
-use self::writer_agent::*;
 use self::writer_dispatch::*;
 
 use crate::{automatic_branch, candidate};
@@ -370,10 +372,10 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
+    use super::writer_agent::{continuation_snapshot_changes, writer_effort_label};
     use super::{
-        advance_findings_ledger, changed_line_in_diff, continuation_snapshot_changes,
-        finding_location, findings_ledger, not_converging, open_important, package_review_schema,
-        preview_server, writer_effort_label, Pick,
+        advance_findings_ledger, changed_line_in_diff, finding_location, findings_ledger,
+        not_converging, open_important, package_review_schema, preview_server, Pick,
     };
     use serde_json::{json, Value};
     use zodchi_core::claude::conforms;

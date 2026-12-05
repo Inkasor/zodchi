@@ -989,6 +989,93 @@ fn check_repair_reply_open(journal: &Journal, id: &str, input: &ReplyHooks) -> R
     Ok(())
 }
 
+/// Accept only jobs belonging to prepared writer workspaces, after every job is terminal.
+pub(super) fn accept_writer_jobs(
+    cfg: &Config,
+    journal: &Journal,
+    events: &[Value],
+    filter: Option<(&str, u32)>,
+) -> Result<()> {
+    let mut jobs: Vec<(Config, String)> = Vec::new();
+    for prepared in events
+        .iter()
+        .filter(|event| event["kind"] == "writer prepared")
+    {
+        let Some(step) = prepared["step"].as_str() else {
+            continue;
+        };
+        let Some(round) = prepared["round"].as_u64() else {
+            continue;
+        };
+        if filter.is_some_and(|(wanted, n)| wanted != step || u64::from(n) != round) {
+            continue;
+        }
+        let Some(root) = prepared["snapshot"]["workspace"].as_str() else {
+            return fail("The writer workspace location is missing; acceptance cannot be settled.");
+        };
+        let mut local = cfg.clone();
+        local.root = Some(PathBuf::from(root));
+        local.jobs_dir = Some(Path::new(root).join(".agent-tmp/gateway"));
+        for start in events.iter().filter(|event| {
+            event["kind"] == "writer turn started"
+                && event["writerStep"] == step
+                && event["round"].as_u64() == Some(round)
+        }) {
+            for intent in events.iter().filter(|event| {
+                event["kind"] == "intent"
+                    && event["step"] == start["step"]
+                    && event["attempt"] == start["attempt"]
+                    && event["round"].as_u64() == Some(round)
+                    && event["role"] == agent::ROLE
+            }) {
+                let key = intent["key"]
+                    .as_str()
+                    .ok_or_else(|| GatewayError("Writer intent has no job key.".into()))?;
+                let dir = zodchi_core::job::job_dir(&local, key)?;
+                let receipt = format!("writer-acceptance-{key}.json");
+                if journal.file(&receipt).try_exists()? {
+                    if journal
+                        .read_value(&receipt)
+                        .is_some_and(|value| value["jobKey"] == key && value["accepted"] == true)
+                    {
+                        continue;
+                    }
+                    return fail(format!("Writer acceptance record for {key} is invalid."));
+                }
+                // A rejected submission can leave an intent but no job to accept.
+                // A recorded submission without a surviving job remains unknown.
+                if !dir.join("job.json").exists()
+                    && !dir.join("final.json").exists()
+                    && !events
+                        .iter()
+                        .any(|event| event["kind"] == "submitted" && event["key"] == key)
+                {
+                    continue;
+                }
+                let job = zodchi_core::job::job(&local, key)?;
+                if !zodchi_core::job::is_terminal(job["status"].as_str().unwrap_or("")) {
+                    return fail(format!(
+                        "Writer job {key} is still active; acceptance must wait."
+                    ));
+                }
+                if !jobs.iter().any(|(_, existing)| existing == key) {
+                    jobs.push((local.clone(), key.to_string()));
+                }
+            }
+        }
+    }
+    for (local, key) in jobs {
+        zodchi_core::job::accept(&local, &key)?;
+        // A separate durable journal receipt does not change the run's state or the sequence
+        // of a control command holding its own Journal instance while closing the claim.
+        journal.write_value(
+            &format!("writer-acceptance-{key}.json"),
+            &json!({ "jobKey": key, "accepted": true }),
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "owner_io_repair_boundary_tests.rs"]
 mod repair_boundary_tests;

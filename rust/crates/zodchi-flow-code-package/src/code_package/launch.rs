@@ -15,60 +15,7 @@ pub(super) fn refused(label: &str, mode: Option<&str>, why: String) -> Exit {
     exit_of(result)
 }
 
-fn initial_write_claim_refusal(args: &Args, preparation: Option<&Value>) -> Option<String> {
-    if let Some(preparation) = preparation {
-        let frozen = worktree::frozen_paths(&preparation["testsFirst"]);
-        for path in &args.files {
-            if frozen.iter().any(|item| worktree::overlaps(path, item)) {
-                return Some(format!(
-                    "tests-first: frozen path cannot be claimed for writing: {path}"
-                ));
-            }
-        }
-    }
-    for path in &args.files {
-        if args::is_protected(args, path)
-            && !args.allow_check_changes.contains(&path.to_lowercase())
-        {
-            return Some(format!(
-                "Protected write claim requires args.allowCheckChanges: {path}."
-            ));
-        }
-    }
-    None
-}
-
-fn pin_inherited_protected_context(
-    history: &mut Value,
-    evidence: package_source::RetainedProtectedEdits,
-    scrubber: &Scrubber,
-    places: &[(String, &str)],
-) {
-    let mut omitted = evidence.omitted;
-    let mut edits = Vec::new();
-    for edit in evidence.edits {
-        if !review_request::safe_context(
-            &edit.path,
-            edit.after.as_deref().unwrap_or(""),
-            scrubber,
-            places,
-        ) {
-            omitted += 1;
-            continue;
-        }
-        edits.push(json!({ "path": edit.path, "mode": edit.mode, "after": edit.after }));
-    }
-    let note = "Retained source-run postimages are historical evidence, not write permission.";
-    loop {
-        let value = json!({ "note": note, "edits": edits, "omitted": omitted });
-        if value.to_string().len() <= 16 * 1024 || edits.is_empty() {
-            history["ownerApprovedProtectedEdits"] = value;
-            break;
-        }
-        edits.pop();
-        omitted += 1;
-    }
-}
+use super::auto_scope::{initial_write_claim_refusal, pin_inherited_protected_context};
 
 /// Starts a new run from its arguments: the gate, then the journal, the claim and the machine.
 pub fn start(raw: &Value, require_workflow: ProjectGate) -> Result<Exit> {
@@ -1229,7 +1176,13 @@ impl Run {
         review_md: Option<String>,
         scrubber: Scrubber,
     ) -> Result<Run> {
-        args.allow_owner_check_changes(journal.events());
+        let owner_approvals: Vec<Value> = journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] != "scope auto-approved")
+            .cloned()
+            .collect();
+        args.allow_owner_check_changes(&owner_approvals);
         let base = run["base"].as_str().unwrap_or("").to_string();
         let seed = run["seed"].as_str().unwrap_or(&base).to_string();
         let history = run["history"].clone();
@@ -1278,10 +1231,22 @@ impl Run {
             })?)?,
             None => HashSet::new(),
         };
+        let mut claimed = args.files.clone();
+        for event in journal
+            .events()
+            .iter()
+            .filter(|event| event["kind"] == "scope auto-approved")
+        {
+            if let Some(path) = event["path"].as_str() {
+                if patch::claimed_as(&claimed, path).is_none() {
+                    claimed.push(path.to_string());
+                }
+            }
+        }
         Ok(Run {
             scrubber,
             claims_dir: claims::claims_dir(&args.repo_norm),
-            claimed: args.files.clone(),
+            claimed,
             head: seed.clone(),
             branch,
             patch_schema: if run["patchSchema"] == json!(2) {

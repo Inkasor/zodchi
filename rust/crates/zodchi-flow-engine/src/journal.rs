@@ -192,7 +192,8 @@ pub fn last_state_event(events: &[Value]) -> Option<&Value> {
         .rev()
         .find(|event| match event["kind"].as_str() {
             Some(
-                "owner clarification"
+                "scope auto-approved"
+                | "owner clarification"
                 | "accounting"
                 | "cleanup"
                 | "cancel requested"
@@ -253,7 +254,7 @@ mod thread_state_tests {
 
 pub fn scope_approvals(events: &[Value]) -> impl Iterator<Item = &Value> {
     events.iter().filter_map(|event| {
-        if event["kind"] == "scope allowed" {
+        if event["kind"] == "scope allowed" || event["kind"] == "scope auto-approved" {
             Some(event)
         } else {
             event.get("scopeApproval")
@@ -378,6 +379,20 @@ pub fn status_at(home: &Path, id: &str, hooks: StatusHooks) -> Result<Exit> {
         "status": outcome, "step": last["step"], "event": last["kind"], "models": run["pair"],
         "journal": journal.dir.display().to_string(),
     });
+    let approvals: Vec<String> = events
+        .iter()
+        .filter(|event| event["kind"] == "scope auto-approved")
+        .map(|event| {
+            format!(
+                "{}: {}",
+                event["path"].as_str().unwrap_or(""),
+                event["kindOfChange"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    if !approvals.is_empty() {
+        result["scopeAutoApproved"] = json!(approvals);
+    }
     if let Some(leftovers) = latest_temp_leftovers(&events) {
         result["tempLeftovers"] = leftovers;
     }

@@ -721,7 +721,11 @@ impl Run {
             );
         }
         let protected = self.out.contains_key("protectedChanged");
-        let question = if protected {
+        let reason = self
+            .out
+            .remove("scopeReason")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let mut question = if protected {
             format!(
                 "Accept the protected changes to exactly these paths: {}? Reply drop to discard those edits.",
                 paths.join(", ")
@@ -732,6 +736,9 @@ impl Run {
                 paths.join(", ")
             )
         };
+        if let Some(reason) = reason {
+            question.push_str(&format!(" Automatic approval was refused: {reason}."));
+        }
         let next = format!(
             "To accept, use zodchi flow reply {} --allow-files <file.json> with exactly the proposed paths, then resume. To change the patch, close this run and start a new package.",
             self.id

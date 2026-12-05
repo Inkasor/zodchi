@@ -47,93 +47,6 @@ pub(super) fn writer_effort_label(actual: Option<&str>, selected: Option<&str>) 
     }
 }
 
-/// Accept only jobs belonging to prepared writer workspaces, after every job is terminal.
-pub(super) fn accept_writer_jobs(
-    cfg: &Config,
-    journal: &Journal,
-    events: &[Value],
-    filter: Option<(&str, u32)>,
-) -> Result<()> {
-    let mut jobs: Vec<(Config, String)> = Vec::new();
-    for prepared in events
-        .iter()
-        .filter(|event| event["kind"] == "writer prepared")
-    {
-        let Some(step) = prepared["step"].as_str() else {
-            continue;
-        };
-        let Some(round) = prepared["round"].as_u64() else {
-            continue;
-        };
-        if filter.is_some_and(|(wanted, n)| wanted != step || u64::from(n) != round) {
-            continue;
-        }
-        let Some(root) = prepared["snapshot"]["workspace"].as_str() else {
-            return fail("The writer workspace location is missing; acceptance cannot be settled.");
-        };
-        let mut local = cfg.clone();
-        local.root = Some(PathBuf::from(root));
-        local.jobs_dir = Some(Path::new(root).join(".agent-tmp/gateway"));
-        for start in events.iter().filter(|event| {
-            event["kind"] == "writer turn started"
-                && event["writerStep"] == step
-                && event["round"].as_u64() == Some(round)
-        }) {
-            for intent in events.iter().filter(|event| {
-                event["kind"] == "intent"
-                    && event["step"] == start["step"]
-                    && event["attempt"] == start["attempt"]
-                    && event["round"].as_u64() == Some(round)
-                    && event["role"] == agent::ROLE
-            }) {
-                let key = intent["key"]
-                    .as_str()
-                    .ok_or_else(|| GatewayError("Writer intent has no job key.".into()))?;
-                let dir = zodchi_core::job::job_dir(&local, key)?;
-                let receipt = format!("writer-acceptance-{key}.json");
-                if journal.file(&receipt).try_exists()? {
-                    if journal
-                        .read_value(&receipt)
-                        .is_some_and(|value| value["jobKey"] == key && value["accepted"] == true)
-                    {
-                        continue;
-                    }
-                    return fail(format!("Writer acceptance record for {key} is invalid."));
-                }
-                // A rejected submission can leave an intent but no job to accept.
-                // A recorded submission without a surviving job remains unknown.
-                if !dir.join("job.json").exists()
-                    && !dir.join("final.json").exists()
-                    && !events
-                        .iter()
-                        .any(|event| event["kind"] == "submitted" && event["key"] == key)
-                {
-                    continue;
-                }
-                let job = zodchi_core::job::job(&local, key)?;
-                if !zodchi_core::job::is_terminal(job["status"].as_str().unwrap_or("")) {
-                    return fail(format!(
-                        "Writer job {key} is still active; acceptance must wait."
-                    ));
-                }
-                if !jobs.iter().any(|(_, existing)| existing == key) {
-                    jobs.push((local.clone(), key.to_string()));
-                }
-            }
-        }
-    }
-    for (local, key) in jobs {
-        zodchi_core::job::accept(&local, &key)?;
-        // A separate durable journal receipt does not change the run's state or the sequence
-        // of a control command holding its own Journal instance while closing the claim.
-        journal.write_value(
-            &format!("writer-acceptance-{key}.json"),
-            &json!({ "jobKey": key, "accepted": true }),
-        )?;
-    }
-    Ok(())
-}
-
 impl Run {
     pub(super) fn pin_replacement_writers(&self) -> Result<()> {
         if !self.args.agent {
@@ -668,8 +581,14 @@ impl Run {
             self.infra(step, root)?
         };
         let mut writer = self.writer.clone();
-        let output_schema = schema(agent::SCHEMA);
-        let allowed = if let Some(binding) = repair {
+        let mut output_schema = schema(agent::SCHEMA);
+        if repair.is_none() {
+            output_schema["properties"]["scopeRequest"] = json!({"type":"array", "items": {
+                "type":"object", "additionalProperties":false, "required":["path","kind","reason"],
+                "properties":{"path":{"type":"string"}, "kind":{"type":"string", "enum":["module-declaration","test-registration","sibling-test","cargo-lock","caller","other"]}, "reason":{"type":"string"}}
+            }});
+        }
+        let mut allowed = if let Some(binding) = repair {
             let approved = rr_writer_approved(&self.journal, binding);
             let mut paths: Vec<_> = binding.claimed.keys().cloned().collect();
             paths.extend(self.rr_writer_evidence(step, approved)?);
@@ -720,14 +639,13 @@ impl Run {
                     let paths: Vec<_> = self
                         .approved_paths(round)
                         .into_iter()
-                        .filter(|path| patch::claimed_as(&self.claimed, path).is_none())
                         .filter(|path| scrubber.input_withholdings(path).next().is_none())
                         .collect();
                     if paths.is_empty() {
                         String::new()
                     } else {
                         format!(
-                            "\n\nOwner-approved additional writable paths for this round:\n{}\nThis approval supersedes earlier writable-path restrictions for the listed paths only.",
+                            "\n\nApproved additional writable paths for this round:\n{}\nThis approval supersedes earlier writable-path restrictions for the listed paths only.",
                             agent_boundary(&paths)
                         )
                     }
@@ -789,7 +707,10 @@ impl Run {
                         "The preceding writer answer is unavailable; cannot continue its conversation.".into(),
                     )))?;
                     if !same_turn
-                        && (prior["result"]["status"] != "more"
+                        && ((prior["result"]["status"] != "more"
+                            && prior["result"]["scopeRequest"]
+                                .as_array()
+                                .is_none_or(Vec::is_empty))
                             || prior["result"]["questions"]
                                 .as_array()
                                 .is_none_or(|q| !q.is_empty()))
@@ -960,6 +881,9 @@ impl Run {
                             prompt.push_str(&format!("\n\nAllowed files: {}", allowed.join(", ")));
                         }
                         prompt.push_str(&approval_text);
+                        if repair.is_none() {
+                            prompt.push_str("\n\nFor additional files, return scopeRequest with status more before editing them.\nEach item has path, kind (module-declaration, test-registration, sibling-test, cargo-lock, caller, or other), and a one-line reason (protected test or check files require owner approval).\nExample: {\"path\":\"src/lib.rs\",\"kind\":\"module-declaration\",\"reason\":\"register the new module\"}.");
+                        }
                         self.record_writer_start(step, &turn, round, &root, &allowed)?;
                         Some(prompt)
                     }
@@ -1004,6 +928,9 @@ impl Run {
                         preamble.push_str("\n\nContinue the writer's work in this same private workspace. Inspect its current files and preserve edits that are already complete.");
                     }
                     preamble.push_str(&approval_text);
+                    if repair.is_none() {
+                        preamble.push_str("\n\nFor additional files, return scopeRequest with status more before editing them.\nEach item has path, kind (module-declaration, test-registration, sibling-test, cargo-lock, caller, or other), and a one-line reason (protected test or check files require owner approval).\nExample: {\"path\":\"src/lib.rs\",\"kind\":\"module-declaration\",\"reason\":\"register the new module\"}.");
+                    }
                     let scrubber = Ok(self.bound_scrubber());
                     let scrubber = self.infra(&turn, scrubber)?;
                     let places = self.private_places();
@@ -1060,7 +987,37 @@ impl Run {
                 })
                 .collect();
             let summary = data["summary"].as_str().unwrap_or("").to_string();
-            let status = data["status"].as_str().unwrap_or("");
+            let requests = data["scopeRequest"].as_array().cloned().unwrap_or_default();
+            if !planned
+                && self.handle_writer_scope_result(
+                    &apply_step,
+                    &turn,
+                    round,
+                    &root,
+                    &data,
+                    repair,
+                )?
+            {
+                allowed = if let Some(binding) = repair {
+                    let approved = rr_writer_approved(&self.journal, binding);
+                    let mut paths: Vec<_> = binding.claimed.keys().cloned().collect();
+                    paths.extend(self.rr_writer_evidence(&turn, approved)?);
+                    paths
+                } else {
+                    self.writer_files(round)
+                };
+            }
+            let status = if !requests.is_empty() && questions.is_empty() {
+                "more"
+            } else {
+                data["status"].as_str().unwrap_or("")
+            };
+            if !planned && repair.is_none() && !requests.is_empty() && questions.is_empty() {
+                self.writer_progress(step, &turn, round, &root, &allowed, false)?;
+                previous_summary = Some(summary);
+                n = n.saturating_add(1);
+                continue;
+            }
             if !planned && (status != "more" || !questions.is_empty()) {
                 self.writer_progress(step, &turn, round, &root, &allowed, false)?;
             }
@@ -1176,6 +1133,9 @@ impl Run {
             };
             let mut changes = Vec::new();
             if status == "done" && questions.is_empty() && !planned {
+                if repair.is_none() {
+                    self.auto_scope_validate(&apply_step, &turn, round, &root)?;
+                }
                 if let Some(binding) = repair {
                     self.rr_writer_verify(binding)?;
                 }
@@ -1343,6 +1303,27 @@ impl Run {
             if done {
                 gateway::delete_writer_threads(&mut self.journal, Some((step, round)));
             }
+            let extensions: Vec<String> = self
+                .journal
+                .events()
+                .iter()
+                .filter(|event| event["kind"] == "scope auto-approved")
+                .map(|event| {
+                    format!(
+                        "{} ({})",
+                        event["path"].as_str().unwrap_or(""),
+                        event["kindOfChange"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            let summary = if extensions.is_empty() {
+                summary
+            } else {
+                format!(
+                    "{summary}\nAutomatically approved scope extensions: {}.",
+                    extensions.join(", ")
+                )
+            };
             return Ok((
                 Patch {
                     status: if done { "done" } else { "blocked" }.into(),
