@@ -8,6 +8,44 @@ import { explicitDestination, interruptedProcess, removeRecordedDirectory } from
 
 const script = fileURLToPath(import.meta.url);
 const root = path.dirname(path.dirname(script));
+
+export function selectAffected(base, paths, metadata) {
+  const node = paths.some(file => !file.startsWith("rust/"));
+  const fallback = reason => ({ base, whole: true, reason, packages: [], node });
+  if (!metadata?.resolve?.nodes || !metadata?.packages || !metadata?.workspace_members) return fallback("metadata unavailable");
+  if (paths.some(file => /^(?:rust\/Cargo\.(?:toml|lock)$|rust\/\.cargo\/|(?:rust\/)?rust-toolchain)/.test(file))) return fallback("root build input");
+  const members = new Set(metadata.workspace_members);
+  const packages = metadata.packages.filter(pkg => members.has(pkg.id)).map(pkg => ({ ...pkg, dir: path.dirname(pkg.manifest_path) }));
+  const selected = new Set();
+  for (const file of paths) {
+    if (!file.startsWith("rust/") || /(?:^|\/)README\.md$/i.test(file)) continue;
+    const absolute = path.resolve(root, file);
+    const owner = packages.filter(pkg => absolute === pkg.dir || absolute.startsWith(pkg.dir + path.sep)).sort((a, b) => b.dir.length - a.dir.length)[0];
+    if (!owner) return fallback("unmapped rust path");
+    selected.add(owner.id);
+  }
+  let changed;
+  do {
+    changed = false;
+    for (const item of metadata.resolve.nodes) {
+      if (members.has(item.id) && !selected.has(item.id) && item.deps.some(dep => selected.has(dep.pkg) && dep.dep_kinds.some(kind => [null, "normal", "build", "dev"].includes(kind.kind)))) {
+        selected.add(item.id); changed = true;
+      }
+    }
+  } while (changed);
+  return { base, whole: false, reason: "affected packages", packages: packages.filter(pkg => selected.has(pkg.id)).map(pkg => pkg.name).sort(), node };
+}
+
+function affectedFromGit(base) {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", base, "HEAD"], { cwd: root, stdio: "ignore" });
+    const paths = execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", base, "HEAD"], { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
+    try {
+      const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1", "--locked", "--offline", "--all-features", "--manifest-path", "rust/Cargo.toml"], { cwd: root, encoding: "utf8" }));
+      return selectAffected(base, paths, metadata);
+    } catch { return { base, whole: true, reason: "metadata unavailable", packages: [], node: paths.some(file => !file.startsWith("rust/")) }; }
+  } catch { return { base, whole: true, reason: "base is not an ancestor", packages: [], node: true }; }
+}
 const runner = path.join(root, "scripts/e2e.mjs");
 const scenarioDir = "scripts/e2e/scenarios/";
 const rustScenarioDir = "rust/crates/zodchi-e2e/src/scenarios/";
@@ -965,7 +1003,9 @@ export async function runE2e(plan, out, {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === script) {
   const [command, out] = process.argv.slice(2);
-  if (command === "select") {
+  if (command === "affected" && out) {
+    console.log(JSON.stringify(affectedFromGit(out)));
+  } else if (command === "select") {
     const plan = process.env.GITHUB_EVENT_NAME === "pull_request" ? await selectPullRequest() : full;
     console.log(`CI coverage: ${plan.mode}${plan.scenarios.length ? " (" + plan.scenarios.join(", ") + ")" : ""}`);
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `mode=${plan.mode}\nplan=${JSON.stringify(plan)}\n`);

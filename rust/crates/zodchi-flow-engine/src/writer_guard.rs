@@ -5,6 +5,7 @@ use crate::{
     journal::{is_run_id, Journal},
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -144,8 +145,24 @@ pub(crate) fn valid_identifier(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(crate) fn prepare(journal: &Journal, tools: &[String]) -> Result<Value> {
-    let executable = env::current_exe()?;
+pub(crate) fn prepare(journal: &mut Journal, tools: &[String]) -> Result<Value> {
+    prepare_with_linker(journal, tools, &|from, to| fs::hard_link(from, to))
+}
+
+fn prepare_with_linker(
+    journal: &mut Journal,
+    tools: &[String],
+    linker: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<Value> {
+    prepare_with_executable(journal, tools, linker, &env::current_exe()?)
+}
+
+fn prepare_with_executable(
+    journal: &mut Journal,
+    tools: &[String],
+    linker: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    executable: &Path,
+) -> Result<Value> {
     let executable_name = if cfg!(windows) {
         executable.file_stem()
     } else {
@@ -166,11 +183,15 @@ pub(crate) fn prepare(journal: &Journal, tools: &[String]) -> Result<Value> {
     }
     let base = journal.dir.join(BIN);
     owned_directory(&base)?;
-    // Copy the installed CLI once per run. Aliases share the private copy when the filesystem supports links.
     let source = base.join(executable_file(".stand-in"));
     if !source.try_exists()? {
         let temporary = base.join(format!(".{}.tmp", identifier()));
-        fs::copy(&executable, &temporary)?;
+        if linker(executable, &temporary).is_err() {
+            if let Err(error) = link_cached(journal, executable, &temporary, linker) {
+                let bytes = fs::copy(executable, &temporary)?;
+                journal.append(json!({"kind":"writer guard", "action":"stand-in copied", "reason":error.to_string(), "bytes":bytes}))?;
+            }
+        }
         fs::rename(&temporary, &source)?;
     }
     let token = identifier();
@@ -192,6 +213,67 @@ pub(crate) fn prepare(journal: &Journal, tools: &[String]) -> Result<Value> {
     #[cfg(not(unix))]
     fs::create_dir(&inbox)?;
     Ok(json!({ "mode": "native", "token": token, "sinceMs": now_ms() as i64 }))
+}
+
+fn link_cached(
+    journal: &Journal,
+    executable: &Path,
+    temporary: &Path,
+    linker: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let metadata = fs::metadata(executable)?;
+    let modified = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let mut prefix = Vec::new();
+    fs::File::open(executable)?
+        .take(1024 * 1024)
+        .read_to_end(&mut prefix)?;
+    let digest = Sha256::digest(&prefix);
+    let key = format!(
+        "{}-{}-{}-{digest:x}",
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos()
+    );
+    let home = journal
+        .dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("Journal home has no parent"))?;
+    let cache = home.join("zodchi-stand-in-cache");
+    fs::create_dir_all(&cache)?;
+    let entry = cache.join(executable_file(&key));
+    if !entry.try_exists()? {
+        // Probe cache-to-run linking before copying a potentially large executable.
+        let probe = cache.join(format!(".{}.probe", identifier()));
+        fs::write(&probe, [])?;
+        let linked = linker(&probe, temporary);
+        let _ = fs::remove_file(&probe);
+        linked?;
+        fs::remove_file(temporary)?;
+        let staging = cache.join(format!(".{}.tmp", identifier()));
+        let result = (|| {
+            fs::copy(executable, &staging)?;
+            if let Err(error) = fs::hard_link(&staging, &entry) {
+                if !entry.is_file() {
+                    return Err(error);
+                }
+            }
+            fs::remove_file(&staging)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        result?;
+    }
+    if let Ok(file) = fs::File::open(&entry) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+    linker(&entry, temporary)
 }
 
 fn native_intent(event: &Value) -> bool {
@@ -568,6 +650,103 @@ pub(crate) fn collect(journal: &mut Journal) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stand_ins_link_and_fall_back_to_shared_cache_or_copy() {
+        let root = env::temp_dir().join(format!("writer-guard-test-{}", identifier()));
+        let home = root.join("journals");
+        fs::create_dir_all(&home).unwrap();
+        let make =
+            |id: &str| Journal::create(&home, id, &json!({"workflow":"code-package"})).unwrap();
+        let tools = vec!["cargo".to_owned()];
+        let mut first = make("guard-first");
+        let executable = root.join(executable_file("fixture-cli"));
+        fs::write(&executable, b"fixture executable").unwrap();
+        prepare_with_executable(
+            &mut first,
+            &tools,
+            &|from, to| fs::hard_link(from, to),
+            &executable,
+        )
+        .unwrap();
+        let source = first.dir.join(BIN).join(executable_file(".stand-in"));
+        assert_eq!(
+            stand_in_info(&source).unwrap().0,
+            stand_in_info(&executable).unwrap().0
+        );
+        assert!(!first
+            .events()
+            .iter()
+            .any(|event| event["action"] == "stand-in copied"));
+        let source_fails = |from: &Path, to: &Path| {
+            if from == executable {
+                Err(io::Error::other("source link unavailable"))
+            } else {
+                fs::hard_link(from, to)
+            }
+        };
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&executable, permissions).unwrap();
+        let mut second = make("guard-second");
+        let mut third = make("guard-third");
+        prepare_with_executable(&mut second, &tools, &source_fails, &executable).unwrap();
+        prepare_with_executable(&mut third, &tools, &source_fails, &executable).unwrap();
+        let second_path = second.dir.join(BIN).join(executable_file(".stand-in"));
+        let third_path = third.dir.join(BIN).join(executable_file(".stand-in"));
+        assert_eq!(
+            stand_in_info(&second_path).unwrap().0,
+            stand_in_info(&third_path).unwrap().0
+        );
+        assert_eq!(
+            fs::read_dir(root.join("zodchi-stand-in-cache"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(!third
+            .events()
+            .iter()
+            .any(|event| event["action"] == "stand-in copied"));
+        let mut fourth = make("guard-fourth");
+        prepare_with_executable(
+            &mut fourth,
+            &tools,
+            &|_, _| Err(io::Error::other("link unavailable")),
+            &executable,
+        )
+        .unwrap();
+        let rows: Vec<_> = fourth
+            .events()
+            .iter()
+            .filter(|event| event["action"] == "stand-in copied")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("link unavailable"));
+        assert_eq!(
+            rows[0]["bytes"].as_u64(),
+            Some(fs::metadata(&executable).unwrap().len())
+        );
+        // The cache copy inherited read-only permissions; reset them before cleanup.
+        let writable = |path: &Path| {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                permissions.set_mode(0o600);
+            }
+            #[cfg(windows)]
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions).unwrap();
+        };
+        writable(&executable);
+        writable(&second_path);
+        writable(&fourth.dir.join(BIN).join(executable_file(".stand-in")));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn writer_tool_policy_normalizes_and_rejects_unsafe_names() {

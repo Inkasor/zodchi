@@ -15,6 +15,7 @@ test-support = []
 
 [dependencies]
 base64.workspace = true
+flate2 = "1"
 zodchi-core = { path = "../zodchi-core" }
 serde_json.workspace = true
 rand.workspace = true

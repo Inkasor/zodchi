@@ -20,6 +20,54 @@ pub(super) fn trace_batch(
 }
 
 impl Git {
+    /// Persist a blob in the repository object database.
+    pub fn write_blob(&self, bytes: &[u8]) -> Result<String> {
+        if let Ok(repo) = gix::discover(&self.root) {
+            if let Ok(id) = repo.write_blob(bytes) {
+                return Ok(id.to_string());
+            }
+        }
+        Ok(self
+            .run_env(&["hash-object", "-w", "--stdin"], &[], Some(bytes))?
+            .trim()
+            .to_string())
+    }
+
+    /// Keep all plan blobs reachable while its journal remains replayable.
+    pub fn pin_plan_blobs(&self, reference: &str, blobs: &[String]) -> Result<String> {
+        let repo = gix::discover(&self.root)
+            .map_err(|e| GatewayError(format!("Cannot open plan repository: {e}")))?;
+        let mut entries = Vec::new();
+        for (index, blob) in blobs.iter().enumerate() {
+            let oid = gix::hash::ObjectId::from_hex(blob.as_bytes())
+                .map_err(|e| GatewayError(format!("Invalid plan blob: {e}")))?;
+            entries.push(gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryKind::Blob.into(),
+                filename: format!("{index:016x}").into(),
+                oid,
+            });
+        }
+        let tree = repo
+            .write_object(gix::objs::Tree { entries })
+            .map_err(|e| GatewayError(format!("Cannot write plan tree: {e}")))?;
+        repo.reference(
+            reference,
+            tree.detach(),
+            gix::refs::transaction::PreviousValue::Any,
+            "retain apply plan",
+        )
+        .map_err(|e| GatewayError(format!("Cannot retain apply plan: {e}")))?;
+        Ok(repo.common_dir().to_string_lossy().into_owned())
+    }
+
+    /// Read a blob through the shared object reader.
+    pub fn read_blob(&self, oid: &str) -> Result<Option<Vec<u8>>> {
+        if let Some((_, kind, _, bytes)) = self.batch(oid, true) {
+            return Ok((kind == "blob").then_some(bytes));
+        }
+        let out = self.output(&["cat-file", "blob", oid], &[], None)?;
+        Ok(out.status.success().then_some(out.stdout))
+    }
     pub fn new(root: &Path) -> Git {
         Git {
             root: root.to_path_buf(),

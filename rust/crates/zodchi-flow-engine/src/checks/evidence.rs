@@ -79,3 +79,90 @@ pub fn passed(evidence: &[Value]) -> bool {
 pub fn result(evidence: &[Value]) -> Result<Value> {
     Ok(json!({ "ok": passed(evidence), "evidence": evidence }))
 }
+
+/// Select diagnostic blocks from a screened log.
+pub(super) fn log_excerpt(text: &str, digest: &str, budget: usize) -> String {
+    let limit = budget.min(64 * 1024);
+    let lines: Vec<&str> = text.lines().collect();
+    let marker = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        let trimmed = lower.trim_start();
+        trimmed.starts_with("error:")
+            || trimmed.starts_with("error[")
+            || lower.contains(": error:")
+            || lower.contains(": error[")
+            || trimmed.starts_with("warning:")
+            || trimmed.starts_with("warning[")
+            || lower.contains(": warning:")
+            || lower.contains("failed")
+            || lower.contains("panicked at")
+            || trimmed.starts_with("panic:")
+            || trimmed.starts_with("not ok")
+            || lower.contains("exit status:")
+            || lower.contains("exited with")
+            || lower.contains("exit code:")
+    };
+    let markers: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| marker(line).then_some(i))
+        .collect();
+    let mut selected = vec![false; lines.len()];
+    let content_limit = limit.saturating_sub(160);
+    let mut used = 0usize;
+    let mut add = |i: usize| {
+        if !selected[i] && used.saturating_add(lines[i].len() + 1) <= content_limit {
+            selected[i] = true;
+            used += lines[i].len() + 1;
+        }
+    };
+    if markers.is_empty() {
+        for i in (lines.len().saturating_sub(10)..lines.len()).rev() {
+            add(i);
+        }
+    } else {
+        if let Some(&last) = markers.last() {
+            add(last);
+        }
+        for &i in &markers {
+            add(i);
+        }
+        for distance in 1..=10 {
+            for &i in &markers {
+                if let Some(before) = i.checked_sub(distance) {
+                    add(before);
+                }
+            }
+        }
+        for i in (lines.len().saturating_sub(10)..lines.len()).rev() {
+            add(i);
+        }
+        for &i in &markers {
+            for (j, line) in lines.iter().enumerate().skip(i + 1) {
+                if line.trim().is_empty() || marker(line) {
+                    break;
+                }
+                add(j);
+            }
+        }
+    }
+    let dropped = markers.iter().filter(|&&i| !selected[i]).count();
+    let complete = selected.iter().all(|included| *included);
+    let mut out = format!(
+        "[log sha256: {digest}; excerpt complete: {complete}; blocks dropped: {dropped}]\n"
+    );
+    for (i, line) in lines.iter().enumerate() {
+        if selected[i] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.len() > limit {
+        let mut end = limit;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}

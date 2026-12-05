@@ -146,7 +146,7 @@ pub(super) fn replace_screened_path(text: &str, needle: &str, with: &str) -> Str
 
 /// The end of a log, for the writer that fixes a failure.
 pub fn tail(log: &str, max: usize) -> String {
-    let text = fs::read(log)
+    let text = crate::cleanup::log_compaction::read_log(Path::new(log))
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
     tail_text(&text, max)
@@ -165,9 +165,46 @@ pub(super) fn tail_text(text: &str, max: usize) -> String {
 
 /// Read from the beginning so the scrubber sees multiline credentials before anything is clipped for review.
 pub fn review_output(log: &Path, budget: usize, clean: impl FnOnce(&str) -> String) -> String {
-    File::open(log)
-        .and_then(|file| read_review_output(file, budget, clean))
-        .unwrap_or_else(|_| "[log unavailable]".into())
+    let Ok(bytes) = crate::cleanup::log_compaction::read_log(log) else {
+        return "[log unavailable]".into();
+    };
+    let digest = sha256_hex(&bytes);
+    let decoded = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    let display = safe_log_lines(&decoded);
+    let safe = if display == "[invalid log withheld]\n" {
+        let _ = clean(&decoded);
+        display
+    } else {
+        clean(&display)
+    };
+    super::evidence::log_excerpt(&safe, &digest, budget)
+}
+
+// A malformed interior line can hide a multiline delimiter. Fail closed before
+// presenting any following lines; an invalid final line has no following content.
+fn safe_log_lines(text: &str) -> String {
+    let lines: Vec<_> = text.split_inclusive('\n').collect();
+    let invalid = |line: &str| {
+        line.chars()
+            .any(|ch| ch == '\u{fffd}' || ch.is_control() && !matches!(ch, '\n' | '\t'))
+    };
+    if lines
+        .iter()
+        .take(lines.len().saturating_sub(1))
+        .any(|line| invalid(line))
+    {
+        return "[invalid log withheld]\n".into();
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            if invalid(line) {
+                "[invalid log line withheld]\n"
+            } else {
+                line
+            }
+        })
+        .collect()
 }
 
 pub(super) fn read_review_output(
@@ -193,7 +230,7 @@ pub(super) fn read_review_output(
     })
 }
 
-fn read_prefix(log: File) -> io::Result<(Vec<u8>, bool)> {
+fn read_prefix(log: impl Read) -> io::Result<(Vec<u8>, bool)> {
     const READ_LIMIT: u64 = 128 * 1024;
     let mut bytes = Vec::new();
     log.take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
@@ -204,7 +241,12 @@ fn read_prefix(log: File) -> io::Result<(Vec<u8>, bool)> {
 impl CheckBatch<'_> {
     /// Read a small, validated prefix for the starting-check diagnostic.
     pub fn read_starting_log(logs_root: &Path, log: &Path) -> Option<String> {
-        let file = Self::open_failure_log(logs_root, log)?;
+        let (file, compressed) = Self::open_failure_log(logs_root, log)?;
+        let file: Box<dyn Read> = if compressed {
+            Box::new(flate2::read::GzDecoder::new(file))
+        } else {
+            Box::new(file)
+        };
         let mut bytes = Vec::new();
         file.take(8192).read_to_end(&mut bytes).ok()?;
         if bytes.len() == 8192 && !bytes.ends_with(b"\n") {
@@ -223,7 +265,12 @@ impl CheckBatch<'_> {
         log: &Path,
         clean: impl FnOnce(&str) -> String,
     ) -> Option<(String, bool)> {
-        let file = Self::open_failure_log(logs_root, log)?;
+        let (file, compressed) = Self::open_failure_log(logs_root, log)?;
+        let file: Box<dyn Read> = if compressed {
+            Box::new(flate2::read::GzDecoder::new(file))
+        } else {
+            Box::new(file)
+        };
         let (mut bytes, clipped) = read_prefix(file).ok()?;
         if clipped {
             bytes.truncate(128 * 1024);
@@ -245,27 +292,29 @@ impl CheckBatch<'_> {
         review: bool,
         clean: impl FnOnce(&str) -> String,
     ) -> Option<String> {
-        let file = Self::open_failure_log(logs_root, log)?;
-        if review {
-            let mut valid = false;
-            let excerpt = read_review_output(file, budget, |raw| {
-                let Some(text) = valid_failure_text(raw.as_bytes().to_vec()) else {
-                    return String::new();
-                };
-                valid = true;
-                clean(&text)
-            })
-            .ok()?;
-            return valid.then_some(excerpt);
-        }
+        let (mut file, compressed) = Self::open_failure_log(logs_root, log)?;
         let mut bytes = Vec::new();
-        let mut file = file;
-        file.read_to_end(&mut bytes).ok()?;
-        let text = valid_failure_text(bytes)?;
-        Some(tail_text(&clean(&text), budget))
+        if compressed {
+            flate2::read::GzDecoder::new(file)
+                .read_to_end(&mut bytes)
+                .ok()?;
+        } else {
+            file.read_to_end(&mut bytes).ok()?;
+        }
+        let digest = sha256_hex(&bytes);
+        let decoded = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+        let display = safe_log_lines(&decoded);
+        let text = if display == "[invalid log withheld]\n" {
+            let _ = clean(&decoded);
+            display
+        } else {
+            clean(&display)
+        };
+        let _ = review;
+        Some(super::evidence::log_excerpt(&text, &digest, budget))
     }
 
-    fn open_failure_log(logs_root: &Path, log: &Path) -> Option<File> {
+    fn open_failure_log(logs_root: &Path, log: &Path) -> Option<(File, bool)> {
         use std::path::Component;
         if !logs_root.is_absolute() || !log.is_absolute() {
             return None;
@@ -287,9 +336,21 @@ impl CheckBatch<'_> {
         if !normal(batch) || !normal(name) || !name.ends_with(".log") {
             return None;
         }
-        let batch_path = logs_root.join(batch);
+        let compressed = !log.exists();
+        let archive = crate::cleanup::log_compaction::archive_path(logs_root, relative);
+        let active_root = if compressed {
+            archive.parent()?
+        } else {
+            logs_root
+        };
+        let batch_path = if compressed {
+            active_root.to_path_buf()
+        } else {
+            logs_root.join(batch)
+        };
+        let log = if compressed { archive.as_path() } else { log };
         for (path, directory) in [
-            (logs_root, true),
+            (active_root, true),
             (batch_path.as_path(), true),
             (log, false),
         ] {
@@ -308,7 +369,7 @@ impl CheckBatch<'_> {
                 }
             }
         }
-        let root = fs::canonicalize(logs_root).ok()?;
+        let root = fs::canonicalize(active_root).ok()?;
         if !fs::canonicalize(&batch_path).ok()?.starts_with(&root)
             || !fs::canonicalize(log).ok()?.starts_with(&root)
         {
@@ -319,7 +380,7 @@ impl CheckBatch<'_> {
         if !meta.is_file() || !single_link(&file, &meta) {
             return None;
         }
-        Some(file)
+        Some((file, compressed))
     }
 }
 

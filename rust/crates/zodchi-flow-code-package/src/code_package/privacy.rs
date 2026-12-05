@@ -1,5 +1,7 @@
 use super::*;
 
+type ReviewBaseLine = (String, usize, String, Vec<u8>);
+
 impl Run {
     pub(super) fn bound_scrubber(&self) -> Scrubber {
         self.scrubber.clone()
@@ -364,6 +366,20 @@ impl Run {
         self.step = step.clone();
         let scrubber = Ok(self.bound_scrubber());
         let scrubber = self.infra(&step, scrubber)?;
+        let base_lines = self.review_base_lines(candidate, &scrubber);
+        let base_lines = self.infra(&step, base_lines)?;
+        for (file, line, reason, _) in base_lines {
+            if !self.journal.events().iter().any(|event| {
+                event["kind"] == "privacy"
+                    && event["action"] == "base line withheld"
+                    && event["candidate"] == candidate
+                    && event["file"] == file
+                    && event["line"].as_u64() == Some(line as u64)
+            }) {
+                let saved = self.journal.append(json!({"kind":"privacy", "action":"base line withheld", "file":file, "line":line, "reason":reason, "actor":"program", "candidate":candidate}));
+                self.infra(&step, saved)?;
+            }
+        }
         let material = self.review_material(candidate, &scrubber, &self.private_places());
         let (_, _, locations, choices) = self.infra(&step, material)?;
         if !locations.is_empty() {
@@ -656,6 +672,50 @@ impl Run {
         Ok(())
     }
 
+    fn review_base_lines(
+        &self,
+        candidate: &str,
+        scrubber: &Scrubber,
+    ) -> Result<Vec<ReviewBaseLine>> {
+        let comparison = review_source::PackageReviewDiff {
+            git: &self.git,
+            base: &self.base,
+            seed: &self.seed,
+            candidate,
+            paths: &self.claimed,
+        };
+        let added = comparison.candidate_added_lines()?;
+        let mut lines = Vec::new();
+        for file in &self.claimed {
+            for (revision, is_candidate) in [(&self.base[..], false), (candidate, true)] {
+                let Some(bytes) = self.git.show(revision, file)? else {
+                    continue;
+                };
+                if bytes.contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                for (line, content, reason) in input_lines_with_bytes(scrubber, &text, &bytes) {
+                    if is_candidate && added.contains(&(file.clone(), line)) {
+                        continue;
+                    }
+                    if !lines
+                        .iter()
+                        .any(|(f, n, _, c)| f == file && *n == line && c == content)
+                    {
+                        lines.push((
+                            file.clone(),
+                            line,
+                            reason.reason().to_string(),
+                            content.to_vec(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(lines)
+    }
+
     #[allow(clippy::type_complexity)]
     pub(super) fn review_files(
         &self,
@@ -678,26 +738,23 @@ impl Run {
                 ));
                 continue;
             }
-            // The diff can include both deleted lines and unchanged context. Screen the whole blobs so
-            // a hunk boundary cannot hide part of a credential and full candidate attachments are safe.
-            if changed.iter().any(|entry| entry.path == file.as_str()) {
-                if let Some(bytes) = self.git.show(&self.base, file)? {
-                    if bytes.contains(&0) {
-                        binary.push(file.as_str());
-                    } else {
-                        let withheld =
-                            withheld_input_lines(scrubber, &bytes, &self.allowed_input_digests);
-                        omissions.extend(input_locations(file, " in the base", withheld));
-                    }
-                }
+            if changed.iter().any(|entry| entry.path == file.as_str())
+                && self
+                    .git
+                    .show(&self.base, file)?
+                    .is_some_and(|bytes| bytes.contains(&0))
+            {
+                binary.push(file.as_str());
             }
             if let Some(bytes) = self.git.show(candidate, file)? {
                 if bytes.contains(&0) {
                     binary.push(file.as_str());
                 } else {
                     let text = String::from_utf8_lossy(&bytes);
+                    let mut hidden = Vec::new();
                     for (line, content, reason) in input_lines_with_bytes(scrubber, &text, &bytes) {
-                        if reason.allows_input_exception()
+                        if added.contains(&(file.clone(), line))
+                            && reason.allows_input_exception()
                             && self.allowed_input_digests.contains(&sha256_hex(content))
                         {
                             continue;
@@ -721,13 +778,14 @@ impl Run {
                         if added.contains(&(file.clone(), line)) {
                             choices.push(json!({"file": file, "line": line, "reason": reason.reason(), "digest": digest}));
                         } else {
-                            omissions.push(format!("{file}:{line} ({})", reason.reason()));
+                            hidden.push((line, reason));
                         }
                     }
                     if patch::claimed_as(&self.args.review_context, file).is_none() {
+                        let preview = privacy_preview(&self.id, file, &bytes, &hidden)?;
                         attachments.push((
                             file.clone(),
-                            input_attachment(&String::from_utf8_lossy(&bytes), places),
+                            input_attachment(&String::from_utf8_lossy(&preview), places),
                         ));
                     }
                 }
@@ -809,7 +867,127 @@ impl Run {
                     }),
             );
         }
-        let diff = checks::screen_paths(diff.split('\n'), places);
+        let mut hidden_base = Vec::new();
+        let mut hidden_candidate = Vec::new();
+        for path in &self.claimed {
+            for (revision, target, is_candidate) in [
+                (&self.base[..], &mut hidden_base, false),
+                (candidate, &mut hidden_candidate, true),
+            ] {
+                let Some(bytes) = self.git.show(revision, path)? else {
+                    continue;
+                };
+                if bytes.contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                for (line, content, _) in input_lines_with_bytes(scrubber, &text, &bytes) {
+                    if !is_candidate || !added.contains(&(path.clone(), line)) {
+                        target.push((path.clone(), line, content.to_vec()));
+                    }
+                }
+            }
+        }
+        // A type replacement can have two sections for one raw record. In that
+        // uncommon shape, use the conservative outbound screener instead of
+        // guessing which file owns a hunk.
+        if diff
+            .lines()
+            .filter(|line| line.starts_with("diff --git "))
+            .count()
+            != files.len()
+        {
+            let (safe, _) = review_source::screen_with_locations(&diff, &files, scrubber, places);
+            return Ok((safe, attachments, locations, choices));
+        }
+        // Raw records and patch sections have the same order with rename detection disabled.
+        let mut section = 0usize;
+        let mut file = None;
+        let mut old = 0usize;
+        let mut new = 0usize;
+        let mut remaining_old = 0usize;
+        let mut remaining_new = 0usize;
+        let screened_diff = diff
+            .split('\n')
+            .map(|line| {
+                if remaining_old == 0 && remaining_new == 0 {
+                    if line.starts_with("diff --git ") {
+                        file = files.get(section).map(|entry| entry.path);
+                        section += 1;
+                    } else if let Some(header) = line.strip_prefix("@@ ") {
+                        let mut ranges = header.split_ascii_whitespace();
+                        let parse = |range: &str| -> Option<(usize, usize)> {
+                            let mut parts = range.get(1..)?.split(',');
+                            Some((
+                                parts.next()?.parse().ok()?,
+                                parts.next().map_or(Some(1), |n| n.parse().ok())?,
+                            ))
+                        };
+                        if let (Some((a, ac)), Some((b, bc))) =
+                            (ranges.next().and_then(parse), ranges.next().and_then(parse))
+                        {
+                            old = a;
+                            new = b;
+                            remaining_old = ac;
+                            remaining_new = bc;
+                        }
+                    }
+                    return line.to_string();
+                }
+                let Some(prefix) = line.as_bytes().first().copied() else {
+                    return line.to_string();
+                };
+                let (old_line, new_line) = match prefix {
+                    b' ' => {
+                        let pair = (Some(old), Some(new));
+                        old += 1;
+                        new += 1;
+                        remaining_old = remaining_old.saturating_sub(1);
+                        remaining_new = remaining_new.saturating_sub(1);
+                        pair
+                    }
+                    b'-' => {
+                        let n = old;
+                        old += 1;
+                        remaining_old = remaining_old.saturating_sub(1);
+                        (Some(n), None)
+                    }
+                    b'+' => {
+                        let n = new;
+                        new += 1;
+                        remaining_new = remaining_new.saturating_sub(1);
+                        (None, Some(n))
+                    }
+                    _ => return line.to_string(),
+                };
+                let payload = line[1..].strip_suffix('\r').unwrap_or(&line[1..]);
+                let hidden = hidden_base
+                    .iter()
+                    .find(|(path, n, content)| {
+                        Some(path.as_str()) == file
+                            && Some(*n) == old_line
+                            && content == payload.as_bytes()
+                    })
+                    .or_else(|| {
+                        hidden_candidate.iter().find(|(path, n, content)| {
+                            Some(path.as_str()) == file
+                                && Some(*n) == new_line
+                                && content == payload.as_bytes()
+                        })
+                    });
+                if let Some((path, number, content)) = hidden {
+                    format!(
+                        "{}{}",
+                        prefix as char,
+                        privacy_placeholder(&self.id, path, *number, content)
+                    )
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let diff = checks::screen_paths(screened_diff.split('\n'), places);
         Ok((diff, attachments, locations, choices))
     }
 }

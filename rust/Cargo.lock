@@ -3493,6 +3493,7 @@ name = "zodchi-flow-engine"
 version = "1.0.10"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "gix",
  "libc",
  "rand 0.8.8",

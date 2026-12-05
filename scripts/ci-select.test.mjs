@@ -767,3 +767,18 @@ if (smokeBinDir) {
     assert.ok(trace.commands.length && trace.assertions.length && trace.assertions.every(assertion => assertion.passed));
   });
 }
+
+import { selectAffected } from './ci-select.mjs';
+const affectedRoot = path.resolve('rust');
+const metadata = { workspace_root: affectedRoot, workspace_members: ['a', 'b', 'c'], packages: ['a', 'b', 'c'].map(id => ({ id, name: id, manifest_path: path.join(affectedRoot, id, 'Cargo.toml') })), resolve: { nodes: [{ id: 'a', deps: [] }, { id: 'b', deps: [{ pkg: 'a', dep_kinds: [{ kind: null }] }] }, { id: 'c', deps: [{ pkg: 'b', dep_kinds: [{ kind: 'dev' }] }] }] } };
+const select = paths => selectAffected('base', paths, metadata);
+test('package change', () => assert.deepEqual(select(['rust/c/src/lib.rs']).packages, ['c']));
+test('shared dependency selects dependents', () => assert.deepEqual(select(['rust/a/src/lib.rs']).packages, ['a', 'b', 'c']));
+test('dev edge selects dependent', () => assert.deepEqual(select(['rust/b/src/lib.rs']).packages, ['b', 'c']));
+test('root input selects workspace', () => assert.equal(select(['rust/Cargo.lock']).whole, true));
+test('unmapped rust path selects workspace', () => assert.equal(select(['rust/unknown']).whole, true));
+test('docs only selects nothing', () => { const result = select(['rust/c/README.md']); assert.deepEqual(result.packages, []); assert.equal(result.node, false); });
+test('outside rust selects node', () => assert.equal(select(['docs/readme.md']).node, true));
+
+test('workflow markdown selects its owner', () => assert.deepEqual(select(['rust/c/flows/write.md']).packages, ['c']));
+test('cross-crate move selects both sides', () => assert.deepEqual(select(['rust/a/src/moved.rs', 'rust/c/src/moved.rs']).packages, ['a', 'b', 'c']));

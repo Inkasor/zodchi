@@ -208,6 +208,80 @@ impl Plan {
             .collect();
         json!({ "writes": writes, "before": self.before, "after": self.after, "exec": self.exec, "modes": self.modes })
     }
+    /// Store file images in Git before recording the write intent.
+    pub fn to_object_json(&self, git: &Git, reference: &str) -> Result<Value> {
+        let mut value = self.to_json();
+        let mut writes = serde_json::Map::new();
+        for (path, image) in &self.writes {
+            let entry = match image {
+                None => Value::Null,
+                Some(bytes) => {
+                    let oid = git.write_blob(bytes)?;
+                    let oid = oid.trim();
+                    if self.after.get(path).and_then(|v| v.as_deref()) != Some(oid) {
+                        return fail(format!("Blob digest mismatch for {path}."));
+                    }
+                    json!({"blob": oid, "size": bytes.len()})
+                }
+            };
+            writes.insert(path.clone(), entry);
+        }
+        let blobs: Vec<String> = writes
+            .values()
+            .filter_map(|entry| entry.get("blob").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let repository = git.pin_plan_blobs(reference, &blobs)?;
+        value["objectRef"] = json!(reference);
+        value["objectRepository"] = json!(repository);
+        value["writes"] = Value::Object(writes);
+        value["writeObjects"] = json!(true);
+        Ok(value)
+    }
+
+    /// Load object-backed plans as well as older embedded plans.
+    pub fn from_object_json(git: &Git, value: &Value) -> Result<Option<Plan>> {
+        if value.get("writeObjects").is_none() {
+            return Ok(Self::from_json(value));
+        }
+        if value["writeObjects"] != true {
+            return Ok(None);
+        }
+        let Some(writes) = value.get("writes").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let mut embedded = value.clone();
+        let mut images = serde_json::Map::new();
+        for (path, entry) in writes {
+            if entry.is_null() {
+                images.insert(path.clone(), Value::Null);
+                continue;
+            }
+            let (Some(oid), Some(size)) = (
+                entry.get("blob").and_then(Value::as_str),
+                entry.get("size").and_then(Value::as_u64),
+            ) else {
+                return Ok(None);
+            };
+            if !matches!(oid.len(), 40 | 64)
+                || !oid
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || value["after"][path] != oid
+            {
+                return Ok(None);
+            }
+            let Some(bytes) = git.read_blob(oid)? else {
+                return fail(format!("Missing Git blob {oid} for {path}."));
+            };
+            if bytes.len() as u64 != size || git.blob_of(&bytes)? != oid {
+                return fail(format!("Invalid Git blob {oid} for {path}."));
+            }
+            images.insert(path.clone(), json!({"base64": STANDARD.encode(&bytes)}));
+        }
+        embedded["writes"] = Value::Object(images);
+        Ok(Self::from_json(&embedded))
+    }
+
     /// A saved plan, or None when it is not one whole (a lost or damaged plan is never read as an empty one).
     pub fn from_json(v: &Value) -> Option<Plan> {
         let map = |k: &str| -> Option<BTreeMap<String, Option<String>>> {
@@ -699,4 +773,67 @@ pub fn reconcile(git: &Git, plan: &Plan) -> Result<&'static str> {
         }
     }
     Ok(if all_after { "applied" } else { "partial" })
+}
+
+#[cfg(test)]
+mod object_plan_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn object_plan_replays_and_legacy_plan_still_loads() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flow-object-plan-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        let git = Git::new(&root);
+        let bytes = b"a file image\n".to_vec();
+        let oid = git.blob_of(&bytes).unwrap();
+        let mut plan = Plan {
+            writes: BTreeMap::new(),
+            before: BTreeMap::new(),
+            after: BTreeMap::new(),
+            exec: vec![],
+            modes: BTreeMap::new(),
+        };
+        plan.writes.insert("file.txt".into(), Some(bytes.clone()));
+        plan.before.insert("file.txt".into(), None);
+        plan.after.insert("file.txt".into(), Some(oid.clone()));
+        let saved = plan
+            .to_object_json(&git, "refs/zodchi/plans/test/one")
+            .unwrap();
+        assert!(!saved.to_string().contains("a file image"));
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["prune", "--expire=now"])
+            .status()
+            .unwrap()
+            .success());
+        let restored = Plan::from_object_json(&git, &saved).unwrap().unwrap();
+        apply_recoverable(&git, &restored).unwrap();
+        assert_eq!(fs::read(root.join("file.txt")).unwrap(), bytes);
+        fs::remove_file(root.join("file.txt")).unwrap();
+        let legacy = Plan::from_object_json(&git, &plan.to_json())
+            .unwrap()
+            .unwrap();
+        apply_recoverable(&git, &legacy).unwrap();
+        assert_eq!(fs::read(root.join("file.txt")).unwrap(), bytes);
+        let object = root.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        fs::remove_file(object).unwrap();
+        let error = Plan::from_object_json(&git, &saved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("file.txt") && error.contains(&oid));
+        git.release_reader();
+        fs::remove_dir_all(root).unwrap();
+    }
 }

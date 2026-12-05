@@ -889,13 +889,15 @@ impl Run {
         if let Some(intent) = self.journal.last("intent", step, attempt).cloned() {
             // The saved plan must be the one the intent names, whole: a lost plan is never read as an empty patch.
             let file = intent["plan"].as_str().unwrap_or("").to_string();
-            let plan = self
+            let saved = self
                 .journal
                 .read_value(&file)
-                .and_then(|v| patch::Plan::from_json(&v))
-                .filter(|p| {
-                    sha256_hex(p.to_json().to_string()) == intent["digest"].as_str().unwrap_or("")
-                });
+                .filter(|v| sha256_hex(v.to_string()) == intent["digest"].as_str().unwrap_or(""));
+            let loaded = match saved {
+                Some(value) => patch::Plan::from_object_json(&self.git, &value),
+                None => Ok(None),
+            };
+            let plan = self.infra(step, loaded)?;
             let Some(plan) = plan else {
                 self.halt_infra(step, format!("unknown outcome at {step}"), format!("the saved plan {file} of the interrupted apply is missing or does not match the digest of its intent"));
                 return Err(Halt);
@@ -1041,9 +1043,12 @@ impl Run {
         };
         self.check_tests_first_plan(step, &plan)?;
         let file = format!("plans/{}.json", gateway::slug(step));
-        let w = self.journal.write_value(&file, &plan.to_json());
+        let reference = format!("refs/zodchi/plans/{}/{}", self.id, gateway::slug(step));
+        let saved = plan.to_object_json(&self.git, &reference);
+        let saved = self.infra(step, saved)?;
+        let w = self.journal.write_value(&file, &saved);
         self.infra(step, w)?;
-        let digest = sha256_hex(plan.to_json().to_string());
+        let digest = sha256_hex(saved.to_string());
         let r = self.record_intent(
             step,
             round,

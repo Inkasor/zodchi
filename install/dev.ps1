@@ -1,5 +1,10 @@
-# Build and select the checked-out commit for local use.
-param([switch]$RegisterClients, [switch]$Retest)
+<#
+.SYNOPSIS
+Build and select the checked-out commit for local use.
+.PARAMETER Full
+Release installs must use -Full.
+#>
+param([switch]$RegisterClients, [switch]$Retest, [switch]$Full)
 
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -12,20 +17,70 @@ try {
   $packages = Join-Path $source '.agent-tmp/dev-builds'
   $output = Join-Path $packages $commit
   $marker = Join-Path $packages ($commit + '.tests-passed')
-  if (-not $Retest -and ((Test-Path -LiteralPath $marker -PathType Leaf) -or (Test-Path -LiteralPath $output -PathType Container))) {
-    Write-Host 'Checks skipped: this commit already has a test marker or DEV bundle.'
+  $forceChecks = $Full -or $Retest
+  $hasMarker = Test-Path -LiteralPath $marker -PathType Leaf
+  if ($hasMarker -and -not $forceChecks) {
+    Write-Host 'Checks skipped: this commit already has a test marker.'
   } else {
-    & node scripts/check.mjs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & cargo test --workspace --locked --manifest-path rust/Cargo.toml
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $null = New-Item -ItemType Directory -Path $packages -Force
-    $passed = @{
-      commit = $commit
-      timeUtc = [DateTime]::UtcNow.ToString('o')
-      commands = @('node scripts/check.mjs', 'cargo test --workspace --locked --manifest-path rust/Cargo.toml')
+    if ($hasMarker) { Remove-Item -LiteralPath $marker -Force }
+    $base = $null
+    if (-not $forceChecks -and (Test-Path -LiteralPath $packages)) {
+      $markers = @(Get-ChildItem -LiteralPath $packages -Filter '*.tests-passed' -File | ForEach-Object { $_.BaseName })
+      $history = @(git rev-list --date-order HEAD)
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      $base = $history | Where-Object { $markers -contains $_ } | Select-Object -First 1
     }
-    [System.IO.File]::WriteAllText($marker, ($passed | ConvertTo-Json))
+    if ($base) {
+      $selection = & node scripts/ci-select.mjs affected $base | ConvertFrom-Json
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } else {
+      $selection = [pscustomobject]@{ base = $null; whole = $true; reason = 'full run'; packages = @(); node = $true }
+    }
+    $commands = @()
+    if ($selection.node) {
+      $commands += 'node scripts/check.mjs'
+      & node scripts/check.mjs
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    $packageArgs = @()
+    if ($selection.whole) { $packageArgs += '--workspace' }
+    else { foreach ($name in $selection.packages) { $packageArgs += @('-p', $name) } }
+    if ($selection.whole -or $selection.packages.Count -gt 0) {
+      $previousNativePolicy = $PSNativeCommandUseErrorActionPreference
+      $previousErrorActionPreference = $ErrorActionPreference
+      try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $ErrorActionPreference = 'Continue'
+        & cargo nextest --version 2>$null | Out-Null
+        $nextestExitCode = $LASTEXITCODE
+        if ($nextestExitCode -eq 0) {
+          $runHelp = & cargo nextest run --help 2>$null
+          $supportsNoTests = $LASTEXITCODE -eq 0 -and ($runHelp -match '^\s*--no-tests(?:[=\s]|$)')
+        }
+      } finally {
+        $PSNativeCommandUseErrorActionPreference = $previousNativePolicy
+        $ErrorActionPreference = $previousErrorActionPreference
+      }
+      if ($nextestExitCode -eq 0) {
+        $testArgs = @('nextest', 'run', '--locked', '--manifest-path', 'rust/Cargo.toml', '--no-fail-fast')
+        if ($supportsNoTests) { $testArgs += '--no-tests=pass' }
+        $testArgs += $packageArgs
+        $docArgs = @('test', '--doc', '--locked', '--manifest-path', 'rust/Cargo.toml') + $packageArgs
+        foreach ($cargoArgs in @($testArgs, $docArgs)) {
+          $commands += 'cargo ' + ($cargoArgs -join ' ')
+          & cargo @cargoArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+      } else {
+        $cargoArgs = @('test', '--locked', '--manifest-path', 'rust/Cargo.toml') + $packageArgs
+        $commands += 'cargo ' + ($cargoArgs -join ' ')
+        & cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      }
+    }
+    $null = New-Item -ItemType Directory -Path $packages -Force
+    $passed = @{ commit = $commit; timeUtc = [DateTime]::UtcNow.ToString('o'); selection = $selection; commands = $commands }
+    [System.IO.File]::WriteAllText($marker, ($passed | ConvertTo-Json -Depth 10))
   }
 
   $null = New-Item -ItemType Directory -Path $packages -Force

@@ -529,14 +529,14 @@ impl Run {
                 return self.formatter_stop(&step, error.into());
             }
             let file = format!("plans/{}.json", gateway::slug(&step));
-            let plan = self
-                .journal
-                .read_value(&file)
-                .and_then(|value| patch::Plan::from_json(&value))
-                .filter(|plan| {
-                    intent["plan"] == file
-                        && intent["digest"] == sha256_hex(plan.to_json().to_string())
-                });
+            let saved = self.journal.read_value(&file).filter(|value| {
+                intent["plan"] == file && intent["digest"] == sha256_hex(value.to_string())
+            });
+            let loaded = match saved {
+                Some(value) => patch::Plan::from_object_json(&git, &value),
+                None => Ok(None),
+            };
+            let plan = self.infra(&step, loaded)?;
             let Some(plan) = plan else {
                 return self.formatter_stop(&step, error.into());
             };
@@ -617,9 +617,12 @@ impl Run {
                 return self.formatter_stop(&step, error.into());
             };
             let file = format!("plans/{}.json", gateway::slug(&step));
-            let written = self.journal.write_value(&file, &plan.to_json());
+            let reference = format!("refs/zodchi/plans/{}/{}", self.id, gateway::slug(&step));
+            let saved = plan.to_object_json(&git, &reference);
+            let saved = self.infra(&step, saved)?;
+            let written = self.journal.write_value(&file, &saved);
             self.infra(&step, written)?;
-            let digest = sha256_hex(plan.to_json().to_string());
+            let digest = sha256_hex(saved.to_string());
             let before_snapshot = writer_agent::continuation_snapshot(&root, &claimed);
             let before_snapshot = self.infra(&step, before_snapshot)?;
             let recorded = self.record_intent(&step, round, "apply patch", &digest, json!({ "plan": file, "paths": plan.after.keys().collect::<Vec<_>>(), "binding": binding, "beforeSnapshot": before_snapshot }));
@@ -733,9 +736,13 @@ impl Run {
         let Some(plan) = self
             .journal
             .read_value(&file)
-            .and_then(|value| patch::Plan::from_json(&value))
-            .filter(|plan| {
-                intent["plan"] == file && intent["digest"] == sha256_hex(plan.to_json().to_string())
+            .filter(|value| {
+                intent["plan"] == file && intent["digest"] == sha256_hex(value.to_string())
+            })
+            .and_then(|value| {
+                patch::Plan::from_object_json(&Git::new(root), &value)
+                    .ok()
+                    .flatten()
             })
         else {
             return false;

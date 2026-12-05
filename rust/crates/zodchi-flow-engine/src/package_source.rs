@@ -450,17 +450,24 @@ impl Source {
             }
             let step = proof.intent["step"].as_str().unwrap_or("");
             let file = format!("plans/{}.json", gateway::slug(step));
+            let saved = journal.read_value(&file);
+            if saved
+                .as_ref()
+                .is_none_or(|v| proof.intent["digest"] != sha256_hex(v.to_string()))
+            {
+                omitted += 1;
+                continue;
+            }
             let plan = plans.entry(file.clone()).or_insert_with(|| {
-                journal
-                    .read_value(&file)
-                    .and_then(|v| patch::Plan::from_json(&v))
+                saved
+                    .as_ref()
+                    .and_then(|v| patch::Plan::from_object_json(git, v).ok().flatten())
             });
             let Some(plan) = plan else {
                 omitted += 1;
                 continue;
             };
             if proof.intent["plan"] != file
-                || proof.intent["digest"] != sha256_hex(plan.to_json().to_string())
                 || !plan.after.contains_key(proof.path)
                 || !plan.writes.contains_key(proof.path)
             {

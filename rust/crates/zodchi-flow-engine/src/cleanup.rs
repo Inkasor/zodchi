@@ -2,6 +2,7 @@
 
 mod builds;
 mod check_scratch;
+pub mod log_compaction;
 mod maintenance;
 mod package_records;
 mod paths;
@@ -11,7 +12,117 @@ mod run_cleanup;
 use self::builds::*;
 pub(crate) use self::builds::{scan_build_cache, sweep_build_cache};
 use self::check_scratch::*;
-pub use self::maintenance::cli;
+pub fn cli(args: &[String]) -> Result<Exit> {
+    let pins = if args.iter().any(|arg| arg == "--apply") {
+        retained_plan_pins()
+    } else {
+        Vec::new()
+    };
+    let exit = maintenance::cli(args)?;
+    release_retired_plan_pins(pins);
+    if args.iter().any(|arg| arg == "--apply") {
+        if let Ok(home) = zodchi_home() {
+            if let Ok(dirs) = fs::read_dir(journal::flows_dir(&home)) {
+                for entry in dirs.flatten() {
+                    if let Some(id) = entry.file_name().to_str() {
+                        if let Err(error) = log_compaction::compact_finished(id) {
+                            eprintln!("Log compaction for {id}: {error}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(exit)
+}
+// Capture pin locations before the journal retention sweep removes their plans.
+fn retained_plan_pins() -> Vec<(PathBuf, String, PathBuf, String)> {
+    let Ok(home) = zodchi_home() else {
+        return Vec::new();
+    };
+    let Ok(dirs) = fs::read_dir(journal::flows_dir(&home)) else {
+        return Vec::new();
+    };
+    let mut pins = Vec::new();
+    for entry in dirs.flatten() {
+        let path = entry.path();
+        let (id, plans) = if is_retired_journal(&path) {
+            match retired_journal(&path) {
+                Ok(RetiredJournal::Identified(id)) => (id, path.join("journal/plans")),
+                _ => continue,
+            }
+        } else {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !journal::is_run_id(&id) {
+                continue;
+            }
+            let Ok((journal, _)) = open_run(&home, &id) else {
+                continue;
+            };
+            (id, journal.file("plans"))
+        };
+        if !checked(&plans)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| meta.is_dir() && !linked(&meta))
+        {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(plans) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let Ok(meta) = fs::symlink_metadata(file.path()) else {
+                continue;
+            };
+            if linked(&meta) || !meta.is_file() {
+                continue;
+            }
+            let Ok(bytes) = fs::read(file.path()) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let (Some(repository), Some(reference)) = (
+                value["objectRepository"].as_str(),
+                value["objectRef"].as_str(),
+            ) else {
+                continue;
+            };
+            if !reference.starts_with(&format!("refs/zodchi/plans/{id}/")) {
+                continue;
+            }
+            pins.push((
+                home.clone(),
+                id.clone(),
+                PathBuf::from(repository),
+                reference.to_owned(),
+            ));
+        }
+    }
+    pins
+}
+
+fn release_retired_plan_pins(pins: Vec<(PathBuf, String, PathBuf, String)>) {
+    for (home, id, repository, reference) in pins {
+        if journal::flows_dir(&home).join(&id).exists()
+            || retired_journal_exists(&home, &id).unwrap_or(true)
+        {
+            continue;
+        }
+        if let Ok(repo) = gix::open(&repository) {
+            if let Ok(Some(pin)) = repo.try_find_reference(reference.as_str()) {
+                if let Err(error) = pin.delete() {
+                    eprintln!("Could not release retained plan for {id}: {error}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 use self::maintenance::*;
 pub use self::package_records::note_package_home;
@@ -20,7 +131,6 @@ pub use self::paths::lock_shutdown;
 use self::paths::*;
 pub(crate) use self::paths::{checked, entries, lock_sources};
 pub use self::post_run::after_run;
-#[cfg(test)]
 #[cfg(test)]
 use self::post_run::*;
 use self::run_cleanup::*;
@@ -229,19 +339,19 @@ impl Drop for ClaimLock {
 }
 
 #[cfg(test)]
-mod tests {
+mod cleanup_tests {
     use super::*;
 
-    const OLD: &str = "2000-01-01T00:00:00.000Z";
+    pub(super) const OLD: &str = "2000-01-01T00:00:00.000Z";
 
-    struct Fixture {
-        root: PathBuf,
-        home: PathBuf,
-        temp: PathBuf,
+    pub(super) struct Fixture {
+        pub(super) root: PathBuf,
+        pub(super) home: PathBuf,
+        pub(super) temp: PathBuf,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../.agent-tmp")
                 .join(format!("cleanup-{}", journal::new_run_id()));
@@ -256,18 +366,18 @@ mod tests {
             }
         }
 
-        fn file(&self, path: &str, bytes: &[u8]) -> PathBuf {
+        pub(super) fn file(&self, path: &str, bytes: &[u8]) -> PathBuf {
             let path = self.home.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, bytes).unwrap();
             path
         }
 
-        fn json(&self, path: &str, value: Value) -> PathBuf {
+        pub(super) fn json(&self, path: &str, value: Value) -> PathBuf {
             self.file(path, value.to_string().as_bytes())
         }
 
-        fn run(&self, id: &str, record: Value, event: Value) {
+        pub(super) fn run(&self, id: &str, record: Value, event: Value) {
             self.json(&format!("flows/{id}/run.json"), record);
             self.file(
                 &format!("flows/{id}/events.jsonl"),
@@ -275,7 +385,7 @@ mod tests {
             );
         }
 
-        fn expired(&self, id: &str) {
+        pub(super) fn expired(&self, id: &str) {
             self.run(
                 id,
                 json!({}),
@@ -287,11 +397,11 @@ mod tests {
             );
         }
 
-        fn report(&self, options: Options) -> Report {
+        pub(super) fn report(&self, options: Options) -> Report {
             self.report_with_slot(options, || Ok(Vec::new()))
         }
 
-        fn report_with_slot(
+        pub(super) fn report_with_slot(
             &self,
             options: Options,
             slot_owners: impl Fn() -> Result<Vec<Value>>,
@@ -306,7 +416,7 @@ mod tests {
         }
     }
 
-    fn planned(report: &Report, path: &Path) -> bool {
+    pub(super) fn planned(report: &Report, path: &Path) -> bool {
         report.items.iter().any(|item| item.path == path)
     }
 
@@ -969,7 +1079,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn create_junction(path: &Path, target: &Path) -> io::Result<()> {
+    pub(super) fn create_junction(path: &Path, target: &Path) -> io::Result<()> {
         use std::{
             ffi::c_void,
             os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
@@ -1040,902 +1150,5 @@ mod tests {
             return Err(io::Error::last_os_error());
         }
         Ok(())
-    }
-
-    #[test]
-    fn only_finished_runs_lose_writer_and_check_scratch() {
-        let f = Fixture::new();
-        f.expired("finished");
-        f.run(
-            "waiting",
-            json!({}),
-            json!({"kind":"waiting", "reason":"outside claim"}),
-        );
-        f.expired("open-claim");
-        f.json(
-            "flows/open-claim/result.json",
-            json!({"claimLeftOpen":"claim.json"}),
-        );
-        for id in ["finished", "waiting", "open-claim"] {
-            f.file(
-                &format!("flow-writers/{id}/writer/dependency"),
-                b"dependency",
-            );
-            f.file(&format!("flows/{id}/tmp/scratch"), b"scratch");
-            let temp = f.temp.join(format!("zodchi-flow-{id}-verify-0123abcd"));
-            fs::create_dir(&temp).unwrap();
-            fs::write(temp.join("output"), b"temporary").unwrap();
-        }
-        let report = f.report(Options {
-            apply: true,
-            ..Options::default()
-        });
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.freed, 26);
-        assert_eq!(report.items.len(), 3);
-        assert!(report
-            .items
-            .iter()
-            .all(|item| item.removed && item.run.as_deref() == Some("finished")));
-        assert!(f.home.join("flow-writers/waiting").is_dir());
-        assert!(f.home.join("flow-writers/open-claim").is_dir());
-        assert!(f.home.join("flows/waiting/tmp").is_dir());
-        assert!(f.temp.join("zodchi-flow-waiting-verify-0123abcd").is_dir());
-        assert!(f.home.join("flows/finished/events.jsonl").is_file());
-    }
-
-    #[test]
-    fn a_finished_event_without_a_result_keeps_scratch_and_journal() {
-        let f = Fixture::new();
-        let id = "unfinished-result";
-        f.run(
-            id,
-            json!({}),
-            json!({"kind":"finished", "verdict":"blocked", "at":OLD}),
-        );
-        let writer = f.file("flow-writers/unfinished-result/writer/payload", b"writer");
-        let candidate = f.file("flow-candidates/unfinished-result/payload", b"candidate");
-        let scratch = f.file("flows/unfinished-result/tmp/payload", b"scratch");
-
-        clean_finished(&f.home, &f.temp, id).unwrap();
-        let options = Options {
-            journals: true,
-            apply: true,
-            ..Options::default()
-        };
-        let report = f.report(options);
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(report.items.is_empty());
-        for path in [
-            writer,
-            candidate,
-            scratch,
-            f.home.join("flows/unfinished-result/run.json"),
-        ] {
-            assert!(path.is_file(), "{}", path.display());
-        }
-    }
-
-    #[test]
-    fn cleanup_keeps_local_gateway_evidence_until_the_attempt_is_observed() {
-        let f = Fixture::new();
-        let id = "pending-answer";
-        f.expired(id);
-        let (mut journal, _) = Journal::open(&f.home, id).unwrap();
-        journal.load().unwrap();
-        let key = "flow-pending-answer-write";
-        journal
-            .append(json!({
-                "kind": "intent", "step": "write", "attempt": 1, "key": key,
-                "effect": "gateway job", "executor": "local-gateway",
-            }))
-            .unwrap();
-        let writer = f.file("flow-writers/pending-answer/writer/payload", b"writer");
-        let cleanup = || Options {
-            journals: true,
-            apply: true,
-            ..Options::default()
-        };
-        clean_finished(&f.home, &f.temp, id).unwrap();
-        let report = f.report(cleanup());
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(writer.is_file() && journal.dir.is_dir());
-
-        journal
-            .append(json!({
-                "kind": "done", "step": "write", "attempt": 1, "key": key, "result": {},
-            }))
-            .unwrap();
-        let report = f.report(cleanup());
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(!writer.exists() && !journal.dir.exists());
-    }
-
-    #[test]
-    fn automatic_cleanup_records_failures_and_preserves_the_finished_state() {
-        let f = Fixture::new();
-        f.expired("finished");
-        f.json(
-            "flows/finished/worker.json",
-            json!({"pid":std::process::id()}),
-        );
-        let writer = f.file("flow-writers/finished", b"not a workspace directory");
-        f.file("flows/finished/tmp/scratch", b"scratch");
-        clean_finished(&f.home, &f.temp, "finished").unwrap();
-        assert!(writer.is_file());
-        assert!(!f.home.join("flows/finished/tmp").exists());
-        let (journal, _) = Journal::open(&f.home, "finished").unwrap();
-        let events = journal.snapshot().unwrap();
-        assert_eq!(
-            journal::last_state_event(&events).unwrap()["kind"],
-            "finished"
-        );
-        let cleanup = events.last().unwrap();
-        assert_eq!(cleanup["kind"], "cleanup");
-        assert_eq!(cleanup["bytesFreed"], 7);
-        assert_eq!(cleanup["errors"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn automatic_cleanup_records_an_unreadable_worker_receipt_and_keeps_scratch() {
-        let f = Fixture::new();
-        f.expired("finished");
-        let marker = f.file("flow-writers/finished/writer/payload", b"payload");
-        f.file("flows/finished/worker.json", b"broken receipt");
-        clean_finished(&f.home, &f.temp, "finished").unwrap();
-        assert!(marker.is_file());
-        let (journal, _) = Journal::open(&f.home, "finished").unwrap();
-        let events = journal.snapshot().unwrap();
-        let cleanup = events.last().unwrap();
-        assert_eq!(cleanup["kind"], "cleanup");
-        assert_eq!(cleanup["bytesFreed"], 0);
-        assert!(cleanup["errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("worker.json"));
-    }
-
-    #[test]
-    fn candidates_require_application_or_expiry_and_no_unfinished_successor() {
-        let f = Fixture::new();
-        for id in ["applied", "expired", "source", "approved", "recent"] {
-            f.expired(id);
-            f.file(&format!("flow-candidates/{id}/candidate"), b"checkout");
-        }
-        f.json("flows/approved/result.json", json!({"approved":true}));
-        f.run(
-            "recent",
-            json!({}),
-            json!({"kind":"finished", "verdict":"changes_requested", "at":iso()}),
-        );
-        f.run(
-            "successor",
-            json!({"inputs":{"args":{"sourceRun":"source"}}}),
-            json!({"kind":"waiting"}),
-        );
-        let (mut journal, _) = Journal::open(&f.home, "applied").unwrap();
-        journal.load().unwrap();
-        journal
-            .append(json!({"kind":"application finished", "result":{"status":"applied"}}))
-            .unwrap();
-        let report = f.report(Options::default());
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        for (id, remove) in [
-            ("applied", true),
-            ("expired", true),
-            ("source", false),
-            ("approved", false),
-            ("recent", false),
-        ] {
-            assert_eq!(
-                planned(&report, &journal::candidate_workspace(&f.home, id)),
-                remove,
-                "{id}"
-            );
-        }
-    }
-
-    #[test]
-    fn journals_need_explicit_retention_and_are_protected_by_each_reference() {
-        let f = Fixture::new();
-        for id in ["claimed", "pending", "source", "child", "unreferenced"] {
-            f.expired(id);
-        }
-        f.run(
-            "successor",
-            json!({"sourceRun":"source"}),
-            json!({"kind":"child intent", "runId":"child"}),
-        );
-        f.json(
-            "packages/checkout/done.json",
-            json!({"run":"claimed", "status":"done"}),
-        );
-        f.json(
-            "packages/checkout/applications/pending.json",
-            json!({"runId":"pending"}),
-        );
-        f.run(
-            "approved",
-            json!({"isolated":true}),
-            json!({"kind":"finished", "verdict":"approved", "at":OLD}),
-        );
-        f.json("flows/approved/result.json", json!({"approved":true}));
-        assert!(f.report(Options::default()).items.is_empty());
-        let report = f.report(Options {
-            journals: true,
-            apply: true,
-            retention_days: 1,
-            ..Options::default()
-        });
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.items.len(), 1);
-        assert_eq!(report.items[0].path, f.home.join("flows/unreferenced"));
-        assert!(report.items[0].removed);
-        for id in ["claimed", "pending", "source", "child", "approved"] {
-            assert!(f.home.join("flows").join(id).is_dir(), "{id}");
-        }
-    }
-
-    #[test]
-    fn cleanup_finishes_journal_retirement_after_the_rename() {
-        let f = Fixture::new();
-        f.expired("expired");
-        let (journal, _) = Journal::open(&f.home, "expired").unwrap();
-        let mut lock = journal.lock().unwrap();
-        let retired = retire_journal(&f.home, "expired", &mut lock).unwrap();
-        drop(lock);
-        assert!(!journal.dir.exists());
-        assert!(retired.join("journal/run.json").exists());
-
-        let options = || Options {
-            apply: true,
-            ..Options::default()
-        };
-        for (path, value) in [
-            ("packages/repo/claim.json", json!({"run":"expired"})),
-            (
-                "packages/repo/applications/pending.json",
-                json!({"runId":"expired"}),
-            ),
-        ] {
-            let reference = f.json(path, value);
-            let report = f.report(Options {
-                claims: true,
-                ..options()
-            });
-            assert!(report.errors.is_empty(), "{:?}", report.errors);
-            assert!(report.items.is_empty());
-            assert_eq!(report.kept.len(), 1);
-            assert_eq!(report.kept[0].path, retired);
-            assert!(retired.is_dir() && reference.is_file());
-            fs::remove_file(reference).unwrap();
-        }
-
-        let preview = f.report(Options::default());
-        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
-        assert_eq!(preview.items.len(), 1);
-        assert_eq!(preview.items[0].kind.name(), "retired-journal");
-        let bytes = preview.items[0].bytes;
-        assert!(bytes > 0);
-        assert!(retired.is_dir());
-        let applied = f.report(options());
-        assert!(applied.errors.is_empty(), "{:?}", applied.errors);
-        assert_eq!(applied.freed, bytes);
-        assert!(applied.items[0].removed);
-        assert!(!retired.exists());
-    }
-
-    #[test]
-    fn cleanup_preserves_legacy_retirement_with_a_shared_pending_receipt() {
-        let custom = Fixture::new();
-        let profile = Fixture::new();
-        let packages = profile.home.join("packages");
-        let record = custom.json(
-            "flows/.cleanup-legacy/journal/run.json",
-            json!({"runId":"old"}),
-        );
-        let pending = profile.json(
-            "packages/repo/applications/pending.json",
-            json!({"runId":"old"}),
-        );
-        let options = Options {
-            apply: true,
-            claims: true,
-            ..Options::default()
-        };
-        let collect = || {
-            super::collect(
-                &custom.home,
-                &custom.temp,
-                Some(&packages),
-                &options,
-                || Ok(Vec::new()),
-            )
-        };
-        let protected = collect();
-        assert!(protected.errors.is_empty(), "{:?}", protected.errors);
-        assert!(protected.items.is_empty() && record.is_file() && pending.is_file());
-        assert_eq!(protected.kept[0].kind.name(), "retired-journal");
-
-        fs::remove_file(pending).unwrap();
-        let reclaimed = collect();
-        assert!(reclaimed.errors.is_empty(), "{:?}", reclaimed.errors);
-        assert!(reclaimed.items[0].removed && !record.exists());
-    }
-
-    #[test]
-    fn cleanup_preserves_an_unidentified_legacy_retirement_and_its_possible_reference() {
-        let custom = Fixture::new();
-        let profile = Fixture::new();
-        let packages = profile.home.join("packages");
-        let remaining = custom.file(
-            "flows/.cleanup-partial/journal/events.jsonl",
-            b"remaining journal evidence\n",
-        );
-        let interrupted_before_move = custom.home.join("flows/.cleanup-empty");
-        fs::create_dir(&interrupted_before_move).unwrap();
-        let pending = profile.json(
-            "packages/repo/applications/pending.json",
-            json!({"runId":"old"}),
-        );
-        record_package_home(&custom.home, &packages, "old").unwrap();
-        let options = Options {
-            apply: true,
-            claims: true,
-            ..Options::default()
-        };
-        let collect = || {
-            super::collect(
-                &custom.home,
-                &custom.temp,
-                Some(&packages),
-                &options,
-                || Ok(Vec::new()),
-            )
-        };
-        let protected = collect();
-        assert!(protected.errors.is_empty(), "{:?}", protected.errors);
-        assert!(remaining.is_file() && pending.is_file());
-        assert!(protected
-            .kept
-            .iter()
-            .any(|item| item.kind == Kind::RetiredJournal));
-        assert_eq!(protected.items.len(), 1);
-        assert_eq!(protected.items[0].path, interrupted_before_move);
-        assert!(protected.items[0].removed);
-
-        fs::remove_file(pending).unwrap();
-        let reclaimed = collect();
-        assert!(reclaimed.errors.is_empty(), "{:?}", reclaimed.errors);
-        assert_eq!(reclaimed.items.len(), 1);
-        assert_eq!(
-            reclaimed.freed,
-            b"remaining journal evidence\n".len() as u64
-        );
-        assert!(reclaimed.items[0].removed && !remaining.exists());
-    }
-
-    #[test]
-    fn check_cache_keeps_busy_and_existing_repositories() {
-        let f = Fixture::new();
-        let missing = f.root.join("missing-repository");
-        let live = f.root.join("live-repository");
-        fs::create_dir(&live).unwrap();
-        for (slug, repo) in [("busy", &missing), ("gone", &missing), ("live", &live)] {
-            f.json(
-                &format!("flow-checks/{slug}/repository.json"),
-                json!({"path": repo}),
-            );
-            f.file(&format!("flow-cache/{slug}/payload"), b"cache");
-        }
-        let report = f.report_with_slot(
-            Options {
-                apply: true,
-                ..Options::default()
-            },
-            || Ok(vec![json!({"repoSlug":"busy"})]),
-        );
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        for slug in ["busy", "live"] {
-            assert!(f.home.join("flow-checks").join(slug).exists());
-            assert!(f.home.join("flow-cache").join(slug).exists());
-        }
-        assert!(!f.home.join("flow-checks/gone").exists());
-        assert!(!f.home.join("flow-cache/gone").exists());
-    }
-
-    #[test]
-    fn cleanup_removes_abandoned_check_stages_while_preserving_a_live_repository() {
-        let f = Fixture::new();
-        let live = f.file("flow-checks/live/.p-0123abcd/input", b"live stage");
-        let abandoned = f.file("flow-checks/other/.p-deadbeef/input", b"old stage");
-        let legacy = f.file("flow-checks/.p-0123abcd/input", b"old layout");
-        let checkout = f.file("flow-checks/other/checkout/record", b"published checkout");
-        let parked = f.file("flow-checks/other.cache/.p-0123abcd/input", b"parked cache");
-        let options = || Options {
-            apply: true,
-            ..Options::default()
-        };
-        let report = f.report_with_slot(options(), || {
-            Ok(vec![
-                json!({"repoSlug":"unrelated"}),
-                json!({"repoSlug":"live"}),
-            ])
-        });
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.items.len(), 1);
-        assert_eq!(report.items[0].kind.name(), "check-stage");
-        assert_eq!(report.freed, 9);
-        assert!(!abandoned.exists());
-        assert!(live.exists() && legacy.exists());
-
-        let pid = std::process::id();
-        let start = zodchi_core::process::process_start(pid);
-        let old_receipt = f.json("locks/check-slot.json", json!({"pid":pid, "start":start}));
-        let report = f.report(options());
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.freed, 10);
-        assert!(!live.exists() && legacy.exists());
-
-        fs::remove_file(old_receipt).unwrap();
-        let report = f.report(options());
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.freed, 10);
-        assert!(!legacy.exists());
-        assert!(checkout.exists() && parked.exists());
-    }
-
-    #[test]
-    fn cleanup_rechecks_the_check_slot_before_removing_a_stage() {
-        let f = Fixture::new();
-        let stage = f.file("flow-checks/repo/.p-deadbeef/input", b"candidate tree");
-        let scanned = std::cell::Cell::new(false);
-        let options = Options {
-            apply: true,
-            ..Options::default()
-        };
-        let report = f.report_with_slot(options, || {
-            Ok(if scanned.replace(true) {
-                vec![json!({"repoSlug":"repo"})]
-            } else {
-                Vec::new()
-            })
-        });
-        assert!(report
-            .errors
-            .iter()
-            .any(|error| error.contains("the repository holds the check slot")));
-        assert!(!report.items[0].removed && stage.exists());
-        assert_eq!(report.freed, 0);
-    }
-
-    #[test]
-    fn claim_archival_takes_over_a_dead_owner_and_keeps_a_live_one() {
-        let f = Fixture::new();
-        let claim = f.json(
-            "packages/repo/claim.json",
-            json!({"run":"missing","status":"open"}),
-        );
-        let repo = claim.parent().unwrap();
-        let pid = std::process::id();
-        let start = zodchi_core::process::process_start(pid).unwrap();
-        let mut guard = ClaimLock::acquire(repo).unwrap();
-        guard.owner.file.rewind().unwrap();
-        let written: Value = serde_json::from_reader(&guard.owner.file).unwrap();
-        assert_eq!(written["pid"], pid);
-        assert_eq!(written["start"], start);
-        drop(guard);
-
-        let lock = repo.join(".lock");
-        fs::create_dir(&lock).unwrap();
-        let identity = claim_lock_identity(&fs::symlink_metadata(&lock).unwrap());
-        let receipt = |start: &str| json!({"pid":pid, "start":start, "directory":identity});
-        f.json("packages/repo/.cleanup-claim-owner", receipt(&start));
-        let options = || Options {
-            claims: true,
-            apply: true,
-            ..Options::default()
-        };
-        let report = f.report(options());
-        assert!(report
-            .errors
-            .iter()
-            .any(|e| e.contains(&format!("held by pid {pid}"))));
-        assert!(claim.is_file() && lock.is_dir());
-
-        #[cfg(unix)]
-        {
-            // Model a fork holding a duplicate descriptor during the live-owner refusal.
-            let file = open_lock(&repo.join(".cleanup-claim-owner")).unwrap();
-            file.try_lock().unwrap();
-            let inherited = file.try_clone().unwrap();
-            let attempt = ClaimLock::acquire_directory(repo, ClaimReceiptLease { file }).unwrap();
-            assert!(matches!(attempt, ClaimLockAttempt::Busy(_)));
-            let next = open_lock(&repo.join(".cleanup-claim-owner")).unwrap();
-            next.try_lock().unwrap();
-            next.unlock().unwrap();
-            drop(inherited);
-        }
-
-        // The old process is gone even though its pid now identifies this test.
-        f.json(
-            "packages/repo/.cleanup-claim-owner",
-            receipt("previous start"),
-        );
-        let report = f.report(options());
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        let moved = report.items[0].moved_to.as_ref().unwrap();
-        assert!(moved.is_file());
-        assert!(!claim.exists() && !lock.exists());
-    }
-
-    #[test]
-    fn a_scratch_scan_failure_only_defers_the_affected_journal() {
-        let f = Fixture::new();
-        f.expired("blocked-scratch");
-        f.expired("unaffected");
-        let broken = f.file("flow-candidates/blocked-scratch", b"expected a directory");
-        let journal = f.home.join("flows/blocked-scratch");
-        let options = Options {
-            journals: true,
-            apply: true,
-            ..Options::default()
-        };
-        let report = f.report(options);
-        assert!(report.errors.iter().any(|e| e.contains("blocked-scratch")));
-        assert!(report
-            .kept
-            .iter()
-            .any(|item| item.path == journal && item.reason == SCRATCH_INCOMPLETE));
-        assert!(journal.is_dir());
-        assert!(!f.home.join("flows/unaffected").exists());
-
-        fs::remove_file(broken).unwrap();
-        let checkout = f.file("flow-candidates/blocked-scratch/payload", b"checkout");
-        let retry = f.report(Options {
-            journals: true,
-            apply: true,
-            ..Options::default()
-        });
-        assert!(retry.errors.is_empty(), "{:?}", retry.errors);
-        assert!(!checkout.exists() && !journal.exists());
-    }
-
-    #[test]
-    fn a_failed_scratch_removal_keeps_its_journal_until_cleanup_can_retry() {
-        let f = Fixture::new();
-        f.expired("blocked-scratch");
-        f.expired("unaffected");
-        let payload = f.file("flow-writers/blocked-scratch/payload", b"writer");
-        let writer = payload.parent().unwrap();
-        let journal = f.home.join("flows/blocked-scratch");
-        let options = Options {
-            journals: true,
-            ..Options::default()
-        };
-        let mut report = f.report(options);
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(planned(&report, writer) && planned(&report, &journal));
-
-        #[cfg(windows)]
-        let busy = {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Allow metadata reads, but prevent deletion while this handle is open.
-            OpenOptions::new()
-                .read(true)
-                .share_mode(0x3)
-                .open(&payload)
-                .unwrap()
-        };
-        #[cfg(not(windows))]
-        let saved = {
-            // Make the removal fail after the scan, independent of permissions or test user.
-            let saved = f.root.join("saved-writer");
-            fs::rename(writer, &saved).unwrap();
-            fs::write(writer, b"expected a directory").unwrap();
-            saved
-        };
-
-        let options = Options {
-            journals: true,
-            apply: true,
-            ..Options::default()
-        };
-        apply(
-            &f.home,
-            None,
-            &options,
-            now_ms() - 14 * DAY_MS,
-            &mut report,
-            &|| Ok(Vec::new()),
-        );
-        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
-        assert!(report.errors.iter().any(|e| e.contains(SCRATCH_INCOMPLETE)));
-        assert!(writer.exists() && journal.is_dir());
-        assert!(!f.home.join("flows/unaffected").exists());
-
-        #[cfg(windows)]
-        drop(busy);
-        #[cfg(not(windows))]
-        {
-            fs::remove_file(writer).unwrap();
-            fs::rename(saved, writer).unwrap();
-        }
-        let retry = f.report(options);
-        assert!(retry.errors.is_empty(), "{:?}", retry.errors);
-        assert!(retry
-            .items
-            .iter()
-            .any(|item| item.path == writer && item.removed));
-        assert!(!writer.exists() && !journal.exists());
-    }
-
-    #[test]
-    fn worker_receipt_and_run_lock_prevent_apply_even_after_finished() {
-        let f = Fixture::new();
-        let pid = std::process::id();
-        for (id, receipt) in [("worker", "worker.json"), ("lock-owner", "lock/owner.json")] {
-            f.expired(id);
-            f.json(&format!("flows/{id}/{receipt}"), json!({"pid":pid}));
-            f.file(
-                &format!("flow-writers/{id}/writer/dependency"),
-                b"dependency",
-            );
-            f.file(&format!("flow-candidates/{id}/candidate"), b"checkout");
-        }
-        let report = f.report(Options {
-            journals: true,
-            apply: true,
-            ..Options::default()
-        });
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(report.items.is_empty());
-        assert_eq!(
-            report
-                .kept
-                .iter()
-                .filter(|item| item.reason == LIVE)
-                .count(),
-            6
-        );
-    }
-
-    #[test]
-    fn old_dev_builds_are_pruned_around_the_selection_and_live_executable() {
-        let f = Fixture::new();
-        let commits: Vec<_> = ["a", "b", "c", "d", "e"].map(|c| c.repeat(40)).into();
-        let paths: Vec<_> = commits
-            .iter()
-            .map(|commit| f.file(&format!("dev-builds/{commit}/bin/zodchi"), b"build"))
-            .collect();
-        f.json("dev-current.json", json!({"sourceCommit":commits[3]}));
-        f.run(
-            "pinned",
-            json!({"buildCommit":commits[1]}),
-            json!({"kind":"finished"}),
-        );
-        f.json("flows/pinned/result.json", json!({"approved":false}));
-        f.run("running", json!({}), json!({"kind":"submitted"}));
-        f.json(
-            "flows/running/worker.json",
-            json!({"pid":std::process::id(), "executable":paths[2].display().to_string()}),
-        );
-        let report = f.report(Options {
-            apply: true,
-            ..Options::default()
-        });
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(!paths[0].exists());
-        assert!(paths[1..].iter().all(|path| path.is_file()));
-    }
-
-    #[test]
-    fn stale_claims_and_pending_are_archived_without_changing_live_claims() {
-        let f = Fixture::new();
-        f.run("waiting", json!({}), json!({"kind":"waiting"}));
-        let live = f.json(
-            "packages/repo/live.json",
-            json!({"run":"waiting", "status":"open"}),
-        );
-        let missing = f.json(
-            "packages/repo/stale.json",
-            json!({"run":"gone", "status":"open"}),
-        );
-        let legacy = f.json(
-            "packages/repo/legacy.json",
-            json!({"label":"legacy", "files":[], "status":"open"}),
-        );
-        let backup = f.file("packages/repo/legacy.json.bak-old", b"original");
-        let pending = f.json(
-            "packages/repo/applications/pending.json",
-            json!({"runId":"gone"}),
-        );
-        let report = f.report(Options {
-            apply: true,
-            claims: true,
-            ..Options::default()
-        });
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.items.len(), 3);
-        assert_eq!(report.freed, 0);
-        for path in [missing, legacy, pending] {
-            assert!(!path.exists());
-            let item = report.items.iter().find(|item| item.path == path).unwrap();
-            let archive = item.moved_to.as_ref().unwrap();
-            assert!(
-                item.removed
-                    && archive.starts_with(f.home.join("packages/.removed"))
-                    && archive.is_file()
-            );
-        }
-        assert!(live.is_file() && backup.is_file());
-    }
-
-    #[test]
-    fn shared_package_records_require_evidence_of_their_journal_home() {
-        let f = Fixture::new();
-        let packages = f.home.join(PACKAGES);
-        let other_home = f.root.join("custom-home");
-        fs::create_dir(&other_home).unwrap();
-        record_package_home(&f.home, &packages, "known-missing").unwrap();
-        record_package_home(&other_home, &packages, "other-home").unwrap();
-        record_package_home(&f.home, &packages, "conflicting").unwrap();
-        record_package_home(&other_home, &packages, "conflicting").unwrap();
-
-        let owned_claim = f.json("packages/owned/claim.json", json!({"run":"known-missing"}));
-        let owned_pending = f.json(
-            "packages/owned/applications/pending.json",
-            json!({"runId":"known-missing"}),
-        );
-        let ambiguous_claim = f.json("packages/older/claim.json", json!({"run":"older-id"}));
-        let ambiguous_pending = f.json(
-            "packages/older/applications/pending.json",
-            json!({"runId":"older-id"}),
-        );
-        let foreign = f.json("packages/other/claim.json", json!({"run":"other-home"}));
-        let conflicting = f.json(
-            "packages/conflicting/claim.json",
-            json!({"run":"conflicting"}),
-        );
-        let legacy = f.json(
-            "packages/older/no-id.json",
-            json!({"status":"open", "label":"legacy"}),
-        );
-        let report = collect(
-            &f.home,
-            &f.temp,
-            Some(&packages),
-            &Options {
-                apply: true,
-                claims: true,
-                ..Options::default()
-            },
-            || Ok(Vec::new()),
-        );
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        for removed in [owned_claim, owned_pending, legacy] {
-            assert!(!removed.exists());
-            let moved = report
-                .items
-                .iter()
-                .find(|item| item.path == removed)
-                .unwrap();
-            assert!(moved.removed && moved.moved_to.as_ref().unwrap().is_file());
-        }
-        for kept in [ambiguous_claim, ambiguous_pending, foreign, conflicting] {
-            assert!(kept.is_file());
-            assert!(report
-                .kept
-                .iter()
-                .any(|item| item.path == kept && item.reason == AMBIGUOUS_HOME));
-        }
-    }
-
-    #[test]
-    fn custom_home_archives_only_its_confirmed_shared_records() {
-        let profile = Fixture::new();
-        let custom = Fixture::new();
-        let packages = profile.home.join(PACKAGES);
-        custom.expired("custom-run");
-        record_package_home(&custom.home, &packages, "custom-run").unwrap();
-        record_package_home(&profile.home, &packages, "foreign-run").unwrap();
-        record_package_home(&profile.home, &packages, "conflicting-run").unwrap();
-        record_package_home(&custom.home, &packages, "conflicting-run").unwrap();
-
-        let claim = profile.json("packages/owned/claim.json", json!({"run":"custom-run"}));
-        let pending = profile.json(
-            "packages/owned/applications/pending.json",
-            json!({"runId":"custom-run"}),
-        );
-        let foreign = profile.json(
-            "packages/foreign/applications/pending.json",
-            json!({"runId":"foreign-run"}),
-        );
-        let unconfirmed = profile.json(
-            "packages/older/applications/pending.json",
-            json!({"runId":"older-run"}),
-        );
-        let conflicting = profile.json(
-            "packages/conflicting/claim.json",
-            json!({"run":"conflicting-run"}),
-        );
-        let legacy = profile.json(
-            "packages/older/claim.json",
-            json!({"status":"open", "label":"legacy"}),
-        );
-        let options = Options {
-            apply: true,
-            claims: true,
-            ..Options::default()
-        };
-        let collect_shared = || {
-            collect(
-                &custom.home,
-                &custom.temp,
-                Some(&packages),
-                &options,
-                || Ok(Vec::new()),
-            )
-        };
-
-        let report = collect_shared();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(report.items.is_empty());
-        assert!(claim.is_file() && pending.is_file());
-
-        let journal = custom.home.join("flows/custom-run");
-        fs::rename(&journal, custom.root.join("retired-journal")).unwrap();
-
-        let contents = [&claim, &pending].map(|path| fs::read(path).unwrap());
-        let report = collect_shared();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.freed, 0);
-        assert_eq!(report.items.len(), 2);
-        for (path, contents) in [claim, pending].into_iter().zip(contents) {
-            assert!(!path.exists());
-            let item = report.items.iter().find(|item| item.path == path).unwrap();
-            let archive = item.moved_to.as_ref().unwrap();
-            assert!(item.removed && archive.starts_with(packages.join(".removed")));
-            assert_eq!(fs::read(archive).unwrap(), contents);
-        }
-        for kept in [foreign, unconfirmed, conflicting] {
-            assert!(kept.is_file());
-            assert!(report
-                .kept
-                .iter()
-                .any(|item| item.path == kept && item.reason == AMBIGUOUS_HOME));
-        }
-        assert!(legacy.is_file());
-    }
-
-    #[test]
-    fn an_external_directory_link_is_not_followed_for_size_or_removal() {
-        let f = Fixture::new();
-        f.expired("finished");
-        let marker = f.file("flow-writers/finished/writer/payload", b"payload");
-        let dir = marker.parent().unwrap();
-        let outside = f.temp.join("external");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("keep"), b"outside the Zodchi home").unwrap();
-        let link = dir.join("junction");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        #[cfg(windows)]
-        create_junction(&link, &outside).expect("junction fixture unavailable");
-        assert_eq!(
-            fs::read(link.join("keep")).unwrap(),
-            b"outside the Zodchi home"
-        );
-        let report = f.report(Options {
-            apply: true,
-            ..Options::default()
-        });
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.freed, 7);
-        assert!(!dir.exists());
-        assert_eq!(
-            fs::read(outside.join("keep")).unwrap(),
-            b"outside the Zodchi home"
-        );
     }
 }

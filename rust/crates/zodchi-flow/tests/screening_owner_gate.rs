@@ -1038,3 +1038,87 @@ fn batches_allow_and_revise_in_one_run_without_disclosing_the_lines() {
     assert!(!contains_text(&json!(events), &first));
     assert!(!contains_text(&json!(events), &second));
 }
+
+#[test]
+fn base_withholding_reaches_review_and_modified_line_requires_choice() {
+    for modify_hidden in [false, true] {
+        let f = Fixture::new();
+        let name = ["to", "ken"].concat();
+        let value = ["fixture", "R4s5T6u7V8w9"].concat();
+        let original = format!("const {name} = \"{value}\";");
+        let base = format!("{original}\nexport const value = 1;\n");
+        fs::write(f.repo.join("value.mjs"), &base).unwrap();
+        f.git(&["add", "value.mjs"]);
+        f.git(&["commit", "-qm", "Update fixture base"]);
+        let replacement = ["fixture", "Z9y8X7w6V5u4"].concat();
+        let proposed = if modify_hidden {
+            format!("const {name} = \"{replacement}\";\nexport const value = 1;\n")
+        } else {
+            format!("{original}\nexport const value = 2;\n")
+        };
+        let blob = Git::new(&f.repo).blob_of(base.as_bytes()).unwrap();
+        f.answer("write", patch(&blob, &proposed));
+        let args = f.root.join("args.json");
+        fs::write(
+            &args,
+            json!({"label":"base-screening", "repo":f.repo,
+            "brief":f.root.join("brief.md"), "mode":"expert", "isolated":true,
+            "files":["value.mjs"], "allowInputLines":["value.mjs:1"],
+            "checks":["echo fixture"], "verify":[]})
+            .to_string(),
+        )
+        .unwrap();
+        let result = f.flow(
+            &["code-package", "--args", args.to_str().unwrap()],
+            if modify_hidden { 2 } else { 0 },
+        );
+        let id = result["runId"].as_str().unwrap();
+        let events = f.events(id);
+        assert!(events.iter().any(|event| event["kind"] == "privacy"
+            && event["action"] == "base line withheld"
+            && event["file"] == "value.mjs"
+            && event["line"] == 1
+            && event["actor"] == "program"));
+        if modify_hidden {
+            assert!(events
+                .iter()
+                .any(|event| event["reason"] == "candidate privacy choice"));
+        } else {
+            assert_eq!(result["approved"], true);
+            assert!(!events
+                .iter()
+                .any(|event| event["reason"] == "candidate privacy choice"));
+            let request = f.request(id, "review 1");
+            assert!(contains_text(&request, "[withheld line 1 "));
+            assert!(!contains_text(&request, &original));
+        }
+    }
+}
+
+#[test]
+fn deleted_comment_with_header_prefix_is_withheld_in_diff() {
+    let f = Fixture::new();
+    let name = ["to", "ken"].concat();
+    let value = ["fixture", "A1b2C3d4E5f6"].concat();
+    let original = format!("-- {name} = {value}");
+    let base = format!("{original}\nexport const value = 1;\n");
+    fs::write(f.repo.join("value.mjs"), &base).unwrap();
+    f.git(&["add", "value.mjs"]);
+    f.git(&["commit", "-qm", "Add fixture"]);
+    let blob = Git::new(&f.repo).blob_of(base.as_bytes()).unwrap();
+    f.answer("write", patch(&blob, "export const value = 2;\n"));
+    let args = f.root.join("args.json");
+    fs::write(
+        &args,
+        json!({"label":"deleted-screening", "repo":f.repo,
+        "brief":f.root.join("brief.md"), "mode":"expert", "isolated":true,
+        "files":["value.mjs"], "allowInputLines":["value.mjs:1"],
+        "checks":["echo fixture"], "verify":[]})
+        .to_string(),
+    )
+    .unwrap();
+    let result = f.flow(&["code-package", "--args", args.to_str().unwrap()], 0);
+    let request = f.request(result["runId"].as_str().unwrap(), "review 1");
+    assert!(contains_text(&request, "[withheld line 1 "));
+    assert!(!contains_text(&request, &original));
+}
