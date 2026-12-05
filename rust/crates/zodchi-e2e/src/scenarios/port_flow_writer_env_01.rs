@@ -270,7 +270,10 @@ fn run(w: &mut World, exe: &Path, observations: &mut Observations) -> io::Result
     let writers = w.zhome.join("flow-writers").join(&run_id);
     let prepared = events.iter().any(|row| row["kind"] == "writer prepared");
     let exists = writers.try_exists()?;
-    let cleanup = events.iter().find(|row| row["kind"] == "cleanup");
+    // Other cleanup records (such as temp leftovers) precede the workspace removal.
+    let cleanup = events
+        .iter()
+        .find(|row| row["kind"] == "cleanup" && row.get("items").is_some());
     observe(
         w,
         observations,

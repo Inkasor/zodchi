@@ -268,11 +268,11 @@ pub fn flow_review_check_records(bin: &Path, out: &Path, scratch: Option<&Path>)
         );
         w.assertion(
             "Git sees the candidate index and tree".into(),
-            commands[0]["output"] == git_output,
+            excerpt(&commands[0]) == git_output,
         )?;
         w.assertion(
             "the receipt names verify and preserves its output".into(),
-            commands[1]["command"] == "node smoke.mjs" && commands[1]["output"] == "smoke 4",
+            commands[1]["command"] == "node smoke.mjs" && excerpt(&commands[1]) == "smoke 4",
         )?;
         let sanitized = commands[2]["output"].as_str().unwrap_or_default();
         w.assertion(
@@ -301,4 +301,14 @@ pub fn flow_review_check_records(bin: &Path, out: &Path, scratch: Option<&Path>)
             String::from_utf8_lossy(&file) == neighbor,
         )
     })
+}
+
+/// A receipt's output excerpt without its log header line and trailing newline.
+fn excerpt(command: &Value) -> &str {
+    let output = command["output"].as_str().unwrap_or_default();
+    output
+        .strip_prefix("[log sha256: ")
+        .and_then(|rest| rest.split_once("]\n"))
+        .map_or(output, |(_, body)| body)
+        .trim_end_matches('\n')
 }

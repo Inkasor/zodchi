@@ -409,8 +409,9 @@ test("full CI shards run the complete union once and keep browser shards first",
   assert.deepEqual(actual.sort(), expected.sort());
   for (const { kind, names, out } of calls) {
     if (kind !== "node") continue;
-    const shard = shardDirs.indexOf(out);
-    assert.notEqual(shard, -1);
+    // Windows runners give the temp folder a short 8.3 name; compare resolved paths.
+    const shard = shardDirs.findIndex(dir => fs.realpathSync.native(dir) === fs.realpathSync.native(out));
+    assert.notEqual(shard, -1, `${out} is one of the shard folders`);
     assert.ok(names.every(name => /browser|acceptance/.test(name) === (shard < 2)));
   }
   const rustShards = shardDirs.filter(dir => fs.existsSync(path.join(dir, "rust", `${retired}.json`)));

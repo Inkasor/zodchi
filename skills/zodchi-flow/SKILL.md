@@ -42,3 +42,11 @@ Show the recorded question and copy the run's offered reply form; do not assume 
 ## Report
 
 For an error, state the problem and the exact next supported command using available context; do not invent flags. For a known run, `zodchi flow status <run-id>` may be appropriate. For the final result, use `zodchi flow status <run-id> --handoff --text` and briefly report the verdict, selected and actually answering models distinctly when shown, checks, application state and open decisions. Use detailed status for receipts, logs and artifacts. Apply an approved isolated package with `zodchi flow apply <run-id>` only when the task calls for it; inspect the recorded application state.
+
+## Reference
+
+Details: [Flow guide](https://github.com/Inkasor/zodchi/blob/main/docs/flow.md). Save the run ID and follow the wait instructions. Once a run ID exists, wait or check status on that run instead of starting another package. In Claude Code the wait is one background tool call; in Codex, Repeat on timeout (exit 3).
+
+- Start any workflow: `zodchi flow <workflow> --args "<args-file>" --detach`
+- Answer: `zodchi flow reply <run-id> --file "<answer-file>"`; approve paths: `zodchi flow reply <run-id> --allow-files "<paths.json>"`
+- Rerun a step after the owner's decision: `zodchi flow <workflow> --resume <run-id> --rerun "<step>"`

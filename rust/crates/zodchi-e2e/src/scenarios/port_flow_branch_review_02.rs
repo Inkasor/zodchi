@@ -310,7 +310,10 @@ pub fn flow_branch_review_omit_data(
             .map(|(data, _)| data)
             .ok_or_else(|| invalid("missing verification attachment in review prompt"))?;
         let review_evidence: Value = serde_json::from_str(evidence)?;
-        let output = review_evidence["commands"][2]["output"].as_str();
+        // The excerpt starts with its log header line; the command's own output follows.
+        let output = review_evidence["commands"][2]["output"]
+            .as_str()
+            .map(|text| text.split_once("]\n").map_or(text, |(_, body)| body));
         observe(w, observations, "pinnedCommitCheckOutput", json!(output));
         check(
             w,
