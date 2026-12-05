@@ -595,7 +595,7 @@ mod temp_batch_tests {
         let temp = PathBuf::from(first);
         assert_eq!(
             temp.parent(),
-            Some(checkout.parent().unwrap().join("tmp").as_path())
+            Some(RoundTemp::temp_root(&checkout).as_path())
         );
         assert!(!temp.exists());
         assert!(!system_marker.exists());

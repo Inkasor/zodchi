@@ -790,8 +790,18 @@ impl RoundTemp {
         format!("check-temp-{}-{attempt}.json", sha256_hex(step))
     }
 
+    // Keep the round Temp path short: test fixtures nest Git repositories in it, and Windows
+    // Git fails past 260 characters. Check workspaces under `<home>/flow-checks/<key>` use
+    // `<home>/t/<6 hex of the workspace path>`; other layouts use `<workspace>/t`.
     pub(super) fn temp_root(root: &Path) -> PathBuf {
-        root.parent().unwrap_or(root).join("tmp")
+        let workspace = root.parent().unwrap_or(root);
+        match workspace.parent() {
+            Some(group) if group.file_name().is_some_and(|name| name == "flow-checks") => {
+                let key = sha256_hex(workspace.to_string_lossy().as_bytes());
+                group.parent().unwrap_or(group).join("t").join(&key[..6])
+            }
+            _ => workspace.join("t"),
+        }
     }
 
     pub(super) fn sweep(checkout: &Path) {
@@ -885,7 +895,7 @@ impl RoundTemp {
         }
         ensure_ordinary_dirs(parent, &root)?;
         Self::sweep(checkout);
-        let path = root.join(format!(".zt-{pid}-{:016x}", rand::random::<u64>()));
+        let path = root.join(format!(".zt-{:06x}", rand::random::<u32>() & 0xff_ffff));
         let record = Self::record_name(step, attempt);
         journal.write_value(
             &record,
@@ -909,7 +919,12 @@ impl RoundTemp {
             .or_else(|| journal.last("check temp created", step, attempt))?;
         let path = PathBuf::from(created["path"].as_str()?);
         let root = path.parent()?;
-        if root.file_name()? != "tmp"
+        if !(root.file_name()? == "t"
+            || root
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "t")
+            || root.file_name()? == "tmp")
             || checkout.is_some_and(|checkout| Self::temp_root(checkout) != root)
             || !path.file_name()?.to_str()?.starts_with(".zt-")
         {
