@@ -36,7 +36,9 @@ fails reports it as unavailable. Use a displayed run ID with `status` for journa
 
 The same `zodchi flow code-package --args <file>` run starts three ways, and all three reach the same engine, journal
 and result. The shared skill directs agents to `zodchi flow guide --repo <directory>` and the selected workflow's
-help. Agents preview the package, start it with `--detach`, keep the returned run ID, and wait for the outcome.
+help. Agents preview the package and start it with `--detach`. In Claude Code, the plugin monitor delivers questions,
+stops and finishes to the originating conversation without a wait. In Codex Desktop, use `--detach --notify-origin`.
+Other detached runs can use `flow wait`. A detached start returns promptly even when its output is piped.
 Use `zodchi flow status <run-id> --handoff --text` to report the outcome and detailed status to inspect receipts.
 Resume an interrupted run with its recorded ID.
 
@@ -54,10 +56,13 @@ Run `zodchi flow code-package --help` for the brief template (`briefTemplate`), 
 and commands. Include the review boundary from the template and put the brief and args in the project's ignored
 `.agent-tmp/` directory.
 
-Set `reviewRepair` to `true` to allow an eligible reviewer to propose edits for the checked candidate. Flow applies
+Reviewer repair is experimental and off by default in 1.0.11. Set `args.reviewRepair` to `true` to allow an eligible reviewer to propose edits for the checked candidate. Flow applies
 an admitted repair, runs the repair checks and asks `repairConfirmer` to assess that exact checked result. Configure
 `models.repairConfirmer` with a model independent of the reviewer; a missing, unavailable or identical confirmer is
 refused at start. Omitted, null and false keep the ordinary review path. A completed run reuses its saved evidence.
+
+Flow retries a timed-out check once and answers reviewer evidence gaps it can resolve from its own evidence;
+unresolved decisions still go to the owner.
 
 From anywhere, with the repository named in the args:
 
@@ -231,6 +236,10 @@ reply command flags, not answer-file fields.
 
 ### Withheld review lines
 
+Lines matching the private-word list are withheld from review: base lines are replaced with placeholders, while
+added lines require an owner decision. `zodchi flow status <run-id> --operator` reports the number of base lines
+withheld. Check logs reach review as excerpts, and long logs are compacted.
+
 Code-package can stop at candidate privacy choice before review when a checked candidate contains withheld lines
 written by the package. The question names each location, reason and opaque digest without showing its contents.
 To approve selected entries, put `allow` on the first line and repeat `line: <file>:<line>:<digest>` for the exact
@@ -255,7 +264,11 @@ to the next job. After a timed-out turn has stopped, the next job inspects the s
 A question or continuation limit leaves the run waiting. Flow compares the files with the original snapshot, applies changes via
 the usual blob and scope checks, and performs verification before an independent review. Changes outside the claim
 pause before application. The owner can ask the writer to continue in the same workspace within scope.
-Adding paths requires a new package with those paths declared, or an explicit approval of the proposed paths for the same run:
+The writer can return a structured `scopeRequest` for another path. Flow automatically claims and journals an
+unclaimed, non-protected path for an eligible change kind in the same Cargo crate, or the same parent directory
+outside crates; the Cargo lockfile is also eligible. The total diff must stay within 1,000 lines. Eligible kinds are
+module declaration, test registration, sibling test, Cargo lockfile and caller. Other requests, including protected
+test and check files, go to the owner with the failed rule. An explicit approval is also available for the same run:
 `zodchi flow reply <run-id> --allow-files <file.json>`. The file is an array of the proposed relative paths.
 On resume, Flow checks the added paths for conflicting claims and drift before applying the recorded result.
 The agent writer requires the local gateway. Either chat client can start it.
@@ -386,6 +399,9 @@ check profile or an explicit `--bin-dir` from temporary copies so its detached w
 artifacts available to Cargo.
 
 ### Applying a private candidate
+
+Use `zodchi flow integrate` or `zodchi flow land` to queue approved packages onto a branch. Interrupted application
+can be reconciled using the recorded application plan.
 
 Use `"isolated": true` to keep the target work tree, index and branch out of writing and review. The result
 identifies the cumulative candidate commit and its tree. Rejected candidates and candidates with failed checks
