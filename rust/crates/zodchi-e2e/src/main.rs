@@ -809,6 +809,11 @@ const SCENARIOS: &[(&str, Handler)] = &[
 
 fn main() {
     let mut args = env::args().skip(1).peekable();
+    if !env::args().skip(1).any(|arg| arg == "--list") {
+        if let Err(error) = harness::expire_failed_worlds(&env::temp_dir()) {
+            eprintln!("could not expire failed worlds: {error}");
+        }
+    }
     if args.peek().map(String::as_str) == Some("--ordinary-scratch-owner") {
         let names: Vec<String> = args.skip(1).collect();
         let valid = !names.is_empty()
@@ -881,6 +886,7 @@ fn main() {
         Handler::Plain(run) => run(&bin, &out, scratch.as_deref()),
         Handler::Mutable(run) => run(&bin, &out, mutation.as_deref(), scratch.as_deref()),
     };
+    harness::finish_owned_world(result.is_ok());
     if let Err(e) = result {
         eprintln!("{e}");
         process::exit(if startup_blocked(&e) { 2 } else { 1 });

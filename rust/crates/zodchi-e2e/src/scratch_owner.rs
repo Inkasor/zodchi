@@ -47,29 +47,61 @@ impl ScratchOwner {
         &self.root
     }
 
-    fn finish(self, completed: &[usize]) -> io::Result<()> {
-        let mut seen = vec![false; self.names.len()];
-        for &index in completed {
-            if index >= seen.len() || seen[index] {
-                return Err(io::Error::other("invalid native scratch completion"));
+    fn finish(self, completed: &[i64]) -> io::Result<()> {
+        let invalid = || io::Error::other("invalid native scratch completion");
+        let mut outcomes = vec![None; self.names.len()];
+        for &outcome in completed {
+            let index = if outcome < 0 { -(outcome + 1) } else { outcome };
+            let slot = usize::try_from(index)
+                .ok()
+                .and_then(|index| outcomes.get_mut(index))
+                .ok_or_else(invalid)?;
+            if slot.replace(outcome >= 0).is_some() {
+                return Err(invalid());
             }
-            seen[index] = true;
         }
-        if completed.is_empty() {
-            return Ok(());
-        }
-        if completed.len() == self.names.len() {
+        if outcomes.iter().all(|outcome| *outcome == Some(true)) {
             return self.remove_owned(&self.root);
         }
-        for &index in completed {
-            self.remove_owned(&self.root.join(&self.names[index]))?;
+        let mut errors = Vec::new();
+        let mut can_mark_owner = true;
+        for (name, outcome) in self.names.iter().zip(outcomes) {
+            if let Err(error) = self.check_root() {
+                errors.push(error.to_string());
+                can_mark_owner = false;
+                break;
+            }
+            let target = self.root.join(name);
+            let result = match outcome {
+                Some(true) => self.remove_owned(&target),
+                Some(false) => crate::harness::mark_failed_world(&target),
+                None => fs::create_dir_all(&target),
+            };
+            if let Err(error) = result {
+                errors.push(format!("{name}: {error}"));
+                if outcome.is_none() {
+                    can_mark_owner = false;
+                }
+            }
         }
-        Ok(())
+        if can_mark_owner {
+            let result = self
+                .check_root()
+                .and_then(|()| fs::write(self.root.join(".zodchi-owner"), b"native scratch\n"));
+            if let Err(error) = result {
+                errors.push(error.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("\n")))
+        }
     }
 
     fn check_root(&self) -> io::Result<()> {
         let changed = || io::Error::other("native scratch root changed");
-        let current = fs::symlink_metadata(&self.root).map_err(|_| changed())?;
+        let current = fs::symlink_metadata(&self.root)?;
         if !current.is_dir() || current.file_type().is_symlink() {
             return Err(changed());
         }
@@ -93,28 +125,24 @@ impl ScratchOwner {
     }
 
     fn remove_owned(&self, target: &Path) -> io::Result<()> {
-        #[cfg(not(windows))]
-        {
-            self.check_root()?;
-            fs::remove_dir_all(target)
-        }
-        #[cfg(windows)]
-        {
-            for attempt in 0..=5 {
-                self.check_root()?;
-                match fs::remove_dir_all(target) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
-                        if attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) {
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                            continue;
-                        }
-                        return Err(e);
-                    }
-                }
+        for attempt in 0..=5 {
+            match self.check_root() {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
             }
-            unreachable!()
+            match crate::harness::remove_with_retry(target) {
+                Err(error)
+                    if cfg!(windows)
+                        && attempt < 5
+                        && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                result => return result,
+            }
         }
+        unreachable!()
     }
 }
 
@@ -140,9 +168,27 @@ pub(crate) fn serve(
     {
         return Err(invalid());
     }
-    let completed: Vec<usize> =
+    let completed: Vec<i64> =
         serde_json::from_slice(&request[..request.len() - 1]).map_err(|_| invalid())?;
     owner.finish(&completed)
+}
+
+#[test]
+fn cleanup_error_still_finishes_later_outcomes() -> io::Result<()> {
+    let names = ["busy", "failed", "passed"].map(String::from);
+    let owner = ScratchOwner::allocate(&std::env::temp_dir(), &names)?;
+    let root = owner.root().to_owned();
+    for name in &names {
+        fs::create_dir(root.join(name))?;
+    }
+    // A directory occupying the record path makes the first removal fail on every platform.
+    fs::create_dir(root.join(".zodchi-delete-busy"))?;
+    let error = owner.finish(&[0, -2, 2]).unwrap_err();
+    assert!(error.to_string().contains("busy"));
+    assert!(root.join("busy").is_dir());
+    assert!(root.join("failed").join(".zodchi-e2e-failed").is_file());
+    assert!(!root.join("passed").exists());
+    fs::remove_dir_all(root)
 }
 
 #[cfg(test)]
