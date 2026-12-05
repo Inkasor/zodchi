@@ -121,7 +121,7 @@ fn committed_consumers_survive_deduplication_and_fallback_is_bounded() {
     let commands = strings(&plan["commands"]);
     assert_eq!(commands.len(), 2);
     assert!(commands[0].starts_with("cargo test --locked "));
-    assert!(commands[0].ends_with("-p zodchi-flow --all-targets"));
+    assert!(commands[0].ends_with("-p zodchi-flow --lib"));
     assert_eq!(
         commands[1],
         format!("{LAUNCH} flow-package-budget flow-workflow-help")
