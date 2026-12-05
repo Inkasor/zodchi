@@ -308,6 +308,35 @@ impl Scenario {
             .filter(|row| row.get("via").is_none())
             .count()
     }
+
+    /// The most frequent Git commands started in this scenario, for a budget failure message.
+    pub(crate) fn git_start_summary(&self) -> String {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for row in rows(&self.root.join("git-trace.jsonl")) {
+            if row.get("via").is_none() {
+                let words = row["git"].as_array().map_or_else(
+                    || row["git"].to_string(),
+                    |args| {
+                        args.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|arg| !arg.starts_with('-') && !arg.contains('='))
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    },
+                );
+                *counts.entry(words).or_default() += 1;
+            }
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        counts
+            .iter()
+            .take(15)
+            .map(|(command, count)| format!("{count} {command}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 fn rows(path: &Path) -> Vec<Value> {

@@ -720,7 +720,8 @@ impl Run {
                 None,
             );
         }
-        let protected = self.out.contains_key("protectedChanged");
+        let protected = self.out.contains_key("protectedChanged")
+            || super::auto_scope::only_protected(&self.args, paths);
         let reason = self
             .out
             .remove("scopeReason")
@@ -936,8 +937,12 @@ impl Run {
         self.check_tests_first_patch(step, p)?;
         self.check_tests_first_preview(step, p)?;
         self.owns(step)?;
-        // Outside the claim: refused, or the claim is extended under its lock before anything is written.
-        let outside = patch::outside(p, &self.claimed);
+        // Outside the claim (less dropped edits): refused, or the claim is extended under its lock first.
+        let dropped = self.dropped_paths(step, round);
+        let outside: Vec<String> = patch::outside(p, &self.claimed)
+            .into_iter()
+            .filter(|path| !self.scope_allows(&dropped, path))
+            .collect();
         let mut added = Vec::new();
         if let Some(folder) = outside
             .iter()
@@ -1003,17 +1008,6 @@ impl Run {
             self.claimed.extend(outside.iter().cloned());
             added = outside;
         }
-        let dropped: Vec<String> = self
-            .journal
-            .events()
-            .iter()
-            .filter(|event| {
-                event["kind"] == "protected dropped"
-                    && event["step"] == step
-                    && event["round"] == round
-            })
-            .flat_map(|event| strings(&event["paths"]))
-            .collect();
         let mut retained = p.clone();
         retained.changes.retain(|change| {
             !self.scope_allows(&dropped, &change.path)

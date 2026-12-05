@@ -134,7 +134,8 @@ fn expert_round_is_journaled_and_approves_once() {
     let starts = f.git_starts();
     assert!(
         starts <= 248,
-        "the engine started Git {starts} times; the budget is 248"
+        "the engine started Git {starts} times; the budget is 248; most frequent: {}",
+        f.git_start_summary()
     );
 }
 

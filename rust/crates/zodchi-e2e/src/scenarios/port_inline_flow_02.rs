@@ -96,21 +96,27 @@ pub fn flow_protected_worktree(bin: &Path, out: &Path, scratch: Option<&Path>) -
         fs::write(f.repo.join(CHECK), REPLACEMENT_CHECK)?;
         let (code, resumed) = f.resume(w, exe, &run_id, &[])?;
         let resumed = resumed.unwrap_or(Value::Null);
+        // A protected file outside the write claim never enters the candidate tree: the checks
+        // judge the original test, and the owner's edit stays in the work tree, uncommitted.
+        let round = &resumed["rounds"][0];
         w.assertion(
-            "stopped with the edited test, though the patch did not touch it".into(),
-            code == 2
-                && resumed["stoppedAt"] == "protected checks changed at checks 1"
-                && resumed["protectedChanged"] == json!([CHECK]),
+            "the unclaimed edited test stays out of the checked and committed tree".into(),
+            code == 0
+                && resumed["approved"] == json!(true)
+                && round["checks"]["ok"] == json!(true)
+                && round["commit"]["files"] == json!([MATH]),
         )?;
-        // Preserve the original assertion's JSON truthiness check.
-        let no_verification = match &resumed["verification"] {
-            Value::Null | Value::Bool(false) => true,
-            Value::Number(n) => n.as_f64() == Some(0.0),
-            Value::String(s) => s.is_empty(),
-            _ => false,
-        };
-        w.assertion("no check ran on the edited test".into(), no_verification)?;
-        no_commit_or_review(w, observations, &f, "AfterResume")
+        w.assertion(
+            "the owner's edit of the test is left in the work tree".into(),
+            fs::read_to_string(f.repo.join(CHECK))? == REPLACEMENT_CHECK,
+        )?;
+        observe(
+            w,
+            observations,
+            "commitsAfterResume",
+            json!(f.commits()?.len()),
+        );
+        Ok(())
     })
 }
 

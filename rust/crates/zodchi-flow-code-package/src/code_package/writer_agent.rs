@@ -777,7 +777,7 @@ impl Run {
                         let approved = rr_writer_approved(&self.journal, binding);
                         self.rr_writer_evidence(&turn, approved)?
                     } else {
-                        self.approved_paths(round)
+                        self.agent_scope_approval(&apply_step, round)
                     };
                     let mut scope = self.claimed.clone();
                     let dirty = self.infra(&turn, Git::new(&root).dirty())?;
@@ -1194,7 +1194,7 @@ impl Run {
                     let approved = rr_writer_approved(&self.journal, binding);
                     self.rr_writer_evidence(&turn, approved)?
                 } else {
-                    self.approved_paths(round)
+                    self.agent_scope_approval(&apply_step, round)
                 };
                 let mut paths = self.claimed.clone();
                 paths.extend(outside.into_iter().filter(|path| {

@@ -285,3 +285,39 @@ impl Run {
         Ok(true)
     }
 }
+
+/// A scope request made only of protected check files is a protected change: the owner allows
+/// or drops it, rather than extending the claim.
+pub(super) fn only_protected(args: &Args, paths: &[String]) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|path| {
+            args::is_protected(args, path)
+                && !args.allow_check_changes.contains(&path.to_lowercase())
+        })
+}
+
+impl Run {
+    /// Paths of protected edits the owner dropped at this apply step and round.
+    pub(super) fn dropped_paths(&self, step: &str, round: u32) -> Vec<String> {
+        self.journal
+            .events()
+            .iter()
+            .filter(|event| {
+                event["kind"] == "protected dropped"
+                    && event["step"] == step
+                    && event["round"] == round
+            })
+            .flat_map(|event| strings(&event["paths"]))
+            .collect()
+    }
+}
+
+impl Run {
+    /// Paths an agent writer's workspace may show beyond the claim: approved paths, and edits
+    /// the owner dropped, which the apply step removes from the patch instead of asking again.
+    pub(super) fn agent_scope_approval(&self, apply_step: &str, round: u32) -> Vec<String> {
+        let mut paths = self.approved_paths(round);
+        paths.extend(self.dropped_paths(apply_step, round));
+        paths
+    }
+}
