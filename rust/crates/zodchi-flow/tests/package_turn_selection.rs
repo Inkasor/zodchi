@@ -161,7 +161,7 @@ fn committed_consumers_survive_deduplication_and_fallback_is_bounded() {
         .checks;
     assert_eq!(
         checks[0].cmd,
-        "cargo clippy --locked --manifest-path rust/Cargo.toml -p zodchi-flow -p zodchi-flow-code-package --all-targets -- -D warnings"
+        "cargo clippy --locked --manifest-path rust/Cargo.toml -p zodchi-flow-code-package --all-targets -- -D warnings"
     );
     assert_eq!(checks[0].timeout_sec, 600);
 
