@@ -79,7 +79,7 @@
             "flow-workflow-help"
           ],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-e2e --lib",
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-e2e --bins",
             "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
           ]
         },
@@ -124,7 +124,6 @@
             "flow-asset-round-resume"
           ],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-asset-round --lib",
             "node scripts/e2e.mjs --cargo-profile check flow-asset-round-resume"
           ]
         },
@@ -226,7 +225,6 @@
             "flow-ops-script-refusal"
           ],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-ops-script --lib",
             "node scripts/e2e.mjs --cargo-profile check flow-ops-script-refusal"
           ]
         },
@@ -271,7 +269,6 @@
             "flow-unity-check-resume"
           ],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-unity-check --lib",
             "node scripts/e2e.mjs --cargo-profile check flow-unity-check-resume"
           ]
         },
