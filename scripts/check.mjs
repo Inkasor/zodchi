@@ -363,7 +363,19 @@ if (fs.existsSync(policyFile)) {
     ...(policy.levels?.package || []),
   ].filter(cmd => typeof cmd === "string").map(parseCargoTest).filter(Boolean);
   const workspaceManifest = path.join(ROOT, "rust", "Cargo.toml");
-  const workspace = commands.some(cmd => cmd.manifest) ? readCargoWorkspace(workspaceManifest) : null;
+  const release = policy.levels?.release;
+  const workflowPath = path.resolve(ROOT, release?.github?.workflowPath || ".github/workflows/ci.yml");
+  let ciWorkspaceCoverage = false;
+  if (release?.run === "ci" && fs.existsSync(workflowPath)) {
+    const workflow = fs.readFileSync(workflowPath, "utf8");
+    ciWorkspaceCoverage = workflow.split(/\r?\n/).some(line => {
+      const command = line.trim().replace(/^-\s+/, "").replace(/^run:\s*/, "");
+      return /^cargo\s+test\s/.test(command) &&
+        /\s--workspace(?:\s|$)/.test(command) &&
+        /\s--manifest-path\s+rust\/Cargo\.toml(?:\s|$)/.test(command);
+    });
+  }
+  const workspace = ciWorkspaceCoverage || commands.some(cmd => cmd.manifest) ? readCargoWorkspace(workspaceManifest) : null;
   const validCommands = commands.filter(({ manifest }) =>
     !manifest || (workspace && (manifest === workspace.root || workspace.members.has(manifest))));
   const runsTarget = (selection, packageName, target, memberManifest) => {
@@ -419,7 +431,7 @@ if (fs.existsSync(policyFile)) {
     }
     const memberManifest = fs.realpathSync.native(manifest);
     for (const [target, file] of targets) {
-      if (name && !validCommands.some(cmd => runsTarget(cmd, name, target, memberManifest))) bad(file, "Cargo integration target has no verification command that runs it");
+      if (name && !(ciWorkspaceCoverage && workspace?.members.has(memberManifest)) && !validCommands.some(cmd => runsTarget(cmd, name, target, memberManifest))) bad(file, "Cargo integration target has no verification command that runs it");
     }
   }
 }

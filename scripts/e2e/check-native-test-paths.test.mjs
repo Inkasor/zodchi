@@ -26,6 +26,26 @@ function write(root, parts, text) {
   fs.writeFileSync(file, text, "utf8");
 }
 
+for (const [label, workflow, excluded, expected] of [
+  ["standalone command in a run block", '      - run: >-\n          cargo test --workspace --manifest-path rust/Cargo.toml\n\n          echo done\n', false, 0],
+  ["aligned sequence", '    - run: cargo test --workspace --manifest-path rust/Cargo.toml\n', false, 0],
+  ["excluded crate", '      - run: cargo test --workspace --locked --manifest-path rust/Cargo.toml\n', true, 1],
+]) {
+  test(`release coverage respects ${label}`, (t) => {
+    const root = fixture(t);
+    write(root, ["rust", "Cargo.toml"], excluded
+      ? '[workspace]\nmembers = []\nexclude = ["crates/fixture"]\n'
+      : '[workspace]\nmembers = ["crates/fixture"]\n');
+    write(root, ["rust", "crates", "fixture", "Cargo.toml"], '[package]\nname = "fixture"\nversion = "0.0.0"\n');
+    write(root, integration, "#[test]\nfn example() {}\n");
+    write(root, [".zodchi", "verify.json"], json({ levels: { release: { run: "ci" } } }));
+    write(root, [".github", "workflows", "ci.yml"], `jobs:\n  test:\n    steps:\n${workflow}`);
+    const result = check(root);
+    assert.equal(result.status, expected, result.stdout + result.stderr);
+    if (expected) assert.match(result.stderr, /Cargo integration target has no verification command that runs it/);
+  });
+}
+
 function invoke(root, program, args) {
   const result = spawnSync(program, args, {
     cwd: root, encoding: "utf8", timeout: 5000, windowsHide: true,
@@ -219,6 +239,7 @@ test("missing or invalid baseline fails closed and refresh cannot seed it", (t) 
 
 test("the static check requires a policy command that runs each Cargo integration target", (t) => {
   const root = fixture(t);
+  write(root, ["rust", "Cargo.toml"], '[workspace]\nmembers = ["crates/fixture"]\n');
   write(root, ["rust", "crates", "fixture", "Cargo.toml"], '[package]\nname = "fixture"\nversion = "0.0.0"\nedition = "2021"\n');
   write(root, integration, "#[test]\nfn example() {}\n");
   write(root, ["rust", "crates", "fixture", "tests", "support", "helpers.rs"], "// shared module\n");
@@ -234,7 +255,11 @@ test("the static check requires a policy command that runs each Cargo integratio
     assert.equal(result.status, 1, cmd + "\n" + result.stdout + result.stderr);
     assert.ok(result.stderr.includes(id(integration)), result.stderr);
   }
-  for (const cmd of ["cargo test -p fixture --test lanes", "cargo test -p fixture --all-targets"]) {
+  for (const cmd of [
+    "cargo test -p fixture --test lanes",
+    "cargo test -p fixture --all-targets",
+    "cargo test --manifest-path rust/Cargo.toml -p fixture --test lanes",
+  ]) {
     policy(cmd);
     const result = check(root);
     assert.equal(result.status, 0, cmd + "\n" + result.stdout + result.stderr);
@@ -321,5 +346,24 @@ for (const [packageHeader, testHeader] of [
     const result = check(root);
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.ok(result.stderr.includes(id(custom)), result.stderr);
+  });
+}
+
+for (const [run, workflow, expected] of [
+  ["ci", "cargo test --workspace --locked --manifest-path rust/Cargo.toml", 0],
+  ["ci", "cargo check --workspace --manifest-path rust/Cargo.toml", 1],
+  ["ci", "|\n          cargo check", 1],
+  ["local", "cargo test --workspace --locked --manifest-path rust/Cargo.toml", 1],
+]) {
+  test(`release coverage: ${run}, ${workflow}`, (t) => {
+    const root = fixture(t);
+    write(root, ["rust", "Cargo.toml"], '[workspace]\nmembers = ["crates/fixture"]\n');
+    write(root, ["rust", "crates", "fixture", "Cargo.toml"], '[package]\nname = "fixture"\nversion = "0.0.0"\n');
+    write(root, integration, "#[test]\nfn example() {}\n");
+    write(root, [".zodchi", "verify.json"], json({ levels: { release: { run } } }));
+    write(root, [".github", "workflows", "ci.yml"], `jobs:\n  test:\n    steps:\n      - run: ${workflow}\n`);
+    const result = check(root);
+    assert.equal(result.status, expected, result.stdout + result.stderr);
+    if (expected) assert.match(result.stderr, /Cargo integration target has no verification command that runs it/);
   });
 }
