@@ -111,6 +111,9 @@ fn command(repo: &Path, program: &Path) -> Command {
         "ProgramFiles",
         "ProgramFiles(x86)",
         "ProgramW6432",
+        // MSVC tool discovery reads the Visual Studio instances under ProgramData; without it rustc
+        // falls back to the first `link` on PATH (Git for Windows ships a coreutils one).
+        "ProgramData",
         "RUSTUP_HOME",
         "RUSTUP_TOOLCHAIN",
         "CARGO_HOME",

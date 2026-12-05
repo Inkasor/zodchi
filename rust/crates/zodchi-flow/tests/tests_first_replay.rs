@@ -195,6 +195,7 @@ fn start_with_cut(f: &Scenario, raw: &Value, point: &str) -> String {
         "ProgramFiles",
         "ProgramFiles(x86)",
         "ProgramW6432",
+        "ProgramData",
         "RUSTUP_HOME",
         "RUSTUP_TOOLCHAIN",
         "CARGO_HOME",
