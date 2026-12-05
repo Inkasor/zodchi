@@ -75,6 +75,7 @@ impl CheckBatch<'_> {
         bound.create_env_cache(&env)?;
         let id = format!("{:032x}", rand::random::<u128>());
         let cargo = (!CargoTarget::explicit(&env)).then(|| CargoTarget::new(bound.cache()));
+        RoundTemp::sweep(&bound.checkout_parent().join("checkout"));
         let checkout = bound.checkout_persistent_admitted(
             &plan.project().cache,
             cargo.as_ref(),
@@ -94,16 +95,23 @@ impl CheckBatch<'_> {
         formatter: &TimedCheck,
     ) -> Result<Value> {
         let bound = lane.bound.bind_slot(&lane.slot, None)?;
+        let checkout = bound.checkout_parent().join("checkout");
+        if let Some(prior) = journal.events().iter().rev().find(|row| {
+            row["step"] == child_step
+                && matches!(row["kind"].as_str(), Some("check started" | "check ended"))
+        }) {
+            let attempt = prior["attempt"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok());
+            if let Some(attempt) = attempt {
+                RoundTemp::reconcile(&checkout, journal, child_step, attempt);
+            }
+            return fail("project.formatter outcome unknown or evidence inconsistent");
+        }
         let id = lane.prefix_workspace_id.as_deref().ok_or_else(|| {
             GatewayError("project.formatter outcome unknown or evidence inconsistent".into())
         })?;
         if !bound.resume_checkout(id, self.tree)? {
-            return fail("project.formatter outcome unknown or evidence inconsistent");
-        }
-        if journal.events().iter().any(|row| {
-            row["step"] == child_step
-                && matches!(row["kind"].as_str(), Some("check started" | "check ended"))
-        }) {
             return fail("project.formatter outcome unknown or evidence inconsistent");
         }
         let mut env = bound.bind_check_environment(plan)?;
@@ -111,16 +119,17 @@ impl CheckBatch<'_> {
             CargoTarget::new(bound.cache()).bind(&mut env)?;
         }
         bound.create_env_cache(&env)?;
+        fs::create_dir_all(self.logs)?;
+        let descendant = lane.slot.descendant_dir(bound.check_root())?.to_path_buf();
+        let temp = RoundTemp::for_attempt(&checkout, journal, child_step, self.attempt)?;
+        temp.bind(&mut env);
         let environment = CommandEnvironment {
             repo: self.environment.repo,
             extra: Some(&env),
         };
-        fs::create_dir_all(self.logs)?;
         let log = command_log(self.logs, "project.formatter", 1);
-        let checkout = bound.checkout_parent().join("checkout");
-        let descendant = lane.slot.descendant_dir(bound.check_root())?.to_path_buf();
         let mut event = json!({ "step": child_step, "round": self.round, "attempt": self.attempt, "tree": self.tree, "commandIndex": 1 });
-        let (exit, timed_out) = super::super::runner::run_one(
+        let outcome = super::super::runner::run_one(
             &find_bash(),
             &formatter.cmd,
             &checkout,
@@ -129,7 +138,9 @@ impl CheckBatch<'_> {
             &environment,
             Some(&descendant),
             |pid, job| lane.slot.record_start(journal, event.clone(), pid, job),
-        )?;
+        );
+        temp.finish(journal, child_step, self.attempt);
+        let (exit, timed_out) = outcome?;
         let pid = exit.pid.ok_or_else(|| {
             GatewayError("project.formatter outcome unknown or evidence inconsistent".into())
         })?;
@@ -209,7 +220,16 @@ impl CheckBatch<'_> {
         let policy = policy_digest.map(|digest| self.candidate_policy(&groups, selected, digest));
         let mut evidence = match self.recover_inner(journal, &groups, selected) {
             Ok(evidence) => evidence,
-            Err(reason) => return Ok((CheckOutcome::Unknown(reason), None)),
+            Err(reason) => {
+                let bound = lane.bound.bind_slot(&lane.slot, None)?;
+                RoundTemp::reconcile(
+                    &bound.checkout_parent().join("checkout"),
+                    journal,
+                    self.step,
+                    self.attempt,
+                );
+                return Ok((CheckOutcome::Unknown(reason), None));
+            }
         };
         let bound = lane.bound.bind_slot(&lane.slot, None)?;
         let places = [
@@ -279,6 +299,8 @@ impl CheckBatch<'_> {
                 } else {
                     CheckoutRound::New
                 };
+                RoundTemp::reconcile(&checkout, journal, self.step, self.attempt);
+                RoundTemp::sweep(&checkout);
                 bound.checkout_persistent_admitted(
                     &plan.project().cache,
                     cargo.as_ref(),
@@ -306,6 +328,7 @@ impl CheckBatch<'_> {
                 selected,
                 &mut evidence,
                 false,
+                None,
             )?;
             // A completed round settles the target whether its checks passed or failed: Cargo keeps
             // fingerprints per artifact and the next checkout fences every changed source. Only an
@@ -321,6 +344,7 @@ impl CheckBatch<'_> {
                 let _ = journal.write_value("check-workspace-usage-note.json", &note);
             }
         }
+        RoundTemp::reconcile(&checkout, journal, self.step, self.attempt);
         lane.slot.annotate_damage(&mut evidence);
         lane.slot.release_and_sweep_selected(journal, paths, None);
         Ok((CheckOutcome::Finished { checkout, evidence }, Some(places)))
@@ -359,6 +383,13 @@ impl CheckBatch<'_> {
             RecordedAttempt::Absent
         ) || previously_recorded
         {
+            let bound = paths.bind_slot(&slot, None)?;
+            RoundTemp::reconcile(
+                &bound.checkout_parent().join("checkout"),
+                journal,
+                self.step,
+                self.attempt,
+            );
             return fail("tests-first: preparation outcome unknown");
         }
         let bound = paths.bind_slot(&slot, None)?;
@@ -377,6 +408,7 @@ impl CheckBatch<'_> {
         let id =
             self.append_round_intent(journal, workspace_lane, None, None, None, cargo.is_some())?;
         let workspace = json!({ "id": id, "tree": self.tree });
+        RoundTemp::sweep(&bound.checkout_parent().join("checkout"));
         let checkout = bound.checkout_persistent_admitted(
             &[],
             cargo.as_ref(),
@@ -404,6 +436,7 @@ impl CheckBatch<'_> {
             &[],
             &mut evidence,
             false,
+            None,
         )?;
         if let Err(error) = slot.record_settled_use(&bound, None) {
             let note = json!({ "step": self.step, "attempt": self.attempt, "workspaceLane": workspace_lane, "error": error.to_string() });
@@ -856,7 +889,15 @@ impl CheckBatch<'_> {
         };
         let mut evidence = match recovered {
             Ok(evidence) => evidence,
-            Err(reason) => return Ok((CheckOutcome::Unknown(reason), None)),
+            Err(reason) => {
+                RoundTemp::reconcile(
+                    &bound.checkout_parent().join("checkout"),
+                    journal,
+                    self.step,
+                    self.attempt,
+                );
+                return Ok((CheckOutcome::Unknown(reason), None));
+            }
         };
         let places = [
             bound.checkout_parent().to_path_buf(),
@@ -1018,6 +1059,8 @@ impl CheckBatch<'_> {
                 target.bind(&mut bound_env)?;
             }
             if !resuming {
+                RoundTemp::reconcile(&checkout, journal, self.step, self.attempt);
+                RoundTemp::sweep(&checkout);
                 bound.checkout_persistent_admitted(
                     cache,
                     cargo.as_ref(),
@@ -1031,28 +1074,37 @@ impl CheckBatch<'_> {
                 extra: Some(&bound_env),
             };
             if let Some((_, origin_rows)) = &origin {
-                loop {
-                    let (recovered, pending) =
-                        match self.retry_recover(journal, &groups, selected, origin_rows) {
-                            Ok(value) => value,
-                            Err(reason) => return Ok((CheckOutcome::Unknown(reason), None)),
-                        };
-                    evidence = recovered;
-                    if !pending {
-                        break;
+                let temp = RoundTemp::for_attempt(&checkout, journal, self.step, self.attempt)?;
+                let outcome = (|| -> Result<Option<String>> {
+                    loop {
+                        let (recovered, pending) =
+                            match self.retry_recover(journal, &groups, selected, origin_rows) {
+                                Ok(value) => value,
+                                Err(reason) => return Ok(Some(reason)),
+                            };
+                        evidence = recovered;
+                        if !pending {
+                            break;
+                        }
+                        self.run_pending(
+                            &mut slot,
+                            journal,
+                            &checkout,
+                            bound.check_root(),
+                            &environment,
+                            budget,
+                            &groups,
+                            selected,
+                            &mut evidence,
+                            true,
+                            Some(&temp),
+                        )?;
                     }
-                    self.run_pending(
-                        &mut slot,
-                        journal,
-                        &checkout,
-                        bound.check_root(),
-                        &environment,
-                        budget,
-                        &groups,
-                        selected,
-                        &mut evidence,
-                        true,
-                    )?;
+                    Ok(None)
+                })();
+                temp.finish(journal, self.step, self.attempt);
+                if let Some(reason) = outcome? {
+                    return Ok((CheckOutcome::Unknown(reason), None));
                 }
             } else {
                 self.run_pending(
@@ -1066,6 +1118,7 @@ impl CheckBatch<'_> {
                     selected,
                     &mut evidence,
                     false,
+                    None,
                 )?;
             }
             let durable = (if let Some((_, origin_rows)) = &origin {
@@ -1088,6 +1141,7 @@ impl CheckBatch<'_> {
                 let _ = journal.write_value("check-workspace-usage-note.json", &note);
             }
         }
+        RoundTemp::reconcile(&checkout, journal, self.step, self.attempt);
         if retry.is_none() {
             slot.annotate_damage(&mut evidence);
         }

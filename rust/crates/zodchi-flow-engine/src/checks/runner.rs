@@ -2,6 +2,8 @@ mod cpu_budget;
 #[cfg(test)]
 mod cpu_budget_tests;
 mod rust_test;
+#[cfg(test)]
+mod temp_tests;
 
 use super::workspace::BoundStorage;
 use super::*;
@@ -56,14 +58,17 @@ impl CheckSlot {
             .as_deref()
             .map(|root| self.descendant_dir(root).map(Path::to_path_buf))
             .transpose()?;
+        let temp = RoundTemp::for_attempt(cwd, journal, step, attempt)?;
+        let mut extra = prepared.extra.clone();
+        temp.bind(&mut extra);
         let environment = CommandEnvironment {
             repo: None,
-            extra: Some(&prepared.extra),
+            extra: Some(&extra),
         };
         let mut on = |phase: Phase, pid: u32, job: Option<&str>| {
             self.record(journal, step, attempt, phase, pid, job)
         };
-        Ok(run_commands_with_descendant(
+        let result = run_commands_with_descendant(
             &plan.setup,
             plan.setup_source,
             cwd,
@@ -74,7 +79,10 @@ impl CheckSlot {
             prepared.cpu_budget,
             true,
             &mut on,
-        ))
+        );
+        drop(on);
+        temp.finish(journal, step, attempt);
+        Ok(result)
     }
 }
 
@@ -309,6 +317,17 @@ pub fn reap_unended(journal: &mut crate::journal::Journal) -> Result<()> {
         .collect();
     for event in open {
         let state = settle_process(&event, event["step"].as_str().unwrap_or("?"))?;
+        if let (Some(step), Some(attempt)) = (
+            event["step"].as_str(),
+            event["attempt"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+        ) {
+            // Some callers stop immediately after reaping an ambiguous child.
+            if let Some(temp) = RoundTemp::recorded(None, journal, step, attempt) {
+                temp.finish(journal, step, attempt);
+            }
+        }
         journal.append(json!({ "kind": "check ended", "step": event["step"], "attempt": event["attempt"], "pid": event["pid"], "reaped": state }))?;
     }
     Ok(())
@@ -759,4 +778,375 @@ fn run_commands_with_descendant(
 
 pub(super) fn command_log(logs: &Path, source: &str, number: usize) -> PathBuf {
     logs.join(format!("{}-{number}.log", source.replace(['.', ' '], "-")))
+}
+
+/// A short-lived directory owned by the process running a check round.
+pub(super) struct RoundTemp {
+    path: PathBuf,
+}
+
+impl RoundTemp {
+    fn record_name(step: &str, attempt: u32) -> String {
+        format!("check-temp-{}-{attempt}.json", sha256_hex(step))
+    }
+
+    pub(super) fn temp_root(root: &Path) -> PathBuf {
+        root.parent().unwrap_or(root).join("tmp")
+    }
+
+    pub(super) fn sweep(checkout: &Path) {
+        let root = Self::temp_root(checkout);
+        let parent = root.parent().expect("check workspace");
+        if !fs::symlink_metadata(parent).is_ok_and(|meta| ordinary_directory(&meta))
+            || !fs::symlink_metadata(&root).is_ok_and(|meta| ordinary_directory(&meta))
+        {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if ordinary_directory(&meta) {
+                let owner_file = Self::owner_path(&path);
+                let owner = read_stored(&owner_file).unwrap_or(Value::Null);
+                if owner["start"].is_string() && journal::live_pid(&owner).is_some() {
+                    continue;
+                }
+                if Self::finish_stale(checkout, &path, &owner).is_none()
+                    && remove_entry(&path).is_ok()
+                {
+                    let _ = fs::remove_file(owner_file);
+                }
+            } else if meta.is_file() && path.extension().is_some_and(|ext| ext == "owner") {
+                // A cut can leave just the sidecar, before mkdir or after removal.
+                let folder = path.with_extension("");
+                if fs::symlink_metadata(folder).is_err_and(|err| err.kind() == ErrorKind::NotFound)
+                    && read_stored(&path)
+                        .as_ref()
+                        .and_then(journal::live_pid)
+                        .is_none()
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    // Record stale leftovers when the original journal is still accessible.
+    fn finish_stale(checkout: &Path, path: &Path, owner: &Value) -> Option<()> {
+        let dir = Path::new(owner["journal"].as_str()?);
+        let step = owner["step"].as_str()?;
+        let attempt = u32::try_from(owner["attempt"].as_u64()?).ok()?;
+        let id = dir.file_name()?.to_str()?;
+        let (mut journal, _) = Journal::open(dir.parent()?.parent()?, id).ok()?;
+        if journal.dir != dir || journal.active() {
+            return None;
+        }
+        let _lock = journal.lock().ok()?;
+        journal.load_for_shutdown().ok()?;
+        let temp = Self::recorded(Some(checkout), &journal, step, attempt)?;
+        if temp.path != path {
+            return None;
+        }
+        temp.finish(&mut journal, step, attempt);
+        Some(())
+    }
+
+    fn owner_path(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".owner");
+        name.into()
+    }
+
+    pub(super) fn for_attempt(
+        checkout: &Path,
+        journal: &mut Journal,
+        step: &str,
+        attempt: u32,
+    ) -> Result<Self> {
+        let pid = std::process::id();
+        let start = process_start(pid)
+            .ok_or_else(|| GatewayError(format!("Cannot identify check Temp owner {pid}.")))?;
+        let owner = json!({ "pid": pid, "start": start, "journal": journal.dir, "step": step, "attempt": attempt });
+        if let Some(temp) = Self::recorded(Some(checkout), journal, step, attempt) {
+            write_json_atomic(&Self::owner_path(&temp.path), &owner)?;
+            return Ok(temp);
+        }
+
+        let root = Self::temp_root(checkout);
+        let parent = root.parent().expect("check workspace");
+        fs::create_dir_all(parent)?;
+        if !ordinary_directory(&fs::symlink_metadata(parent)?) {
+            return fail("Check Temp requires an ordinary workspace directory.");
+        }
+        ensure_ordinary_dirs(parent, &root)?;
+        Self::sweep(checkout);
+        let path = root.join(format!(".zt-{pid}-{:016x}", rand::random::<u64>()));
+        let record = Self::record_name(step, attempt);
+        journal.write_value(
+            &record,
+            &json!({ "path": path, "seq": journal.events().len() }),
+        )?;
+        write_json_atomic(&Self::owner_path(&path), &owner)?;
+        fs::create_dir(&path)?;
+        Ok(Self { path })
+    }
+
+    fn recorded(
+        checkout: Option<&Path>,
+        journal: &Journal,
+        step: &str,
+        attempt: u32,
+    ) -> Option<Self> {
+        let record = Self::record_name(step, attempt);
+        let saved = journal.read_value(&record);
+        let created = saved
+            .as_ref()
+            .or_else(|| journal.last("check temp created", step, attempt))?;
+        let path = PathBuf::from(created["path"].as_str()?);
+        let root = path.parent()?;
+        if root.file_name()? != "tmp"
+            || checkout.is_some_and(|checkout| Self::temp_root(checkout) != root)
+            || !path.file_name()?.to_str()?.starts_with(".zt-")
+        {
+            return None;
+        }
+        if fs::symlink_metadata(root.parent()?).is_ok_and(|meta| !ordinary_directory(&meta)) {
+            return None;
+        }
+        match fs::symlink_metadata(root) {
+            Ok(meta) if ordinary_directory(&meta) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let _ = fs::remove_file(journal.file(&record));
+                return None;
+            }
+            _ => return None,
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if ordinary_directory(&meta) => Some(Self { path }),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let _ = fs::remove_file(Self::owner_path(&path));
+                let _ = fs::remove_file(journal.file(&record));
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn reconcile(root: &Path, journal: &mut Journal, step: &str, attempt: u32) {
+        if let Some(temp) = Self::recorded(Some(root), journal, step, attempt) {
+            temp.finish(journal, step, attempt);
+        }
+    }
+
+    pub(super) fn bind(&self, env: &mut BTreeMap<String, String>) {
+        env.retain(|name, _| {
+            !["TMP", "TEMP", "TMPDIR"]
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        });
+        for name in ["TMP", "TEMP", "TMPDIR"] {
+            env.insert(name.into(), self.path.to_string_lossy().into_owned());
+        }
+    }
+
+    fn leftovers(&self) -> Value {
+        fn measure(path: &Path, mut prefixes: Option<&mut BTreeMap<String, u64>>) -> (u64, u64) {
+            let Ok(entries) = fs::read_dir(path) else {
+                return (0, 0);
+            };
+            let mut count = 0;
+            let mut bytes = 0;
+            for entry in entries.flatten() {
+                count += 1;
+                if let Some(prefixes) = prefixes.as_deref_mut() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let prefix = name
+                        .rsplit_once('-')
+                        .map_or_else(|| name.to_string(), |(prefix, _)| format!("{prefix}-*"));
+                    *prefixes.entry(prefix).or_default() += 1;
+                }
+                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if ordinary_directory(&meta) {
+                    let (children, size) = measure(&entry.path(), None);
+                    count += children;
+                    bytes += size;
+                } else if meta.is_file() {
+                    bytes += meta.len();
+                }
+            }
+            (count, bytes)
+        }
+        let mut prefixes = BTreeMap::new();
+        let (count, bytes) = measure(&self.path, Some(&mut prefixes));
+        json!({ "count": count, "bytes": bytes, "prefixes": prefixes })
+    }
+
+    pub(super) fn finish(self, journal: &mut Journal, step: &str, attempt: u32) {
+        let record = Self::record_name(step, attempt);
+        let saved = journal.read_value(&record);
+        let created_seq = saved
+            .as_ref()
+            .or_else(|| journal.last("check temp created", step, attempt))
+            .and_then(|event| event["seq"].as_u64())
+            .unwrap_or(0);
+        let previous = journal
+            .events()
+            .iter()
+            .rev()
+            .take_while(|event| event["seq"].as_u64().unwrap_or(0) > created_seq)
+            .find(|event| {
+                event["step"] == step
+                    && event["attempt"] == attempt
+                    && (event["kind"] == "check temp leftovers"
+                        || (event["kind"] == "cleanup"
+                            && event["action"] == "check temp leftovers"))
+            });
+        let receipt = |data: &Value| {
+            json!({
+                "kind": "cleanup", "action": "check temp leftovers",
+                "step": step, "attempt": attempt, "tempLeftovers": data
+            })
+        };
+        // If deletion was interrupted, keep the measurement from before it began.
+        let mut leftovers = if let Some(previous) = previous {
+            previous["tempLeftovers"].clone()
+        } else {
+            let data = self.leftovers();
+            if journal.append(receipt(&data)).is_err() {
+                return;
+            }
+            data
+        };
+        if let Err(error) = remove_entry(&self.path) {
+            leftovers["deletionError"] = json!(error.to_string());
+            let _ = journal.append(receipt(&leftovers));
+            return;
+        }
+        let _ = fs::remove_file(Self::owner_path(&self.path));
+        let _ = fs::remove_file(journal.file(&record));
+    }
+}
+
+#[cfg(test)]
+mod temp_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn temp_is_ignored_by_git_and_recovered_after_receipt_boundary() {
+        let root = temp_dir("test", "round-recovery").unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        Git::new(&checkout)
+            .run(&["init", "--quiet", "--template="])
+            .unwrap();
+        let mut journal = Journal::create(&root, "recovery", &json!({})).unwrap();
+        let temp = RoundTemp::for_attempt(&checkout, &mut journal, "checks", 1).unwrap();
+        let path = temp.path.clone();
+        fs::write(path.join("fixture-one"), b"x").unwrap();
+        assert!(Git::new(&checkout)
+            .run(&["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+        drop(temp);
+        RoundTemp::reconcile(&checkout, &mut journal, "checks", 1);
+        assert!(!path.exists());
+        let receipt = journal.last("cleanup", "checks", 1).unwrap();
+        assert_eq!(receipt["tempLeftovers"]["count"], 1);
+        assert_eq!(receipt["tempLeftovers"]["bytes"], 1);
+        remove(&root);
+    }
+
+    #[test]
+    fn stale_owner_and_reused_process_are_reclaimed() {
+        let root = temp_dir("test", "round-owner").unwrap();
+        let checkout = root.join("checkout");
+        let mut child = Command::new(find_bash())
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let stale = RoundTemp::temp_root(&checkout).join(format!(".zt-{pid}-deadbeef"));
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::create_dir(&stale).unwrap();
+        write_json_atomic(
+            &RoundTemp::owner_path(&stale),
+            &json!({ "pid": pid, "start": "old" }),
+        )
+        .unwrap();
+        let reused =
+            RoundTemp::temp_root(&checkout).join(format!(".zt-{}-deadbeef", std::process::id()));
+        fs::create_dir(&reused).unwrap();
+        write_json_atomic(
+            &RoundTemp::owner_path(&reused),
+            &json!({ "pid": std::process::id(), "start": "different-start" }),
+        )
+        .unwrap();
+        let mut journal = Journal::create(&root, "owner", &json!({})).unwrap();
+        let current = RoundTemp::for_attempt(&checkout, &mut journal, "checks", 1).unwrap();
+        assert!(!stale.exists());
+        if process_start(std::process::id()).is_some() {
+            assert!(!reused.exists());
+        }
+        current.finish(&mut journal, "checks", 1);
+        remove(&root);
+    }
+
+    #[test]
+    fn stale_sweep_records_in_original_journal() {
+        let root = temp_dir("test", "round-sweep").unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let mut original = Journal::create(&root, "sweep", &json!({})).unwrap();
+        let temp = RoundTemp::for_attempt(&checkout, &mut original, "checks", 1).unwrap();
+        let path = temp.path.clone();
+        fs::write(path.join("item-one"), b"x").unwrap();
+        let owner = json!({ "pid": std::process::id(), "start": "different-start", "journal": original.dir, "step": "checks", "attempt": 1 });
+        write_json_atomic(&RoundTemp::owner_path(&path), &owner).unwrap();
+        drop(original);
+        RoundTemp::sweep(&checkout);
+        if process_start(std::process::id()).is_some() {
+            assert!(!path.exists());
+            let (journal, _) = Journal::open(&root, "sweep").unwrap();
+            let events = journal.snapshot().unwrap();
+            assert_eq!(journal::latest_temp_leftovers(&events).unwrap()["count"], 1);
+        }
+        remove(&root);
+    }
+
+    #[test]
+    fn status_uses_cleanup_record_independently_of_done() {
+        let root = temp_dir("test", "round-status").unwrap();
+        let mut journal = Journal::create(&root, "status", &json!({})).unwrap();
+        journal.append(json!({ "kind": "cleanup", "action": "check temp leftovers", "step": "checks", "attempt": 1, "tempLeftovers": { "count": 1, "bytes": 2, "prefixes": { "item-*": 1 } } })).unwrap();
+        journal.append(json!({ "kind": "done", "step": "checks", "attempt": 1, "result": { "evidence": [] } })).unwrap();
+        assert_eq!(
+            journal.last("done", "checks", 1).unwrap()["result"],
+            json!({ "evidence": [] })
+        );
+        assert_eq!(
+            journal::latest_temp_leftovers(journal.events()).unwrap()["count"],
+            1
+        );
+        journal.append(json!({ "kind": "cleanup", "action": "check temp leftovers", "step": "verify", "attempt": 1, "tempLeftovers": { "count": 0, "bytes": 0, "prefixes": {} } })).unwrap();
+        assert_eq!(
+            journal::latest_temp_leftovers(journal.events()).unwrap()["count"],
+            1
+        );
+        journal.append(json!({ "kind": "cleanup", "action": "check temp leftovers", "step": "verify", "attempt": 1, "tempLeftovers": { "count": 0, "bytes": 0, "prefixes": {}, "deletionError": "blocked" } })).unwrap();
+        assert_eq!(
+            journal::latest_temp_leftovers(journal.events()).unwrap()["deletionError"],
+            "blocked"
+        );
+        remove(&root);
+    }
 }

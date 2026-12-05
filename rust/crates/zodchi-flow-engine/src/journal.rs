@@ -27,6 +27,28 @@ pub struct Journal {
     events: Vec<Value>,
 }
 
+/// Most recent report that contains leftovers or a deletion failure.
+pub fn latest_temp_leftovers(events: &[Value]) -> Option<Value> {
+    let data = events
+        .iter()
+        .rev()
+        .filter_map(|event| match event["kind"].as_str() {
+            Some("temp leftovers") => Some(event),
+            Some("check temp leftovers") => event.get("tempLeftovers"),
+            Some("cleanup") if event["action"] == "check temp leftovers" => {
+                event.get("tempLeftovers")
+            }
+            _ => None,
+        })
+        .find(|data| {
+            data["count"].as_u64().unwrap_or(0) > 0 || data["deletionError"].is_string()
+        })?;
+    Some(json!({
+        "count": data["count"], "bytes": data["bytes"], "prefixes": data["prefixes"],
+        "deletionError": data.get("deletionError")
+    }))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProjectLevel {
     Prototype,
@@ -176,6 +198,8 @@ pub fn last_state_event(events: &[Value]) -> Option<&Value> {
                 | "remarks attached"
                 | "writer thread"
                 | "writer thread deletion"
+                | "check temp leftovers"
+                | "temp leftovers"
                 | crate::writer_guard::DENIAL,
             ) => false,
             Some("scope allowed") => event["awaitingReply"] != true,
@@ -343,6 +367,9 @@ pub fn status_at(home: &Path, id: &str, hooks: StatusHooks) -> Result<Exit> {
         "status": outcome, "step": last["step"], "event": last["kind"], "models": run["pair"],
         "journal": journal.dir.display().to_string(),
     });
+    if let Some(leftovers) = latest_temp_leftovers(&events) {
+        result["tempLeftovers"] = leftovers;
+    }
     if let Some(commit) = run.get("buildCommit") {
         result["buildCommit"] = commit.clone();
     }

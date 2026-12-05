@@ -197,7 +197,20 @@ pub(crate) fn operator_status(id: &str) -> Result<(Exit, String)> {
             repair_readiness(snapshot.records, last_state_event(snapshot.records)),
         );
     }
-    let text = operator_projection(&current, snapshot.records);
+    let mut text = operator_projection(&current, snapshot.records);
+    if let Some(leftovers) = zodchi_flow_engine::journal::latest_temp_leftovers(snapshot.records) {
+        let mut notes: Vec<_> = leftovers["prefixes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect();
+        if leftovers["deletionError"].is_string() {
+            notes.push("deletion failed".into());
+        }
+        text.push_str(&format!("Temp leftovers: {}\n", notes.join(", ")));
+        current["tempLeftovers"] = leftovers;
+    }
     Ok((
         Exit {
             code: 0,

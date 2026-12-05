@@ -88,8 +88,10 @@ impl CheckBatch<'_> {
         let step = self.step;
         let attempt = self.attempt;
         let tree = self.tree;
+        let mut checkout = paths.parent.join("checkout");
         let intent = journal.last("intent", step, attempt);
         if intent.is_some_and(|event| event["tree"] != tree) {
+            RoundTemp::reconcile(&checkout, journal, step, attempt);
             return Ok(CheckOutcome::Unknown(
                 "the candidate tree changed after this check attempt began".into(),
             ));
@@ -101,15 +103,19 @@ impl CheckBatch<'_> {
         };
         let mut evidence = match recovered {
             Ok(evidence) => evidence,
-            Err(why) => return Ok(CheckOutcome::Unknown(why)),
+            Err(why) => {
+                RoundTemp::reconcile(&checkout, journal, step, attempt);
+                return Ok(CheckOutcome::Unknown(why));
+            }
         };
-        let mut checkout = paths.parent.join("checkout");
         if next_combined(&groups, &evidence).is_some() {
             if evidence.is_empty() {
                 let workspace = match intent.and_then(|event| event["workspaceId"].as_str()) {
                     Some(id) => id.to_string(),
                     None => self.append_intent(journal, 1)?,
                 };
+                RoundTemp::reconcile(&checkout, journal, step, attempt);
+                RoundTemp::sweep(&checkout);
                 checkout = paths.checkout(cache, |staging| {
                     self.export_pinned(staging, &workspace, export)
                 })?;
@@ -118,6 +124,7 @@ impl CheckBatch<'_> {
                     .and_then(|event| event["workspaceId"].as_str())
                     .unwrap_or("");
                 if !paths.resume_checkout(workspace, tree)? {
+                    RoundTemp::reconcile(&checkout, journal, step, attempt);
                     return Ok(CheckOutcome::Unknown("the checkout of the completed commands was replaced or no longer matches the candidate; pending commands may need its files".into()));
                 }
             }
@@ -135,8 +142,10 @@ impl CheckBatch<'_> {
                 selected,
                 &mut evidence,
                 false,
+                None,
             )?;
         }
+        RoundTemp::reconcile(&checkout, journal, step, attempt);
         slot.annotate_damage(&mut evidence);
         slot.release_and_sweep(journal, paths);
         Ok(CheckOutcome::Finished { checkout, evidence })
@@ -225,6 +234,7 @@ impl CheckBatch<'_> {
         selected: &[TimedCheck],
         evidence: &mut Vec<Value>,
         single: bool,
+        shared_temp: Option<&RoundTemp>,
     ) -> Result<()> {
         let step = self.step;
         let attempt = self.attempt;
@@ -232,42 +242,60 @@ impl CheckBatch<'_> {
         let bash = find_bash();
         let _ = fs::create_dir_all(self.logs);
         let descendant_dir = slot.descendant_dir(check_root)?.to_path_buf();
-        while let Some((source, cmd, number)) = next_combined(groups, evidence) {
-            let log = command_log(self.logs, source, number);
-            let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
-            let (pid, mut result) = run_one_for_batch(
-                &bash,
-                cmd,
-                source,
-                checkout,
-                &log,
+        let owned_temp = if shared_temp.is_none() {
+            Some(RoundTemp::for_attempt(checkout, journal, step, attempt)?)
+        } else {
+            None
+        };
+        let temp = shared_temp.or(owned_temp.as_ref()).expect("round temp");
+        let mut extra = environment.extra.cloned().unwrap_or_default();
+        temp.bind(&mut extra);
+        let environment = CommandEnvironment {
+            repo: environment.repo,
+            extra: Some(&extra),
+        };
+        let outcome = (|| -> Result<()> {
+            while let Some((source, cmd, number)) = next_combined(groups, evidence) {
+                let log = command_log(self.logs, source, number);
+                let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
+                let (pid, mut result) = run_one_for_batch(
+                    &bash,
+                    cmd,
+                    source,
+                    checkout,
+                    &log,
+                    if source == PRE_REVIEW_SOURCE {
+                        Duration::from_secs(selected[number - 1].timeout_sec)
+                    } else {
+                        self.limit
+                    },
+                    &environment,
+                    Some(&descendant_dir),
+                    budget,
+                    |pid, job| slot.record_start(journal, event.clone(), pid, job),
+                )?;
                 if source == PRE_REVIEW_SOURCE {
-                    Duration::from_secs(selected[number - 1].timeout_sec)
-                } else {
-                    self.limit
-                },
-                environment,
-                Some(&descendant_dir),
-                budget,
-                |pid, job| slot.record_start(journal, event.clone(), pid, job),
-            )?;
-            if source == PRE_REVIEW_SOURCE {
-                result["checkId"] = json!(selected[number - 1].id);
-                result["timeoutSec"] = json!(selected[number - 1].timeout_sec);
+                    result["checkId"] = json!(selected[number - 1].id);
+                    result["timeoutSec"] = json!(selected[number - 1].timeout_sec);
+                }
+                if evidence.is_empty() {
+                    slot.annotate_damage(std::slice::from_mut(&mut result));
+                }
+                event["pid"] = json!(pid);
+                event["result"] = result.clone();
+                slot.record_end(journal, event)?;
+                crate::boundary::cut(&format!("{step} {source} #{number}"));
+                evidence.push(result);
+                if single {
+                    break;
+                }
             }
-            if evidence.is_empty() {
-                slot.annotate_damage(std::slice::from_mut(&mut result));
-            }
-            event["pid"] = json!(pid);
-            event["result"] = result.clone();
-            slot.record_end(journal, event)?;
-            crate::boundary::cut(&format!("{step} {source} #{number}"));
-            evidence.push(result);
-            if single {
-                break;
-            }
+            Ok(())
+        })();
+        if let Some(temp) = owned_temp {
+            temp.finish(journal, step, attempt);
         }
-        Ok(())
+        outcome
     }
 
     /// A start without a result is ambiguous even after reaping. Only replay a complete prefix of receipts.
@@ -399,3 +427,185 @@ fn next_combined<'a>(
 #[cfg(test)]
 #[path = "batch/admitted_caller_tests.rs"]
 mod admitted_caller_tests;
+
+#[cfg(test)]
+mod temp_batch_tests {
+    use super::*;
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            Self(temp_dir("test", "check-slot").unwrap())
+        }
+        fn journal(&self, id: &str) -> Journal {
+            Journal::create(&self.0, id, &json!({})).unwrap()
+        }
+        fn acquire(&self, journal: &mut Journal, step: &str) -> CheckSlot {
+            let files = open_slot_in(&self.0.join("locks")).unwrap();
+            CheckSlot::acquire_open(&self.0, journal, step, 1, vec![files]).unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = clear_export(&self.0);
+        }
+    }
+    #[test]
+    fn check_environment_owns_windows_workers_and_reserves_the_name() {
+        const NAME: &str = "ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS";
+        let mut command = Command::new("unused");
+        // Model a caller without the variable without mutating the shared process environment.
+        command.env_remove(NAME);
+        check_environment(&mut command, None);
+        let value = command
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(NAME))
+            .and_then(|(_, value)| value);
+        if cfg!(windows) {
+            assert_eq!(value, Some(std::ffi::OsStr::new("1")));
+        } else {
+            assert_eq!(value, None);
+        }
+
+        let fixture = Fixture::new();
+        let checkout = fixture.0.join("checkout");
+        let mut temp_journal = fixture.journal("environment-temp");
+        let temp = RoundTemp::for_attempt(&checkout, &mut temp_journal, "environment", 1).unwrap();
+        let mut extra = BTreeMap::new();
+        temp.bind(&mut extra);
+        for name in ["TMP", "TEMP", "TMPDIR"] {
+            assert!(Path::new(&extra[name]).starts_with(RoundTemp::temp_root(&checkout)));
+        }
+        temp.finish(&mut temp_journal, "environment", 1);
+        let repo = fixture.0.join("repo");
+        fs::create_dir_all(repo.join(".zodchi")).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "--quiet", "--template="]).unwrap();
+        let policy = repo.join(".zodchi/verify.json");
+        fs::write(&policy, r#"{"checks":["exit 0"]}"#).unwrap();
+        git.run(&["add", "--force", "--", ".zodchi/verify.json"])
+            .unwrap();
+        let commit = || {
+            git.run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ])
+            .unwrap();
+        };
+        commit();
+        let expected = format!(
+            ".zodchi/verify.json.env contains an invalid, reserved or duplicate name {NAME:?}."
+        );
+        let overrides = json!({ "env": { (NAME): "1" } });
+        let error = crate::verify::prepare(
+            "HEAD",
+            Some(&repo),
+            &overrides,
+            crate::verify::Selection::All,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), expected);
+
+        fs::write(
+            &policy,
+            json!({ "checks": ["exit 0"], "env": { (NAME): "1" } }).to_string(),
+        )
+        .unwrap();
+        git.run(&["add", "--force", "--", ".zodchi/verify.json"])
+            .unwrap();
+        commit();
+        let error = crate::verify::prepare(
+            "HEAD",
+            Some(&repo),
+            &json!({}),
+            crate::verify::Selection::All,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn batch_temp_is_shared_recorded_and_removed() {
+        let fixture = Fixture::new();
+        let repo = fixture.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "--quiet", "--template="]).unwrap();
+        fs::write(repo.join("input"), "fixture").unwrap();
+        git.run(&["add", "-A"]).unwrap();
+        git.run(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ])
+        .unwrap();
+        let tree = git.rev("HEAD^{tree}").unwrap();
+        let paths = ProjectPaths::new(&fixture.0, &git).unwrap();
+        let mut journal = fixture.journal("temp-batch");
+        let mut slot = fixture.acquire(&mut journal, "verify");
+        let logs = journal.file("logs");
+        let marker = format!("zodchi-round-test-{:016x}", rand::random::<u64>());
+        let system_marker = std::env::temp_dir().join(&marker);
+        let commands = [format!(
+            "printf x > \"$TEMP/{marker}\"; printf '%s' \"$TEMP\""
+        )];
+        let verify = [
+            "test \"$TMP\" = \"$TEMP\" && test \"$TMPDIR\" = \"$TEMP\" && printf '%s' \"$TEMP\""
+                .to_owned(),
+        ];
+        let batch = CheckBatch {
+            step: "verify",
+            round: 1,
+            attempt: 1,
+            tree: &tree,
+            head: None,
+            logs: &logs,
+            limit: Duration::from_secs(15),
+            environment: CommandEnvironment::default(),
+            checks: ("checks", &commands),
+            verify: ("verify", &verify),
+        };
+        let outcome = batch
+            .run(&mut slot, &mut journal, &paths, &[], |staging| {
+                git.checkout_for_checks(&tree, staging)
+            })
+            .unwrap();
+        let CheckOutcome::Finished { checkout, evidence } = outcome else {
+            panic!("batch did not finish")
+        };
+        assert!(passed(&evidence));
+        let first = fs::read_to_string(evidence[0]["log"].as_str().unwrap()).unwrap();
+        let second = fs::read_to_string(evidence[1]["log"].as_str().unwrap()).unwrap();
+        assert_eq!(first, second);
+        let temp = PathBuf::from(first);
+        assert_eq!(
+            temp.parent(),
+            Some(checkout.parent().unwrap().join("tmp").as_path())
+        );
+        assert!(!temp.exists());
+        assert!(!system_marker.exists());
+        let receipt = journal.last("cleanup", "verify", 1).unwrap();
+        assert_eq!(receipt["tempLeftovers"]["count"], 1);
+        assert_eq!(receipt["tempLeftovers"]["bytes"], 1);
+        journal.append(json!({ "kind": "done", "step": "verify", "attempt": 1, "result": { "evidence": evidence } })).unwrap();
+        assert_eq!(
+            journal::latest_temp_leftovers(journal.events()).unwrap()["count"],
+            1
+        );
+    }
+}

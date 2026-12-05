@@ -641,6 +641,7 @@ fn run(
                         "build-cache sweep"
                             | "build-cache sweep skipped"
                             | "build-cache sweep failed"
+                            | "check temp leftovers"
                     )
                 ) {
                     return fail(UNRESOLVED);
