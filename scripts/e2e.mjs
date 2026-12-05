@@ -126,7 +126,8 @@ export function removeRecordedDirectory(target, { resume = false } = {}) {
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`Expected a scratch or trace directory: ${target}`);
     try {
       if (!resume) fs.writeFileSync(record, "zodchi cleanup\n");
-      fs.rmSync(target, { recursive: true, force: true, maxRetries: 5 });
+      // On Windows a process a scenario stopped can hold its folder for some seconds more.
+      fs.rmSync(target, { recursive: true, force: true, ...(process.platform === "win32" ? { maxRetries: 12, retryDelay: 250 } : { maxRetries: 5 }) });
     } catch (error) {
       if (fs.lstatSync(target, { throwIfNoEntry: false })) throw error;
     }
