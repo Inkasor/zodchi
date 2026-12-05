@@ -407,10 +407,17 @@ pub fn starts_run(args: &[String]) -> bool {
         return false;
     }
     run_options(&tail).is_ok_and(|options| {
-        options
+        // A detached resume starts a worker too, so the caller binds it to its host like a new run.
+        let detached_resume = options.file.is_none()
+            && options.detach
+            && options
+                .resume
+                .is_some_and(|id| !id.is_empty() && !id.starts_with("--"));
+        let new_run = options
             .file
             .is_some_and(|file| !file.is_empty() && !file.starts_with("--"))
-            && options.resume.is_none()
+            && options.resume.is_none();
+        (detached_resume || new_run)
             && options.rerun.is_none()
             && !options.dry_run
             && (!options.notify_origin || name == "code-package")
