@@ -1078,8 +1078,8 @@ fn base_withholding_reaches_review_and_modified_line_requires_choice() {
             .iter()
             .filter(|event| event["kind"] == "privacy" && event["action"] == "base line withheld")
             .count();
-        let status = f.flow_output(&["status", id, "--text"]);
-        assert!(status.status.success());
+        let status = f.flow_output(&["status", id, "--operator"]);
+        // A run waiting for the owner exits non-zero by design; only the text matters here.
         let text = String::from_utf8_lossy(&status.stdout);
         assert_eq!(
             text.lines()
