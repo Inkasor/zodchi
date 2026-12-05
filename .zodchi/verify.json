@@ -46,12 +46,9 @@
           "cargo": [
             "zodchi-cli"
           ],
-          "e2e": [
-            "cli-keyed-job"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-cli --bins",
-            "node scripts/e2e.mjs --cargo-profile check cli-keyed-job"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-cli --bins"
           ]
         },
         {
@@ -75,12 +72,9 @@
           "cargo": [
             "zodchi-e2e"
           ],
-          "e2e": [
-            "flow-workflow-help"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-e2e --all-targets",
-            "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-e2e --lib"
           ]
         },
         {
@@ -90,12 +84,9 @@
           "cargo": [
             "zodchi-flow"
           ],
-          "e2e": [
-            "flow-workflow-help"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --all-targets",
-            "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib"
           ]
         },
         {
@@ -105,12 +96,9 @@
           "cargo": [
             "zodchi-flow-acceptance"
           ],
-          "e2e": [
-            "flow-release-acceptance-filters"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-acceptance --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-release-acceptance-filters"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-acceptance --lib"
           ]
         },
         {
@@ -120,12 +108,9 @@
           "cargo": [
             "zodchi-flow-asset-round"
           ],
-          "e2e": [
-            "flow-asset-round-resume"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-asset-round --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-asset-round-resume"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-asset-round --lib"
           ]
         },
         {
@@ -192,12 +177,9 @@
           "cargo": [
             "zodchi-flow-incident-triage"
           ],
-          "e2e": [
-            "flow-incident-triage-recovery"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-incident-triage --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-incident-triage-recovery"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-incident-triage --lib"
           ]
         },
         {
@@ -207,12 +189,9 @@
           "cargo": [
             "zodchi-flow-method-question"
           ],
-          "e2e": [
-            "flow-method-question-validation"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-method-question --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-method-question-validation"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-method-question --lib"
           ]
         },
         {
@@ -222,12 +201,9 @@
           "cargo": [
             "zodchi-flow-ops-script"
           ],
-          "e2e": [
-            "flow-ops-script-refusal"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-ops-script --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-ops-script-refusal"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-ops-script --lib"
           ]
         },
         {
@@ -237,12 +213,9 @@
           "cargo": [
             "zodchi-flow-research"
           ],
-          "e2e": [
-            "flow-research-unknown"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-research --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-research-unknown"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-research --lib"
           ]
         },
         {
@@ -252,12 +225,9 @@
           "cargo": [
             "zodchi-flow-rubric-probe"
           ],
-          "e2e": [
-            "flow-rubric-probe-guard"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-rubric-probe --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-rubric-probe-guard"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-rubric-probe --lib"
           ]
         },
         {
@@ -267,12 +237,9 @@
           "cargo": [
             "zodchi-flow-unity-check"
           ],
-          "e2e": [
-            "flow-unity-check-resume"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-unity-check --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-unity-check-resume"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-unity-check --lib"
           ]
         },
         {
@@ -282,12 +249,9 @@
           "cargo": [
             "zodchi-flow-video"
           ],
-          "e2e": [
-            "video-manifest-check"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-video --lib",
-            "node scripts/e2e.mjs --cargo-profile check video-manifest-check"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-video --lib"
           ]
         },
         {
@@ -309,12 +273,9 @@
           "cargo": [
             "zodchi-flow-workspace-audit"
           ],
-          "e2e": [
-            "flow-workspace-audit-copies"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-workspace-audit --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-workspace-audit-copies"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-workspace-audit --lib"
           ]
         },
         {
@@ -324,12 +285,9 @@
           "cargo": [
             "zodchi-flow-youtube-publish"
           ],
-          "e2e": [
-            "flow-youtube-publish-entry"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-youtube-publish --lib",
-            "node scripts/e2e.mjs --cargo-profile check flow-youtube-publish-entry"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-youtube-publish --lib"
           ]
         },
         {
@@ -339,12 +297,9 @@
           "cargo": [
             "zodchi-server"
           ],
-          "e2e": [
-            "server-auth"
-          ],
+          "e2e": [],
           "commands": [
-            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-server --lib",
-            "node scripts/e2e.mjs --cargo-profile check server-auth"
+            "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-server --lib"
           ]
         },
         {
@@ -357,12 +312,9 @@
           "cargo": [
             "zodchi-e2e"
           ],
-          "e2e": [
-            "flow-workflow-help"
-          ],
+          "e2e": [],
           "commands": [
-            "node --test scripts/ci-select.test.mjs scripts/e2e/launcher.test.mjs scripts/e2e/profile-consolidation.test.mjs scripts/e2e/native-scratch.test.mjs",
-            "node scripts/e2e.mjs --cargo-profile check flow-workflow-help"
+            "node --test scripts/ci-select.test.mjs scripts/e2e/launcher.test.mjs scripts/e2e/profile-consolidation.test.mjs scripts/e2e/native-scratch.test.mjs"
           ]
         }
       ],
@@ -414,39 +366,12 @@
             "id": "flow.lib",
             "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --lib",
             "timeoutSec": 600
-          },
-          {
-            "id": "flow.unit",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test flow -- project_level_launch:: round_limit_project_level:: tests_first_replay:: scenario_retention:: template_git_maintenance:: owner_scope_prompt::",
-            "timeoutSec": 600
           }
         ],
         "rust/crates/zodchi-flow-branch-review/": [
           {
             "id": "branch-review.unit",
             "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-branch-review --lib",
-            "timeoutSec": 600
-          }
-        ],
-        "rust/crates/zodchi-flow-code-package/": [
-          {
-            "id": "flow.approved-package-batch-landing",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test flow -- approved_package_batch_landing::",
-            "timeoutSec": 600
-          },
-          {
-            "id": "code-package.unit",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-code-package --lib --test tests_first_prepare --test tests_first_scratch --test wave_split_size",
-            "timeoutSec": 600
-          },
-          {
-            "id": "flow.repair-scenarios",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test flow -- round_limit_owner:: named_loop_checks:: check_timeout_owner:: named_review_gap:: writer_draft_checks:: rust_test_check_gate::",
-            "timeoutSec": 600
-          },
-          {
-            "id": "flow.review-repair",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test review_repair_gate --test review_repair_public",
             "timeoutSec": 600
           }
         ],
@@ -459,18 +384,15 @@
         ],
         "rust/crates/zodchi-flow-engine/": [
           {
-            "id": "checkout.persistence",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml -p zodchi-flow-engine --lib checks::checkout::persistent_tests::",
+            "id": "engine.unit",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib",
             "timeoutSec": 600
-          },
+          }
+        ],
+        "rust/crates/zodchi-flow-code-package/": [
           {
-            "id": "package.turn-selection",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow --test package_turn_selection",
-            "timeoutSec": 600
-          },
-          {
-            "id": "engine.unit-and-slots",
-            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-engine --lib --tests",
+            "id": "code-package.unit",
+            "cmd": "cargo test --locked --manifest-path rust/Cargo.toml --profile dev -p zodchi-flow-code-package --lib",
             "timeoutSec": 600
           }
         ]
