@@ -166,7 +166,7 @@ fn saved_write_is_inspectable_and_replayed_after_refusal() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "saved_write_is_inspectable_and_replayed_after_refusal",
+                "saved_write_recovery::saved_write_is_inspectable_and_replayed_after_refusal",
                 "--nocapture",
             ])
             .env(CHILD, &root)

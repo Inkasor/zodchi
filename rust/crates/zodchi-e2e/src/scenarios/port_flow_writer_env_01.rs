@@ -50,7 +50,7 @@ const NODE_FIXTURE: &str = r#"import assert from "node:assert/strict";
       } else if (process.argv[2] === "verify") {
         assert.ok(path.isAbsolute(checkCache));
         assert.equal(jobs, "6");
-        assert.equal(target, undefined);
+        assert.equal(path.normalize(target), path.join(checkCache, "check", "target"));
         for (const tool of ["cargo", "rustc"]) {
           const expected = fs.realpathSync.native(path.join(__FIXTURE_TOOLS__, tool + __FIXTURE_EXT__));
           const allowed = spawn(tool, ["-p", "require('node:fs').realpathSync.native(process.execPath)"], process.env);
@@ -270,7 +270,10 @@ fn run(w: &mut World, exe: &Path, observations: &mut Observations) -> io::Result
     let writers = w.zhome.join("flow-writers").join(&run_id);
     let prepared = events.iter().any(|row| row["kind"] == "writer prepared");
     let exists = writers.try_exists()?;
-    let cleanup = events.iter().find(|row| row["kind"] == "cleanup");
+    // Other cleanup records (such as temp leftovers) precede the workspace removal.
+    let cleanup = events
+        .iter()
+        .find(|row| row["kind"] == "cleanup" && row.get("items").is_some());
     observe(
         w,
         observations,
@@ -645,4 +648,149 @@ fn missing(name: &str) -> io::Error {
 
 fn check(w: &mut World, name: &str, passed: bool) -> io::Result<()> {
     w.assertion(name.into(), passed)
+}
+
+pub(super) const STAGE_FIXTURES: [&str; 2] = [".p-fixture", ".p-deadbeef"];
+
+pub(super) fn write_slot_check(
+    repo: &Path,
+    project: &str,
+    trace: &Path,
+    release: &Path,
+    background_ready: &Path,
+    background_release: &Path,
+    background_write: &Path,
+) -> io::Result<()> {
+    let project = serde_json::to_string(project)?;
+    let stage_like_fixtures = serde_json::to_string(&STAGE_FIXTURES)?;
+    let trace = serde_json::to_string(trace)?;
+    let release = serde_json::to_string(release)?;
+    let background_ready = serde_json::to_string(background_ready)?;
+    let background_release = serde_json::to_string(background_release)?;
+    let background_write = serde_json::to_string(background_write)?;
+    // Node is the check tool under test, including its inherited background process on Windows.
+    fs::write(
+        repo.join("slot-check.mjs"),
+        format!(
+            r#"
+import fs from "node:fs";
+import {{ spawn }} from "node:child_process";
+const phase = process.argv[2];
+const project = {project};
+const stageLikeFixtures = {stage_like_fixtures};
+const backgroundReady = {background_ready};
+const backgroundRelease = {background_release};
+const waitFor = async (file) => {{
+  const deadline = Date.now() + 45000;
+  while (!fs.existsSync(file)) {{
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for " + file);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }}
+}};
+if (phase === "descendant") {{
+  await waitFor(backgroundRelease);
+  process.exit(0);
+}}
+if (phase === "background") {{
+  const descendants = backgroundReady + ".descendants";
+  const spawnDescendant = () => {{
+    const child = spawn(process.execPath, [process.argv[1], "descendant"], {{ stdio: "ignore", windowsHide: true }});
+    child.unref();
+    fs.appendFileSync(descendants, String(child.pid) + "\n");
+  }};
+  spawnDescendant();
+  let spawnedDuringRelease = 0;
+  const timer = setInterval(() => {{
+    if (fs.existsSync({release}) && spawnedDuringRelease < 8) {{
+      spawnDescendant();
+      spawnedDuringRelease++;
+    }}
+  }}, 25);
+  const ready = backgroundReady + ".tmp";
+  fs.writeFileSync(ready, String(process.pid));
+  fs.renameSync(ready, backgroundReady);
+  await waitFor(backgroundRelease);
+  clearInterval(timer);
+  fs.writeFileSync({background_write}, "a previous check is still running");
+  process.exit(0);
+}}
+const cache = process.env.CHECK_SLOT_CACHE;
+if (!cache || !fs.statSync(cache).isDirectory()) throw new Error("Expected the declared cache directory");
+const record = event => fs.appendFileSync({trace}, JSON.stringify({{ project, phase, event, at: Date.now() }}) + "\n");
+record("start");
+if (project === "first" && phase === "check") {{
+  fs.writeFileSync("../fixture", "created by the cheap check");
+  for (const fixture of stageLikeFixtures) {{
+    fs.mkdirSync("../" + fixture);
+    fs.writeFileSync("../" + fixture + "/input", fixture);
+  }}
+}}
+if (project === "first" && phase === "verify") {{
+  if (fs.readFileSync("../fixture", "utf8") !== "created by the cheap check") throw new Error("The original checkout was lost");
+  for (const fixture of stageLikeFixtures) {{
+    if (fs.readFileSync("../" + fixture + "/input", "utf8") !== fixture) throw new Error("The sibling fixture was lost");
+  }}
+  if (process.platform === "win32") {{
+    spawn(process.execPath, [process.argv[1], "background"], {{ stdio: "ignore", windowsHide: true }}).unref();
+    await waitFor(backgroundReady);
+  }}
+  await waitFor({release});
+}}
+if (project === "second" && phase === "check" && process.platform === "win32") {{
+  // The previous command has exited. Its worker must be gone before this holder can use the slot.
+  const pid = Number(fs.readFileSync(backgroundReady, "utf8"));
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error("The background worker did not record its PID");
+  try {{
+    process.kill(pid, 0);
+    throw new Error("The previous check's background process is still alive");
+  }} catch (error) {{
+    if (error.code !== "ESRCH") throw error;
+  }}
+  const descendants = fs.readFileSync(backgroundReady + ".descendants", "utf8").trim().split("\n");
+  if (descendants.length === 0) throw new Error("No descendant was recorded");
+  for (const value of descendants) {{
+    const descendant = Number(value);
+    if (!Number.isInteger(descendant) || descendant <= 0) throw new Error("Invalid descendant PID");
+    try {{
+      process.kill(descendant, 0);
+      throw new Error("A previous check descendant is still alive");
+    }} catch (error) {{
+      if (error.code !== "ESRCH") throw error;
+    }}
+  }}
+  fs.writeFileSync(backgroundRelease, "");
+}}
+record("end");
+"#
+        ),
+    )
+}
+
+pub(super) fn write_slot_order(
+    repo: &Path,
+    name: &str,
+    trace: &Path,
+    release: &Path,
+) -> io::Result<()> {
+    let trace = serde_json::to_string(trace)?;
+    let release = serde_json::to_string(release)?;
+    let first = name == "first" || name == "younger" || name == "older";
+    fs::write(
+        repo.join("slot-order.mjs"),
+        format!(
+            r#"
+import fs from "node:fs";
+const trace = {trace};
+fs.appendFileSync(trace, "{name} start\n");
+if ({first}) {{
+  const deadline = Date.now() + 45000;
+  while (!fs.existsSync({release})) {{
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for the check release");
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }}
+}}
+fs.appendFileSync(trace, "{name} end\n");
+"#
+        ),
+    )
 }

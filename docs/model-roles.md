@@ -11,6 +11,7 @@ zodchi expert --model astra --prompt question.md --attach evidence.md --out opin
 ```
 
 Use `--frame` to replace the neutral frame, `--schema` for JSON, and `--effort` to choose effort (default `high`).
+The `none` effort means no reasoning and is available only for Codex models.
 Repeat `--model` to submit multiple jobs before waiting; their keys are `<key>-<model>` and `--out` names a
 directory containing a file per model. Without `--out`, answers go to stdout. `--detach` prints the submitted keys;
 use `zodchi wait --key <key>` to collect a detached job. Omit `--key` to generate a fresh key.
@@ -30,10 +31,10 @@ those selections. Use `zodchi flow status <run-id>` to check the run's picks.
 
 | Use | Role | Default |
 | --- | --- | --- |
-| Code package with tools and brief writing | `writer` | Terra 6.1 `xhigh` |
+| Code package with tools and brief writing | `writer` | Terra 6.1 `low` |
 | Scenario selection and visual acceptance | `acceptor` | Terra 6.1 `medium` |
 | One-shot patch | `expertWriter` | Astra 6.2 `high` |
-| Independent package review | `reviewer` | Sol 6.2 `medium` |
+| Independent package review | `reviewer` | Sol 6.2 `xhigh` |
 | Research | `researcher` | Luna 6 `max` |
 | Architectural review | `architect` | Astra 6.2 `high` |
 

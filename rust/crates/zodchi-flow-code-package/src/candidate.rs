@@ -21,20 +21,7 @@ pub const BRANCH: &str = "refs/heads/flow-candidate";
 /// Pin the state of the retained writer export, including the bytes of dirty
 /// files and its Git baseline. A resume must inspect the same proposal.
 pub(crate) fn writer_state(root: &Path, claimed: &[String]) -> Result<(Vec<String>, String)> {
-    let git = Git::new(root);
-    Git::with_preview(|| {
-        let paths = git.dirty()?;
-        let snapshot = agent::workspace_snapshot(root, claimed)?;
-        let head = git.rev("HEAD")?;
-        let modes = git.run(&["diff", "HEAD", "--summary", "--no-renames"])?;
-        let digest = sha256_hex(
-            json!({
-                "head": head, "paths": paths, "snapshot": snapshot, "summary": modes,
-            })
-            .to_string(),
-        );
-        Ok((paths, digest))
-    })
+    agent::writer_state(root, claimed)
 }
 
 /// Read the same open claims used by admission. Display the run only if the
@@ -145,9 +132,7 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
         .with_extension(format!("prepare-{:08x}", rand::random::<u32>()));
     fs::create_dir_all(tmp.parent().expect("private checkout parent"))?;
     fs::create_dir(&tmp)?;
-    let create = || -> Result<()> {
-        let snapshot = project.init_snapshot(&tmp)?;
-        project.prepare_snapshot_attributes(&snapshot, base)?;
+    let create = |snapshot: &Git| -> Result<()> {
         let config = project
             .run(&["config", "--null", "--get-regexp", r"^user\.(name|email)$"])
             .unwrap_or_default();
@@ -177,11 +162,14 @@ pub fn prepare(project: &Git, stage: &Git, base: &str) -> Result<()> {
             &[("GIT_ATTR_NOSYSTEM", "1".into())],
             None,
         )?;
-        project.finish_snapshot_attributes(&snapshot)?;
-        fs::rename(&tmp, &stage.root)?;
         Ok(())
     };
-    let result = create();
+    let result = project
+        .materialize_snapshot(&tmp, base, create)
+        .and_then(|_| {
+            fs::rename(&tmp, &stage.root)?;
+            Ok(())
+        });
     if result.is_err() {
         checks::remove(&tmp);
     }

@@ -102,6 +102,7 @@ pub(crate) struct Entry {
 const NO_STATUS: StatusHooks = StatusHooks {
     check_result: None,
     details: None,
+    journal_details: None,
     stop_details: None,
 };
 
@@ -243,6 +244,11 @@ pub(crate) fn status_hooks() -> StatusHooks {
         details: Some(|run, events, result| {
             if let Some(project) = for_run(run).and_then(|entry| entry.status.details) {
                 project(run, events, result);
+            }
+        }),
+        journal_details: Some(|journal, run, events, result| {
+            if let Some(project) = for_run(run).and_then(|entry| entry.status.journal_details) {
+                project(journal, run, events, result);
             }
         }),
         stop_details: Some(|run, last, result| {

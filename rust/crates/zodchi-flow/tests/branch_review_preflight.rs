@@ -1,15 +1,23 @@
-use serde_json::{json, Value};
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    process::{self, Command},
-};
+//! Branch-review preflight contracts and the real Git, CLI, and journal boundaries.
+
+use serde_json::{json, Map, Value};
+use std::{env, fs, path::Path, process::Command};
 use zodchi_core::{job::LIMIT_PROMPT, util::sha256_hex};
-use zodchi_flow_engine::checks;
+use zodchi_flow_branch_review::{
+    branch_review_budget, branch_review_preflight, BudgetRefusal, PreflightDecision, PreviewModels,
+    SplitInput,
+};
+use zodchi_flow_engine::models::CLAUDE_ENTRY;
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::harness;
+use harness::{Scenario, Template};
 
+// The shared harness has no environment override for the one missing-Bash invocation,
+// so this file loads the fixture module a second time, next to the harness that owns it.
+#[allow(dead_code, clippy::duplicate_mod)]
+use crate::fixture_binaries;
+
+// `fixture_binaries` builds the fixture programs from the checkout of its parent module.
 fn checkout() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -17,677 +25,700 @@ fn checkout() -> &'static Path {
         .unwrap()
 }
 
-struct Fixture {
-    root: PathBuf,
-    repo: PathBuf,
-    home: PathBuf,
-    base: String,
-    head: String,
-    tree: String,
+fn candidates(provider: &str, names: &[&str]) -> Value {
+    json!({"candidates": names.iter().map(|name| {
+        json!({"provider": provider, "model": name, "effort": "medium"})
+    }).collect::<Vec<_>>()})
 }
 
-impl Fixture {
-    fn new() -> Self {
-        let root = checks::temp_dir("test", "branch-review").unwrap();
-        let repo = root.join("fixture repo");
-        let home = root.join("zodchi");
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&home).unwrap();
-        let mut fixture = Self {
-            root,
-            repo,
-            home,
-            base: String::new(),
-            head: String::new(),
-            tree: String::new(),
-        };
-        fixture.git(&["init", "-q"]);
-        fs::write(fixture.repo.join(".gitignore"), ".agent-tmp/\n").unwrap();
-        fs::write(fixture.repo.join("guide.md"), "Committed context.\n").unwrap();
-        fixture.git(&["add", "."]);
-        fixture.git(&["commit", "-qm", "base"]);
-        fixture.base = fixture.git(&["rev-parse", "HEAD"]);
-        fs::write(
-            fixture.repo.join("change.txt"),
-            "A committed change about fixtureinternalword.\n",
-        )
-        .unwrap();
-        fs::write(fixture.repo.join("data.txt"), "A committed fixture.\n").unwrap();
-        fixture.commit_candidate();
-        fixture
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .current_dir(&self.repo)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.root.join("missing-gitconfig"))
-            .args([
-                "-c",
-                "user.name=Review Fixture",
-                "-c",
-                "user.email=fixture@localhost",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .trim_end()
-            .to_string()
-    }
-
-    fn commit_candidate(&mut self) {
-        self.git(&["add", "."]);
-        self.git(&["commit", "-qm", "candidate"]);
-        self.head = self.git(&["rev-parse", "HEAD"]);
-        self.tree = self.git(&["rev-parse", "HEAD^{tree}"]);
-    }
-
-    fn args(&self) -> Value {
-        json!({"repo": self.repo, "base": self.base, "head": self.head, "label": "review-fixture",
-            "author": "codex/writer", "publicRepo": true,
-            "models": {"reviewer": {"candidates": [{"provider": "codex", "model": "reviewer"}]}}})
-    }
-
-    fn call(&self, args: &Value, dry_run: bool) -> (i64, Value) {
-        self.call_using(args, dry_run, None)
-    }
-
-    fn call_using(&self, args: &Value, dry_run: bool, fake: Option<&Path>) -> (i64, Value) {
-        let file = self.root.join("args.json");
-        fs::write(&file, args.to_string()).unwrap();
-        let mut command = Command::new(env::current_exe().unwrap());
-        command
-            .args(["--exact", "fixture_driver", "--nocapture"])
-            .env("BRANCH_REVIEW_FIXTURE_ARGS", file)
-            .env(
-                "BRANCH_REVIEW_FIXTURE_MODE",
-                if dry_run { "preview" } else { "start" },
-            )
-            .env("ZODCHI_HOME", &self.home)
-            .env("CODEX_HOME", self.root.join("codex"))
-            .env("ZODCHI_ROLES", checkout().join("roles"))
-            .env("ZODCHI_CLAUDE_BIN", self.root.join("missing-claude"))
-            .env("ZODCHI_BASH", self.root.join("missing-bash"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.root.join("missing-gitconfig"))
-            .env_remove("ZODCHI_DENYLIST")
-            .env_remove("ZODCHI_GIT_TRACE")
-            .current_dir(&self.repo);
-        if let Some(fake) = fake {
-            command.env("ZODCHI_CODEX_BIN", fake);
-        }
-        let output = command.output().unwrap();
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(
-            output.status.success(),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let record = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("BRANCH_REVIEW_RESULT="))
-            .unwrap();
-        let record: Value = serde_json::from_str(record).unwrap();
-        (record["code"].as_i64().unwrap(), record["result"].clone())
-    }
-
-    fn journal(&self, id: &str, run: Value, result: Option<Value>) -> PathBuf {
-        let dir = self.home.join("flows").join(id);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("run.json"), run.to_string()).unwrap();
-        if let Some(result) = result {
-            fs::write(dir.join("result.json"), result.to_string()).unwrap();
-            fs::write(
-                dir.join("events.jsonl"),
-                "{\"kind\":\"finished\",\"step\":\"result\"}\n",
-            )
-            .unwrap();
-        } else {
-            fs::write(dir.join("events.jsonl"), "").unwrap();
-        }
-        dir
-    }
+fn table(reviewer: Value, architect: Value, claude: bool) -> Map<String, Value> {
+    let mut table = json!({
+        "reviewer": reviewer,
+        "architect": architect,
+        "@sources": {"reviewer": "fixture reviewer", "architect": "fixture architect"}
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    table.insert(CLAUDE_ENTRY.to_string(), json!({"enabled": claude}));
+    table
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+fn preview_facts<'a>(
+    table: &'a Map<String, Value>,
+    authors: &'a [String],
+    architecture: bool,
+    role_checks: &'a [Result<(), String>],
+) -> PreviewModels<'a> {
+    PreviewModels {
+        table: Ok(table),
+        authors,
+        architecture,
+        role_checks,
     }
 }
 
 #[test]
-fn fixture_driver() {
-    let Some(file) = env::var_os("BRANCH_REVIEW_FIXTURE_ARGS") else {
-        return;
-    };
-    let mut args = vec![
-        "branch-review".into(),
-        "--args".into(),
-        file.into_string().unwrap(),
+fn preview_model_contract() {
+    let distinct = "requires a model distinct from the authors and earlier reviewers";
+    let note = "reviewer is unconfirmed; the live launch confirms it.";
+    let cases = [
+        (
+            "distinct Codex",
+            "codex",
+            &["reviewer"][..],
+            "codex",
+            "architect",
+            false,
+            false,
+            None,
+        ),
+        (
+            "Codex conflict",
+            "codex",
+            &["reviewer"][..],
+            "codex",
+            "reviewer",
+            false,
+            false,
+            Some("codex/reviewer"),
+        ),
+        (
+            "conditional",
+            "codex",
+            &["first", "fallback"][..],
+            "codex",
+            "first",
+            false,
+            false,
+            None,
+        ),
+        (
+            "fallback is an author",
+            "codex",
+            &["first", "fallback"][..],
+            "codex",
+            "first",
+            false,
+            true,
+            Some("codex/first"),
+        ),
+        (
+            "enabled Claude",
+            "claude",
+            &["opus"][..],
+            "codex",
+            "architect",
+            true,
+            false,
+            None,
+        ),
+        (
+            "Claude conflict",
+            "claude",
+            &["opus"][..],
+            "claude",
+            "opus",
+            true,
+            false,
+            Some("claude/opus"),
+        ),
     ];
-    if env::var("BRANCH_REVIEW_FIXTURE_MODE").unwrap() == "preview" {
-        args.push("--dry-run".into());
+    for (name, rp, reviewers, ap, architect, claude, fallback_author, conflict) in cases {
+        let table = table(
+            candidates(rp, reviewers),
+            candidates(ap, &[architect]),
+            claude,
+        );
+        let mut authors = vec!["codex/writer".into()];
+        if fallback_author {
+            authors.push("codex/fallback".into());
+        }
+        let role_checks = [Ok(()), Ok(()), Ok(())];
+        let PreflightDecision::Preview {
+            models,
+            refusal,
+            split,
+        } = branch_review_preflight(
+            None,
+            Some(preview_facts(&table, &authors, true, &role_checks)),
+        )
+        else {
+            panic!("{name}: expected a preview after supplying role observations");
+        };
+        assert!(split.is_none(), "{name}");
+        if let Some(candidate) = conflict {
+            assert!(models.is_none(), "{name}");
+            assert_eq!(
+                refusal.unwrap(),
+                format!(
+                    "No available candidate for architect. architect {candidate}: {distinct} \
+                     (role source: fixture architect). For a different candidate, configure \
+                     args.models.architect.candidates. {note}"
+                ),
+                "{name}"
+            );
+        } else {
+            assert!(refusal.is_none(), "{name}: {refusal:?}");
+            let models = models.unwrap();
+            assert_eq!(models["reviewer"]["model"], reviewers[0], "{name}");
+            assert_eq!(models["architect"]["model"], architect, "{name}");
+            assert_eq!(models["reviewer"]["confirmation"], note, "{name}");
+            assert_eq!(
+                models["architect"]["confirmation"],
+                "architect is unconfirmed; the live launch confirms it.",
+                "{name}"
+            );
+            if name == "conditional" {
+                assert_eq!(
+                    models["architect"]["conditional"],
+                    "architect is conditional: codex/first conflicts with the unconfirmed \
+                     reviewer candidate codex/first; the live launch decides."
+                );
+            } else {
+                assert!(models["architect"].get("conditional").is_none(), "{name}");
+            }
+        }
     }
-    let exit = zodchi_flow::cli(&args).unwrap();
-    println!(
-        "\nBRANCH_REVIEW_RESULT={}",
-        json!({"code": exit.code, "result": exit.result})
+
+    let table = table(
+        candidates("codex", &["first", "fallback"]),
+        candidates("codex", &["first"]),
+        false,
+    );
+    assert!(matches!(
+        branch_review_preflight(None, Some(preview_facts(&table, &[], true, &[]))),
+        PreflightDecision::NeedsRole("code-review")
+    ));
+    assert!(matches!(
+        branch_review_preflight(
+            None,
+            Some(preview_facts(&table, &[], true, &[Ok(()), Ok(())])),
+        ),
+        PreflightDecision::NeedsRole("architecture-review")
+    ));
+    assert!(matches!(
+        branch_review_preflight(None, None),
+        PreflightDecision::Launch
+    ));
+}
+
+fn budget(
+    needed: usize,
+    paths: &[String],
+    receipt_bytes: &[usize],
+    largest: &str,
+    measure: &dyn Fn(usize, usize) -> zodchi_core::util::Result<usize>,
+) -> BudgetRefusal {
+    branch_review_budget(
+        needed,
+        Some(SplitInput {
+            paths,
+            receipt_bytes,
+            unsupported: &[],
+            largest,
+            measure,
+        }),
+    )
+    .unwrap()
+    .expect("over-budget material")
+}
+
+#[test]
+fn budget_and_model_refusals_compose_only_in_preview() {
+    let limit = LIMIT_PROMPT;
+    let material = limit + 4096;
+    let needed = material + 1024;
+    let paths = ["change.txt", "data.txt", "large.txt"].map(String::from);
+    let measured = [
+        [limit / 8, limit / 4, needed],
+        [0, limit / 8, needed],
+        [0, 0, needed],
+    ];
+    let budget = budget(
+        needed,
+        &paths,
+        &[64; 3],
+        "large.txt (400000 bytes)",
+        &|start, end| Ok(measured[start][end - 1]),
+    );
+    assert!(budget
+        .reason
+        .contains(&format!("needs {needed} bytes with its reserve")));
+    assert!(budget
+        .reason
+        .contains(&format!("gateway limit {limit} bytes")));
+    assert!(budget.reason.contains("large.txt (400000 bytes)"));
+    assert!(budget.reason.contains("A single file exceeds the limit"));
+    assert_eq!(
+        budget.split,
+        json!([
+            {"sizeBytes": limit / 4, "files": ["change.txt", "data.txt"], "oversized": false},
+            {"sizeBytes": needed, "files": ["large.txt"], "oversized": true}
+        ])
+    );
+
+    let good = table(candidates("codex", &["reviewer"]), json!({}), false);
+    let author = table(candidates("codex", &["writer"]), json!({}), false);
+    let authors = ["codex/writer".to_string()];
+    for (table, checks, model_refusal) in [
+        (&good, &[Ok(())][..], None),
+        (
+            &author,
+            &[][..],
+            Some(
+                "No available candidate for reviewer. reviewer codex/writer: requires a model \
+             distinct from the authors and earlier reviewers (role source: fixture reviewer). \
+             For a different candidate, configure args.models.reviewer.candidates.",
+            ),
+        ),
+    ] {
+        let PreflightDecision::Preview {
+            models,
+            refusal,
+            split,
+        } = branch_review_preflight(
+            Some(&budget),
+            Some(preview_facts(table, &authors, false, checks)),
+        )
+        else {
+            panic!("expected preview, including when there is also a budget refusal");
+        };
+        assert_eq!(split.as_ref(), Some(&budget.split));
+        let expected = model_refusal.map_or_else(
+            || budget.reason.clone(),
+            |reason| format!("{} {reason}", budget.reason),
+        );
+        assert_eq!(refusal.as_deref(), Some(expected.as_str()));
+        assert_eq!(models.is_none(), model_refusal.is_some());
+    }
+    let PreflightDecision::Refused { reason, split } = branch_review_preflight(Some(&budget), None)
+    else {
+        panic!("an oversized launch must stop before model preflight");
+    };
+    assert_eq!(reason, budget.reason);
+    assert_eq!(split, budget.split);
+}
+
+#[test]
+fn split_can_cross_an_oversized_prefix_when_its_receipt_can_disappear() {
+    let limit = LIMIT_PROMPT;
+    let paths = ["a.txt", "guide.md", "z.txt"].map(String::from);
+    let one = limit + 40;
+    let two = limit - 10;
+    let full = limit + 60;
+    let z = limit / 5;
+    let measured = [[one, two, full], [0, limit / 4, limit + 80], [0, 0, z]];
+    let alone = budget(one, &paths[..1], &[0], "a.txt", &|_, _| Ok(one));
+    assert_eq!(
+        alone.split,
+        json!([{"sizeBytes": one, "files": ["a.txt"], "oversized": true}])
+    );
+    for fitting in [two, limit] {
+        assert!(branch_review_budget(fitting, None).unwrap().is_none());
+    }
+    let combined = budget(full, &paths, &[0, 64, 0], "a.txt", &|start, end| {
+        Ok(measured[start][end - 1])
+    });
+    assert_eq!(
+        combined.split,
+        json!([
+            {"sizeBytes": two, "files": ["a.txt", "guide.md"], "oversized": false},
+            {"sizeBytes": z, "files": ["z.txt"], "oversized": false}
+        ])
     );
 }
 
+fn seed(repo: &Path) {
+    harness::git(repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join(".gitignore"), ".agent-tmp/\n").unwrap();
+    fs::write(repo.join("guide.md"), "Committed context.\n").unwrap();
+    harness::git(repo, &["add", "."]);
+    harness::git(repo, &["commit", "-qm", "base"]);
+    fs::write(
+        repo.join("change.txt"),
+        "A committed change about fixtureinternalword.\n",
+    )
+    .unwrap();
+    fs::write(repo.join("data.txt"), "A committed fixture.\n").unwrap();
+    harness::git(repo, &["add", "."]);
+    harness::git(repo, &["commit", "-qm", "candidate"]);
+}
+
+fn scenario() -> Scenario {
+    Scenario::copy_from(
+        Template::prepared("branch-review-preflight", seed),
+        "Review the public fixture.\n",
+    )
+}
+
+fn args(f: &Scenario) -> Value {
+    json!({
+        "repo": f.repo(), "base": f.git(&["rev-parse", "HEAD^"]),
+        "head": f.git(&["rev-parse", "HEAD"]), "label": "review-fixture",
+        "author": "codex/writer", "publicRepo": true,
+        "models": {"reviewer": candidates("codex", &["reviewer"])}
+    })
+}
+
+fn preview(f: &Scenario, args: &Value, code: i32) -> Value {
+    let file = f.root().join("preview-args.json");
+    fs::write(&file, args.to_string()).unwrap();
+    f.invoke(&[
+        "flow",
+        "branch-review",
+        "--args",
+        file.to_str().unwrap(),
+        "--dry-run",
+    ])
+    .expect_code(code)
+    .json()
+}
+
+fn reason(result: &Value) -> &str {
+    result["refused"].as_str().unwrap()
+}
+
+fn start_without_bash(f: &Scenario, args: &Value) -> Value {
+    let file = f.root().join("no-bash-args.json");
+    fs::write(&file, args.to_string()).unwrap();
+    let binaries = fixture_binaries::binaries();
+    let mut command = Command::new(&binaries.cli);
+    command.current_dir(f.repo()).env_clear();
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+    ] {
+        command.env(key, f.root().join("home"));
+    }
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        command.env(key, f.root().join("tmp"));
+    }
+    let output = command
+        .env("ZODCHI_HOME", f.root().join("zodchi"))
+        .env("CODEX_HOME", f.root().join("codex"))
+        .env("ZODCHI_CHECK_SLOT_DIR", f.root().join("slot"))
+        .env("ZODCHI_ROLES", f.root().join("roles"))
+        .env("ZODCHI_CODEX_BIN", &binaries.flow_codex)
+        .env("ZODCHI_BASH", f.root().join("missing-bash"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", f.root().join("missing-gitconfig"))
+        .args(["flow", "branch-review", "--args", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    harness::Out::from(output).expect_code(2).json()
+}
+
 #[test]
-fn preview_reports_pinned_material_without_starting_the_run_or_verification() {
-    let fixture = Fixture::new();
-    // The real start must hit verification and executor gates. Neither can launch a real action here.
+fn preview_keeps_pins_and_does_not_run_gates() {
+    let f = scenario();
+    let home = f.root().join("zodchi");
+    let codex = f.root().join("codex");
+    fs::remove_dir_all(&codex).unwrap();
     fs::write(
-        fixture.home.join("flow.json"),
-        r#"{"server":"fixture-invalid-url"}"#,
+        home.join("flow.json"),
+        r#"{"server":"fixture-invalid-url","claude":true}"#,
     )
     .unwrap();
-    fs::write(
-        fixture.home.join("private-words.txt"),
-        "fixtureinternalword\n",
-    )
-    .unwrap();
-    let index = fs::read(fixture.repo.join(".git/index")).unwrap();
-    let mut args = fixture.args();
+    fs::write(home.join("private-words.txt"), "fixtureinternalword\n").unwrap();
+    let receipt = home.join("claude-preflight.json");
+    let original_receipt =
+        json!({"fake-version|fake-account|opus|medium": zodchi_core::util::iso()}).to_string();
+    fs::write(&receipt, &original_receipt).unwrap();
+
+    let index = f.repo().join(".git/index");
+    let original_index = fs::read(&index).unwrap();
+    let tree = f.git(&["rev-parse", "HEAD^{tree}"]);
+    let mut args = args(&f);
     args["context"] = json!("guide.md");
     args["exclude"] = json!(["data.txt"]);
     args["checks"] = json!(["exit 99"]);
     args["architecture"] = json!(true);
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 0, "{preview}");
-    assert_eq!(preview["dryRun"], true);
-    assert_eq!(preview["ready"], true);
-    assert_eq!(preview["base"], fixture.base);
-    assert_eq!(preview["head"], fixture.head);
-    assert_eq!(preview["tree"], fixture.tree);
-    assert_eq!(preview["inputSource"], "committed range");
-    assert_eq!(preview["includedPaths"], json!(["change.txt"]));
-    assert_eq!(preview["excludedPaths"], json!(["data.txt"]));
-    assert_eq!(preview["contextPaths"], json!(["guide.md"]));
+    args["models"]["reviewer"] = candidates("claude", &["opus"]);
+    args["models"]["architect"] = candidates("codex", &["architect"]);
+
+    let out = preview(&f, &args, 0);
+    assert_eq!(out["dryRun"], true);
+    assert_eq!(out["ready"], true);
+    assert_eq!(out["base"], args["base"]);
+    assert_eq!(out["head"], args["head"]);
+    assert_eq!(out["tree"], tree);
+    assert_eq!(out["inputSource"], "committed range");
+    assert_eq!(out["includedPaths"], json!(["change.txt"]));
+    assert_eq!(out["excludedPaths"], json!(["data.txt"]));
+    assert_eq!(out["contextPaths"], json!(["guide.md"]));
     assert_eq!(
-        preview["coverage"],
+        out["coverage"],
         json!({"changedFiles":2,"diffFiles":1,"blobOnlyFiles":1})
     );
-    assert_eq!(preview["screening"]["diffLinesWithheld"], 1);
-    assert_eq!(preview["screening"]["withheld"][0]["file"], "change.txt");
-    assert!(!preview.to_string().contains("fixtureinternalword"));
+    assert_eq!(out["screening"]["diffLinesWithheld"], 1);
+    assert_eq!(out["screening"]["withheld"][0]["file"], "change.txt");
+    assert!(!out.to_string().contains("fixtureinternalword"));
     assert_eq!(
-        preview["reviewScope"]["roles"],
+        out["reviewScope"]["roles"],
         json!(["code-review", "architecture-review"])
     );
-    assert_eq!(preview["verification"]["status"], "planned");
-    assert_eq!(preview["prompt"]["pendingLocalVerification"], true);
-    assert_eq!(preview["prompt"]["limitBytes"], LIMIT_PROMPT);
-    let review = preview["prompt"]["bytesByStep"]["review"].as_u64().unwrap();
-    assert!(review > preview["prompt"]["materialBytes"].as_u64().unwrap());
+    assert_eq!(out["verification"]["status"], "planned");
+    assert_eq!(out["prompt"]["pendingLocalVerification"], true);
+    assert_eq!(out["prompt"]["limitBytes"], LIMIT_PROMPT);
+    assert!(
+        out["prompt"]["bytesByStep"]["review"].as_u64().unwrap()
+            > out["prompt"]["materialBytes"].as_u64().unwrap()
+    );
     assert_eq!(
-        preview["nextCommand"],
+        out["nextCommand"],
         "zodchi flow branch-review --args <file.json>"
     );
-    assert!(preview.get("runId").is_none());
-    assert!(!fixture.home.join("flows").exists());
-    assert!(!fixture.repo.join(".agent-tmp").exists());
-    assert_eq!(fs::read(fixture.repo.join(".git/index")).unwrap(), index);
+    assert_eq!(out["models"]["reviewer"]["model"], "opus");
+    for role in ["reviewer", "architect"] {
+        assert_eq!(
+            out["models"][role]["confirmation"],
+            format!("{role} is unconfirmed; the live launch confirms it.")
+        );
+    }
+    assert!(out.get("runId").is_none());
+    assert!(!codex.exists());
+    assert_eq!(fs::read(&receipt).unwrap(), original_receipt.as_bytes());
 
-    let (code, actual) = fixture.call(&args, false);
-    assert_eq!(code, 2, "{actual}");
-    assert!(
-        actual["refused"].as_str().unwrap().contains("Bash"),
-        "{actual}"
-    );
+    args["models"]["architect"] = candidates("claude", &["opus"]);
+    let out = preview(&f, &args, 2);
+    assert!(reason(&out).contains("requires a model distinct"));
+    assert!(reason(&out).contains("reviewer is unconfirmed; the live launch confirms it"));
+    assert!(!codex.exists());
+    assert_eq!(fs::read(&receipt).unwrap(), original_receipt.as_bytes());
+    assert!(!home.join("flows").exists());
+    assert!(!f.repo().join(".agent-tmp").exists());
+    assert_eq!(fs::read(index).unwrap(), original_index);
+
+    args["models"]["reviewer"] = candidates("codex", &["reviewer"]);
+    args["models"].as_object_mut().unwrap().remove("architect");
+    let out = start_without_bash(&f, &args);
+    assert!(reason(&out).contains("Bash"), "{out}");
     args.as_object_mut().unwrap().remove("checks");
-    let (code, actual) = fixture.call(&args, false);
-    assert_eq!(code, 2, "{actual}");
+    let out = f.start("branch-review", args.clone()).expect_code(2).json();
     assert!(
-        actual["refused"]
-            .as_str()
-            .unwrap()
-            .contains("flow server named in flow.json"),
-        "{actual}"
+        reason(&out).contains("flow server named in flow.json"),
+        "{out}"
     );
-}
 
-#[test]
-fn oversized_review_reports_the_full_budget_before_model_preflight() {
-    let mut fixture = Fixture::new();
-    let line = "A large plain fixture line. ".repeat(40) + "\n";
-    fs::write(fixture.repo.join("large.txt"), line.repeat(512)).unwrap();
-    fixture.commit_candidate();
-    let args = fixture.args();
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{preview}");
-    assert_eq!(preview["ready"], false);
-    assert!(preview["prompt"]["materialBytes"].as_u64().unwrap() > LIMIT_PROMPT as u64);
-    assert!(
-        preview["refused"].as_str().unwrap().contains("large.txt"),
-        "{preview}"
-    );
+    fs::remove_file(home.join("flow.json")).unwrap();
+    args["models"]["architect"] = candidates("codex", &["reviewer"]);
+    let refused = preview(&f, &args, 2);
+    assert!(reason(&refused).contains(
+        "architect codex/reviewer: requires a model distinct from the authors and earlier reviewers"
+    ));
+    assert!(!codex.exists());
+    fs::create_dir_all(codex.join("fake-flow")).unwrap();
+    fs::write(codex.join("fake-auth.json"), "{}").unwrap();
+    let launch = f.start("branch-review", args).expect_code(2).json();
     assert_eq!(
-        preview["includedPaths"],
-        json!(["change.txt", "data.txt", "large.txt"])
-    );
-    assert_eq!(preview["excludedPaths"], json!([]));
-    let (code, actual) = fixture.call(&args, false);
-    assert_eq!(code, 2, "{actual}");
-    assert_eq!(actual["refused"], preview["refused"]);
-    assert_eq!(actual["split"], preview["split"]);
-    assert!(preview["refused"]
-        .as_str()
-        .unwrap()
-        .contains("single file exceeds the limit"));
-    assert!(preview["split"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|part| part["oversized"] == true
-            && part["files"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("large.txt"))));
-    assert!(!fixture.home.join("flows").exists());
-}
-
-#[test]
-fn preview_resolves_both_roles_and_reports_a_conflict() {
-    let fixture = Fixture::new();
-    let mut args = fixture.args();
-    args["architecture"] = json!(true);
-    args["models"]["architect"] =
-        json!({"candidates": [{"provider":"codex", "model":"architect"}]});
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 0, "{preview}");
-    assert_eq!(preview["models"]["reviewer"]["model"], "reviewer");
-    assert_eq!(preview["models"]["architect"]["model"], "architect");
-    assert!(preview.get("split").is_none());
-    args["models"]["architect"]["candidates"][0]["model"] = json!("reviewer");
-    let (code, refused) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{refused}");
-    assert!(refused["refused"].as_str().unwrap().contains("architect codex/reviewer: requires a model distinct from the authors and earlier reviewers"));
-    fs::create_dir_all(fixture.root.join("codex/fake-flow")).unwrap();
-    fs::write(fixture.root.join("codex/fake-auth.json"), "{}").unwrap();
-    let (code, launch) =
-        fixture.call_using(&args, false, Some(&fixture_binaries::binaries().flow_codex));
-    assert_eq!(code, 2, "{launch}");
-    assert_eq!(
-        refused["refused"].as_str().unwrap(),
+        reason(&refused),
         format!(
             "{} reviewer is unconfirmed; the live launch confirms it.",
-            launch["refused"].as_str().unwrap()
+            reason(&launch)
         )
     );
 }
 
 #[test]
-fn preview_distinguishes_conditional_and_unavoidable_conflicts() {
-    let fixture = Fixture::new();
-    let mut args = fixture.args();
-    args["architecture"] = json!(true);
-    args["models"]["reviewer"] = json!({"candidates": [
-        {"provider":"codex", "model":"first"},
-        {"provider":"codex", "model":"fallback"}
-    ]});
-    args["models"]["architect"] = json!({"candidates": [
-        {"provider":"codex", "model":"first"}
-    ]});
-    let missing = fixture.root.join("missing-codex");
-    let (code, preview) = fixture.call_using(&args, true, Some(&missing));
-    assert_eq!(code, 0, "{preview}");
-    assert_eq!(preview["models"]["architect"]["model"], "first");
-    let conditional = preview["models"]["architect"]["conditional"]
-        .as_str()
-        .unwrap();
-    assert!(
-        conditional.contains("reviewer")
-            && conditional.contains("codex/first")
-            && conditional.contains("live launch decides"),
-        "{conditional}"
-    );
-    assert!(!fixture.root.join("codex").exists());
-
-    // The only other reviewer is an author, so it cannot resolve the conflict.
-    args["author"] = json!(["codex/writer", "codex/fallback"]);
-    let (code, refused) = fixture.call_using(&args, true, Some(&missing));
-    assert_eq!(code, 2, "{refused}");
-    assert!(
-        refused["refused"]
-            .as_str()
-            .unwrap()
-            .contains("architect codex/first: requires a model distinct"),
-        "{refused}"
-    );
-    assert!(!fixture.root.join("codex").exists());
-}
-
-#[test]
-fn split_can_fit_after_replacing_a_receipt_with_a_short_diff() {
-    let mut fixture = Fixture::new();
-    let mut length = LIMIT_PROMPT - 20_000;
-    fs::write(
-        fixture.repo.join("a.txt"),
-        format!("{}\n", "x".repeat(length)),
-    )
-    .unwrap();
-    // A modification has receipts for both old and new blobs, but a tiny diff.
-    fs::write(fixture.repo.join("guide.md"), "x\n").unwrap();
-    fs::write(
-        fixture.repo.join("z.txt"),
-        format!("{}\n", "y".repeat(30_000)),
-    )
-    .unwrap();
-    fixture.commit_candidate();
-    let mut args = fixture.args();
-    args["exclude"] = json!(["change.txt", "data.txt", "guide.md", "z.txt"]);
-    let (_, one) = fixture.call(&args, true);
-    args["exclude"] = json!(["change.txt", "data.txt", "z.txt"]);
-    let (_, two) = fixture.call(&args, true);
-    let one_size = one["prompt"]["requiredBytesWithReserve"].as_u64().unwrap() as usize;
-    let two_size = two["prompt"]["requiredBytesWithReserve"].as_u64().unwrap() as usize;
-    assert!(two_size < one_size, "one={one_size}, two={two_size}");
-
-    // Tune the large diff to put the limit strictly between the two measured sizes.
-    let target = LIMIT_PROMPT + (one_size - two_size).div_ceil(2);
-    length += target - one_size;
-    fs::write(
-        fixture.repo.join("a.txt"),
-        format!("{}\n", "x".repeat(length)),
-    )
-    .unwrap();
-    fixture.commit_candidate();
-    args = fixture.args();
-    args["exclude"] = json!(["change.txt", "data.txt", "guide.md", "z.txt"]);
-    let (_, one) = fixture.call(&args, true);
-    args["exclude"] = json!(["change.txt", "data.txt", "z.txt"]);
-    let (_, two) = fixture.call(&args, true);
-    assert!(
-        one["prompt"]["requiredBytesWithReserve"].as_u64().unwrap() > LIMIT_PROMPT as u64,
-        "{one}"
-    );
-    assert!(
-        two["prompt"]["requiredBytesWithReserve"].as_u64().unwrap() <= LIMIT_PROMPT as u64,
-        "{two}"
-    );
-
-    args["exclude"] = json!(["change.txt", "data.txt"]);
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{preview}");
-    let parts = preview["split"].as_array().unwrap();
-    assert_eq!(parts.len(), 2, "{preview}");
-    assert_eq!(parts[0]["files"], json!(["a.txt", "guide.md"]));
-    assert_eq!(
-        parts[0]["sizeBytes"],
-        two["prompt"]["requiredBytesWithReserve"]
-    );
-    assert_eq!(parts[1]["files"], json!(["z.txt"]));
-    assert!(
-        parts.iter().all(|part| part["oversized"] == false),
-        "{preview}"
-    );
-}
-
-#[test]
-fn codex_availability_is_unconfirmed_without_a_provider_probe() {
-    let fixture = Fixture::new();
-    let mut args = fixture.args();
-    args["architecture"] = json!(true);
-    args["models"]["architect"] =
-        json!({"candidates": [{"provider":"codex", "model":"architect"}]});
-    let missing = fixture.root.join("missing-codex");
-    let (code, preview) = fixture.call_using(&args, true, Some(&missing));
-    assert_eq!(code, 0, "{preview}");
-    for role in ["reviewer", "architect"] {
-        assert_eq!(
-            preview["models"][role]["confirmation"],
-            format!("{role} is unconfirmed; the live launch confirms it.")
-        );
-    }
-    assert!(!fixture.root.join("codex").exists());
-
-    args["models"]["architect"]["candidates"][0]["model"] = json!("reviewer");
-    let (code, refused) = fixture.call_using(&args, true, Some(&missing));
-    assert_eq!(code, 2, "{refused}");
-    let reason = refused["refused"].as_str().unwrap();
-    assert!(reason.contains("requires a model distinct"), "{reason}");
-    assert!(
-        reason.contains("reviewer is unconfirmed; the live launch confirms it"),
-        "{reason}"
-    );
-    assert!(!fixture.root.join("codex").exists());
-}
-
-#[test]
-fn preview_reports_size_and_model_refusals_and_a_usable_split() {
-    let mut fixture = Fixture::new();
+fn split_matches_excluded_cli_previews() {
+    let f = scenario();
+    let mut args = args(&f);
+    let home = f.root().join("zodchi");
     let content = ("A sizeable ordinary fixture line. ".repeat(40) + "\n").repeat(160);
     for name in ["part-a.txt", "part-b.txt", "part-c.txt"] {
-        fs::write(fixture.repo.join(name), &content).unwrap();
+        fs::write(f.repo().join(name), &content).unwrap();
     }
-    // The full diff detects this rename; an exclude-based part uses --no-renames.
-    fixture.git(&["mv", "guide.md", "renamed-guide.md"]);
-    fixture.commit_candidate();
-    let mut args = fixture.args();
+    f.git(&["mv", "guide.md", "renamed-guide.md"]);
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "split candidate"]);
+    args["head"] = json!(f.git(&["rev-parse", "HEAD"]));
     args["architecture"] = json!(true);
-    args["models"]["architect"] = json!({"candidates": [{"provider":"codex", "model":"reviewer"}]});
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{preview}");
-    let reason = preview["refused"].as_str().unwrap();
+    args["models"]["architect"] = candidates("codex", &["reviewer"]);
+
+    let out = preview(&f, &args, 2);
+    assert_eq!(out["ready"], false);
     assert!(
-        reason.contains("gateway limit") && reason.contains("requires a model distinct"),
-        "{reason}"
+        reason(&out).contains("gateway limit")
+            && reason(&out).contains("requires a model distinct")
     );
-    let parts = preview["split"].as_array().unwrap();
-    assert_eq!(parts.len(), 2, "{preview}");
-    let mut paths = Vec::new();
+    let parts = out["split"].as_array().unwrap();
+    let included = out["includedPaths"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{out}");
+    let mut covered = Vec::new();
     for part in parts {
         assert!(
             part["sizeBytes"].as_u64().unwrap() <= LIMIT_PROMPT as u64,
             "{part}"
         );
         assert_eq!(part["oversized"], false);
-        paths.extend(part["files"].as_array().unwrap().iter().cloned());
-        let mut run = args.clone();
-        run["exclude"] = json!(preview["includedPaths"]
-            .as_array()
-            .unwrap()
+        let paths = part["files"].as_array().unwrap();
+        covered.extend(paths.iter().cloned());
+        let mut narrowed = args.clone();
+        narrowed["exclude"] = json!(included
             .iter()
-            .filter(|path| !part["files"].as_array().unwrap().contains(path))
-            .cloned()
+            .filter(|path| !paths.contains(path))
             .collect::<Vec<_>>());
-        let (_, measured) = fixture.call(&run, true);
+        let measured = preview(&f, &narrowed, 2); // The architect still conflicts.
         assert_eq!(
             measured["prompt"]["requiredBytesWithReserve"], part["sizeBytes"],
             "{measured}"
         );
+        assert!(measured.get("split").is_none(), "{measured}");
     }
-    assert_eq!(Value::Array(paths), preview["includedPaths"]);
-    let (code, launch) = fixture.call(&args, false);
-    assert_eq!(code, 2, "{launch}");
-    assert_eq!(launch["split"], preview["split"]);
+    assert_eq!(Value::Array(covered), out["includedPaths"]);
+    let launch = f.start("branch-review", args.clone()).expect_code(2).json();
+    assert_eq!(launch["split"], out["split"]);
+    assert!(reason(&launch).contains("gateway limit"));
+    assert!(!reason(&launch).contains("requires a model distinct"));
+    assert!(!home.join("flows").exists());
+}
+
+// A test of its own, so that it runs next to the split scenario above instead of after it.
+#[test]
+fn oversized_private_path_is_screened_in_preview_and_launch() {
+    let f = scenario();
+    let mut args = args(&f);
+    let home = f.root().join("zodchi");
+    fs::write(home.join("private-words.txt"), "fixturesecretword\n").unwrap();
+    let large = ("A large plain fixture line. ".repeat(40) + "\n").repeat(512);
+    fs::write(f.repo().join("fixturesecretword.txt"), large).unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "oversized private path"]);
+    args["base"] = args["head"].clone();
+    args["head"] = json!(f.git(&["rev-parse", "HEAD"]));
+    args["architecture"] = json!(false);
+    let out = preview(&f, &args, 2);
+    assert_eq!(out["ready"], false);
+    assert!(out["prompt"]["materialBytes"].as_u64().unwrap() > LIMIT_PROMPT as u64);
+    assert_eq!(out["excludedPaths"], json!([]));
+    assert_eq!(out["split"].as_array().unwrap().len(), 1);
+    assert_eq!(out["split"][0]["files"], out["includedPaths"]);
+    assert_eq!(out["split"][0]["oversized"], true);
+    assert!(reason(&out).contains("A single file exceeds the limit"));
+    assert!(!reason(&out).contains("fixturesecretword"));
+    assert!(!out["split"].to_string().contains("fixturesecretword"));
+    let launch = f.start("branch-review", args).expect_code(2).json();
+    assert_eq!(launch["refused"], out["refused"]);
+    assert_eq!(launch["split"], out["split"]);
+    assert!(!home.join("flows").exists());
+}
+
+fn journal(f: &Scenario, id: &str, run: &Value, result: Option<Value>) -> std::path::PathBuf {
+    let dir = f.root().join("zodchi/flows").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("run.json"), run.to_string()).unwrap();
+    let events = if let Some(result) = result {
+        fs::write(dir.join("result.json"), result.to_string()).unwrap();
+        "{\"kind\":\"finished\",\"step\":\"result\"}\n"
+    } else {
+        ""
+    };
+    fs::write(dir.join("events.jsonl"), events).unwrap();
+    dir
 }
 
 #[test]
-fn preview_rejects_an_author_as_reviewer_and_screens_split_paths() {
-    let mut fixture = Fixture::new();
-    fs::write(
-        fixture.home.join("private-words.txt"),
-        "fixturesecretword\n",
-    )
-    .unwrap();
-    let content = ("Ordinary large line for the fixture. ".repeat(40) + "\n").repeat(400);
-    fs::write(fixture.repo.join("fixturesecretword.txt"), content).unwrap();
-    fixture.commit_candidate();
-    let mut args = fixture.args();
-    args["models"]["reviewer"]["candidates"][0]["model"] = json!("writer");
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{preview}");
-    assert!(preview["refused"]
-        .as_str()
-        .unwrap()
-        .contains("requires a model distinct"));
-    assert!(!preview["split"].to_string().contains("fixturesecretword"));
-    assert!(!preview["refused"]
-        .as_str()
-        .unwrap()
-        .contains("fixturesecretword"));
-}
-
-#[test]
-fn enabled_claude_is_unconfirmed_without_a_provider_probe() {
-    let fixture = Fixture::new();
-    fs::write(fixture.home.join("flow.json"), r#"{"claude":true}"#).unwrap();
-    fs::write(
-        fixture.home.join("claude-preflight.json"),
-        json!({"fake-version|fake-account|opus|medium": zodchi_core::util::iso()}).to_string(),
-    )
-    .unwrap();
-    let receipt = fs::read(fixture.home.join("claude-preflight.json")).unwrap();
-    let mut args = fixture.args();
-    args["models"]["reviewer"] = json!({"candidates": [{"provider":"claude", "model":"opus"}]});
-    args["architecture"] = json!(true);
-    args["models"]["architect"] =
-        json!({"candidates": [{"provider":"codex", "model":"architect"}]});
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 0, "{preview}");
-    assert_eq!(preview["models"]["reviewer"]["model"], "opus");
-    let note = preview["models"]["reviewer"]["confirmation"]
-        .as_str()
-        .unwrap();
-    assert!(note.contains("reviewer is unconfirmed") && note.contains("live launch confirms"));
-    assert_eq!(
-        fs::read(fixture.home.join("claude-preflight.json")).unwrap(),
-        receipt
-    );
-    args["models"]["architect"]["candidates"][0] = json!({"provider":"claude", "model":"opus"});
-    let (code, refused) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{refused}");
-    let reason = refused["refused"].as_str().unwrap();
-    assert!(
-        reason.contains("requires a model distinct")
-            && reason.contains("reviewer is unconfirmed; the live launch confirms it")
-    );
-    assert_eq!(
-        fs::read(fixture.home.join("claude-preflight.json")).unwrap(),
-        receipt
-    );
-}
-
-#[test]
-fn malformed_fields_and_claim_drift_name_the_fix_or_path() {
-    let fixture = Fixture::new();
-    let mut args = fixture.args();
+fn journal_evidence_routes_by_status_and_exact_tree() {
+    let f = scenario();
+    let mut args = args(&f);
     for (key, expected) in [
         ("previousRun", "Use args.previousReview"),
         ("typo", "Unknown branch-review argument: typo"),
     ] {
         args[key] = json!("earlier-run");
-        let (code, result) = fixture.call(&args, true);
-        assert_eq!(code, 2, "{result}");
-        assert!(
-            result["refused"].as_str().unwrap().contains(expected),
-            "{result}"
-        );
+        let out = preview(&f, &args, 2);
+        assert!(reason(&out).contains(expected), "{out}");
         args.as_object_mut().unwrap().remove(key);
     }
     args["context"] = json!("data.txt");
     args["exclude"] = json!(["data.txt"]);
-    let (code, result) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{result}");
-    assert!(result["refused"]
-        .as_str()
-        .unwrap()
-        .contains("data.txt appears in both args.context and args.exclude"));
+    let out = preview(&f, &args, 2);
+    assert!(reason(&out).contains("data.txt appears in both args.context and args.exclude"));
+    for key in ["context", "exclude"] {
+        args.as_object_mut().unwrap().remove(key);
+    }
 
     let brief = "Review the public fixture.\n";
-    let source = fixture.journal(
-        "source-fixture",
-        json!({"runId": "source-fixture", "workflow": "code-package",
-        "base": fixture.base, "repo": fixture.repo, "inputs": {"briefSha256": sha256_hex(brief),
-        "args": {"label": "source", "brief": "brief.md", "files": ["change.txt"]}}}),
-        Some(json!({"runId": "source-fixture"})),
+    let source_id = "source-fixture";
+    let source = journal(
+        &f,
+        source_id,
+        &json!({"runId": source_id, "workflow": "code-package", "base": args["base"],
+            "repo": f.repo(), "inputs": {"briefSha256": sha256_hex(brief),
+            "args": {"label": "source", "brief": "brief.md", "files": ["change.txt"]}}}),
+        Some(json!({"runId": source_id})),
     );
     fs::write(source.join("brief.md"), brief).unwrap();
-    let (code, result) = fixture.call(
-        &json!({"repo":fixture.repo,"sourceRun":"source-fixture",
-        "head":fixture.head,"label":"review-fixture","publicRepo":true}),
-        true,
+    let out = preview(
+        &f,
+        &json!({"repo": f.repo(), "sourceRun": source_id,
+        "head": args["head"], "label": "review-fixture", "publicRepo": true}),
+        2,
     );
-    assert_eq!(code, 2, "{result}");
     assert!(
-        result["refused"]
-            .as_str()
-            .unwrap()
-            .contains("data.txt is outside the approved files"),
-        "{result}"
+        reason(&out).contains("data.txt is outside the approved files"),
+        "{out}"
     );
-}
 
-#[test]
-fn verification_run_routes_by_status_and_exact_tree() {
-    let fixture = Fixture::new();
-    let mut args = fixture.args();
-    args["verificationRun"] = json!("verify-fixture");
-    let run = json!({"runId": "verify-fixture", "workflow": "verify", "repo": fixture.repo,
-        "tree": fixture.tree, "commit": fixture.head});
-    let dir = fixture.journal("verify-fixture", run.clone(), None);
+    let tree = f.git(&["rev-parse", "HEAD^{tree}"]);
+    let id = "verify-fixture";
+    args["verificationRun"] = json!(id);
+    let run = json!({"runId": id, "workflow": "verify", "repo": f.repo(),
+        "tree": tree, "commit": args["head"]});
+    let dir = journal(&f, id, &run, None);
     fs::write(
         dir.join("worker.json"),
-        json!({"pid": process::id()}).to_string(),
+        json!({"pid": std::process::id()}).to_string(),
     )
     .unwrap();
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{preview}");
-    let reason = preview["refused"].as_str().unwrap();
-    assert!(
-        reason.contains("status running") && reason.contains("zodchi flow wait verify-fixture"),
-        "{reason}"
-    );
-    assert!(
-        reason.contains(&format!(
-            "run tree {}, target tree {}",
-            fixture.tree, fixture.tree
-        )),
-        "{reason}"
-    );
+    let out = preview(&f, &args, 2);
+    assert!(reason(&out).contains("status running"));
+    assert!(reason(&out).contains("zodchi flow wait verify-fixture"));
+    assert!(reason(&out).contains(&format!("run tree {tree}, target tree {tree}")));
     fs::remove_file(dir.join("worker.json")).unwrap();
 
-    let result = json!({"runId": "verify-fixture", "verdict": "passed", "tree": fixture.tree, "commit": fixture.head,
-        "receipt": {"tree": fixture.tree, "head": fixture.head, "commands": [{"command": "exit 0", "exitCode": 0}]}});
-    fixture.journal("verify-fixture", run, Some(result));
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 0, "{preview}");
-    assert_eq!(preview["verification"]["kind"], "verificationRun");
-    assert_eq!(preview["verification"]["status"], "finished");
-    assert_eq!(preview["verification"]["tree"], fixture.tree);
+    journal(
+        &f,
+        id,
+        &run,
+        Some(json!({"runId": id, "verdict": "passed", "tree": tree,
+        "commit": args["head"], "receipt": {"tree": tree, "head": args["head"],
+        "commands": [{"command": "exit 0", "exitCode": 0}]}})),
+    );
+    let out = preview(&f, &args, 0);
+    assert_eq!(out["verification"]["kind"], "verificationRun");
+    assert_eq!(out["verification"]["status"], "finished");
+    assert_eq!(out["verification"]["tree"], tree);
 
-    let tree = fixture.git(&["rev-parse", "HEAD~1^{tree}"]);
-    let run = json!({"runId": "verify-fixture", "workflow": "verify", "repo": fixture.repo,
-        "tree": tree, "commit": fixture.base});
-    fixture.journal(
-        "verify-fixture",
-        run,
-        Some(json!({"runId": "verify-fixture", "verdict": "failed"})),
+    let wrong_tree = f.git(&["rev-parse", "HEAD^1^{tree}"]);
+    journal(
+        &f,
+        id,
+        &json!({"runId": id, "workflow": "verify", "repo": f.repo(),
+        "tree": wrong_tree, "commit": args["base"]}),
+        Some(json!({"runId": id, "verdict": "failed"})),
     );
-    let (code, preview) = fixture.call(&args, true);
-    assert_eq!(code, 2, "{preview}");
-    let reason = preview["refused"].as_str().unwrap();
-    assert!(
-        reason.contains("status finished, verdict failed"),
-        "{reason}"
-    );
-    assert!(
-        reason.contains(&format!("run tree {tree}, target tree {}", fixture.tree)),
-        "{reason}"
-    );
-    assert!(
-        reason.contains(&format!("zodchi flow verify {} --repo", fixture.head)),
-        "{reason}"
-    );
+    let out = preview(&f, &args, 2);
+    assert!(reason(&out).contains("status finished, verdict failed"));
+    assert!(reason(&out).contains(&format!("run tree {wrong_tree}, target tree {tree}")));
+    let head = args["head"].as_str().unwrap();
+    assert!(reason(&out).contains(&format!("zodchi flow verify {head} --repo")));
 }

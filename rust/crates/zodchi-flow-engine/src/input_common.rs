@@ -1,5 +1,7 @@
 //! Shared workflow input digests, privacy screening and recorded owner context.
 
+mod repo_private_words;
+
 use crate::{checks, journal::Journal};
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
@@ -46,6 +48,7 @@ pub fn scrub(config: &Config, raw: &str, places: &[(String, &str)]) -> Result<St
     Ok(Scrubber::new(config)?.text(raw, places))
 }
 
+#[derive(Clone)]
 pub struct Scrubber {
     words: Vec<String>,
 }
@@ -502,6 +505,26 @@ fn scan_credential_options(
 }
 
 impl Scrubber {
+    pub fn for_owner_input(config: &Config, run: &Value) -> Result<Self> {
+        if run.get("privateWordsBinding").is_none() {
+            return Self::new(config);
+        }
+        let repo = run["repo"]
+            .as_str()
+            .filter(|repo| std::path::Path::new(repo).is_absolute())
+            .ok_or_else(|| {
+                zodchi_core::util::GatewayError(
+                    "The workflow private-words binding is invalid.".into(),
+                )
+            })?;
+        Self::for_code_package(
+            config,
+            &crate::git::Git::new(std::path::Path::new(repo)),
+            run.get("privateWordsBinding"),
+        )
+        .map(|(scrubber, _)| scrubber)
+    }
+
     pub fn new(config: &Config) -> Result<Self> {
         let denylist = std::env::var_os("ZODCHI_DENYLIST")
             .map(PathBuf::from)

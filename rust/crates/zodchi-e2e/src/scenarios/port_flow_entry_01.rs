@@ -598,7 +598,8 @@ fn check_skill_contract(w: &mut World, root: &Path) -> io::Result<()> {
         w,
         "the skill preserves the package review boundary and detached wait behavior",
         skill.contains("review boundary")
-            && skill.contains("start waiting immediately")
+            && skill.contains("Save the run ID and follow the wait instructions")
+            && skill.contains("Once a run ID exists, wait or check status on that run instead of starting another package")
             && skill.contains("background tool call")
             && skill.contains("Repeat on timeout (exit 3)")
     )?;
@@ -798,6 +799,7 @@ fn check_cli_contract(
             == json!([
                 {"name":"--args","valueKind":"json-file"},
                 {"name":"--detach","valueKind":"boolean"},
+                {"name":"--level","valueKind":"name"},
                 {"name":"--only","valueKind":"checks|verify"},
                 {"name":"--release","valueKind":"boolean"},
                 {"name":"--repo","valueKind":"directory"},
@@ -2011,8 +2013,11 @@ fn check_commit_verification(
     check!(
         w,
         "review receives screened evidence attributed to its verify run",
-        json!([attached["runId"], attached["tree"], attached["commands"]])
-            == json!([r["runId"], tree, r["receipt"]["commands"]])
+        json!([
+            attached["runId"],
+            attached["tree"],
+            trimmed_outputs(&attached["commands"])
+        ]) == json!([r["runId"], tree, trimmed_outputs(&r["receipt"]["commands"])])
     )?;
 
     let receipt = w.dir.join("verification-receipt.json");
@@ -2311,4 +2316,18 @@ pub fn flow_entry_local(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::R
         check_analysis_writer(w, exe, o)?;
         check_wave(w, exe, o)
     })
+}
+
+/// Command rows with each output excerpt's trailing newlines removed: the review attachment
+/// trims them, the verify receipt keeps them.
+fn trimmed_outputs(commands: &Value) -> Value {
+    let mut commands = commands.clone();
+    if let Some(rows) = commands.as_array_mut() {
+        for row in rows {
+            if let Some(output) = row["output"].as_str() {
+                row["output"] = json!(output.trim_end_matches('\n'));
+            }
+        }
+    }
+    commands
 }

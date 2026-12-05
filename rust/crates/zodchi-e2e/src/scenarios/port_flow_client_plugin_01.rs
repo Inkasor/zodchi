@@ -1395,7 +1395,13 @@ fn check_guide(
         assert(
             w,
             format!("scoped {name} renders the selected run as text"),
-            stdout.starts_with("private-journal-label  guide-selected  code-package  waiting")
+            // The text view opens with the printed-at stamp line ("at HH:MM …").
+            stdout
+                .lines()
+                .find(|line| !line.starts_with("at "))
+                .is_some_and(|line| {
+                    line.starts_with("private-journal-label  guide-selected  code-package  waiting")
+                })
                 && !stdout.contains("guide-unrelated"),
         )?;
 

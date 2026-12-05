@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.10"
+version = "1.0.11"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Inkasor/zodchi"
@@ -39,6 +39,18 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 rand = "0.8"
 ureq = { version = "3.5", default-features = false }
 
+[profile.dev]
+# For full symbols, use the Cargo override for this invocation:
+# CARGO_PROFILE_DEV_DEBUG=2 for dev or CARGO_PROFILE_TEST_DEBUG=2 for default tests.
+debug = "line-tables-only"
+
+[profile.e2e-check]
+inherits = "dev"
+opt-level = 1
+debug = 0
+incremental = true
+codegen-units = 256
+
 [profile.release]
 lto = true
 codegen-units = 1
@@ -50,3 +62,11 @@ lto = false
 codegen-units = 16
 incremental = true
 strip = false
+
+[profile.alpha]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = true
+debug = 0

@@ -1,6 +1,7 @@
 mod flow_world;
 mod harness;
 mod scenarios;
+mod scratch_owner;
 
 use std::{
     env, io,
@@ -577,6 +578,10 @@ const SCENARIOS: &[(&str, Handler)] = &[
         Handler::Plain(scenarios::port_flow_design_brief_02::flow_design_brief_unsafe_evidence),
     ),
     (
+        "flow-design-brief-level",
+        Handler::Plain(scenarios::port_flow_design_brief_02::flow_design_brief_level),
+    ),
+    (
         "flow-design-brief-unfit-plan",
         Handler::Plain(scenarios::port_flow_design_brief_03::flow_design_brief_unfit_plan),
     ),
@@ -803,7 +808,34 @@ const SCENARIOS: &[(&str, Handler)] = &[
 ];
 
 fn main() {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    if !env::args().skip(1).any(|arg| arg == "--list") {
+        if let Err(error) = harness::expire_failed_worlds(&env::temp_dir()) {
+            eprintln!("could not expire failed worlds: {error}");
+        }
+    }
+    if args.peek().map(String::as_str) == Some("--ordinary-scratch-owner") {
+        let names: Vec<String> = args.skip(1).collect();
+        let valid = !names.is_empty()
+            && names.iter().enumerate().all(|(index, name)| {
+                SCENARIOS.iter().any(|(id, _)| *id == name.as_str())
+                    && !names[..index].contains(name)
+            });
+        if !valid {
+            eprintln!("invalid native scratch completion");
+            process::exit(1);
+        }
+        if let Err(error) = scratch_owner::serve(
+            &env::temp_dir(),
+            &names,
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+        ) {
+            eprintln!("{error}");
+            process::exit(1);
+        }
+        return;
+    }
     let mut bin = None;
     let mut out = None;
     let mut mutation = None;
@@ -854,6 +886,7 @@ fn main() {
         Handler::Plain(run) => run(&bin, &out, scratch.as_deref()),
         Handler::Mutable(run) => run(&bin, &out, mutation.as_deref(), scratch.as_deref()),
     };
+    harness::finish_owned_world(result.is_ok());
     if let Err(e) = result {
         eprintln!("{e}");
         process::exit(if startup_blocked(&e) { 2 } else { 1 });

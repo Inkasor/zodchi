@@ -87,11 +87,30 @@ Return code 2 records incomplete verification. A recorded test failure still ret
    `Verified: args.verify exit 0`, or `Verified: none`.
    `git log --grep "Verified: none"` lists the commits nothing ran.
 7. **Flaky checks.** Neither the writer nor the runner may skip a check, add
-   a sleep or run it again until it passes. A check that fails without a cause
+   a sleep or repeatedly run it until it passes. Flow retries a timed-out check once.
+   A check that fails without a cause
    in the change is reported as flaky with its log, and the package stops;
    deleting a flaky test is the lead's decision (`args.allowCheckChanges`).
 
 ## Committed verification levels for code-package
+
+A project's `.zodchi/verify.json` can set `projectLevel` to `prototype`, `working`,
+`production` or `enterprise`. A brief may state `Level: <name>`; the reviewer applies
+the must-fix rule for the level Flow supplies, falling back to the brief's level when
+Flow supplies none. For a managed package, Flow checks the starting tree before
+the first writer turn, so a broken base is reported separately from the writer's changes.
+
+In this repository, `packageSelection` maps changed paths to Cargo packages and their
+workspace dependents. The package rounds run the configured checks and selected
+pre-review lint and library unit tests. Heavy integration suites and full workspace
+verification run in CI before release. The policy's `package`, `preReview`, `integration`
+and `release` levels specify the commands and their coverage.
+
+By default, checks use one Git-reconciled checkout and Cargo target per repository,
+with one round at a time there. Eligible checks can use policy-enabled dedicated
+lanes with separate checkouts and caches; see the [check-slot guidance](flow.md).
+`ZODCHI_CHECK_SLOTS` limits concurrent rounds. Each round gets a short temporary folder; leftovers are measured and
+removed. Status reports the round's CPU and write accounting when available.
 
 A repository can opt in by committing a `levels` object in `.zodchi/verify.json`.
 The trusted base selects the mode. A package started from a retained candidate
@@ -128,8 +147,8 @@ require the usual protected-path approval.
 }
 ```
 
-- `package` is a nonempty command array for no-build checks. Maintainers declare
-  which commands meet that contract. The engine runs the declared commands and
+- `package` is a nonempty command array. Maintainers declare
+  the commands appropriate for package checks. The engine runs the declared commands and
   keeps the existing writer no-build rule and configured native tool denial.
   Existing `tools`, `cache`, `env`, `writerEnv` and `writerBlockedTools` still apply.
 - `integration.areas` is an ordered list. Each area matches exact,
@@ -154,11 +173,14 @@ for their own candidate tree.
 
 Managed packages use `levels.package` in place of legacy `setup`, `checks`,
 `verify` and `full`. Command overrides in package args are refused. A solo
-package runs the selected integration commands after its package checks and
-uses the normal commit and review route. A wave runs the package commands and
+package runs its package commands and selected `preReview` checks before review,
+then the selected integration commands, and uses the normal commit and review route.
+A wave also runs package and selected `preReview` checks; it defers integration and
 reports `integrationVerification.status: deferred` with the exact plan and
 empty integration receipts. Its `verification.evidence` reports what ran in
-the package. Repositories using the legacy manifest and old journal plans
+the package. With `packageSelection`, Flow selects the always and matching area
+checks, then narrows Cargo commands to affected packages; selection can leave no
+`preReview` commands to run. Repositories using the legacy manifest and old journal plans
 retain their existing behavior. Standalone `zodchi flow verify` without
 `--release` continues to use its legacy fields and explicit overrides.
 

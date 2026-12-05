@@ -7,8 +7,7 @@ use std::{
 use zodchi_core::util::read_stored;
 use zodchi_flow_engine::{boundary::CUT_EXIT, checks};
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 fn checkout() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -96,7 +95,7 @@ impl Fixture {
     fn run(&self, args: &[&str], cut: Option<&str>) -> Output {
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.current_dir(&self.root)
-            .args(["--exact", "fixture_cli", "--nocapture"])
+            .args(["--exact", "repo_audit::fixture_cli", "--nocapture"])
             .env("ZODCHI_REPO_AUDIT_FIXTURE_ARGS", json!(args).to_string())
             .env("ZODCHI_HOME", self.root.join("zodchi"))
             .env("ZODCHI_ROLES", checkout().join("roles"))

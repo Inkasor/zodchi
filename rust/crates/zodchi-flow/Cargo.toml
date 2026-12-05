@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "zodchi-flow"
 description = "Workflows of zodchi run as code: the code-package state machine, its journal, claims, patches and checks"
 version.workspace = true
@@ -26,10 +27,28 @@ zodchi-flow-youtube-publish = { path = "../zodchi-flow-youtube-publish" }
 zodchi-flow-acceptance = { path = "../zodchi-flow-acceptance" }
 serde_json.workspace = true
 rand.workspace = true
+time = { workspace = true, features = ["local-offset"] }
 
 [dev-dependencies]
+zodchi-flow-code-package = { path = "../zodchi-flow-code-package", features = ["repair-status-test-fixtures"] }
 zodchi-flow-engine = { path = "../zodchi-flow-engine", features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "flow"
+path = "tests/flow/main.rs"
+
+[[test]]
+name = "review_repair_gate"
+path = "tests/review_repair_gate.rs"
+
+[[test]]
+name = "review_repair_public"
+path = "tests/review_repair_public.rs"
+
+[[test]]
+name = "package_turn_selection"
+path = "tests/package_turn_selection.rs"

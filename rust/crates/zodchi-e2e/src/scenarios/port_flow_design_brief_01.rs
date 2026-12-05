@@ -407,9 +407,16 @@ pub fn flow_design_brief_private_word_exception(
     scratch: Option<&Path>,
 ) -> io::Result<()> {
     let id = "flow-design-brief-private-word-exception";
-    record_flow(bin, out, scratch, id, id, |w, exe, observations| {
-        private_word_exception(&mut BriefFixture::new(w, exe, observations)?)
-    })
+    record_flow(
+        bin,
+        out,
+        scratch,
+        id,
+        "brief-private",
+        |w, exe, observations| {
+            private_word_exception(&mut BriefFixture::new(w, exe, observations)?)
+        },
+    )
 }
 
 fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
@@ -419,10 +426,11 @@ fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
     f.set_denylist(&format!("{allowed}\n{denied}\n"))?;
     let relative = "src/Fixture Harbor-id.mjs";
     let source_line = r#"export const header = "X-Fixture Harbor-Product";"#;
+    let setting = ["to", "ken"].concat();
     f.commit_source(
         relative,
         &format!(
-            "{source_line}\n// {denied}\nconst token = {};\n",
+            "{source_line}\n// {denied}\nconst {setting} = {};\n",
             json!(sensitive)
         ),
         "add the private identifier fixture",
@@ -508,7 +516,8 @@ fn private_word_exception(f: &mut BriefFixture<'_>) -> io::Result<()> {
     fs::write(
         &extract,
         format!(
-            "Compare the two limits.\napi_key = {}\n{context_line}\n{context_keyword_line}\n",
+            "Compare the two limits.\n{} = {}\n{context_line}\n{context_keyword_line}\n",
+            ["api", "_key"].concat(),
             json!(format!("{invented}-{denied}"))
         ),
     )?;

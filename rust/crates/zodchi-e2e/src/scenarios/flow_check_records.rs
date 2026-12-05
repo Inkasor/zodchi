@@ -73,7 +73,9 @@ pub fn flow_fork_publish_guard(bin: &Path, out: &Path, scratch: Option<&Path>) -
         let math = "src/clamp.rs";
         let script = fs::read(w.checkout()?.join("scripts/check.mjs"))?;
         let skill = b"---\nname: zodchi-flow\ndescription: Fixture for the guard.\n---\n";
-        let support: [(&str, &[u8]); 9] = [
+        let sizes = fs::read(w.checkout()?.join("scripts/file-size-ceilings.json"))?;
+        let native_baseline = br#"{"version":1,"files":{}}"#;
+        let support: [(&str, &[u8]); 11] = [
             (
                 math,
                 b"pub fn clamp(x: i32, _lo: i32, _hi: i32) -> i32 { x }\n",
@@ -83,6 +85,8 @@ pub fn flow_fork_publish_guard(bin: &Path, out: &Path, scratch: Option<&Path>) -
             (".claude-plugin/marketplace.json", b"{\"plugins\":[]}\n"),
             (".zodchi/allowed-words.txt", b"publish-guard-fixture\n"),
             ("scripts/check.mjs", &script),
+            ("scripts/file-size-ceilings.json", &sizes),
+            ("scripts/native-test-path-ceilings.json", native_baseline),
             ("skills/zodchi-flow/SKILL.md", skill),
             ("plugins/codex/skills/zodchi-flow/SKILL.md", skill),
             (
@@ -157,7 +161,7 @@ pub fn flow_review_check_records(bin: &Path, out: &Path, scratch: Option<&Path>)
     record_flow(bin, out, scratch, id, id, |w, exe, observations| {
         let f = FlowWorld::create(w)?;
         let neighbor = "export const other = 'staged elsewhere';\n";
-        let other = f.repo.join("src/other.mjs");
+        let other = f.repo.join("src").join("other.mjs");
         let staged = ["diff", "--cached", "--name-only"];
         fs::write(&other, neighbor)?;
         fixture_git(w, &f.repo, &["add", "--", "src/other.mjs"])?;
@@ -264,11 +268,11 @@ pub fn flow_review_check_records(bin: &Path, out: &Path, scratch: Option<&Path>)
         );
         w.assertion(
             "Git sees the candidate index and tree".into(),
-            commands[0]["output"] == git_output,
+            excerpt(&commands[0]) == git_output,
         )?;
         w.assertion(
             "the receipt names verify and preserves its output".into(),
-            commands[1]["command"] == "node smoke.mjs" && commands[1]["output"] == "smoke 4",
+            commands[1]["command"] == "node smoke.mjs" && excerpt(&commands[1]) == "smoke 4",
         )?;
         let sanitized = commands[2]["output"].as_str().unwrap_or_default();
         w.assertion(
@@ -297,4 +301,14 @@ pub fn flow_review_check_records(bin: &Path, out: &Path, scratch: Option<&Path>)
             String::from_utf8_lossy(&file) == neighbor,
         )
     })
+}
+
+/// A receipt's output excerpt without its log header line and trailing newline.
+fn excerpt(command: &Value) -> &str {
+    let output = command["output"].as_str().unwrap_or_default();
+    output
+        .strip_prefix("[log sha256: ")
+        .and_then(|rest| rest.split_once("]\n"))
+        .map_or(output, |(_, body)| body)
+        .trim_end_matches('\n')
 }

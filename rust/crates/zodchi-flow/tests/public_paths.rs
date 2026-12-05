@@ -1,6 +1,5 @@
 //! Compile the pre-split facade as an external Rust consumer.
 //! Keep inter-crate dispatch and child adapters behind the facade.
-#![allow(dead_code)]
 
 use serde_json::{Map, Value};
 use std::{

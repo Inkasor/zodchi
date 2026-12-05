@@ -10,3 +10,6 @@ rand.workspace = true
 serde_json.workspace = true
 zodchi-core = { path = "../zodchi-core" }
 zodchi-flow-engine = { path = "../zodchi-flow-engine" }
+
+[features]
+repair-status-test-fixtures = []

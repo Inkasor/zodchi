@@ -9,8 +9,7 @@ use std::{
 };
 use zodchi_flow_engine::checks;
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 fn checkout() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -4,9 +4,48 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { explicitDestination, interruptedProcess, removeRecordedDirectory } from "./e2e.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const root = path.dirname(path.dirname(script));
+
+export function selectAffected(base, paths, metadata) {
+  const node = paths.some(file => !file.startsWith("rust/"));
+  const fallback = reason => ({ base, whole: true, reason, packages: [], node });
+  if (!metadata?.resolve?.nodes || !metadata?.packages || !metadata?.workspace_members) return fallback("metadata unavailable");
+  if (paths.some(file => /^(?:rust\/Cargo\.(?:toml|lock)$|rust\/\.cargo\/|(?:rust\/)?rust-toolchain)/.test(file))) return fallback("root build input");
+  const members = new Set(metadata.workspace_members);
+  const packages = metadata.packages.filter(pkg => members.has(pkg.id)).map(pkg => ({ ...pkg, dir: path.dirname(pkg.manifest_path) }));
+  const selected = new Set();
+  for (const file of paths) {
+    if (!file.startsWith("rust/") || /(?:^|\/)README\.md$/i.test(file)) continue;
+    const absolute = path.resolve(root, file);
+    const owner = packages.filter(pkg => absolute === pkg.dir || absolute.startsWith(pkg.dir + path.sep)).sort((a, b) => b.dir.length - a.dir.length)[0];
+    if (!owner) return fallback("unmapped rust path");
+    selected.add(owner.id);
+  }
+  let changed;
+  do {
+    changed = false;
+    for (const item of metadata.resolve.nodes) {
+      if (members.has(item.id) && !selected.has(item.id) && item.deps.some(dep => selected.has(dep.pkg) && dep.dep_kinds.some(kind => [null, "normal", "build", "dev"].includes(kind.kind)))) {
+        selected.add(item.id); changed = true;
+      }
+    }
+  } while (changed);
+  return { base, whole: false, reason: "affected packages", packages: packages.filter(pkg => selected.has(pkg.id)).map(pkg => pkg.name).sort(), node };
+}
+
+function affectedFromGit(base) {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", base, "HEAD"], { cwd: root, stdio: "ignore" });
+    const paths = execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", base, "HEAD"], { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
+    try {
+      const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1", "--locked", "--offline", "--all-features", "--manifest-path", "rust/Cargo.toml"], { cwd: root, encoding: "utf8" }));
+      return selectAffected(base, paths, metadata);
+    } catch { return { base, whole: true, reason: "metadata unavailable", packages: [], node: paths.some(file => !file.startsWith("rust/")) }; }
+  } catch { return { base, whole: true, reason: "base is not an ancestor", packages: [], node: true }; }
+}
 const runner = path.join(root, "scripts/e2e.mjs");
 const scenarioDir = "scripts/e2e/scenarios/";
 const rustScenarioDir = "rust/crates/zodchi-e2e/src/scenarios/";
@@ -104,7 +143,9 @@ export function loadCoverage(coverageManifest = oracleManifest) {
     if (!nativeOnly && (provisional || rust?.provisional || typeof rust?.file !== "string" || !rust.file.trim() ||
         typeof rust.parity !== "string" || !parityReceipt.test(rust.parity) ||
         /\b(?:provisional|unproven|pending|fail(?:ed|ure)?|blocked|skip(?:ped)?)\b/i.test(rust.parity))) continue;
-    if (!/^scripts\/e2e(?:\.mjs|\/scenarios\/[a-z0-9-]+\.mjs)$/.test(source) ||
+    // A scenario written in Rust from the start has no Node source: its row leaves `source` out.
+    const bornInRust = nativeOnly && source === undefined;
+    if ((!bornInRust && !/^scripts\/e2e(?:\.mjs|\/scenarios\/[a-z0-9-]+\.mjs)$/.test(source)) ||
         typeof rust?.file !== "string" || !rust.file.startsWith(rustScenarioDir) || !/^[a-z0-9_-]+\.rs$/.test(rust.file.slice(rustScenarioDir.length)) ||
         !fs.statSync(path.join(root, rust.file), { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`Invalid source mapping or missing Rust file for configured port ${id}: ${rust?.file}`);
@@ -305,6 +346,13 @@ function checkedRegistry(names, label) {
   return new Set(names);
 }
 
+function listingError(label, listing) {
+  const reason = listing.error?.code ?? listing.signal ?? `exit ${listing.status}`;
+  const error = new Error(`Could not list ${label} scenarios: ${reason}`);
+  error.interrupted = interruptedProcess(listing);
+  return error;
+}
+
 function listNodeScenarios(node) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-list-"));
   try {
@@ -319,8 +367,8 @@ function listNodeScenarios(node) {
     });
     const prefix = `No scenario ${sentinel}. Scenarios:`;
     const message = listing.stderr?.trim();
-    if (listing.status !== 1 || (message !== prefix && !message?.startsWith(prefix + " "))) {
-      throw new Error(`Could not list Node scenarios: ${listing.error?.code ?? listing.signal ?? `exit ${listing.status}`}`);
+    if (listing.error || listing.signal || listing.status !== 1 || (message !== prefix && !message?.startsWith(prefix + " "))) {
+      throw listingError("Node", listing);
     }
     const names = message.slice(prefix.length).trim();
     return checkedRegistry(names ? names.split(", ") : [], "Node");
@@ -331,8 +379,8 @@ function listNodeScenarios(node) {
 
 function listRustScenarios([program, ...args]) {
   const listing = spawnSync(program, [...args, "--list"], { cwd: root, encoding: "utf8", timeout: 30_000 });
-  if (listing.status !== 0) {
-    throw new Error(`Could not list Rust scenarios: ${listing.error?.code ?? listing.signal ?? `exit ${listing.status}`}`);
+  if (listing.error || listing.signal || listing.status !== 0) {
+    throw listingError("Rust", listing);
   }
   let names;
   try {
@@ -343,17 +391,21 @@ function listRustScenarios([program, ...args]) {
   return checkedRegistry(names, "Rust");
 }
 
-const combinedStatus = codes => codes.includes(1) ? 1 : codes.includes(2) ? 2 : 0;
+const combinedStatus = codes => codes.includes(3) ? 3 : codes.includes(1) ? 1 : codes.includes(2) ? 2 : 0;
 const exe = name => name + (process.platform === "win32" ? ".exe" : "");
 
 function runChild([program, ...prefix], args, env = process.env, stdio = "inherit") {
   return new Promise(resolve => {
     const child = spawn(program, [...prefix, ...args], { cwd: root, env, stdio, windowsHide: true });
+    let spawnError;
     child.once("error", error => {
-      resolve({ status: 1, exitCode: null, signal: null, error: error.message });
+      spawnError = error;
     });
     child.once("close", (exitCode, signal) => {
-      if (exitCode === -1073741502 || exitCode === 3221225794) {
+      if (spawnError || signal || exitCode === null) {
+        const interrupted = interruptedProcess({ signal, status: exitCode, error: spawnError });
+        resolve({ status: interrupted ? 3 : 1, exitCode, signal, error: spawnError?.message });
+      } else if (exitCode === -1073741502 || exitCode === 3221225794) {
         const error = `${path.basename(program)} could not initialize (0xC0000142, exit ${exitCode})`;
         resolve({ status: 2, exitCode, signal, error });
       } else {
@@ -363,15 +415,28 @@ function runChild([program, ...prefix], args, env = process.env, stdio = "inheri
   });
 }
 
-async function runNodeShard(names, out, { node, binDir }) {
+async function runNodeShard(names, out, { node, binDir, timings }) {
   if (!names.length) return 0;
   for (const name of names) fs.rmSync(path.join(out, `${name}.log`), { force: true });
-  const { status: code, error } = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, ...names]);
-  if (error) console.error(shortDiagnostic(redact(error)));
-  if (code !== 0) return code;
-  const missing = names.filter(name => !fs.existsSync(path.join(out, `${name}.log`)));
+  const codes = [];
+  const missing = [];
+  for (const name of names) {
+    const start = performance.now();
+    const result = await runChild(node, ["--cargo-profile", "dev", "--no-build", "--bin-dir", binDir, "--out", out, name]);
+    const elapsedMs = Math.round(performance.now() - start);
+    timings.push({ name, elapsedMs });
+    console.log(`Node ${name}: exit ${result.exitCode ?? result.signal ?? "unavailable"} in ${(elapsedMs / 1000).toFixed(1)} s`);
+    if (result.error) console.error(shortDiagnostic(redact(result.error)));
+    codes.push(result.status);
+    if (result.status === 0 && !fs.existsSync(path.join(out, `${name}.log`))) missing.push(name);
+  }
   if (missing.length) console.error(`Missing Node traces: ${missing.join(", ")}`);
-  return missing.length ? 1 : 0;
+  return combinedStatus([...codes, ...(missing.length ? [1] : [])]);
+}
+
+export function scenarioSummary(timings) {
+  const slowest = [...timings].sort((a, b) => b.elapsedMs - a.elapsedMs).slice(0, 5);
+  return `Scenario summary: ${timings.length} scenarios, total ${(timings.reduce((sum, item) => sum + item.elapsedMs, 0) / 1000).toFixed(1)} s; slowest: ${slowest.map(item => `${item.name} ${(item.elapsedMs / 1000).toFixed(1)} s`).join(", ")}`;
 }
 
 const homePaths = [os.homedir(), process.env.HOME, process.env.USERPROFILE].filter(home => home && home.length > 3);
@@ -420,7 +485,7 @@ function expectedPlatformSkip(name, record) {
   ].includes(record.skip);
 }
 
-function publishRustTrace(name, raw, trace, code) {
+function publishRustTrace(name, raw, trace, code, elapsedMs) {
   const receipt = path.join(raw, `${name}.json`);
   if (!fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory() ||
       !fs.lstatSync(receipt, { throwIfNoEntry: false })?.isFile()) {
@@ -440,6 +505,7 @@ function publishRustTrace(name, raw, trace, code) {
   }
   // Keep raw byte arrays and input snapshots for the local parity oracle.
   const rawFields = new Set(["stdoutBytes", "stderrBytes", "inputBytes", "waveInputs"]);
+  record.elapsedMs = elapsedMs;
   const sanitized = JSON.stringify(record, (key, value) => {
     if (rawFields.has(key)) return undefined;
     return typeof value === "string" ? redact(value) : value;
@@ -506,10 +572,24 @@ function publishRustLog(source, target) {
   }
 }
 
-function publishRustDiagnostics(name, raw, out, result, receiptError) {
+function syncNativeTrace(file) {
+  const sync = target => {
+    const fd = fs.openSync(target, "r+");
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  };
+  sync(file);
+  if (process.platform !== "win32") {
+    const fd = fs.openSync(path.dirname(file), "r");
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  }
+}
+
+function publishRustDiagnostics(name, raw, out, result, receiptError, evidence = undefined) {
   const diagnostic = fs.mkdtempSync(path.join(out, `${name}-diagnostics-`));
-  fs.writeFileSync(path.join(diagnostic, "diagnostic.json"),
-    JSON.stringify({ scenario: name, ...result, error: result.error && redact(result.error), receiptError }, null, 2) + "\n");
+  const receipt = path.join(diagnostic, "diagnostic.json");
+  fs.writeFileSync(receipt,
+    JSON.stringify({ scenario: name, ...result, error: result.error && redact(result.error), receiptError, evidence }, null, 2) + "\n");
+  if (evidence) syncNativeTrace(receipt);
   let stderr = "";
   if (fs.lstatSync(raw, { throwIfNoEntry: false })?.isDirectory()) {
     // The harness puts command streams in --out or a direct pending-N subdirectory.
@@ -539,7 +619,7 @@ const standardUserCases = new Set([
   "flow-ops-script-no-repair-on-tools", "flow-ops-script-recovery",
 ]);
 
-async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot, hostOwnsFlowWorkers }) {
+async function runRustScenario(name, scratch, out, rust, binDir, { record, scratchRoot, scratchParent, hostOwnsFlowWorkers, timings, ordinaryNativeScratch = false }) {
   const raw = path.join(scratch, name, "out");
   const world = scratchRoot || path.join(scratch, name, "world");
   const trace = path.join(out, `${name}.json`);
@@ -557,11 +637,12 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
   try {
     const stderr = fs.openSync(path.join(raw, "runner.stderr"), "w");
     try {
-      const env = { ...process.env, ZODCHI_E2E_ROOT: root };
+      const env = { ...process.env, ZODCHI_E2E_ROOT: root, TMPDIR: scratchParent, TMP: scratchParent, TEMP: scratchParent };
       if (process.platform === "win32" && hostOwnsFlowWorkers) {
         env.ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS = "1";
       }
       const handles = ["inherit", stdout, stderr];
+      const start = performance.now();
       if (process.platform === "win32" && hostOwnsFlowWorkers &&
           env.CI_E2E_WINDOWS_STANDARD_USER === "1" && standardUserCases.has(name)) {
         result = await runChild(["pwsh"], ["-NoProfile", "-NonInteractive", "-File",
@@ -571,6 +652,8 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
         result = await runChild(rust, ["--bin-dir", binDir, "--out", raw, "--scratch-root", world, name],
           env, handles);
       }
+      result.elapsedMs = Math.round(performance.now() - start);
+      timings.push({ name, elapsedMs: result.elapsedMs });
     } finally {
       fs.closeSync(stderr);
     }
@@ -581,67 +664,275 @@ async function runRustScenario(name, scratch, out, rust, binDir, { record, scrat
   const { status: code } = result;
   let receiptError = null;
   try {
-    publishRustTrace(name, raw, trace, code);
-    if (record) fs.copyFileSync(path.join(raw, name + ".json"), record);
+    publishRustTrace(name, raw, trace, code, result.elapsedMs);
+    if (ordinaryNativeScratch) {
+      try { syncNativeTrace(trace); } catch { throw new Error("could not sync native trace"); }
+    }
+    if (record) {
+      // The recording is the native receipt byte for byte; the elapsed time goes to the trace.
+      fs.copyFileSync(path.join(raw, name + ".json"), record);
+    }
   } catch (error) {
     receiptError = shortDiagnostic(redact(error.message));
   }
   if (code !== 0 || receiptError !== null) {
     try {
-      publishRustDiagnostics(name, raw, out, result, receiptError);
+      publishRustDiagnostics(name, raw, out, result, receiptError, ordinaryNativeScratch ? { world, raw } : undefined);
     } catch (error) {
       console.error(`Could not publish Rust diagnostics for ${name}: ${shortDiagnostic(redact(error.message))}`);
+      if (ordinaryNativeScratch) console.error(`Retained native scratch: ${scratch}`);
     }
   }
-  console.log(`Rust ${name}: exit ${result.exitCode ?? result.signal ?? "unavailable"}`);
+  console.log(`Rust ${name}: exit ${result.exitCode ?? result.signal ?? "unavailable"} in ${(result.elapsedMs / 1000).toFixed(1)} s`);
   return code === 0 && receiptError !== null ? 1 : code;
 }
 
-async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers }) {
-  if (!names.length) return 0;
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zodchi-ci-rust-"));
-  let status = 1;
+function stageRustBin(scratch, binDir) {
+  if (process.platform !== "win32") return binDir;
+  const runBinDir = path.join(scratch, "bin");
+  fs.mkdirSync(runBinDir);
+  for (const name of ["zodchi", "zodchi-server", "zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow"].map(exe)) {
+    fs.copyFileSync(path.join(binDir, name), path.join(runBinDir, name));
+  }
+  return runBinDir;
+}
+
+function nativeRootIdentity(rootPath) {
+  if (typeof rootPath !== "string" || !path.isAbsolute(rootPath)) throw new Error("invalid native scratch root");
+  const info = fs.lstatSync(rootPath, { bigint: true });
+  if (!info.isDirectory() || info.isSymbolicLink() || path.relative(rootPath, fs.realpathSync.native(rootPath)) !== "") {
+    throw new Error("invalid native scratch root");
+  }
+  return info;
+}
+
+async function openNativeScratch([program, ...prefix], names, scratchParent) {
+  const child = spawn(program, [...prefix, "--ordinary-scratch-owner", ...names], {
+    cwd: root, windowsHide: true, stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, TMPDIR: scratchParent, TMP: scratchParent, TEMP: scratchParent },
+  });
+  let failure;
+  let announced;
+  let readyDone = false;
+  let completionStarted = false;
+  let settleReady;
+  const ready = new Promise((resolve, reject) => { settleReady = { resolve, reject }; });
+  const fail = error => {
+    failure ||= error;
+    if (!readyDone) {
+      readyDone = true;
+      settleReady.reject(error);
+    }
+  };
+  const closed = new Promise(resolve => {
+    child.once("error", fail);
+    child.once("close", (code, signal) => {
+      if (!readyDone) fail(new Error("native scratch owner closed before ready"));
+      if (!completionStarted) fail(new Error("native scratch owner closed before completion"));
+      resolve({ code, signal });
+    });
+  });
+  child.stdin?.on("error", fail);
+  let bytes = Buffer.alloc(0);
+  child.stdout?.on("error", fail);
+  child.stdout?.on("data", chunk => {
+    if (readyDone) return fail(new Error("unexpected native scratch owner output"));
+    bytes = Buffer.concat([bytes, chunk]);
+    if (bytes.length > 16384) return fail(new Error("native scratch owner output too long"));
+    const newline = bytes.indexOf(10);
+    if (newline < 0) return;
+    if (newline !== bytes.length - 1) return fail(new Error("unexpected native scratch owner output"));
+    try {
+      announced = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, newline)));
+      const identity = nativeRootIdentity(announced);
+      readyDone = true;
+      settleReady.resolve(identity);
+    } catch (error) { fail(error); }
+  });
+  if (!child.stdin || !child.stdout) fail(new Error("native scratch owner pipes unavailable"));
+  let identity;
+  try {
+    identity = await ready;
+  } catch (error) {
+    child.stdin?.end();
+    await closed;
+    if (typeof announced === "string") error.root = announced;
+    throw error;
+  }
+  let finished = false;
+  return {
+    root: announced,
+    async finish(completed) {
+      if (finished) throw new Error("native scratch owner already finished");
+      finished = true;
+      let changed = false;
+      try {
+        const current = nativeRootIdentity(announced);
+        changed = current.dev !== identity.dev || current.ino !== identity.ino;
+      } catch { changed = true; }
+      completionStarted = true;
+      if (changed || failure || completed === null) {
+        child.stdin.end();
+        await closed;
+        if (changed || failure) throw new Error("native scratch cleanup incomplete");
+        return;
+      }
+      const written = new Promise(resolve => {
+        child.stdin.end(JSON.stringify(completed) + "\n", error => resolve(!error));
+      });
+      const writeSucceeded = await written;
+      const result = await closed;
+      if (changed || failure || !writeSucceeded || result.code !== 0 || result.signal) throw new Error("native scratch cleanup incomplete");
+    },
+  };
+}
+
+async function runOrdinaryRustShard(names, out, { rust, binDir, scratchParent, hostOwnsFlowWorkers, timings }) {
+  let owner;
+  let runBinDir;
   try {
     fs.mkdirSync(out, { recursive: true });
-    let runBinDir = binDir;
-    if (process.platform === "win32") {
-      // Detached workers can hold the executable open after the harness exits.
-      runBinDir = path.join(scratch, "bin");
-      fs.mkdirSync(runBinDir);
-      for (const name of ["zodchi", "zodchi-server", "zodchi-e2e-fake-codex", "zodchi-e2e-fake-codex-flow"].map(exe)) {
-        fs.copyFileSync(path.join(binDir, name), path.join(runBinDir, name));
+    owner = await openNativeScratch(rust, names, scratchParent);
+    runBinDir = stageRustBin(owner.root, binDir);
+  } catch (error) {
+    if (owner) {
+      try { await owner.finish(null); } catch { /* retain the announced root */ }
+    }
+    console.error(`native scratch setup failed${owner?.root || error.root ? `: ${owner?.root || error.root}` : ""}`);
+    return 3;
+  }
+  const completed = [];
+  const results = [];
+  for (const [index, name] of names.entries()) {
+    try {
+      const result = await runRustScenario(name, owner.root, out, rust, runBinDir,
+        { hostOwnsFlowWorkers, timings, scratchParent, ordinaryNativeScratch: true });
+      results.push(result);
+      if (result === 0) completed.push(index);
+      else if (result !== 3) completed.push(-index - 1);
+    } catch {
+      results.push(3);
+      const raw = path.join(owner.root, name, "out");
+      const world = path.join(owner.root, name, "world");
+      try {
+        publishRustDiagnostics(name, raw, out, { status: 1, error: "native scenario setup or capture failed" },
+          null, { world, raw });
+      } catch {
+        console.error(`native scenario setup or capture failed; retained native scratch: ${owner.root}`);
       }
     }
-    const results = [];
-    for (const name of names) {
-      const result = await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot, hostOwnsFlowWorkers });
-      results.push(result);
-      if (result === 0 && !keep) removeScratchCopy(path.join(scratch, name));
-    }
-    status = combinedStatus(results);
-    return status;
-  } finally {
-    if (status === 0 && !keep) {
-      removeScratchCopy(scratch);
-    } else {
-      if (!keep && process.platform === "win32") removeScratchCopy(path.join(scratch, "bin"));
-      console.log(`Kept Rust scratch for inspection: ${displayPath(scratch)}`);
-    }
+  }
+  try {
+    await owner.finish(completed);
+  } catch {
+    const receipt = path.join(out, "scratch-cleanup.json");
+    try {
+      fs.writeFileSync(receipt, JSON.stringify({ error: "native scratch cleanup incomplete", root: owner.root }, null, 2) + "\n");
+      syncNativeTrace(receipt);
+    } catch { console.error(`Could not publish cleanup receipt; retained native scratch: ${owner.root}`); }
+    console.error(`native scratch cleanup incomplete: ${owner.root}`);
+    return combinedStatus(results) || 1;
+  }
+  return combinedStatus(results);
+}
+
+// Only the adapter's completed, failed scratch roots are eligible for expiry.
+function retryScratchRemovals(parent, prefix = "") {
+  for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.startsWith(".zodchi-delete-" + prefix)) continue;
+    const name = entry.name.slice(".zodchi-delete-".length);
+    if (!name || name === "." || name === "..") continue;
+    const target = path.join(parent, name);
+    try {
+      removeRecordedDirectory(target, { resume: true });
+    } catch { /* Keep the record for a later attempt. */ }
   }
 }
 
-function removeScratchCopy(ownedPath) {
-  try {
-    fs.rmSync(ownedPath, { recursive: true, force: true, maxRetries: 5 });
-  } catch {
-    console.log(`Rust scratch still in use: ${displayPath(ownedPath)}`);
+export function expireAdapterScratch(parent, now = Date.now()) {
+  retryScratchRemovals(parent, "zodchi-ci-rust-");
+  for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith("zodchi-ci-rust-")) continue;
+    const dir = path.join(parent, entry.name);
+    try {
+      retryScratchRemovals(dir);
+      for (const child of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!child.isDirectory()) continue;
+        const target = path.join(dir, child.name);
+        try {
+          const marker = fs.lstatSync(path.join(target, ".zodchi-e2e-failed"));
+          if (marker.isFile() && now - marker.mtimeMs >= 7 * 86400 * 1000) removeRecordedDirectory(target);
+        } catch { /* Unknown scenario state stays protected. */ }
+      }
+      let owned = false;
+      try { owned = fs.readFileSync(path.join(dir, ".zodchi-owner"), "utf8") === "adapter scratch\n"; } catch { /* Legacy root. */ }
+      if (owned &&
+          fs.readdirSync(dir).every(name => name === "bin" || name === ".zodchi-owner")) {
+        removeRecordedDirectory(dir);
+        continue;
+      }
+      const marker = fs.lstatSync(path.join(dir, ".zodchi-e2e-failed"));
+      if (marker.isFile() && now - marker.mtimeMs >= 7 * 86400 * 1000) removeRecordedDirectory(dir);
+    } catch { /* Missing markers and busy directories remain protected. */ }
   }
+}
+
+async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoot, scratchParent, hostOwnsFlowWorkers, timings, ordinaryNativeScratch = false }) {
+  if (!names.length) return 0;
+  if (ordinaryNativeScratch && !keep && !record && !scratchRoot) {
+    return runOrdinaryRustShard(names, out, { rust, binDir, scratchParent, hostOwnsFlowWorkers, timings });
+  }
+  const scratch = fs.mkdtempSync(path.join(scratchParent, "zodchi-ci-rust-"));
+  const cleanupErrors = [];
+  const busyFolders = [];
+  function cleanup(action) {
+    try { action(); } catch (error) {
+      // A Windows folder still held by a process a scenario left behind is reported, not failed;
+      // its deletion record stays for a later prune. Finding that process is 1.0.12 debt.
+      if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EBUSY")) busyFolders.push(error.message);
+      else cleanupErrors.push(error.message);
+    }
+  }
+  let status;
+  try {
+    fs.mkdirSync(out, { recursive: true });
+    const runBinDir = stageRustBin(scratch, binDir);
+    const results = [];
+    for (const name of names) {
+      const result = await runRustScenario(name, scratch, out, rust, runBinDir, { record, scratchRoot, scratchParent, hostOwnsFlowWorkers, timings });
+      results.push(result);
+      if (!keep && !record) {
+        const target = path.join(scratch, name);
+        if (result === 0) cleanup(() => removeRecordedDirectory(target));
+        else if (result !== 3) cleanup(() => fs.writeFileSync(path.join(target, ".zodchi-e2e-failed"), "failed\n"));
+      }
+    }
+    status = combinedStatus(results);
+  } finally {
+    if (status === 0 && !keep && !record) {
+      cleanup(() => removeRecordedDirectory(scratch));
+    } else {
+      if (status !== undefined && !keep && !record) {
+        if (process.platform === "win32") cleanup(() => removeRecordedDirectory(path.join(scratch, "bin")));
+        cleanup(() => fs.writeFileSync(path.join(scratch, ".zodchi-owner"), "adapter scratch\n"));
+      }
+      console.log(`Kept Rust scratch for inspection: ${displayPath(scratch)}`);
+    }
+    for (const message of busyFolders) console.error(`Scratch folder still busy (kept): ${message}`);
+    for (const message of cleanupErrors) console.error(`Scratch cleanup incomplete: ${message}`);
+  }
+  return combinedStatus([status, cleanupErrors.length ? 1 : 0]);
 }
 
 async function runShard(names, out, runners, ports) {
-  const node = await runNodeShard(names.filter(name => !ports.has(name)), out, runners);
-  const rust = await runRustShard(names.filter(name => ports.has(name)), path.join(out, "rust"), runners);
-  return combinedStatus([node, rust]);
+  try {
+    const node = await runNodeShard(names.filter(name => !ports.has(name)), out, runners);
+    const rust = await runRustShard(names.filter(name => ports.has(name)), path.join(out, "rust"), runners);
+    return combinedStatus([node, rust]);
+  } catch (error) {
+    console.error(`Shard did not finish: ${shortDiagnostic(redact(error.message))}`);
+    return 3;
+  }
 }
 
 export async function runE2e(plan, out, {
@@ -651,9 +942,16 @@ export async function runE2e(plan, out, {
   rust = [path.join(binDir, exe("zodchi-e2e"))],
   coverageManifest,
   hostOwnsFlowWorkers = false,
-  keep = false, record, scratchRoot,
+  keep = false, record, scratchRoot, scratchParent = os.tmpdir(), ordinaryNativeScratch = false, managedTrace = false,
 } = {}) {
-  if (plan.mode === "skip") return 0;
+  if (!managedTrace) out = explicitDestination("--out", out, scratchParent);
+  record = explicitDestination("--record", record, scratchParent);
+  scratchRoot = explicitDestination("--scratch-root", scratchRoot, scratchParent);
+  try { expireAdapterScratch(scratchParent); } catch (error) { console.error(`Could not expire scratch: ${error.message}`); }
+  if (plan.mode === "skip") {
+    console.log("Scenario summary: 0 scenarios, total 0.0 s; slowest: ");
+    return 0;
+  }
   if (!["full", "selected"].includes(plan.mode) || !Array.isArray(plan.scenarios)) {
     throw new Error("Invalid CI e2e plan");
   }
@@ -678,7 +976,11 @@ export async function runE2e(plan, out, {
   const count = shardCount(env.CI_E2E_SHARDS, os.availableParallelism?.() ?? os.cpus().length);
   const seconds = loadDurations();
   const duration = durationLookup(seconds);
-  const runners = { node, rust, binDir, keep, record, scratchRoot, hostOwnsFlowWorkers };
+  const timings = [];
+  const runners = { node, rust, binDir, keep: Boolean(keep || record || env.ZODCHI_E2E_KEEP), record, scratchRoot, scratchParent, hostOwnsFlowWorkers, ordinaryNativeScratch, timings };
+  const summary = () => {
+    console.log(scenarioSummary(timings));
+  };
   const traces = path.resolve(out);
   const index = env.CI_E2E_SHARD;
   if (index !== undefined) {
@@ -688,7 +990,9 @@ export async function runE2e(plan, out, {
     }
     const shard = ciShardPlan(names, count, seconds, browserCount)[Number(index)];
     console.log(`CI shard ${index}: ${shard.length} scenarios: ${shard.join(", ")}`);
-    return await runShard(shard, path.join(traces, `shard-${index}`), runners, ports);
+    const result = await runShard(shard, path.join(traces, `shard-${index}`), runners, ports);
+    summary();
+    return result;
   }
   const phases = phasePlan(names, count, seconds);
   for (const { number, shards } of phases) for (const [i, shard] of shards.entries()) {
@@ -700,12 +1004,15 @@ export async function runE2e(plan, out, {
     results.push(...await Promise.all(shards.map((shard, i) =>
       runShard(shard, path.join(traces, phaseShardLabel(number, i).trace), runners, ports))));
   }
+  summary();
   return combinedStatus(results);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === script) {
   const [command, out] = process.argv.slice(2);
-  if (command === "select") {
+  if (command === "affected" && out) {
+    console.log(JSON.stringify(affectedFromGit(out)));
+  } else if (command === "select") {
     const plan = process.env.GITHUB_EVENT_NAME === "pull_request" ? await selectPullRequest() : full;
     console.log(`CI coverage: ${plan.mode}${plan.scenarios.length ? " (" + plan.scenarios.join(", ") + ")" : ""}`);
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `mode=${plan.mode}\nplan=${JSON.stringify(plan)}\n`);

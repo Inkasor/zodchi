@@ -185,7 +185,7 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
             let original = std::str::from_utf8(&original).map_err(io::Error::other)?;
             let replacements = [("clamp ok", "verified clamp")];
             answer_patch(&f, vec![edits(&f, CHECK, original, &replacements)?])?;
-            let (code, result) = start(w, &f, exe, &json!({"files": [CHECK]}))?;
+            let (code, result) = start(w, &f, exe, &json!({"files": [MATH]}))?;
             equal(
                 w,
                 "a protected edit waits for the owner's decision",
@@ -209,7 +209,7 @@ pub fn flow_edits_refused(bin: &Path, out: &Path, scratch: Option<&Path>) -> io:
                     ],
                 )?;
                 approve_review(&f)?;
-                let (code, waiting) = start(w, &f, exe, &json!({"files": [MATH, CHECK]}))?;
+                let (code, waiting) = start(w, &f, exe, &json!({"files": [MATH]}))?;
                 equal(
                     w,
                     "the expert patch awaits a decision",

@@ -8,8 +8,7 @@ use std::{
 };
 use zodchi_flow_engine::checks;
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 const SOURCE: &str = "export const limit = 10;";
 const MODEL_INPUT: &str = "the copper sundial in the garden";

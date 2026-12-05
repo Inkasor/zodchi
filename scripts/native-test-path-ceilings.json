@@ -1,0 +1,353 @@
+{
+  "version": 1,
+  "files": {
+    "rust/crates/zodchi-e2e/src/bin/zodchi-e2e-chromium-release.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/flow_world.rs": [
+      6,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/harness.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/flow_check_records.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/flow_cleanup.rs": [
+      27,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/flow_edits_recovery.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/flow_method_question.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/flow_workspace_audit.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/gateway_batch.rs": [
+      6,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/gateway_wait_keys.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_acceptance_01.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_03.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_branch_review_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_check_slot_01.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_01.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_02.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_claude_experts_01.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_01.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_client_plugin_02.rs": [
+      12,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_01.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_design_brief_02.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_01.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_02.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_02.rs": [
+      6,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_incident_triage_03.rs": [
+      8,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_isolated_02.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_ops_script_02.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_project_verify_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_research_02.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_server_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_server_02.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_unity_check_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_video_01.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_01.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_02.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_wave_03.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_worker_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_writer_env_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_gateway_cli_jobs_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_inline_cli_01.rs": [
+      6,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_inline_cli_02.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_01.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_inline_flow_02.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_inline_server_01.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-e2e/src/scenarios/port_oracle_compare_01.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-e2e/tests/gateway_batch_fixtures.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow-code-package/src/branch_integration/withdraw_tests.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow-code-package/src/code_package/review_repair_shutdown_tests.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow-code-package/src/integrate/admitted_tests.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow-engine/tests/check_slot_domain.rs": [
+      5,
+      0
+    ],
+    "rust/crates/zodchi-flow-engine/tests/check_slot_preference.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow-engine/tests/check_slot_resume.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-flow-engine/tests/check_slot_retention.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-flow-engine/tests/check_slot_shared_admission.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow-engine/tests/check_slot_writer_setup.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow-engine/tests/check_slots.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/automatic_branch.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/branch_review_preflight.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/characterization/cli_contract.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/characterization/recovery.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/characterization/start_matrix.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/child_adapter.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/closed_source_findings.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/configuration_diagnostics.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/core.rs": [
+      6,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/design_brief_revise.rs": [
+      7,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/fix_limit_owner.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/frozen_review_context.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/model_answer_contract.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/owner_answer_contract.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/owner_writer_answers.rs": [
+      8,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/pending_gateway_retention.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/pre_review.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/release_gate.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/repo_audit.rs": [
+      7,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/review_deferral.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/review_gap_context.rs": [
+      3,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/review_repair_gate.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/review_screening_gate.rs": [
+      10,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/round_limit_owner.rs": [
+      1,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/saved_write_recovery.rs": [
+      2,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/screening_owner_gate.rs": [
+      14,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/screening_rule_fixtures.rs": [
+      7,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/support/harness.rs": [
+      4,
+      0
+    ],
+    "rust/crates/zodchi-flow/tests/writer_turns.rs": [
+      36,
+      0
+    ]
+  }
+}

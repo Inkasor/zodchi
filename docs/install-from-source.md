@@ -16,7 +16,7 @@ On Windows, run this from the root in PowerShell.
 .\install\install.ps1 -Out ..\zodchi-bundle
 ```
 
-The output directory contains the CLI, model roles, workflow catalog and both client manifests. Add its `bin` to your PATH and run `zodchi --version` and `zodchi flow list`.
+The Windows installer uses the `release` profile by default; pass `-Profile <name>` to select another Cargo profile. The output directory contains the CLI, model roles, workflow catalog and both client manifests. Add its `bin` to your PATH and run `zodchi --version` and `zodchi flow list`.
 
 To register the shared plugin in your installed clients, run `zodchi release register --clients codex,claude` using that bundle's executable. You can name just one client. Follow the [steps to load the plugin](install.md#load-the-plugin-in-your-client).
 
@@ -28,6 +28,6 @@ A source build stays at the revision you built. Create a new output directory wh
 
 Use the same `zodchi` command in Codex, Claude Code and your shell. The launcher selects your latest activated DEV bundle for new tasks. Each DEV run records its Git revision and resumes from that bundle.
 
-On Windows, commit the revision and run `.\install\dev.ps1 -RegisterClients` to build, verify and select it and register its shared plugin. On later builds, `.\install\dev.ps1` updates the executable selection. Add `-RegisterClients` when the client instructions change.
+The Windows DEV script builds with the fast `alpha` profile. On Windows, commit the revision and run `.\install\dev.ps1 -RegisterClients` to build, verify and select it and register its shared plugin. On later builds, `.\install\dev.ps1` updates the executable selection. Add `-RegisterClients` when the client instructions change.
 
 You can also build an archive with `zodchi release build --out <new-directory> --archive`, then activate it with `zodchi release dev --archive <file> --sha256 <digest>`. Use the checked-out revision's executable for these commands. The launcher is in the Zodchi home's `bin` directory. `zodchi release current` shows the selected CLI, Git revision and journal home.

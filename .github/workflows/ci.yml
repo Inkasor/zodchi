@@ -48,6 +48,8 @@ jobs:
         shell: bash
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
+      # Unstripped dev builds of the CLI exceed the release-archive cap that e2e bundles test.
+      CARGO_PROFILE_DEV_STRIP: symbols
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -201,6 +203,8 @@ jobs:
         shell: bash
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
+      # Unstripped dev builds of the CLI exceed the release-archive cap that e2e bundles test.
+      CARGO_PROFILE_DEV_STRIP: symbols
     steps:
       - &macos-temp-root
         name: Use the physical temporary directory for Git fixtures
@@ -322,6 +326,8 @@ jobs:
         shell: bash
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
+      # Unstripped dev builds of the CLI exceed the release-archive cap that e2e bundles test.
+      CARGO_PROFILE_DEV_STRIP: symbols
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

@@ -14,8 +14,7 @@ use zodchi_flow_engine::{
     review_source::{self, File},
 };
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 const RULES: &str =
     include_str!("../../zodchi-flow-code-package/flows/code-package/v1/agent-rules.md");

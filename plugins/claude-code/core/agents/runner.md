@@ -22,7 +22,11 @@ How to run:
   on a committed tree. Route implementation and independent review through
   `code-package`, questions through `research`, and design work through
   `design-brief`.
-- When a detached Flow start returns a run ID, immediately start
+- When a detached Flow start or resume answer has `ownerDelivery` set to
+  `claude-code`, do not run `zodchi flow wait`; the monitor reports questions,
+  stops, and completions. If `ownerDelivery` is `other-conversation`, the
+  original conversation retains delivery; consult it or inspect status.
+  For an unpinned run, immediately start
   `zodchi flow wait <run-id>` as a background tool call. Use
   `zodchi flow status <run-id> --handoff --text` for the recorded outcome
   and detailed status for the check receipts.

@@ -1,0 +1,28 @@
+{
+  "limit": 61440,
+  "slack": 2048,
+  "ceilings": {
+    "rust/crates/zodchi-cli/src/main.rs": 65038,
+    "rust/crates/zodchi-core/src/appserver.rs": 145097,
+    "rust/crates/zodchi-core/src/job.rs": 113578,
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_agent_03.rs": 69835,
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_entry_01.rs": 76103,
+    "rust/crates/zodchi-e2e/src/scenarios/port_flow_worker_01.rs": 96754,
+    "rust/crates/zodchi-e2e/src/scenarios/port_oracle_compare_01.rs": 89998,
+    "rust/crates/zodchi-flow-branch-review/src/branch_review.rs": 63444,
+    "rust/crates/zodchi-flow-code-package/src/wave/run.rs": 102518,
+    "rust/crates/zodchi-flow-engine/src/checks.rs": 85125,
+    "rust/crates/zodchi-flow-engine/src/cleanup.rs": 69616,
+    "rust/crates/zodchi-flow-engine/src/gateway.rs": 62988,
+    "rust/crates/zodchi-flow-engine/src/git.rs": 68014,
+    "rust/crates/zodchi-flow-engine/src/input_common.rs": 95961,
+    "rust/crates/zodchi-flow-engine/src/review_source.rs": 70287,
+    "rust/crates/zodchi-flow-incident-triage/src/incident_adapter.rs": 70164,
+    "rust/crates/zodchi-flow-incident-triage/src/incident_triage.rs": 62662,
+    "rust/crates/zodchi-flow-ops-script/src/ops_script.rs": 140231,
+    "rust/crates/zodchi-flow-research/src/research.rs": 70673,
+    "rust/crates/zodchi-flow/src/release_sequence.rs": 90523,
+    "scripts/e2e-pair.mjs": 79112,
+    "scripts/e2e-pair.test.mjs": 65624
+  }
+}

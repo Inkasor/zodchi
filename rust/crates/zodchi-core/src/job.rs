@@ -64,6 +64,35 @@ mod suspect_tests {
     use super::*;
 
     #[test]
+    fn claude_expert_rejects_none_effort() {
+        let root = std::env::temp_dir();
+        let cfg = Config {
+            root: None,
+            jobs_dir: Some(root.join("unused-jobs")),
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let req = Request {
+            key: "example".into(),
+            role: json!({ "name": "expert", "mode": "expert", "kind": "text", "model": "model", "effort": "none" }),
+            prompt: "hello".into(),
+            images: vec![],
+            credits: false,
+            paid: false,
+            resume: None,
+            keep_thread: None,
+            fingerprint: None,
+        };
+        assert_eq!(
+            submit_for(&cfg, &req, false, "claude").unwrap_err().0,
+            "Claude effort is low, medium, high, xhigh or max."
+        );
+    }
+    #[test]
     fn continuation_copies_the_original_recovery_input_across_jobs() {
         let root = std::env::temp_dir().join(format!(
             "recovery-input-{}-{}",
@@ -1256,7 +1285,7 @@ pub fn submit_for(
                 && req.resume.is_none()
                 && req.keep_thread.is_none() =>
         {
-            if role["effort"] == "ultra" {
+            if role["effort"] == "ultra" || role["effort"] == "none" {
                 return fail("Claude effort is low, medium, high, xhigh or max.");
             }
         }
@@ -1561,41 +1590,92 @@ fn spawn_detached_worker(cfg: &Config, key: &str, kind: &str) -> Result<()> {
 /// Windows creation flags of a worker: no console, its own process group, and out of the job object of the caller.
 /// The shell of an agent runs inside a job object that ends its children when the shell ends; a worker that stays in
 /// it dies with the shell, and the job it was running ends as `unknown`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub const WORKER_FLAGS: u32 = 0x0000_0008 /* DETACHED_PROCESS */ | 0x0000_0200 /* CREATE_NEW_PROCESS_GROUP */ | WORKER_BREAKAWAY;
 /// CREATE_BREAKAWAY_FROM_JOB: the child leaves the job object of its parent when that job allows it.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub const WORKER_BREAKAWAY: u32 = 0x0100_0000;
 
-/// Stdio::null gives the child its own streams, but CreateProcess can also pass the caller's
-/// redirected streams as extra, unused handles. Those copies keep a shell's pipe or file open.
-#[cfg(windows)]
-fn clear_redirected_handle_inheritance() -> std::io::Result<()> {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(which: u32) -> *mut c_void;
-        fn GetFileType(handle: *mut c_void) -> u32;
-        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+pub const FLOW_WINDOWS_DETACH_REFUSED: &str =
+    "Windows did not allow the Flow worker to leave the caller's job object. Resume this run in the foreground or in another terminal.";
+
+#[cfg(any(windows, test))]
+fn spawn_windows_worker<T>(
+    lifetime: WorkerLifetime,
+    mut spawn: impl FnMut(u32) -> std::io::Result<T>,
+) -> Result<T> {
+    if matches!(lifetime, WorkerLifetime::HostOwned) {
+        return Ok(spawn(WORKER_FLAGS & !WORKER_BREAKAWAY)?);
     }
-    const FILE_TYPE_DISK: u32 = 1;
-    const FILE_TYPE_PIPE: u32 = 3;
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE. Leave console and absent handles alone.
-    for which in [-10_i32, -11, -12] {
-        // SAFETY: these calls inspect a process-owned handle and update only its inheritance flag.
-        unsafe {
-            let handle = GetStdHandle(which as u32);
-            if matches!(GetFileType(handle), FILE_TYPE_DISK | FILE_TYPE_PIPE)
-                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
-            {
-                return Err(std::io::Error::last_os_error());
+    match spawn(WORKER_FLAGS) {
+        Err(e) if e.raw_os_error() == Some(5) => match lifetime {
+            WorkerLifetime::AllowJobFallback => Ok(spawn(WORKER_FLAGS & !WORKER_BREAKAWAY)?),
+            WorkerLifetime::CallerIndependent => fail(FLOW_WINDOWS_DETACH_REFUSED),
+            WorkerLifetime::HostOwned => unreachable!(),
+        },
+        result => Ok(result?),
+    }
+}
+/// Temporarily prevent the caller's standard handles from being inherited as extra handles.
+#[cfg(windows)]
+struct StandardHandleInheritance(Vec<(*mut std::ffi::c_void, u32)>);
+
+#[cfg(windows)]
+impl StandardHandleInheritance {
+    fn clear() -> std::io::Result<Self> {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(which: u32) -> *mut c_void;
+            fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
+            fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+        }
+        let mut guard = Self(Vec::new());
+        for which in [-10_i32, -11, -12] {
+            // SAFETY: the handle belongs to this process and only its inheritance flag is changed.
+            unsafe {
+                let handle = GetStdHandle(which as u32);
+                if handle.is_null()
+                    || handle as isize == -1
+                    || guard.0.iter().any(|(h, _)| *h == handle)
+                {
+                    continue;
+                }
+                let mut flags = 0;
+                if GetHandleInformation(handle, &mut flags) == 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(6) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if flags & 1 != 0 {
+                    if SetHandleInformation(handle, 1, 0) == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    guard.0.push((handle, flags));
+                }
+            }
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StandardHandleInheritance {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        for &(handle, flags) in &self.0 {
+            // SAFETY: these are the process-owned handles changed by clear.
+            unsafe {
+                SetHandleInformation(handle, 1, flags & 1);
             }
         }
     }
-    Ok(())
 }
-
 /// Starts this program again with `args`, detached from the caller (its own session or process group, no console, no
 /// stdio, out of the caller's job object on Windows). The OpenAI API key of the caller's environment reaches it only
 /// with `keep_api_key`. A long-lived caller waits on the returned child (on a thread of its own) so that a finished
@@ -1662,29 +1742,13 @@ fn start_detached(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const ERROR_ACCESS_DENIED: i32 = 5;
-        // Best effort: a handle that stays inheritable only delays the end of the caller's output; the job is already
-        // stored, so the worker must start anyway.
-        let _ = clear_redirected_handle_inheritance();
-        if matches!(lifetime, WorkerLifetime::HostOwned) {
-            command.creation_flags(WORKER_FLAGS & !WORKER_BREAKAWAY);
-            return Ok(command.spawn()?);
-        }
-        command.creation_flags(WORKER_FLAGS);
-        match command.spawn() {
-            // The job object of the caller forbids breakaway: the worker then starts inside it, as before.
-            Err(e)
-                if e.raw_os_error() == Some(ERROR_ACCESS_DENIED)
-                    && matches!(lifetime, WorkerLifetime::AllowJobFallback) =>
-            {
-                command.creation_flags(WORKER_FLAGS & !WORKER_BREAKAWAY);
-                Ok(command.spawn()?)
-            }
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                fail("Windows did not allow the Flow worker to leave the caller's job object. Resume this run in the foreground or in another terminal.")
-            }
-            spawned => Ok(spawned?),
-        }
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _standard_handles = StandardHandleInheritance::clear()?;
+        spawn_windows_worker(lifetime, |flags| {
+            command.creation_flags(flags);
+            command.spawn()
+        })
     }
     #[cfg(unix)]
     {
@@ -2780,3 +2844,6 @@ pub fn check(cfg: &Config, role: &Value) -> Result<Value> {
     server.stop();
     Ok(out)
 }
+
+#[cfg(test)]
+mod detached_windows_tests;

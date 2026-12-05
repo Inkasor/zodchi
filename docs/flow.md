@@ -36,7 +36,9 @@ fails reports it as unavailable. Use a displayed run ID with `status` for journa
 
 The same `zodchi flow code-package --args <file>` run starts three ways, and all three reach the same engine, journal
 and result. The shared skill directs agents to `zodchi flow guide --repo <directory>` and the selected workflow's
-help. Agents preview the package, start it with `--detach`, keep the returned run ID, and wait for the outcome.
+help. Agents preview the package and start it with `--detach`. In Claude Code, the plugin monitor delivers questions,
+stops and finishes to the originating conversation without a wait. In Codex Desktop, use `--detach --notify-origin`.
+Other detached runs can use `flow wait`. A detached start returns promptly even when its output is piped.
 Use `zodchi flow status <run-id> --handoff --text` to report the outcome and detailed status to inspect receipts.
 Resume an interrupted run with its recorded ID.
 
@@ -53,6 +55,14 @@ The shared plugin supplies the same workflow catalog and skills to both clients.
 Run `zodchi flow code-package --help` for the brief template (`briefTemplate`), JSON args example (`example`),
 and commands. Include the review boundary from the template and put the brief and args in the project's ignored
 `.agent-tmp/` directory.
+
+Reviewer repair is experimental and off by default in 1.0.11. Set `args.reviewRepair` to `true` to allow an eligible reviewer to propose edits for the checked candidate. Flow applies
+an admitted repair, runs the repair checks and asks `repairConfirmer` to assess that exact checked result. Configure
+`models.repairConfirmer` with a model independent of the reviewer; a missing, unavailable or identical confirmer is
+refused at start. Omitted, null and false keep the ordinary review path. A completed run reuses its saved evidence.
+
+Flow retries a timed-out check once and answers reviewer evidence gaps it can resolve from its own evidence;
+unresolved decisions still go to the owner.
 
 From anywhere, with the repository named in the args:
 
@@ -209,8 +219,11 @@ limits submissions. At a no-progress stop, use `continue` to reset the counter o
 writer from the role table, with the same optional direction line. Submit either form with
 `zodchi flow reply <run-id> --file <answer.txt>` and resume the same run. Completed journaled steps are reused.
 
-At the code-package check fix limit, the answer is `fix <N>`, with N from 1 to 5, optionally followed on the next
-line by `direction: <one sentence>`. At the review round limit, `expert` requests the one additional expert round;
+At the code-package check fix limit, the writer can receive at most three fixes per check-fix episode across all replies.
+While writer fixes remain, answer `fix <N>` within the offered range, optionally followed by `direction: <one sentence>`.
+After three failed writer fixes, answer `expert` for one expert fix, optionally with `model: <provider model effort>`
+and `direction: <one sentence>`. If that fix fails, only close or redefine the package.
+At the review round limit, `expert` requests the one additional expert round;
 optional following lines are `model: <provider> <model> <effort>` and `direction: <one sentence>`. If no model is
 specified, Flow uses the proposed available hardWriter model. The expert must differ from the reviewer. An isolated
 package may instead answer `accept`; after the expert round it may accept or close, while a non-isolated package
@@ -222,6 +235,10 @@ one extra fix and review pair in the same run. If offered, `--answered <numbers|
 reply command flags, not answer-file fields.
 
 ### Withheld review lines
+
+Lines matching the private-word list are withheld from review: base lines are replaced with placeholders, while
+added lines require an owner decision. `zodchi flow status <run-id> --operator` reports the number of base lines
+withheld. Check logs reach review as excerpts, and long logs are compacted.
 
 Code-package can stop at candidate privacy choice before review when a checked candidate contains withheld lines
 written by the package. The question names each location, reason and opaque digest without showing its contents.
@@ -247,12 +264,16 @@ to the next job. After a timed-out turn has stopped, the next job inspects the s
 A question or continuation limit leaves the run waiting. Flow compares the files with the original snapshot, applies changes via
 the usual blob and scope checks, and performs verification before an independent review. Changes outside the claim
 pause before application. The owner can ask the writer to continue in the same workspace within scope.
-Adding paths requires a new package with those paths declared, or an explicit approval of the proposed paths for the same run:
+The writer can return a structured `scopeRequest` for another path. Flow automatically claims and journals an
+unclaimed, non-protected path for an eligible change kind in the same Cargo crate, or the same parent directory
+outside crates; the Cargo lockfile is also eligible. The total diff must stay within 1,000 lines. Eligible kinds are
+module declaration, test registration, sibling test, Cargo lockfile and caller. Other requests, including protected
+test and check files, go to the owner with the failed rule. An explicit approval is also available for the same run:
 `zodchi flow reply <run-id> --allow-files <file.json>`. The file is an array of the proposed relative paths.
 On resume, Flow checks the added paths for conflicting claims and drift before applying the recorded result.
 The agent writer requires the local gateway. Either chat client can start it.
 
-The distribution's role table ships Terra 6.1 `xhigh` and Sol `high` for ordinary code packages. Existing
+The distribution's role table ships Terra 6.1 `low` for writers and Sol 6.2 `xhigh` for reviewers of ordinary code packages. Existing
 user-owned role tables keep their choices. A run's `models` override can request a one-off expert.
 
 The committed `.zodchi/verify.json` can declare default `checks` and `verify` command lists. Explicit package
@@ -301,26 +322,44 @@ response for guarded runs includes `writerToolDenials.count` and `writerToolDeni
 the invocation ID, run and turn coordinates, tool basename and time. Inherited PATH is applied only to the private
 gateway job, outside the saved Flow request and prompt.
 
-Engine-run setup, checks and verify commands share one slot across repositories and `ZODCHI_HOME` values.
+`ZODCHI_CHECK_SLOTS` accepts 1 through 8 and defaults to 1. It caps the lanes a run can use; it does not guarantee a dedicated workspace. Count 1 uses only lane 1 and keeps the legacy checkout and build cache. A check can use a dedicated checkout and cache on lanes 2–8 only when its policy and recorded workspace allow it. Shared and nested checks do not get a dedicated workspace merely by using a numbered lock. Outer checks and writer setup share admission across homes that select the same lock-directory set. Each older waiter that can run reserves one lane and its workspace; younger work can use a non-conflicting lane without waiting for an ineligible waiter. Short status for a run with a recorded project level shows the active wait’s duration and reason, and held lanes out of permitted lanes when occupancy is known. A run without a recorded project level keeps the legacy wait format.
+
+All outer runs and cleanup for a home must use the same effective directory selection, whether
+using defaults or an override. A caller probes only its selected directories and home. A verified
+same-home mismatch can be refused, but no diagnostic proves that no mismatch exists. A Shared holder
+using another override can be invisible, including an older Shared engine without higher mirrors.
+Drain incompatible selections, including pinned runs, before upgrading.
 On Windows every launch for an account takes the lock in `%LOCALAPPDATA%\zodchi\locks\` first and records its
 holder there. Launches that can write to `%ProgramData%\zodchi\locks\` then take the machine-wide lock and
 mirror the holder receipt there. This lets elevated and ordinary launches for one account share a slot.
 On Unix, all launches for a user share `/tmp/zodchi-<uid>/` with mode `0700`, whether or not they set
 `XDG_RUNTIME_DIR`.
-`ZODCHI_CHECK_SLOT_DIR` is a test and advanced override for the shared slot directory. Use the same override
-for runs and cleanup that share a slot.
+`ZODCHI_CHECK_SLOT_DIR` is a test and advanced override for the slot directory.
 Check batches pass a private descendant slot directory and a marker to their setup, check and verify commands, so
 nested runs share that directory with each other without waiting for their ancestor's slot. Each nested
-holder provides a fresh descendant directory to its own commands, even when its own slot was selected by an override;
-agent-mode writer setup does not receive this descendant slot.
-For runs outside another check, Flow also acquires the original lock in `<home>/locks/` and mirrors the holder receipt there so a run
-resuming with an older pinned engine still shares the slot with new runs in that home.
-`zodchi flow status <run-id>` shows `waiting for the check slot` in `event` and the holder's run ID in
-`step`. The wait event also records the holder's home. Each command's time limit starts after the wait.
-Writer and reviewer turns can proceed while another run holds the slot. Checks use
-`<home>/flow-checks/<repo-slug>/checkout`, with a repository path slug
-as in package claims and a digest to distinguish similar paths. A resumed run takes the slot again for any
-pending setup or check step. On Windows the shell starts inside a job object. Flow settles any processes it
+holder provides a fresh descendant directory to its own commands, even when its own slot was selected by an override.
+Descendant recovery retains its recovery root and `KEEP` behavior.
+
+Older pinned runs continue or resume on their old engine with Shared rules and legacy storage. With a common
+selection the old and new locks remain compatible; older binaries do not necessarily participate in FIFO.
+For a new-engine resume, an absent `workspaceSlot` means legacy storage. A recorded dedicated lane must be
+available and its export must match for pending commands; the batch does not move the work to another lane.
+
+Slot 1 keeps `<home>/flow-checks/<repo-slug>/checkout` and `<home>/flow-cache/<repo-slug>`.
+Lanes 2–8 use `<home>/flow-checks-slots/<n>/<slug>/workspace/checkout` and
+`<home>/flow-cache-slots/<n>/<slug>`. Extra caches start cold. A free eligible lane with a recorded warm hint
+is preferred, followed by the lowest eligible free number; admission neither waits for a warm lane nor seeds
+one cache from another. The repository slug includes a digest to distinguish similar paths.
+
+After settlement and during explicit cleanup apply, extra lanes can be swept or retired even after the count
+is reduced or unset. Legacy maintenance is unchanged. The extra pass skips nested and busy cases and does not
+wait for a lock; synchronous I/O and the idle guard can still take time.
+
+`zodchi flow status <run-id>` records `waiting for the check slot` in `event`. The `step` is the check step,
+optionally followed by ` (held by <run-id>)` when the locked receipt identifies a verified process. The wait row
+records the holder's home when known; an unverified holder or ticket is not named. This is attribution at wait
+recording, not continuous revalidation. Command time limits begin after admission. Writer and reviewer turns can
+proceed while another run holds the slot. On Windows the shell starts inside a job object. Flow settles processes
 left running before recording the command result and releasing the slot.
 
 Check commands receive `LOG_DIR` for their artifacts and `ZODCHI_VERIFY_REPOSITORY` for locating declared inputs
@@ -360,6 +399,9 @@ check profile or an explicit `--bin-dir` from temporary copies so its detached w
 artifacts available to Cargo.
 
 ### Applying a private candidate
+
+Use `zodchi flow integrate` or `zodchi flow land` to queue approved packages onto a branch. Interrupted application
+can be reconciled using the recorded application plan.
 
 Use `"isolated": true` to keep the target work tree, index and branch out of writing and review. The result
 identifies the cumulative candidate commit and its tree. Rejected candidates and candidates with failed checks

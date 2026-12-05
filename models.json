@@ -5,7 +5,7 @@
     "writer": {
       "use": "Ordinary code from a finished brief",
       "candidates": [
-        { "provider": "codex", "model": "gpt-6.1-terra", "effort": "xhigh" }
+        { "provider": "codex", "model": "gpt-6.1-terra", "effort": "low" }
       ]
     },
     "hardWriter": {
@@ -23,8 +23,12 @@
     "reviewer": {
       "use": "Independent code review. Never the author of the change",
       "candidates": [
-        { "provider": "codex", "model": "gpt-6.2-sol", "effort": "medium" }
+        { "provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh" }
       ]
+    },
+    "repairConfirmer": {
+      "use": "Scoped non-agent repair confirmation",
+      "candidates": [{ "provider": "codex", "model": "gpt-6.1-terra", "effort": "xhigh" }]
     },
     "architect": {
       "use": "Review of a plan or of a change that moves boundaries, contracts, storage or authority",
