@@ -71,7 +71,7 @@ fn owner_scope_is_explicit_in_the_new_continuation_only() {
         .expect_code(75);
     assert_eq!(f.resume(id).expect_code(0).json()["approved"], true);
     let turns = f.turns();
-    let heading = "Owner-approved additional writable paths for this round:";
+    let heading = "Approved additional writable paths for this round:";
     let block = format!(
         "{heading}\n- extra.txt\n\
          This approval supersedes earlier writable-path restrictions for the listed paths only."

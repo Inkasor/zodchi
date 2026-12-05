@@ -153,17 +153,18 @@ pub(crate) fn expire_failed_worlds(parent: &Path) -> io::Result<()> {
 }
 
 fn plain_directory(metadata: &fs::Metadata) -> bool {
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    true
+    metadata.is_dir() && !metadata.file_type().is_symlink() && !reparse_point(metadata)
+}
+
+#[cfg(windows)]
+fn reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn reparse_point(_metadata: &fs::Metadata) -> bool {
+    false
 }
 
 pub(crate) fn mark_failed_world(root: &Path) -> io::Result<()> {
