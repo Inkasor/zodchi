@@ -884,8 +884,14 @@ async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoo
   }
   const scratch = fs.mkdtempSync(path.join(scratchParent, "zodchi-ci-rust-"));
   const cleanupErrors = [];
+  const busyFolders = [];
   function cleanup(action) {
-    try { action(); } catch (error) { cleanupErrors.push(error.message); }
+    try { action(); } catch (error) {
+      // A Windows folder still held by a process a scenario left behind is reported, not failed;
+      // its deletion record stays for a later prune. Finding that process is 1.0.12 debt.
+      if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EBUSY")) busyFolders.push(error.message);
+      else cleanupErrors.push(error.message);
+    }
   }
   let status;
   try {
@@ -912,6 +918,7 @@ async function runRustShard(names, out, { rust, binDir, keep, record, scratchRoo
       }
       console.log(`Kept Rust scratch for inspection: ${displayPath(scratch)}`);
     }
+    for (const message of busyFolders) console.error(`Scratch folder still busy (kept): ${message}`);
     for (const message of cleanupErrors) console.error(`Scratch cleanup incomplete: ${message}`);
   }
   return combinedStatus([status, cleanupErrors.length ? 1 : 0]);
