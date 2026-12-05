@@ -330,6 +330,9 @@ pub fn apply(id: &str) -> Result<Exit> {
     let route = || -> Result<Exit> {
         let home = Config::new(None)?.home;
         let (_, run) = Journal::open(&home, id)?;
+        if run.get("testsFirstReceipt").is_some() {
+            return fail("tests-first: legacy apply does not accept a tests-first run");
+        }
         let pin = &run["branchAdmission"];
         if !standalone(pin) {
             return candidate::apply(id);

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { browserShardCount, ciShardPlan, loadCoverage, loadDurations, parseJobs, phasePlan, phaseShardLabel, runE2e, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
+import { browserShardCount, ciShardPlan, loadCoverage, loadDurations, parseJobs, phasePlan, phaseShardLabel, runE2e, scenarioSummary, selectChanges, shardCount, shardPlan, shardResult, shardScenarios, versionOnlyChange } from "./ci-select.mjs";
 
 const skip = { mode: "skip", scenarios: [] };
 const full = { mode: "full", scenarios: [] };
@@ -277,7 +277,11 @@ test("the production manifest routes every historical ID to a Rust source", () =
   assert.equal(nativeOnly, true);
   assert.deepEqual([...ports.keys()], [...pinned.keys()]);
   const manifest = JSON.parse(fs.readFileSync(new URL("./e2e/oracle/manifest.json", import.meta.url)));
-  for (const row of manifest.scenarios) assert.match(row.nodeReplayRevision, /^[a-f0-9]{40}$/);
+  for (const row of manifest.scenarios) {
+    // A row without a Node source is a scenario written in Rust from the start: nothing to replay.
+    if (row.source === undefined) assert.equal(row.nodeReplayRevision, undefined, row.id);
+    else assert.match(row.nodeReplayRevision, /^[a-f0-9]{40}$/);
+  }
 });
 
 const retired = "fixture-retired";
@@ -417,6 +421,7 @@ test("full CI shards run the complete union once and keep browser shards first",
   assert.equal(trace.commands[0].stdout, "zs_<redacted>");
   assert.equal(trace.commands[0].stdoutBytes, undefined);
   assert.deepEqual(trace.assertions, [{ name: "stub", passed: true }]);
+  assert.ok(Number.isInteger(trace.elapsedMs) && trace.elapsedMs >= 0);
 
   const plan = selected(browserCase, retired, migrating, retired);
   for (const i of shardDirs.keys()) {
@@ -437,8 +442,43 @@ test("selected routing uses only the requested names and never invokes an empty 
   stubs.settings.node = [];
   assert.equal(await stubs.run(selected(retired)), 0);
   assert.deepEqual(stubs.calls().map(({ kind, names }) => [kind, names.sort()]), [
-    ["node", [migrating, addition]], ["rust", [retired]], ["rust", [retired]], ["node", [migrating]], ["rust", [retired]],
+    ["node", [migrating]], ["node", [addition]], ["rust", [retired]], ["rust", [retired]], ["node", [migrating]], ["rust", [retired]],
   ]);
+});
+
+test("scenario result lines and slowest summary include elapsed seconds", async t => {
+  const stubs = stubRunners(t);
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => lines.push(args.join(" "));
+  try {
+    stubs.settings.codes = { [migrating]: 2 };
+    assert.equal(await stubs.run(selected(retired, migrating, addition)), 2);
+  } finally {
+    console.log = original;
+  }
+  assert.match(lines.join("\n"), new RegExp(`Rust ${retired}: exit 0 in \\d+\\.\\d s`));
+  assert.match(lines.join("\n"), new RegExp(`Node ${migrating}: exit 2 in \\d+\\.\\d s`));
+  const summary = lines.find(line => line.startsWith("Scenario summary:"));
+  assert.match(summary, /^Scenario summary: 3 scenarios, total \d+\.\d s; slowest: /);
+  const entries = summary.split("slowest: ")[1].split(", ");
+  assert.equal(entries.length, 3);
+  assert.deepEqual(entries.map(entry => entry.split(" ")[0]).sort(), [retired, migrating, addition].sort());
+  const seconds = entries.map(entry => Number(entry.split(" ")[1]));
+  assert.deepEqual(seconds, [...seconds].sort((a, b) => b - a));
+});
+
+test("blocked Node scenario without a trace keeps the blocked status", async t => {
+  const stubs = stubRunners(t);
+  stubs.settings.codes = { [migrating]: 2 };
+  stubs.settings.missingTrace = migrating;
+  assert.equal(await stubs.run(selected(migrating, addition)), 2);
+});
+
+test("summary totals all scenarios and lists only the five slowest in order", () => {
+  const timings = [3, 6, 1, 5, 2, 4].map(value => ({ name: `case-${value}`, elapsedMs: value * 1000 }));
+  assert.equal(scenarioSummary(timings),
+    "Scenario summary: 6 scenarios, total 21.0 s; slowest: case-6 6.0 s, case-5 5.0 s, case-4 4.0 s, case-3 3.0 s, case-2 2.0 s");
 });
 
 test("the host lifetime opt-in reaches only Windows Rust scenario invocations", async t => {
@@ -527,7 +567,7 @@ test("a Rust-only manifest checks both directions and never invokes the Node reg
   await assert.rejects(stubs.run(full), /unmapped is missing from the coverage manifest/);
 });
 
-test("single Rust recording preserves the native receipt bytes at the requested path", async t => {
+test("single Rust recording preserves native receipt fields at the requested path", async t => {
   const stubs = stubRunners(t);
   const record = path.join(stubs.dir, "raw record.json");
   const scratchRoot = fs.mkdtempSync(path.join(stubs.dir, "world-"));
@@ -535,6 +575,7 @@ test("single Rust recording preserves the native receipt bytes at the requested 
   const receipt = JSON.parse(fs.readFileSync(record));
   assert.equal(receipt.scenario, retired);
   assert.deepEqual(receipt.commands[0].stdoutBytes, [1]);
+  assert.equal(receipt.elapsedMs, undefined, "the recording stays the unchanged native receipt");
   await assert.rejects(stubs.run(full, {}, { record, scratchRoot }), /requires one selected scenario/);
 });
 
@@ -583,6 +624,23 @@ test("a manifest requires unique IDs, an accepted parity receipt and a real Rust
   data.scenarios.push(data.scenarios[0]);
   fs.writeFileSync(manifest, JSON.stringify(data));
   assert.throws(() => loadCoverage(manifest), /duplicate scenario in the oracle manifest: fixture-retired/);
+});
+
+test("a scenario born in Rust is listed without a Node source only in a Rust-only manifest", t => {
+  const manifest = path.join(scratch(t), "coverage.json");
+  const born = "fixture-born-in-rust";
+  const write = (runner, rust = { file: fixtureRust.file }) => fs.writeFileSync(manifest, JSON.stringify({
+    runner,
+    scenarios: [{ id: retired, source: "scripts/e2e.mjs", rust: fixtureRust }, { id: born, rust }],
+  }));
+  write("rust");
+  const { pinned, ports } = loadCoverage(manifest);
+  assert.deepEqual([...pinned.keys()], [retired, born]);
+  assert.deepEqual(ports.get(born), { source: undefined, file: fixtureRust.file });
+  write("rust", { file: "rust/crates/zodchi-e2e/src/scenarios/missing_fixture.rs" });
+  assert.throws(() => loadCoverage(manifest), /missing Rust file for configured port fixture-born-in-rust/);
+  write(undefined, fixtureRust);
+  assert.throws(() => loadCoverage(manifest), /Invalid source mapping or missing Rust file for configured port fixture-born-in-rust/);
 });
 
 test("mixed exit status gives failures precedence over blocks and checks successful traces", async t => {
@@ -709,3 +767,18 @@ if (smokeBinDir) {
     assert.ok(trace.commands.length && trace.assertions.length && trace.assertions.every(assertion => assertion.passed));
   });
 }
+
+import { selectAffected } from './ci-select.mjs';
+const affectedRoot = path.resolve('rust');
+const metadata = { workspace_root: affectedRoot, workspace_members: ['a', 'b', 'c'], packages: ['a', 'b', 'c'].map(id => ({ id, name: id, manifest_path: path.join(affectedRoot, id, 'Cargo.toml') })), resolve: { nodes: [{ id: 'a', deps: [] }, { id: 'b', deps: [{ pkg: 'a', dep_kinds: [{ kind: null }] }] }, { id: 'c', deps: [{ pkg: 'b', dep_kinds: [{ kind: 'dev' }] }] }] } };
+const select = paths => selectAffected('base', paths, metadata);
+test('package change', () => assert.deepEqual(select(['rust/c/src/lib.rs']).packages, ['c']));
+test('shared dependency selects dependents', () => assert.deepEqual(select(['rust/a/src/lib.rs']).packages, ['a', 'b', 'c']));
+test('dev edge selects dependent', () => assert.deepEqual(select(['rust/b/src/lib.rs']).packages, ['b', 'c']));
+test('root input selects workspace', () => assert.equal(select(['rust/Cargo.lock']).whole, true));
+test('unmapped rust path selects workspace', () => assert.equal(select(['rust/unknown']).whole, true));
+test('docs only selects nothing', () => { const result = select(['rust/c/README.md']); assert.deepEqual(result.packages, []); assert.equal(result.node, false); });
+test('outside rust selects node', () => assert.equal(select(['docs/readme.md']).node, true));
+
+test('workflow markdown selects its owner', () => assert.deepEqual(select(['rust/c/flows/write.md']).packages, ['c']));
+test('cross-crate move selects both sides', () => assert.deepEqual(select(['rust/a/src/moved.rs', 'rust/c/src/moved.rs']).packages, ['a', 'b', 'c']));

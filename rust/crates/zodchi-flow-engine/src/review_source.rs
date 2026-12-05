@@ -159,12 +159,7 @@ pub const DIFF_ARGS: &[&str] = &[
     "--dst-prefix=b/",
 ];
 
-pub struct ReviewNumstat<'a> {
-    rows: String,
-    git: &'a Git,
-    base: &'a str,
-    head: &'a str,
-}
+pub use crate::review_diff::{read_review_diff, PackageReviewDiff, ReviewNumstat};
 
 fn read_numstat(git: &Git, args: &[&str], env: &[(&str, OsString)]) -> Option<String> {
     let output = git.output(args, env, None).ok()?;
@@ -172,37 +167,6 @@ fn read_numstat(git: &Git, args: &[&str], env: &[(&str, OsString)]) -> Option<St
         return None;
     }
     String::from_utf8(output.stdout).ok()
-}
-
-/// All three views must describe the same diff queue, including path restrictions.
-pub fn read_review_diff<'a>(
-    git: &'a Git,
-    base: &'a str,
-    head: &'a str,
-    options: &[&str],
-    paths: &[String],
-    env: &[(&str, OsString)],
-    alignment_error: &str,
-) -> Result<(String, String, ReviewNumstat<'a>)> {
-    let mut args = DIFF_ARGS.to_vec();
-    args.extend_from_slice(options);
-    args.extend([base, head, "--"]);
-    args.extend(paths.iter().map(String::as_str));
-    let patch = git.run_env(&args, env, None)?;
-    args.splice(1..1, ["--raw", "-z", "--no-abbrev"]);
-    let raw = git.run_env(&args, env, None)?;
-    args[1] = "--numstat";
-    let rows = read_numstat(git, &args, env).ok_or_else(|| GatewayError(alignment_error.into()))?;
-    Ok((
-        patch,
-        raw,
-        ReviewNumstat {
-            rows,
-            git,
-            base,
-            head,
-        },
-    ))
 }
 
 /// Recompute the branch-review screening from pinned commits. The returned receipts

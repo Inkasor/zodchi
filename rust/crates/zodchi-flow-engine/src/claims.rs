@@ -246,6 +246,73 @@ pub fn extend(dir: &Path, label: &str, run: &str, keys: &[String]) -> Result<Vec
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExactClaimAction {
+    Original,
+    Extend,
+    Extended,
+}
+
+/// Verify or atomically extend precisely the membership authorized by a repair.
+pub fn exact_claim(
+    dir: &Path,
+    label: &str,
+    run: &str,
+    original: &[String],
+    added: &[String],
+    action: ExactClaimAction,
+) -> Result<bool> {
+    use std::collections::BTreeSet;
+    let original_set: BTreeSet<_> = original.iter().cloned().collect();
+    let added_set: BTreeSet<_> = added.iter().cloned().collect();
+    if original.iter().chain(added).any(|key| {
+        key.is_empty()
+            || key.starts_with('/')
+            || key.contains('\\')
+            || key != &key.to_lowercase()
+            || norm(key).ok().as_deref() != Some(key)
+    }) || original_set.len() != original.len()
+        || added_set.len() != added.len()
+        || !original_set.is_disjoint(&added_set)
+    {
+        return fail("Repair writer claim membership differs.");
+    }
+    let union: BTreeSet<_> = original_set.union(&added_set).cloned().collect();
+    with_lock(dir, || {
+        let path = file(dir, label);
+        let Some(mut claim) = read_stored(&path) else {
+            return fail("Repair writer claim is not open for this run.");
+        };
+        if claim["label"] != label || claim["status"] != "open" || claim["run"] != run {
+            return fail("Repair writer claim is not open for this run.");
+        }
+        let Some(files) = claim["files"].as_array() else {
+            return fail("Repair writer claim membership differs.");
+        };
+        let current: Option<BTreeSet<String>> = files
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let Some(current) = current.filter(|set| set.len() == files.len()) else {
+            return fail("Repair writer claim membership differs.");
+        };
+        match action {
+            ExactClaimAction::Original if current == original_set => Ok(false),
+            ExactClaimAction::Extended if current == union => Ok(false),
+            ExactClaimAction::Extend if current == union => Ok(false),
+            ExactClaimAction::Extend if current == original_set => {
+                if !conflicts(dir, label, added).is_empty() {
+                    return fail("Repair writer claim conflicts.");
+                }
+                claim["files"] = json!(union.into_iter().collect::<Vec<_>>());
+                write_json_atomic(&path, &claim)?;
+                Ok(true)
+            }
+            _ => fail("Repair writer claim membership differs."),
+        }
+    })
+}
+
 /// The claim is still the open claim of this run and lists every key.
 pub fn holds(dir: &Path, label: &str, run: &str, keys: &[String]) -> bool {
     let Some(claim) = read_stored(&file(dir, label)) else {

@@ -2,7 +2,8 @@
 
 From a Claude Code session, use the shared `zodchi-flow` skill and run `zodchi flow guide --repo "<directory>"`
 for the target Git worktree. Delegate implementation and independent review to `code-package`, and use `research`
-and `design-brief` for questions and design work. When a detached start returns a run ID, immediately start
+and `design-brief` for questions and design work. Runs started from a Claude Code conversation are pinned to it;
+the plugin monitor delivers questions, stops and finishes without `flow wait`. For an unpinned run, start
 `zodchi flow wait <run-id>` as a background tool call and report the outcome when it returns.
 
 The source marketplace's `zodchi-core:runner` remains available for command execution and evidence. Use

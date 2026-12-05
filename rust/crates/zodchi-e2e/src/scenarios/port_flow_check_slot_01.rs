@@ -1,3 +1,4 @@
+use super::port_flow_writer_env_01::{write_slot_check, write_slot_order, STAGE_FIXTURES};
 use super::{observe, record_flow, Observations};
 use crate::{
     flow_world::{fixture_commit, git, FlowWorld, FIXED, STUB},
@@ -15,7 +16,7 @@ use std::{
 
 const ARGS: &str = "args-00000000-0000-4000-8000-000000000001.json";
 const WAITING: &str = "waiting for the check slot";
-const STAGE_FIXTURES: [&str; 2] = [".p-fixture", ".p-deadbeef"];
+
 const POLL: Duration = Duration::from_millis(25);
 
 pub fn flow_check_slot(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Result<()> {
@@ -30,7 +31,10 @@ pub fn flow_check_slot(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Re
             let (mut second_world, second) = other_fixture(w, "slot-second")?;
             second_world.zhome = w.zhome.clone();
             let slot = w.dir.join("slot");
-            let slot_env = [("ZODCHI_CHECK_SLOT_DIR", path_text(&slot)?)];
+            let slot_env = [
+                ("ZODCHI_CHECK_SLOT_DIR", path_text(&slot)?),
+                ("ZODCHI_CHECK_SLOTS", "1"),
+            ];
             let trace = w.dir.join("check-times.jsonl");
             let release = w.dir.join("release-verify");
             let background_ready = w.dir.join("background-ready");
@@ -72,6 +76,7 @@ pub fn flow_check_slot(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Re
                 &args,
                 &[
                     slot_env[0],
+                    slot_env[1],
                     ("ZODCHI_FLOW_CUT", "checks 1 project.checks #1"),
                 ],
             )?;
@@ -302,8 +307,335 @@ pub fn flow_check_slot(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Re
                 check_private_diagnostics(w, exe, obs)
             })();
             let background_cleanup = fs::write(&background_release, "");
-            completed.and(background_cleanup)
+            completed.and(background_cleanup)?;
+            check_same_repository_overlap(w, exe, obs)?;
+            check_production_orphan(w, exe, obs)
         },
+    )
+}
+
+fn check_production_orphan(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Result<()> {
+    let mut first_world = w.next_fixture("slot-orphan-first")?;
+    let first = FlowWorld::create(&mut first_world)?;
+    let (mut second_world, second) = other_fixture(w, "slot-orphan-second")?;
+    second_world.zhome = first_world.zhome.clone();
+    let selector = w.dir.join("orphan-selector");
+    let trace = w.dir.join("orphan-order");
+    let release = w.dir.join("orphan-release");
+    write_slot_order(&first.repo, "first", &trace, &release)?;
+    git(&first.repo, &["add", "--", "slot-order.mjs"])?;
+    fixture_commit(&first.repo, &["-qm", "Add orphan recovery check"])?;
+    let second_repo = second_world.dir.join("orphan-worktree");
+    git(
+        &first.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "orphan-second",
+            path_text(&second_repo)?,
+        ],
+    )?;
+    answer_write(&first, true)?;
+    answer_write(&second, true)?;
+    let overrides = json!({"isolated": true, "checks": ["node slot-order.mjs"], "verify": []});
+    let first_args = first_world.dir.join(ARGS);
+    let second_args = second_world.dir.join(ARGS);
+    first.args(&first_args, &overrides)?;
+    second.args(&second_args, &json!({"isolated": true, "repo": second_repo, "checks": ["node slot-order.mjs"], "verify": []}))?;
+    let env = [
+        ("ZODCHI_CHECK_SLOT_DIR", path_text(&selector)?),
+        ("ZODCHI_CHECK_SLOTS", "1"),
+    ];
+    let mut first_job = Some(start_cli(
+        &first_world,
+        exe,
+        package_args("--args", path_text(&first_args)?),
+        &env,
+        None,
+        true,
+    )?);
+    let mut second_job = None;
+    let recovery = (|| {
+        until(
+            w,
+            &mut first_job,
+            &mut second_job,
+            "orphan child starts",
+            || {
+                Ok(read_order(&trace)?
+                    .iter()
+                    .any(|line| line == "first start")
+                    .then_some(()))
+            },
+        )?;
+        let owner = read_json(&selector.join("check-slot.json"))?;
+        let slug = owner["repoSlug"]
+            .as_str()
+            .ok_or_else(|| missing("repository slug"))?;
+        let source = first_world
+            .zhome
+            .join("flow-checks")
+            .join(slug)
+            .join("checkout")
+            .join("slot-order.mjs");
+        let pinned = fs::read(&source)?;
+        let child = first_job
+            .as_mut()
+            .and_then(|job| job.child.as_mut())
+            .ok_or_else(|| missing("orphan parent"))?;
+        child.kill()?;
+        settle(w, &mut [&mut first_job]);
+        let killed = result(first_job.take())?;
+        w.assertion(
+            "the first engine was interrupted while its check was active".into(),
+            killed.code != 0,
+        )?;
+        fs::write(&source, "interrupted checkout")?;
+        second_job = Some(start_cli(
+            &second_world,
+            exe,
+            package_args("--args", path_text(&second_args)?),
+            &env,
+            None,
+            true,
+        )?);
+        until(
+            w,
+            &mut second_job,
+            &mut first_job,
+            "successor starts after recovery",
+            || {
+                Ok((read_order(&trace)?
+                    .iter()
+                    .filter(|line| *line == "first start")
+                    .count()
+                    >= 2)
+                    .then_some(()))
+            },
+        )?;
+        w.assertion(
+            "the successor reconciled the interrupted checkout before starting".into(),
+            fs::read(&source)? == pinned,
+        )?;
+        observe(w, obs, "orphanRecoveryOrder", json!(read_order(&trace)?));
+        Ok::<_, io::Error>(())
+    })();
+    let released = fs::write(&release, "");
+    settle(w, &mut [&mut first_job, &mut second_job]);
+    recovery?;
+    released?;
+    let second_result = result(second_job)?;
+    let order = read_order(&trace)?;
+    w.assertion(
+        "the abandoned child cannot finish after the successor starts".into(),
+        second_result.code == 0 && order.iter().filter(|line| *line == "first end").count() == 1,
+    )
+}
+
+fn check_same_repository_overlap(
+    w: &mut World,
+    exe: &Path,
+    obs: &mut Observations,
+) -> io::Result<()> {
+    let mut first_world = w.next_fixture("slot-overlap-first")?;
+    let first = FlowWorld::create(&mut first_world)?;
+    let (mut second_world, second) = other_fixture(w, "slot-overlap-second")?;
+    let (nested_world, nested) = other_fixture(w, "slot-overlap-nested")?;
+    second_world.zhome = first_world.zhome.clone();
+    let selector = w.dir.join("overlap-selector");
+    let first_ready = w.dir.join("overlap-first.json");
+    let second_ready = w.dir.join("overlap-second.json");
+    let release = w.dir.join("overlap-release");
+    let second_release = w.dir.join("overlap-second-release");
+    let first_path = serde_json::to_string(&first_ready)?;
+    let second_path = serde_json::to_string(&second_ready)?;
+    let release_path = serde_json::to_string(&release)?;
+    let second_release_path = serde_json::to_string(&second_release)?;
+    answer_write(&nested, true)?;
+    let nested_args = nested_world.dir.join(ARGS);
+    nested.args(&nested_args, &json!({"isolated": true, "label": "nested-overlap", "checks": ["node -e 1"], "verify": []}))?;
+    let nested_exe = serde_json::to_string(exe)?;
+    let nested_args_text = serde_json::to_string(&nested_args)?;
+    let nested_repo = serde_json::to_string(&nested.repo)?;
+    let nested_home = serde_json::to_string(&first_world.home)?;
+    let nested_zhome = serde_json::to_string(&first_world.zhome)?;
+    let nested_codex = serde_json::to_string(&nested_world.codex)?;
+    let nested_bin = serde_json::to_string(&selected_codex_fixture(true)?)?;
+    let nested_roles = serde_json::to_string(&first_world.checkout()?.join("roles"))?;
+    fs::write(
+        first.repo.join("slot-overlap.mjs"),
+        format!(
+            r#"
+import fs from "node:fs";
+import {{ execFileSync }} from "node:child_process";
+const second = fs.existsSync({first_path});
+if (!second) {{
+  execFileSync({nested_exe}, ["flow", "code-package", "--args", {nested_args_text}], {{
+    cwd: {nested_repo},
+    env: {{ ...process.env, HOME: {nested_home}, USERPROFILE: {nested_home}, ZODCHI_HOME: {nested_zhome},
+      CODEX_HOME: {nested_codex}, ZODCHI_CODEX_BIN: {nested_bin}, ZODCHI_ROLES: {nested_roles} }},
+    timeout: 30000, windowsHide: true
+  }});
+}}
+const ready = second ? {second_path} : {first_path};
+const release = second ? {second_release_path} : {release_path};
+fs.writeFileSync(ready, JSON.stringify({{ cwd: process.cwd(), target: process.env.CARGO_TARGET_DIR }}));
+const deadline = Date.now() + 45000;
+while (!fs.existsSync(release)) {{
+  if (Date.now() >= deadline) throw new Error("Timed out waiting for overlap release");
+  await new Promise(resolve => setTimeout(resolve, 25));
+}}
+"#
+        ),
+    )?;
+    git(&first.repo, &["add", "--", "slot-overlap.mjs"])?;
+    fixture_commit(&first.repo, &["-qm", "Add overlap check"])?;
+    let second_repo = second_world.dir.join("overlap-worktree");
+    git(
+        &first.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "overlap-second",
+            path_text(&second_repo)?,
+        ],
+    )?;
+    answer_write(&first, true)?;
+    let other = "src/other.mjs";
+    let before = fs::read_to_string(second.repo.join(other))?;
+    let edit = second.modify_from(other, &before, "// isolated overlap candidate\n")?;
+    second.answer("write", &FlowWorld::patch(vec![edit], "isolated overlap"))?;
+    second.answer("review 1", &FlowWorld::review("approved", vec![]))?;
+    let first_args = first_world.dir.join(ARGS);
+    first.args(&first_args, &json!({"isolated": true, "label": "overlap-first", "checks": ["node slot-overlap.mjs"], "verify": []}))?;
+    let second_args = second_world.dir.join(ARGS);
+    second.args(&second_args, &json!({"isolated": true, "label": "overlap-second", "repo": second_repo, "files": [other], "checks": ["node slot-overlap.mjs"], "verify": []}))?;
+    let selector = path_text(&selector)?;
+    let first_env = [
+        ("ZODCHI_CHECK_SLOT_DIR", selector),
+        ("ZODCHI_CHECK_SLOTS", "1"),
+    ];
+    let second_env = [
+        ("ZODCHI_CHECK_SLOT_DIR", selector),
+        ("ZODCHI_CHECK_SLOTS", "2"),
+    ];
+    let mut first_job = Some(start_cli(
+        &first_world,
+        exe,
+        package_args("--args", path_text(&first_args)?),
+        &first_env,
+        None,
+        true,
+    )?);
+    let mut second_job = None;
+    let overlap = (|| {
+        until(
+            w,
+            &mut first_job,
+            &mut second_job,
+            "legacy check starts",
+            || Ok(first_ready.try_exists()?.then_some(())),
+        )?;
+        second_job = Some(start_cli(
+            &second_world,
+            exe,
+            package_args("--args", path_text(&second_args)?),
+            &second_env,
+            None,
+            true,
+        )?);
+        let one = read_json(&first_ready)?;
+        let slot = Path::new(selector);
+        let first_owner = read_json(&slot.join("check-slot.json"))?;
+        let flows = first_world.zhome.join("flows");
+        let mut nested_acquired = false;
+        for id in entries(&flows)? {
+            let dir = flows.join(id);
+            let pin = read_json(&dir.join("run.json"))?;
+            if pin["inputs"]["args"]["label"] == "nested-overlap" {
+                nested_acquired = read_rows(&dir.join("events.jsonl"))?
+                    .iter()
+                    .any(|event| event["kind"] == "check slot acquired");
+            }
+        }
+        w.assertion(
+            "a nested production check acquired while its parent held the slot".into(),
+            nested_acquired,
+        )?;
+        let second_id = until(
+            w,
+            &mut second_job,
+            &mut first_job,
+            "second package journal",
+            || {
+                for id in entries(&flows)? {
+                    let path = flows.join(&id).join("run.json");
+                    if path.exists()
+                        && read_json(&path)?["inputs"]["args"]["label"] == "overlap-second"
+                    {
+                        return Ok(Some(id));
+                    }
+                }
+                Ok(None)
+            },
+        )?;
+        let second_journal = flows.join(second_id).join("events.jsonl");
+        let wait = until(
+            w,
+            &mut second_job,
+            &mut first_job,
+            "shared workspace waits",
+            || wait_event(&second_journal),
+        )?;
+        let second_rows = read_rows(&second_journal)?;
+        w.assertion(
+            "the second same-repository check waits for its holder".into(),
+            wait["holder"] == first_owner["runId"]
+                && !second_ready.exists()
+                && !second_rows.iter().any(|row| row["kind"] == "check started"),
+        )?;
+        let slug = first_owner["repoSlug"]
+            .as_str()
+            .ok_or_else(|| missing("repository slug"))?;
+        let home = &first_world.zhome;
+        let legacy_checkout = home.join("flow-checks").join(slug).join("checkout");
+        let legacy_target = home.join("flow-cache").join(slug).join("check/target");
+        fs::write(&release, "")?;
+        until(
+            w,
+            &mut second_job,
+            &mut first_job,
+            "second check starts",
+            || Ok(second_ready.try_exists()?.then_some(())),
+        )?;
+        let two = read_json(&second_ready)?;
+        observe(
+            w,
+            obs,
+            "sameRepositoryWorkingPaths",
+            json!({"legacy": one, "isolated": two}),
+        );
+        w.assertion(
+            "same-repository checks use the shared checkout and target".into(),
+            same_path(&one["cwd"], &legacy_checkout)
+                && same_path(&one["target"], &legacy_target)
+                && same_path(&two["cwd"], &legacy_checkout)
+                && same_path(&two["target"], &legacy_target),
+        )
+    })();
+    let released = fs::write(&release, "");
+    let second_released = fs::write(&second_release, "");
+    settle(w, &mut [&mut first_job, &mut second_job]);
+    overlap?;
+    released?;
+    second_released?;
+    let first_result = result(first_job)?;
+    let second_result = result(second_job)?;
+    w.assertion(
+        "both packages complete after the handoff".into(),
+        first_result.code == 0 && second_result.code == 0,
     )
 }
 
@@ -324,7 +656,7 @@ fn clean_abandoned_stage(
     )?;
     let slug = slug.ok_or_else(|| missing("checkout slug"))?;
     let workspace = root.join(&slug);
-    let head = workspace.join("checkout/.git/HEAD");
+    let head = workspace.join("checkout").join(".git").join("HEAD");
     let abandoned = workspace.join(".p-0123abcd");
     let marker = root.join(format!("{slug}.stage-.p-0123abcd"));
     let payload = "old stage";
@@ -489,8 +821,197 @@ pub fn flow_check_slot_homes(bin: &Path, out: &Path, scratch: Option<&Path>) -> 
                 *w = w.next_fixture("slot-fallback-first")?;
                 check_different_homes(w, exe, obs, "slot-fallback-second", true)?;
             }
+            check_cross_home_bypass(w, exe, obs)?;
             Ok(())
         },
+    )
+}
+
+fn check_cross_home_bypass(w: &mut World, exe: &Path, obs: &mut Observations) -> io::Result<()> {
+    let mut holder_world = w.next_fixture("slot-bypass-holder")?;
+    let holder = FlowWorld::create(&mut holder_world)?;
+    let (older_world, older) = other_fixture(w, "slot-bypass-older")?;
+    let (younger_world, younger) = other_fixture(w, "slot-bypass-younger")?;
+    let slot = w.dir.join("bypass-selector");
+    let trace = w.dir.join("bypass-order");
+    let release = w.dir.join("bypass-release");
+    let old_release = w.dir.join("bypass-old-release");
+    for (name, fixture) in [("first", &holder), ("older", &older), ("younger", &younger)] {
+        let gate = if name == "older" {
+            &old_release
+        } else {
+            &release
+        };
+        write_slot_order(&fixture.repo, name, &trace, gate)?;
+        git(&fixture.repo, &["add", "--", "slot-order.mjs"])?;
+        fixture_commit(&fixture.repo, &["-qm", "Add admission check"])?;
+        answer_write(fixture, true)?;
+    }
+    let args = holder_world.dir.join(ARGS);
+    let overrides = json!({"checks": ["node slot-order.mjs"], "verify": []});
+    holder.args(&args, &overrides)?;
+    let common = path_text(&slot)?;
+    let one = [
+        ("ZODCHI_CHECK_SLOT_DIR", common),
+        ("ZODCHI_CHECK_SLOTS", "1"),
+    ];
+    let two = [
+        ("ZODCHI_CHECK_SLOT_DIR", common),
+        ("ZODCHI_CHECK_SLOTS", "2"),
+    ];
+    let mut first = Some(start_cli(
+        &holder_world,
+        exe,
+        package_args("--args", path_text(&args)?),
+        &one,
+        None,
+        true,
+    )?);
+    let mut old = None;
+    let mut young = None;
+    let work = (|| {
+        until(w, &mut first, &mut old, "holder starts", || {
+            Ok(read_order(&trace)?
+                .iter()
+                .any(|line| line == "first start")
+                .then_some(()))
+        })?;
+        let holder_id = first_entry(&holder_world.zhome.join("flows"))?;
+        let old_args = older_world.dir.join(ARGS);
+        older.args(&old_args, &overrides)?;
+        let mut argv = package_args("--args", path_text(&old_args)?);
+        argv.extend(["--level".into(), "working".into()]);
+        old = Some(start_cli(&older_world, exe, argv, &one, None, true)?);
+        let old_flows = older_world.zhome.join("flows");
+        let old_id = until(w, &mut old, &mut first, "older journal", || {
+            published_run(&old_flows, None)
+        })?;
+        let journal = old_flows.join(&old_id).join("events.jsonl");
+        let wait = until(w, &mut old, &mut first, "older wait", || {
+            wait_event(&journal)
+        })?;
+        w.assertion(
+            "the older waiter names the holder in its other home".into(),
+            wait["holder"] == holder_id && same_path(&wait["holderHome"], &holder_world.zhome),
+        )?;
+        let mut status = Some(start_cli(
+            &older_world,
+            exe,
+            vec![
+                "flow".into(),
+                "status".into(),
+                old_id.clone(),
+                "--short".into(),
+            ],
+            &one,
+            None,
+            true,
+        )?);
+        settle(w, &mut [&mut status]);
+        let text =
+            fs::read_to_string(&status.as_ref().ok_or_else(|| missing("status job"))?.stdout)?;
+        let status_result = result(status)?;
+        w.assertion(
+            "short status shows the live slot wait".into(),
+            status_result.code == 0 && text.contains(&format!("queued behind {holder_id}")),
+        )?;
+        let young_args = younger_world.dir.join(ARGS);
+        younger.args(&young_args, &overrides)?;
+        young = Some(start_cli(
+            &younger_world,
+            exe,
+            package_args("--args", path_text(&young_args)?),
+            &two,
+            None,
+            true,
+        )?);
+        until(
+            w,
+            &mut young,
+            &mut first,
+            "younger check starts before release",
+            || {
+                Ok(read_order(&trace)?
+                    .iter()
+                    .any(|line| line == "younger start")
+                    .then_some(()))
+            },
+        )?;
+        let young_id = first_entry(&younger_world.zhome.join("flows"))?;
+        let young_rows = read_rows(
+            &younger_world
+                .zhome
+                .join("flows")
+                .join(young_id)
+                .join("events.jsonl"),
+        )?;
+        w.assertion(
+            "the younger package acquired a higher lane while lane one remained held".into(),
+            young_rows.iter().any(|row| {
+                row["kind"] == "check slot acquired"
+                    && row["slot"].as_u64().is_some_and(|lane| lane > 1)
+            }) && !read_order(&trace)?.iter().any(|line| line == "first end"),
+        )?;
+        observe(w, obs, "crossHomeBypassOrder", json!(read_order(&trace)?));
+        Ok::<_, io::Error>((old_id, journal))
+    })();
+    let released = fs::write(&release, "");
+    let live_status = (|| {
+        let (old_id, _) = match &work {
+            Ok(value) => value,
+            Err(_) => return Ok(()),
+        };
+        until(
+            w,
+            &mut old,
+            &mut first,
+            "older check starts after handoff",
+            || {
+                Ok(read_order(&trace)?
+                    .iter()
+                    .any(|line| line == "older start")
+                    .then_some(()))
+            },
+        )?;
+        let mut status = Some(start_cli(
+            &older_world,
+            exe,
+            vec![
+                "flow".into(),
+                "status".into(),
+                old_id.clone(),
+                "--short".into(),
+            ],
+            &one,
+            None,
+            true,
+        )?);
+        settle(w, &mut [&mut status]);
+        let text =
+            fs::read_to_string(&status.as_ref().ok_or_else(|| missing("status job"))?.stdout)?;
+        let status_result = result(status)?;
+        w.assertion(
+            "live short status clears the wait after acquisition".into(),
+            status_result.code == 0 && !text.contains("queued behind"),
+        )
+    })();
+    let old_released = fs::write(&old_release, "");
+    settle(w, &mut [&mut first, &mut old, &mut young]);
+    let (_, journal) = work?;
+    released?;
+    live_status?;
+    old_released?;
+    let first_result = result(first)?;
+    let old_result = result(old)?;
+    let young_result = result(young)?;
+    w.assertion(
+        "all cross-home packages finish".into(),
+        first_result.code == 0 && old_result.code == 0 && young_result.code == 0,
+    )?;
+    let rows = read_rows(&journal)?;
+    w.assertion(
+        "the older waiter acquires after handoff".into(),
+        rows.iter().any(|row| row["kind"] == "check slot acquired"),
     )
 }
 
@@ -515,8 +1036,8 @@ fn check_different_homes(
         !same_path(&json!(w.zhome), &second_world.zhome),
     )?;
 
-    let mut first_env = Vec::new();
-    let mut second_env = Vec::new();
+    let mut first_env = vec![("ZODCHI_CHECK_SLOTS", "1")];
+    let mut second_env = vec![("ZODCHI_CHECK_SLOTS", "1")];
     let second_local_app_data = second_world.dir.join("local-appdata");
     if cfg!(windows) {
         first_env.extend([
@@ -583,7 +1104,12 @@ fn check_different_homes(
             names_holder(&shared, &first_id, &w.zhome),
         )?;
         if cfg!(windows) {
-            let local = read_json(&local_app_data.join("zodchi/locks/check-slot.json"))?;
+            let local = read_json(
+                &local_app_data
+                    .join("zodchi")
+                    .join("locks")
+                    .join("check-slot.json"),
+            )?;
             observe(
                 w,
                 obs,
@@ -668,7 +1194,7 @@ fn check_different_homes(
 
 #[cfg(windows)]
 fn default_slot(runtime: &Path, _slot_tmp: &Path) -> io::Result<PathBuf> {
-    Ok(runtime.join("zodchi/locks"))
+    Ok(runtime.join("zodchi").join("locks"))
 }
 
 #[cfg(unix)]
@@ -864,6 +1390,8 @@ fn start_cli(
         .env("CODEX_HOME", &w.codex)
         .env("ZODCHI_CODEX_BIN", selected_codex_fixture(true)?)
         .env("ZODCHI_ROLES", checkout.join("roles"))
+        .env_remove("ZODCHI_CHECK_SLOTS")
+        .env_remove("ZODCHI_CHECK_SLOT_DIR")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ZODCHI_DENYLIST")
         .env_remove("ZODCHI_FLOW_CUT")
@@ -1039,111 +1567,4 @@ fn exit_detail(result: &Value, stderr: &str) -> String {
     } else {
         format!(" ({reason})")
     }
-}
-
-fn write_slot_check(
-    repo: &Path,
-    project: &str,
-    trace: &Path,
-    release: &Path,
-    background_ready: &Path,
-    background_release: &Path,
-    background_write: &Path,
-) -> io::Result<()> {
-    let project = serde_json::to_string(project)?;
-    let stage_like_fixtures = serde_json::to_string(&STAGE_FIXTURES)?;
-    let trace = serde_json::to_string(trace)?;
-    let release = serde_json::to_string(release)?;
-    let background_ready = serde_json::to_string(background_ready)?;
-    let background_release = serde_json::to_string(background_release)?;
-    let background_write = serde_json::to_string(background_write)?;
-    // Node is the check tool under test, including its inherited background process on Windows.
-    fs::write(
-        repo.join("slot-check.mjs"),
-        format!(
-            r#"
-import fs from "node:fs";
-import {{ spawn }} from "node:child_process";
-const phase = process.argv[2];
-const project = {project};
-const stageLikeFixtures = {stage_like_fixtures};
-const backgroundReady = {background_ready};
-const backgroundRelease = {background_release};
-const waitFor = async (file) => {{
-  const deadline = Date.now() + 45000;
-  while (!fs.existsSync(file)) {{
-    if (Date.now() >= deadline) throw new Error("Timed out waiting for " + file);
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }}
-}};
-if (phase === "background") {{
-  const ready = backgroundReady + ".tmp";
-  fs.writeFileSync(ready, String(process.pid));
-  fs.renameSync(ready, backgroundReady);
-  await waitFor(backgroundRelease);
-  fs.writeFileSync({background_write}, "a previous check is still running");
-  process.exit(0);
-}}
-const cache = process.env.CHECK_SLOT_CACHE;
-if (!cache || !fs.statSync(cache).isDirectory()) throw new Error("Expected the declared cache directory");
-const record = event => fs.appendFileSync({trace}, JSON.stringify({{ project, phase, event, at: Date.now() }}) + "\n");
-record("start");
-if (project === "first" && phase === "check") {{
-  fs.writeFileSync("../fixture", "created by the cheap check");
-  for (const fixture of stageLikeFixtures) {{
-    fs.mkdirSync("../" + fixture);
-    fs.writeFileSync("../" + fixture + "/input", fixture);
-  }}
-}}
-if (project === "first" && phase === "verify") {{
-  if (fs.readFileSync("../fixture", "utf8") !== "created by the cheap check") throw new Error("The original checkout was lost");
-  for (const fixture of stageLikeFixtures) {{
-    if (fs.readFileSync("../" + fixture + "/input", "utf8") !== fixture) throw new Error("The sibling fixture was lost");
-  }}
-  if (process.platform === "win32") {{
-    spawn(process.execPath, [process.argv[1], "background"], {{ stdio: "ignore", windowsHide: true }}).unref();
-    await waitFor(backgroundReady);
-  }}
-  await waitFor({release});
-}}
-if (project === "second" && phase === "check" && process.platform === "win32") {{
-  // The previous command has exited. Its worker must be gone before this holder can use the slot.
-  const pid = Number(fs.readFileSync(backgroundReady, "utf8"));
-  if (!Number.isInteger(pid) || pid <= 0) throw new Error("The background worker did not record its PID");
-  try {{
-    process.kill(pid, 0);
-    throw new Error("The previous check's background process is still alive");
-  }} catch (error) {{
-    if (error.code !== "ESRCH") throw error;
-  }}
-  fs.writeFileSync(backgroundRelease, "");
-}}
-record("end");
-"#
-        ),
-    )
-}
-
-fn write_slot_order(repo: &Path, name: &str, trace: &Path, release: &Path) -> io::Result<()> {
-    let trace = serde_json::to_string(trace)?;
-    let release = serde_json::to_string(release)?;
-    let first = name == "first";
-    fs::write(
-        repo.join("slot-order.mjs"),
-        format!(
-            r#"
-import fs from "node:fs";
-const trace = {trace};
-fs.appendFileSync(trace, "{name} start\n");
-if ({first}) {{
-  const deadline = Date.now() + 45000;
-  while (!fs.existsSync({release})) {{
-    if (Date.now() >= deadline) throw new Error("Timed out waiting for the check release");
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }}
-}}
-fs.appendFileSync(trace, "{name} end\n");
-"#
-        ),
-    )
 }

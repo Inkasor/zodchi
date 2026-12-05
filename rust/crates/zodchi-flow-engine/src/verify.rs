@@ -1,5 +1,5 @@
 use crate::args::{self, Args};
-use crate::checks::{self, CheckBatch, CheckOutcome, CheckSlot, CommandEnvironment, ProjectPaths};
+use crate::checks::{self, CheckBatch, CheckOutcome, CommandEnvironment, ProjectPaths};
 use crate::git::Git;
 use crate::journal::{self, Journal};
 use crate::{input_common, Exit};
@@ -13,6 +13,7 @@ use zodchi_core::{
 };
 
 pub mod levels;
+mod policy;
 pub mod release;
 
 pub const CONFIG: &str = ".zodchi/verify.json";
@@ -33,7 +34,66 @@ const CONFIG_FIELDS: &[&str] = &[
     "writerEnv",
     "writerBlockedTools",
     "levels",
+    "projectLevel",
+    "candidateFormatter",
 ];
+
+fn parse_candidate_formatter(value: Option<&Value>) -> Result<Option<checks::TimedCheck>> {
+    let Some(value) = value else { return Ok(None) };
+    let invalid = || {
+        GatewayError(format!("{CONFIG}: candidateFormatter must have a nonblank single-line cmd and an integer timeoutSec from 1 to 3600"))
+    };
+    let object = value
+        .as_object()
+        .filter(|object| {
+            object.len() == 2 && object.contains_key("cmd") && object.contains_key("timeoutSec")
+        })
+        .ok_or_else(invalid)?;
+    let cmd = object["cmd"]
+        .as_str()
+        .filter(|cmd| {
+            !cmd.trim().is_empty()
+                && !cmd
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        })
+        .ok_or_else(invalid)?;
+    let timeout_sec = object["timeoutSec"]
+        .as_u64()
+        .filter(|value| (1..=3600).contains(value))
+        .ok_or_else(invalid)?;
+    Ok(Some(checks::TimedCheck {
+        id: "project.formatter".into(),
+        cmd: cmd.into(),
+        timeout_sec,
+    }))
+}
+
+pub fn checkout_project_level(repo: &Path) -> Result<Option<crate::journal::ProjectLevel>> {
+    let bytes = match std::fs::read(repo.join(CONFIG)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return fail("Cannot read .zodchi/verify.json for the project level."),
+    };
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| GatewayError(".zodchi/verify.json must be a JSON object.".into()))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| GatewayError(".zodchi/verify.json must be a JSON object.".into()))?;
+    let Some(level) = object.get("projectLevel") else {
+        return Ok(None);
+    };
+    level
+        .as_str()
+        .and_then(crate::journal::ProjectLevel::from_name)
+        .map(Some)
+        .ok_or_else(|| {
+            GatewayError(
+                ".zodchi/verify.json.projectLevel: expected prototype, working, production, or enterprise."
+                    .into(),
+            )
+        })
+}
 
 #[derive(Clone, Copy)]
 pub enum Selection {
@@ -51,13 +111,19 @@ pub struct ProjectSettings {
 
 impl ProjectSettings {
     fn configured(value: &Value, cache: &Path) -> Result<Self> {
+        Self::configured_retaining(value, cache, None)
+    }
+
+    fn configured_retaining(
+        value: &Value,
+        cache: &Path,
+        template: Option<&mut BTreeMap<String, String>>,
+    ) -> Result<Self> {
         let mut settings = Self::from_json(value)?;
-        expand_environment(
-            &mut settings.env,
-            "env",
-            "{cache}",
-            &cache.to_string_lossy(),
-        )?;
+        if let Some(template) = template {
+            *template = settings.env.clone();
+        }
+        policy::expand_check_environment(&mut settings.env, cache)?;
         Ok(settings)
     }
 
@@ -93,9 +159,38 @@ impl ProjectSettings {
         paths: &ProjectPaths,
         commands: impl Iterator<Item = &'a String>,
     ) -> Result<Self> {
+        Self::load_retaining(git, base, head, paths, commands, None)
+    }
+
+    #[doc(hidden)]
+    pub fn load_with_check_template<'a>(
+        git: &Git,
+        base: &str,
+        head: &str,
+        paths: &ProjectPaths,
+        commands: impl Iterator<Item = &'a String>,
+    ) -> Result<(Self, BTreeMap<String, String>)> {
+        let mut template = BTreeMap::new();
+        let settings = Self::load_retaining(git, base, head, paths, commands, Some(&mut template))?;
+        Ok((settings, template))
+    }
+
+    fn load_retaining<'a>(
+        git: &Git,
+        base: &str,
+        head: &str,
+        paths: &ProjectPaths,
+        commands: impl Iterator<Item = &'a String>,
+        template: Option<&mut BTreeMap<String, String>>,
+    ) -> Result<Self> {
         match config_at(git, base)? {
             Some(value) => {
-                let mut settings = Self::configured(&value, &paths.cache)?;
+                let mut settings = match template {
+                    Some(template) => {
+                        Self::configured_retaining(&value, &paths.cache, Some(template))?
+                    }
+                    None => Self::configured(&value, &paths.cache)?,
+                };
                 settings.select_tools(
                     &value,
                     std::env::consts::OS,
@@ -178,11 +273,13 @@ impl WriterSettings {
 
 #[derive(Clone, Debug)]
 pub struct Plan {
+    candidate_formatter: Option<checks::TimedCheck>,
     pub setup: Vec<String>,
     pub setup_source: &'static str,
     pub checks: Vec<String>,
     pub verify: Vec<String>,
     project: ProjectSettings,
+    check_env_template: Option<BTreeMap<String, String>>,
     writer: WriterSettings,
     pub check_source: &'static str,
     pub verify_source: &'static str,
@@ -191,6 +288,22 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn candidate_formatter(&self) -> Option<&checks::TimedCheck> {
+        self.candidate_formatter.as_ref()
+    }
+    #[doc(hidden)]
+    pub fn from_branch_review_pin(pin: &Value) -> Result<Self> {
+        let checks = args::commands(pin.get("checks"), "checks").map_err(GatewayError)?;
+        let verify = args::commands(pin.get("verify"), "verify").map_err(GatewayError)?;
+        let mut plan = Self::from_commands(Vec::new(), checks, verify);
+        plan.project = ProjectSettings::from_json(pin)?;
+        plan.check_env_template = pin
+            .get("checkEnvTemplate")
+            .map(|value| environment(Some(value), "checkEnvTemplate", None))
+            .transpose()?;
+        Ok(plan)
+    }
+
     #[doc(hidden)]
     pub fn project(&self) -> &ProjectSettings {
         &self.project
@@ -207,11 +320,13 @@ impl Plan {
 
     fn from_commands(setup: Vec<String>, checks: Vec<String>, verify: Vec<String>) -> Self {
         Self {
+            candidate_formatter: None,
             setup,
             setup_source: "args.setup",
             checks,
             verify,
             project: ProjectSettings::default(),
+            check_env_template: None,
             writer: WriterSettings::default(),
             check_source: "checks",
             verify_source: "args.verify",
@@ -225,7 +340,8 @@ impl Plan {
         Self::legacy(args).configure(git, base, paths, Some(args), None, Selection::All)
     }
 
-    fn for_commit(
+    #[doc(hidden)]
+    pub fn for_commit(
         git: &Git,
         commit: &str,
         paths: &ProjectPaths,
@@ -289,7 +405,12 @@ impl Plan {
         let setup = commands(value.get("setup"), "setup")?;
         let checks = commands(value.get("checks"), "checks")?;
         let verify = commands(value.get("verify"), "verify")?;
-        self.project = ProjectSettings::configured(&value, &paths.cache)?;
+        if package.is_some() {
+            self.candidate_formatter = parse_candidate_formatter(value.get("candidateFormatter"))?;
+        }
+        self.project = ProjectSettings::from_json(&value)?;
+        self.check_env_template = Some(self.project.env.clone());
+        policy::expand_check_environment(&mut self.project.env, &paths.cache)?;
         let browser = package
             .and_then(|args| args.browser.as_ref())
             .map(|(name, _)| name.as_str());
@@ -367,18 +488,18 @@ impl Plan {
 
     #[doc(hidden)]
     pub fn setup_environment(&self) -> BTreeMap<String, String> {
-        let mut env = self.project.env.clone();
-        for (name, value) in &self.writer.env {
-            if cfg!(windows) {
-                env.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
-            }
-            env.insert(name.clone(), value.clone());
-        }
-        env
+        self.merge_setup_environment(self.project.env.clone())
     }
 
     pub fn to_json(&self) -> Value {
         let mut plan = self.project.to_json();
+        if let Some(formatter) = &self.candidate_formatter {
+            plan["candidateFormatter"] =
+                json!({ "cmd": formatter.cmd, "timeoutSec": formatter.timeout_sec });
+        }
+        if let Some(template) = &self.check_env_template {
+            plan["checkEnvTemplate"] = json!(template);
+        }
         if !self.writer.env.is_empty() {
             plan["writerEnv"] = json!(self.writer.env);
         }
@@ -406,7 +527,8 @@ impl Plan {
         Self::from_pin(plan, args.browser.as_ref().map(|(name, _)| name.as_str()))
     }
 
-    fn from_pin(plan: &Value, browser: Option<&str>) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn from_pin(plan: &Value, browser: Option<&str>) -> Result<Self> {
         let commands = |key| {
             let list = plan.get(key).and_then(Value::as_array).ok_or_else(|| {
                 GatewayError(format!("The pinned verification plan has no {key} list."))
@@ -451,11 +573,16 @@ impl Plan {
             .as_bool()
             .ok_or_else(|| GatewayError("The pinned verification plan has no CI policy.".into()))?;
         Ok(Self {
+            candidate_formatter: parse_candidate_formatter(plan.get("candidateFormatter"))?,
             setup,
             setup_source,
             checks: commands("checks")?,
             verify: commands("verify")?,
             project: ProjectSettings::from_json(plan)?,
+            check_env_template: plan
+                .get("checkEnvTemplate")
+                .map(|value| environment(Some(value), "checkEnvTemplate", None))
+                .transpose()?,
             check_source,
             verify_source,
             writer: WriterSettings::from_pin(plan, browser)?,
@@ -559,7 +686,6 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
     let plan = Plan::from_pin(&run["verificationPlan"], None)?;
     let paths = ProjectPaths::new(&home, &git)?;
     let mut places = input_common::places(&cfg, &[json!({ "root": git.root })]);
-    places.extend(paths.private_places());
     let scrubber = input_common::Scrubber::new(&cfg)?;
     let attempt = journal.attempt(STEP);
     let outcome = run_checks(
@@ -572,9 +698,14 @@ pub fn resume(id: &str, given: Option<&Value>, retry: Option<&str>) -> Result<Ex
         &plan,
         attempt,
     );
+    extend_check_places(
+        &mut places,
+        &paths,
+        outcome.as_ref().ok().and_then(|(_, used)| used.as_ref()),
+    );
     let (evidence, stop) = match outcome {
-        Ok(CheckOutcome::Finished { evidence, .. }) => (evidence, None),
-        Ok(CheckOutcome::Unknown(why)) | Err(GatewayError(why)) => {
+        Ok((CheckOutcome::Finished { evidence, .. }, _)) => (evidence, None),
+        Ok((CheckOutcome::Unknown(why), _)) | Err(GatewayError(why)) => {
             let evidence = journal
                 .all("check ended", STEP, attempt)
                 .into_iter()
@@ -621,36 +752,19 @@ fn run_checks(
     paths: &ProjectPaths,
     plan: &Plan,
     attempt: u32,
-) -> Result<CheckOutcome> {
+) -> Result<(CheckOutcome, Option<[PathBuf; 2]>)> {
     checks::preflight()?;
     checks::preflight_tools(&plan.project.tools)?;
-    let mut slot = CheckSlot::acquire(home, journal, STEP, attempt)?;
-    checks::reap_unended(journal)?;
     let logs = journal.file(&format!("logs/verify-{attempt}"));
-    let batch = CheckBatch {
-        step: STEP,
-        round: 1,
-        attempt,
-        tree,
-        head: Some(commit),
-        logs: &logs,
-        limit: Duration::from_secs(3600),
-        environment: CommandEnvironment {
-            repo: Some(&git.root),
-            extra: Some(&plan.project.env),
-        },
-        checks: ("checks", &plan.checks),
-        verify: ("verify", &plan.verify),
-    };
-    batch.run_prepared(
-        &mut slot,
+    let batch = check_batch(git, commit, tree, &logs, plan, attempt);
+    batch.run_admitted(
+        home,
         journal,
         paths,
         &plan.project.cache,
-        checks::AdditionalChecks {
-            setup: &plan.setup,
-            full: &plan.full_local,
-        },
+        Some(plan),
+        (&plan.setup, &plan.full_local),
+        &[],
         |staging| {
             let snapshot = git.init_snapshot(staging)?;
             snapshot.run(&[
@@ -663,6 +777,45 @@ fn run_checks(
             Ok(())
         },
     )
+}
+
+pub(crate) fn check_batch<'a>(
+    git: &'a Git,
+    commit: &'a str,
+    tree: &'a str,
+    logs: &'a Path,
+    plan: &'a Plan,
+    attempt: u32,
+) -> CheckBatch<'a> {
+    CheckBatch {
+        step: STEP,
+        round: 1,
+        attempt,
+        tree,
+        head: Some(commit),
+        logs,
+        limit: Duration::from_secs(3600),
+        environment: CommandEnvironment {
+            repo: Some(&git.root),
+            extra: Some(&plan.project.env),
+        },
+        checks: ("checks", &plan.checks),
+        verify: ("verify", &plan.verify),
+    }
+}
+
+#[doc(hidden)]
+pub fn extend_check_places(
+    places: &mut Vec<(String, &'static str)>,
+    paths: &ProjectPaths,
+    used: Option<&[PathBuf; 2]>,
+) {
+    if let Some([parent, cache]) = used {
+        places.push((parent.display().to_string(), "<check-workspace>"));
+        places.push((cache.display().to_string(), "<cache>"));
+    } else {
+        places.extend(paths.private_places());
+    }
 }
 
 fn finish(journal: &mut Journal, result: Value, saved: bool) -> Result<Exit> {
@@ -1260,6 +1413,37 @@ mod tests {
             assert_eq!(settings.env[name], "other");
             assert!(settings.cache.is_none());
         }
+    }
+
+    #[test]
+    fn package_args_checks_keep_project_formatter() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.agent-tmp")
+            .join(format!("formatter-plan-{:08x}", rand::random::<u32>()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".zodchi")).unwrap();
+        let git = Git::new(&repo);
+        git.run(&["init", "--quiet", "--template="]).unwrap();
+        std::fs::write(
+            repo.join(CONFIG),
+            json!({
+                "candidateFormatter": { "cmd": "format", "timeoutSec": 30 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git.run(&["add", "--force", "--", CONFIG]).unwrap();
+        let tree = git.run(&["write-tree"]).unwrap();
+        let paths = ProjectPaths::new(&root, &git).unwrap();
+        let args = args::parse(&json!({ "label": "formatter", "mode": "agent",
+            "brief": "brief.md", "repo": repo, "files": ["Cargo.toml"],
+            "checks": ["check"] }))
+        .unwrap();
+        let plan = Plan::load(&git, tree.trim(), &args, &paths).unwrap();
+        assert_eq!(plan.to_json()["candidateFormatter"]["cmd"], "format");
+        assert_eq!(plan.checks, ["check"]);
+        drop(git);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

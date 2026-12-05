@@ -269,6 +269,6 @@ fn unknown_verify_field_reports_the_running_release_and_accepted_top_level_field
         )),
         "{error}"
     );
-    assert!(error.contains("Allowed top-level fields: setup, checks, verify, full, tools, cache, env, writerEnv, writerBlockedTools, levels."), "{error}");
+    assert!(error.contains("Allowed top-level fields: setup, checks, verify, full, tools, cache, env, writerEnv, writerBlockedTools, levels, projectLevel, candidateFormatter."), "{error}");
     assert!(error.contains("zodchi release current"), "{error}");
 }

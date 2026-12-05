@@ -6,6 +6,45 @@
 //! Known limit of this version: nothing isolates the network or the file system; a command can still reach the
 //! network and read what the user can read. Recorded in docs/flow.md.
 
+mod accounting;
+#[cfg(test)]
+mod accounting_tests;
+mod batch;
+pub use self::batch::{TimedCheck, TimeoutRetry, PRE_REVIEW_SOURCE};
+mod checkout;
+mod evidence;
+mod output;
+mod runner;
+mod slot_workspaces;
+mod slots;
+mod workspace;
+
+#[cfg(test)]
+use self::checkout::*;
+pub(crate) use self::checkout::{clear_repo_check_stage, is_check_stage, is_repo_check_stage};
+pub use self::evidence::{command_failure, command_timed_out, name, passed, result};
+pub(crate) use self::output::credential_url;
+use self::output::*;
+pub use self::output::{credential_line, review_output, sanitize, screen_paths, tail};
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use self::runner::browser_variable_cases;
+pub(crate) use self::runner::keep_environment;
+use self::runner::*;
+pub use self::runner::{
+    end_group, find_bash, git_version_supported, preflight, preflight_tools, reap_unended,
+    record_process, run_commands, run_list, run_setup, valid_browser_variable,
+};
+pub use self::slot_workspaces::CheckWorkspace;
+#[cfg(test)]
+use self::slots::*;
+pub(crate) use self::slots::{live_slot_owners, with_idle_slot};
+#[doc(hidden)]
+pub use self::slots::{live_slot_owners_in, with_idle_slot_in};
+pub(crate) use self::workspace::clear_export;
+use self::workspace::*;
+pub use self::workspace::{remove, temp_dir};
+
 use crate::{
     claims,
     git::Git,
@@ -61,287 +100,18 @@ pub const KEEP: [&str; 30] = [
 
 pub const DEFAULT_BROWSER_VARIABLE: &str = "ZODCHI_ACCEPTANCE_CHROMIUM";
 
-/// A browser override must leave inherited check variables and the frame output directory available.
-pub fn valid_browser_variable(variable: &str) -> bool {
-    !variable.is_empty()
-        && variable.len() <= 128
-        && variable
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| b == b'_' || b.is_ascii_uppercase() || (i > 0 && b.is_ascii_digit()))
-        && !KEEP.iter().any(|key| key.eq_ignore_ascii_case(variable))
-        && variable != "ZODCHI_ACCEPTANCE_FRAMES"
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn browser_variable_cases() -> Vec<(String, bool)> {
-    let mut cases = vec![
-        (DEFAULT_BROWSER_VARIABLE.into(), true),
-        ("APP_TEST_CHROME".into(), true),
-        ("_APP0".into(), true),
-        ("A".repeat(128), true),
-        ("PATH".into(), false),
-        ("path".into(), false),
-        ("TEMP".into(), false),
-        ("ZODCHI_ACCEPTANCE_FRAMES".into(), false),
-        ("1ABC".into(), false),
-        ("A-B".into(), false),
-        (String::new(), false),
-        ("A".repeat(129), false),
-    ];
-
-    // Cover two-letter project prefixes uniformly for compatibility with existing pins.
-    for first in 'A'..='Z' {
-        for second in 'A'..='Z' {
-            cases.push((format!("{first}{second}_TEST_CHROME"), true));
-        }
-    }
-    cases
-}
-
-/// bash: `ZODCHI_BASH`, else on Windows the bash of Git for Windows (never the WSL launcher in System32), else
-/// `bash` on PATH.
-pub fn find_bash() -> PathBuf {
-    if let Some(b) = std::env::var_os("ZODCHI_BASH").filter(|v| !v.is_empty()) {
-        return PathBuf::from(b);
-    }
-    if cfg!(windows) {
-        if let Ok(out) = command_without_window("git").arg("--exec-path").output() {
-            // <git>/mingw64/libexec/git-core (or usr/libexec/git-core): bash is <git>/bin/bash.exe or <git>/usr/bin/bash.exe.
-            let exec = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-            for up in exec.ancestors().skip(1).take(4) {
-                for c in [
-                    up.join("bin").join("bash.exe"),
-                    up.join("usr").join("bin").join("bash.exe"),
-                ] {
-                    if c.is_file() {
-                        return c;
-                    }
-                }
-            }
-        }
-    }
-    PathBuf::from("bash")
-}
-
-pub fn preflight() -> Result<()> {
-    let program = find_bash();
-    if cfg!(windows) && !program.is_file() {
-        return zodchi_core::util::fail("Git Bash is required to run the configured checks. Install Git for Windows or set ZODCHI_BASH to the Bash executable.");
-    }
-    let mut command = command_without_window(&program);
-    command
-        .args(["-c", "exit 0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let status = match command.status() {
-        Ok(status) if status.success() => return Ok(()),
-        Ok(status) => status.to_string(),
-        Err(error) => error.to_string(),
-    };
-    fail(format!(
-        "The configured checks require Bash, but {} could not run ({status}).",
-        program.display()
-    ))
-}
-
-pub fn preflight_tools(tools: &[String]) -> Result<()> {
-    if tools.is_empty() {
-        return Ok(());
-    }
-    let out = command_without_window(find_bash())
-        .args([
-            "-c",
-            "for tool; do command -v \"$tool\" >/dev/null || printf '%s\\n' \"$tool\"; done",
-            "zodchi-tool-check",
-        ])
-        .args(tools)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            GatewayError(format!(
-                "Could not inspect the verification tools on PATH: {error}"
-            ))
-        })?;
-    let missing = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() {
-        return zodchi_core::util::fail("Could not inspect the verification tools on PATH.");
-    }
-    let missing: Vec<_> = missing.lines().collect();
-    if !missing.is_empty() {
-        let hint = if cfg!(windows) && missing.iter().any(|name| matches!(*name, "dlltool" | "as"))
-        {
-            " Put a folder containing dlltool.exe and as.exe on PATH for the Windows GNU Rust toolchain, or use the MSVC Rust toolchain."
-        } else {
-            " Install them and make them available on PATH."
-        };
-        return fail(format!(
-            "Verification environment is missing required tools: {}.{hint}",
-            missing.join(", ")
-        ));
-    }
-    Ok(())
-}
-
 const CHECK_SLOT_DIR: &str = "ZODCHI_CHECK_SLOT_DIR";
 const NESTED_CHECK_SLOT: &str = "ZODCHI_CHECK_SLOT_NESTED";
-
-fn slot_directory(variable: &str) -> Option<PathBuf> {
-    std::env::var_os(variable)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-}
 
 struct SlotFiles {
     lock: File,
     receipt: PathBuf,
 }
 
-fn open_slot_in(dir: &Path) -> io::Result<SlotFiles> {
-    fs::create_dir_all(dir)?;
-    let dir = fs::canonicalize(dir)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("check-slot.lock"))?;
-    Ok(SlotFiles {
-        lock,
-        receipt: dir.join("check-slot.json"),
-    })
-}
-
-fn open_check_slot() -> Result<Vec<SlotFiles>> {
-    if let Some(dir) = slot_directory(CHECK_SLOT_DIR) {
-        return Ok(vec![open_slot_in(&std::path::absolute(dir)?)?]);
-    }
-    open_default_check_slot()
-}
-
-#[cfg(windows)]
-fn open_default_check_slot() -> Result<Vec<SlotFiles>> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    // Always take the per-user lock first, including when this token can write to ProgramData.
-    let local = slot_directory("LOCALAPPDATA").ok_or_else(|| {
-        GatewayError("The per-user check slot requires LOCALAPPDATA to be set.".into())
-    })?;
-    let mut files = vec![open_slot_in(&local.join("zodchi/locks"))?];
-    if let Some(dir) = slot_directory("ProgramData").map(|path| path.join("zodchi/locks")) {
-        let shared = (|| {
-            fs::create_dir_all(&dir)?;
-            // The lock file can be writable even when its directory cannot publish a receipt.
-            let probe = dir.join(format!(".probe-{:016x}", rand::random::<u64>()));
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(0x0400_0000) // FILE_FLAG_DELETE_ON_CLOSE
-                .open(probe)?;
-            open_slot_in(&dir)
-        })();
-        match shared {
-            Ok(shared) if shared.receipt != files[0].receipt => files.push(shared),
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                ) => {}
-            Err(error) => {
-                return fail(format!(
-                    "Cannot open the check slot in {}: {error}",
-                    dir.display()
-                ))
-            }
-        }
-    }
-    Ok(files)
-}
-
-#[cfg(unix)]
-fn open_default_check_slot() -> Result<Vec<SlotFiles>> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-
-    let uid = unsafe { libc::geteuid() };
-    // Desktop sessions and scheduled jobs of the same user must share both the lock and its receipt.
-    // E2E fixtures can redirect /tmp while exercising this selector inside a check that already holds the slot.
-    let tmp = slot_directory("ZODCHI_TEST_CHECK_SLOT_TMP").unwrap_or_else(|| PathBuf::from("/tmp"));
-    let dir = tmp.join(format!("zodchi-{uid}"));
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return fail(format!(
-            "The check slot requires a private directory owned by the current user: {}",
-            dir.display()
-        ));
-    }
-    Ok(vec![open_slot_in(&dir)?])
-}
-
 enum SlotReceipt {
     Missing,
     Damaged,
     Owner(Value),
-}
-
-fn read_slot_receipt(path: &Path) -> SlotReceipt {
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(value)
-                if value.is_object()
-                    && value["runId"].is_string()
-                    && (value["child"].is_null() || value["child"].is_object()) =>
-            {
-                SlotReceipt::Owner(value)
-            }
-            _ => SlotReceipt::Damaged,
-        },
-        Err(error) if error.kind() == ErrorKind::NotFound => SlotReceipt::Missing,
-        Err(_) => SlotReceipt::Damaged,
-    }
-}
-
-pub(crate) fn live_slot_owners() -> Result<Vec<Value>> {
-    let mut owners = Vec::new();
-    for files in open_check_slot()? {
-        if let SlotReceipt::Owner(owner) = read_slot_receipt(&files.receipt) {
-            if is_current_holder(&owner) {
-                owners.push(owner);
-            }
-        }
-    }
-    Ok(owners)
-}
-
-/// Run maintenance only while every check lock is held and no orphaned child is pending.
-pub(crate) fn with_idle_slot<T>(
-    home: &Path,
-    work: impl FnOnce() -> Result<T>,
-) -> Result<Option<T>> {
-    let mut files = open_check_slot()?;
-    let legacy = open_slot_in(&home.join("locks"))?;
-    if !files.iter().any(|file| file.receipt == legacy.receipt) {
-        files.push(legacy);
-    }
-    for file in &files {
-        match file.lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-        if matches!(read_slot_receipt(&file.receipt), SlotReceipt::Owner(owner) if !owner["child"].is_null())
-        {
-            return Ok(None);
-        }
-    }
-    work().map(Some)
 }
 
 /// The kernel lock is the authority. The adjacent receipt can be read while a Windows file lock is held.
@@ -351,491 +121,8 @@ pub struct CheckSlot {
     owner: Value,
     damaged_receipt: bool,
     descendant_dir: Option<PathBuf>,
-}
-
-impl CheckSlot {
-    pub fn acquire(home: &Path, journal: &mut Journal, step: &str, attempt: u32) -> Result<Self> {
-        let nested = std::env::var_os(NESTED_CHECK_SLOT).as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-            && slot_directory(CHECK_SLOT_DIR).is_some();
-        Self::acquire_open_mode(home, journal, step, attempt, open_check_slot()?, nested)
-    }
-
-    #[cfg(test)]
-    fn acquire_open(
-        home: &Path,
-        journal: &mut Journal,
-        step: &str,
-        attempt: u32,
-        opened: Vec<SlotFiles>,
-    ) -> Result<Self> {
-        Self::acquire_open_mode(home, journal, step, attempt, opened, false)
-    }
-
-    fn acquire_open_mode(
-        home: &Path,
-        journal: &mut Journal,
-        step: &str,
-        attempt: u32,
-        opened: Vec<SlotFiles>,
-        nested: bool,
-    ) -> Result<Self> {
-        let home = std::path::absolute(home)?;
-        // A descendant shares its ancestor's home, but must not wait for that ancestor's legacy lock.
-        let legacy = if nested {
-            None
-        } else {
-            let legacy = open_slot_in(&home.join("locks"))?;
-            (!opened.iter().any(|files| files.receipt == legacy.receipt)).then_some(legacy)
-        };
-        let locks = opened
-            .into_iter()
-            .map(|files| (files, None))
-            .chain(legacy.map(|files| (files, Some(home.as_path()))));
-        let mut contended = false;
-        let mut waiting = false;
-        let mut take = |lock: &File,
-                        receipt: &Path,
-                        legacy_home: Option<&Path>,
-                        journal: &mut Journal|
-         -> Result<()> {
-            loop {
-                match lock.try_lock() {
-                    Ok(()) => return Ok(()),
-                    Err(TryLockError::Error(error)) => return Err(error.into()),
-                    Err(TryLockError::WouldBlock) => {
-                        contended = true;
-                        if !waiting {
-                            match read_slot_receipt(receipt) {
-                                SlotReceipt::Owner(mut owner) if is_current_holder(&owner) => {
-                                    if let Some(home) =
-                                        legacy_home.filter(|_| owner["home"].is_null())
-                                    {
-                                        owner["home"] = json!(home.display().to_string());
-                                    }
-                                    record_slot_wait(journal, step, attempt, Some(&owner))?;
-                                    waiting = true;
-                                }
-                                SlotReceipt::Damaged => {
-                                    record_slot_wait(journal, step, attempt, None)?;
-                                    waiting = true;
-                                }
-                                SlotReceipt::Owner(_) | SlotReceipt::Missing => {}
-                            }
-                        }
-                        pause(100);
-                    }
-                }
-            }
-        };
-        let pid = std::process::id();
-        let repo = journal
-            .read_value("run.json")
-            .and_then(|run| repo_slug(run["repo"].as_str()?).ok());
-        let owner = json!({ "runId": journal.dir.file_name().and_then(|n| n.to_str()),
-            "home": home.display().to_string(), "repoSlug": repo, "step": step,
-            "pid": pid, "start": process_start(pid), "child": null });
-        let mut slot = Self {
-            files: Vec::new(),
-            owner,
-            damaged_receipt: false,
-            descendant_dir: None,
-        };
-        let mut recover = Vec::new();
-        // The home-local lock comes last. Name this run while it waits, keeping any unsettled child recoverable.
-        for (files, legacy_home) in locks {
-            take(&files.lock, &files.receipt, legacy_home, journal)?;
-            let previous = match read_slot_receipt(&files.receipt) {
-                SlotReceipt::Owner(owner) => owner,
-                SlotReceipt::Missing => Value::Null,
-                SlotReceipt::Damaged => {
-                    slot.damaged_receipt = true;
-                    Value::Null
-                }
-            };
-            if previous["child"].is_null() && previous["descendantSlot"].is_null() {
-                slot.publish_acquired(files)?;
-            } else {
-                recover.push((files, previous));
-            }
-        }
-        // Inspect every descendant before settling any process, including the outer child.
-        let mut descendants = Vec::new();
-        for (_, previous) in &recover {
-            collect_descendant_dirs(previous, &mut descendants)?;
-        }
-        reclaim_descendant_dirs(&recover, descendants, step, |child, step| {
-            settle_process(child, step).map(|_| ())
-        })?;
-        for (files, _) in recover {
-            slot.publish_acquired(files)?;
-        }
-        // A previous holder can finish before its receipt is observed.
-        if contended && !waiting {
-            record_slot_wait(journal, step, attempt, None)?;
-        }
-        journal
-            .append(json!({ "kind": "check slot acquired", "step": step, "attempt": attempt }))?;
-        Ok(slot)
-    }
-
-    pub fn record(
-        &mut self,
-        journal: &mut Journal,
-        step: &str,
-        attempt: u32,
-        phase: Phase,
-        pid: u32,
-        job: Option<&str>,
-    ) -> Result<()> {
-        let event = json!({ "step": step, "attempt": attempt, "pid": pid });
-        match phase {
-            Phase::Started => self.record_start(journal, event, pid, job),
-            Phase::Ended => self.record_end(journal, event),
-        }
-    }
-
-    fn set_repository(&mut self, paths: &ProjectPaths) -> Result<()> {
-        let repo = paths
-            .parent
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("repository slug");
-        if self.owner["repoSlug"] != repo {
-            self.owner["repoSlug"] = json!(repo);
-            self.publish_owner()?;
-        }
-        Ok(())
-    }
-
-    fn descendant_dir(&mut self, root: &Path) -> Result<&Path> {
-        if self.descendant_dir.is_none() {
-            fs::create_dir_all(root)?;
-            loop {
-                let name = format!(".nested-slot-{:032x}", rand::random::<u128>());
-                let path = root.join(&name);
-                if path.try_exists()? {
-                    continue;
-                }
-                // Record the name before creation, so a cut at any later point is recoverable.
-                self.owner["descendantSlot"] = json!(name);
-                self.publish_owner()?;
-                match fs::create_dir(&path) {
-                    Ok(()) => {
-                        self.descendant_dir = Some(path);
-                        break;
-                    }
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                        self.owner["descendantSlot"] = Value::Null;
-                        self.publish_owner()?;
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        Ok(self.descendant_dir.as_deref().expect("descendant slot"))
-    }
-
-    fn remove_descendant_dir(&mut self) -> bool {
-        if self.owner["child"].is_null() {
-            if let Some(path) = &self.descendant_dir {
-                if clear_export(path).is_err() {
-                    return false;
-                }
-                self.descendant_dir = None;
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    fn record_start(
-        &mut self,
-        journal: &mut Journal,
-        mut event: Value,
-        pid: u32,
-        job: Option<&str>,
-    ) -> Result<()> {
-        let start = process_start(pid).ok_or_else(|| {
-            GatewayError(format!(
-                "Cannot identify check process {pid} before opening its gate."
-            ))
-        })?;
-        event["kind"] = json!("check started");
-        event["pid"] = json!(pid);
-        event["start"] = json!(start);
-        event["job"] = json!(job);
-        // The gate is still closed. Publish the identity before telling the child to run.
-        self.owner["child"] =
-            json!({ "pid": pid, "start": start, "step": event["step"], "job": job });
-        self.publish_owner()?;
-        journal.append(event)
-    }
-
-    fn record_end(&mut self, journal: &mut Journal, mut event: Value) -> Result<()> {
-        event["kind"] = json!("check ended");
-        journal.append(event)?;
-        self.clear_child()
-    }
-
-    fn clear_child(&mut self) -> Result<()> {
-        if !self.owner["child"].is_null() {
-            self.owner["child"] = Value::Null;
-            self.publish_owner()?;
-        }
-        Ok(())
-    }
-
-    fn publish_owner(&self) -> Result<()> {
-        for files in self.files.iter().rev() {
-            write_json_atomic(&files.receipt, &self.owner)?;
-        }
-        Ok(())
-    }
-
-    fn annotate_damage(&self, evidence: &mut [Value]) {
-        const DIAGNOSTIC: &str = "a damaged check slot receipt was replaced";
-        if self.damaged_receipt {
-            if let Some(first) = evidence.first_mut() {
-                let note = first["note"].as_str().unwrap_or_default();
-                if !note.lines().any(|line| line == DIAGNOSTIC) {
-                    let separator = if note.is_empty() { "" } else { "\n" };
-                    first["note"] = json!(format!("{note}{separator}{DIAGNOSTIC}"));
-                }
-            }
-        }
-    }
-
-    fn publish_acquired(&mut self, files: SlotFiles) -> Result<()> {
-        // Drop only removes receipts this guard published.
-        write_json_atomic(&files.receipt, &self.owner)?;
-        self.files.push(files);
-        Ok(())
-    }
-
-    fn release_and_sweep(&mut self, journal: &mut Journal, paths: &ProjectPaths) {
-        if !self.owner["child"].is_null() {
-            return;
-        }
-        if self.remove_descendant_dir() {
-            for files in &self.files {
-                let _ = fs::remove_file(&files.receipt);
-            }
-        }
-        #[cfg(unix)]
-        for files in &self.files {
-            let _ = files.lock.unlock();
-        }
-        self.files.clear();
-        let Some(home) = self.owner["home"].as_str().map(PathBuf::from) else {
-            return;
-        };
-        let limit = read_stored(&home.join("flow.json"))
-            .and_then(|v| v["cacheLimitGb"].as_f64())
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .unwrap_or(8.0);
-        let limit = (limit * 1024.0 * 1024.0 * 1024.0) as u64;
-        let result = with_idle_slot(&home, || {
-            for root in [paths.parent.join("checkout"), paths.cache.join("writer")] {
-                let mut before = None;
-                let mut removed = 0u64;
-                let maintenance = (|| -> Result<()> {
-                    let scan = crate::cleanup::scan_build_cache(&root)?;
-                    before = Some(scan.before);
-                    if scan.before > limit {
-                        scan.remove(Duration::from_secs(24 * 3600), &mut removed)?;
-                        if scan.before.saturating_sub(removed) > limit {
-                            scan.remove(Duration::from_secs(6 * 3600), &mut removed)?;
-                        }
-                    }
-                    Ok(())
-                })();
-                if before.is_none()
-                    || before.is_some_and(|bytes| bytes > limit)
-                    || maintenance.is_err()
-                {
-                    let error = maintenance.err().map(|e| e.to_string());
-                    if let Err(e) = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep", "path": root,
-                        "bytesBefore": before, "bytesAfter": before.map(|n| n.saturating_sub(removed)), "error": error })) {
-                        eprintln!("Cannot journal build-cache maintenance: {e}");
-                    }
-                }
-            }
-            Ok(())
-        });
-        match result {
-            Ok(Some(())) => {}
-            Ok(None) => {
-                let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep skipped", "reason": "check slot busy" }));
-            }
-            Err(error) => {
-                let _ = journal.append(json!({ "kind": "cleanup", "action": "build-cache sweep failed", "error": error.to_string() }));
-            }
-        }
-    }
-}
-
-// Every generation is a sibling under the original holder's check root.
-// Keep the locks and receipts until all reachable chains have been inspected.
-fn collect_descendant_dirs(
-    owner: &Value,
-    held: &mut Vec<(PathBuf, Option<File>, Option<Value>)>,
-) -> Result<()> {
-    if owner["descendantSlot"].is_null() {
-        return Ok(());
-    }
-    let Some(home) = owner["home"]
-        .as_str()
-        .map(Path::new)
-        .filter(|path| path.is_absolute())
-    else {
-        return Ok(());
-    };
-    let root = match fs::canonicalize(home.join(CHECKS_DIR)) {
-        Ok(root) => root,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut previous = owner.clone();
-    // A corrupt chain must not keep recovery walking indefinitely.
-    for _ in 0..256 {
-        let name = previous["descendantSlot"].as_str().unwrap_or("");
-        let valid = name.strip_prefix(".nested-slot-").is_some_and(|nonce| {
-            nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
-        });
-        if !valid || previous["home"].as_str().map(Path::new) != Some(home) {
-            break;
-        }
-        let path = root.join(name);
-        if held.iter().any(|(visited, _, _)| *visited == path) {
-            break;
-        }
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if ordinary_directory(&meta) => {}
-            Ok(_) => break,
-            Err(error) if error.kind() == ErrorKind::NotFound => break,
-            Err(error) => return Err(error.into()),
-        }
-        let lock_path = path.join("check-slot.lock");
-        match fs::symlink_metadata(&lock_path) {
-            Ok(meta) if ordinary_file(&meta) => {}
-            Ok(_) => break,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let lock = match OpenOptions::new().read(true).write(true).open(lock_path) {
-            Ok(lock) => match lock.try_lock() {
-                Ok(()) => Some(lock),
-                Err(TryLockError::WouldBlock) => {
-                    return fail(format!(
-                        "The descendant check slot is still in use: {}",
-                        path.display()
-                    ));
-                }
-                Err(TryLockError::Error(error)) => return Err(error.into()),
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        let receipt_path = path.join("check-slot.json");
-        let receipt = match fs::symlink_metadata(&receipt_path) {
-            Ok(meta) if ordinary_file(&meta) => read_slot_receipt(&receipt_path),
-            _ => SlotReceipt::Damaged,
-        };
-        match receipt {
-            SlotReceipt::Owner(next) => {
-                let child = &next["child"];
-                if !child.is_null()
-                    && (child["pid"]
-                        .as_u64()
-                        .filter(|pid| *pid > 0 && *pid <= u32::MAX as u64)
-                        .is_none()
-                        || child["start"].as_str().is_none_or(str::is_empty))
-                {
-                    held.push((path, lock, None));
-                    break;
-                }
-                let child = (!child.is_null()).then(|| child.clone());
-                held.push((path, lock, child));
-                previous = next;
-            }
-            SlotReceipt::Missing | SlotReceipt::Damaged => {
-                held.push((path, lock, None));
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn reclaim_descendant_dirs(
-    recover: &[(SlotFiles, Value)],
-    mut held: Vec<(PathBuf, Option<File>, Option<Value>)>,
-    step: &str,
-    mut settle: impl FnMut(&Value, &str) -> Result<()>,
-) -> Result<()> {
-    // Settle every child before releasing any descendant lock or removing a directory.
-    // A prior engine may have mirrored one child to several outer receipts.
-    let mut settled_children = Vec::new();
-    for (_, previous) in recover {
-        let child = &previous["child"];
-        if !child.is_null() && !settled_children.contains(child) {
-            settle(child, child["step"].as_str().unwrap_or(step))?;
-            settled_children.push(child.clone());
-        }
-    }
-    for (_, _, child) in &held {
-        if let Some(child) = child {
-            settle(child, child["step"].as_str().unwrap_or("?"))?;
-        }
-    }
-    // Windows cannot remove an open lock file. Keep all ancestor locks until their descendants are gone.
-    while let Some((path, lock, _)) = held.pop() {
-        drop(lock);
-        clear_export(&path)?;
-    }
-    Ok(())
-}
-
-fn record_slot_wait(
-    journal: &mut Journal,
-    step: &str,
-    attempt: u32,
-    owner: Option<&Value>,
-) -> Result<()> {
-    // Status displays kind and step. Keep the actual step separately.
-    let holder = owner.and_then(|owner| owner["runId"].as_str());
-    let holder_home = owner.and_then(|owner| owner["home"].as_str());
-    let display = holder.map_or_else(
-        || step.to_string(),
-        |holder| format!("{step} (held by {holder})"),
-    );
-    journal.append(
-        json!({ "kind": "waiting for the check slot", "step": display,
-        "checkStep": step, "attempt": attempt, "holder": holder, "holderHome": holder_home }),
-    )
-}
-
-fn is_current_holder(owner: &Value) -> bool {
-    journal::live_pid(owner).is_some()
-}
-
-impl Drop for CheckSlot {
-    fn drop(&mut self) {
-        // Keep an unsettled child's identity for the next holder, even on a journal or process error.
-        if self.remove_descendant_dir() {
-            for files in &self.files {
-                let _ = fs::remove_file(&files.receipt);
-            }
-        }
-        // On macOS, a concurrent fork can keep the flock held through an inherited descriptor.
-        #[cfg(unix)]
-        for files in &self.files {
-            let _ = files.lock.unlock();
-        }
-    }
+    wildcard_slot_one: bool,
+    workspace_home: PathBuf,
 }
 
 pub struct ProjectPaths {
@@ -847,488 +134,15 @@ pub struct ProjectPaths {
 
 pub(crate) const CHECKS_DIR: &str = "flow-checks";
 
-fn repo_slug(top: &str) -> Result<String> {
-    let top = claims::norm(top)?;
-    let claims_dir = claims::claims_dir(&top);
-    let name = claims_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo");
-    // The claims spelling is readable. A digest distinguishes paths whose punctuation folds to the same name.
-    let digest = sha256_hex(claims::fold(&top, &top));
-    Ok(format!(
-        "{}-{}",
-        &name[name.len().saturating_sub(16)..],
-        &digest[..12]
-    ))
-}
-
-impl ProjectPaths {
-    pub fn new(home: &Path, git: &Git) -> Result<Self> {
-        let top = git.run(&["rev-parse", "--show-toplevel"])?;
-        let top = top.trim_end_matches(['\r', '\n']);
-        let slug = repo_slug(top)?;
-        let home = std::path::absolute(home)?;
-        Ok(Self {
-            cache: home.join("flow-cache").join(&slug),
-            parent: home.join(CHECKS_DIR).join(slug),
-            repository: Some(std::path::absolute(top)?),
-        })
-    }
-
-    /// Records the repository beside its check checkout, so cleanup can find caches of deleted repositories. Only a
-    /// real checkout writes it (a dry run writes nothing), at most once a day, and a failure never stops the checks.
-    fn record_repository(&self) {
-        let Some(repository) = &self.repository else {
-            return;
-        };
-        let record = self.parent.join("repository.json");
-        let current = repository.to_string_lossy();
-        let fresh = read_stored(&record).is_some_and(|value| {
-            value["path"].as_str() == Some(current.as_ref())
-                && value["lastUsed"]
-                    .as_str()
-                    .and_then(parse_iso_ms)
-                    .is_some_and(|at| now_ms() - at < 86_400_000)
-        });
-        if !fresh {
-            let _ = write_json_atomic(
-                &record,
-                &json!({ "path": current.as_ref(), "lastUsed": iso() }),
-            );
-        }
-    }
-
-    pub fn private_places(&self) -> [(String, &'static str); 2] {
-        [
-            (self.parent.display().to_string(), "<check-workspace>"),
-            (self.cache.display().to_string(), "<cache>"),
-        ]
-    }
-
-    pub fn check_root(&self) -> &Path {
-        self.parent.parent().expect("flow-checks folder")
-    }
-
-    fn resume_checkout(&self, workspace_id: &str, tree: &str) -> Result<bool> {
-        let checkout = self.parent.join("checkout");
-        let dot_git = checkout.join(".git");
-        if !directory_path(self.check_root(), &dot_git, false)? {
-            return Ok(false);
-        }
-        if read_stored(&checkout.join(CHECK_WORKSPACE)).as_ref()
-            != Some(&json!({ "id": workspace_id, "tree": tree }))
-        {
-            return Ok(false);
-        }
-        Ok(Git::new(&checkout)
-            .rev("HEAD^{tree}")
-            .is_ok_and(|head| head == tree))
-    }
-
-    pub fn create_env_cache(&self, env: &BTreeMap<String, String>) -> Result<()> {
-        if env
-            .values()
-            .any(|value| value.contains(self.cache.to_string_lossy().as_ref()))
-        {
-            fs::create_dir_all(&self.cache)?;
-        }
-        Ok(())
-    }
-
-    /// Stage the exact tree first. Carry over only real directories that are still ignored by that tree and
-    /// do not intersect its tracked paths. Discard the old checkout and any sibling fixtures before publishing.
-    /// The slot must be held until the caller is finished with the published checkout.
-    pub fn checkout(
-        &self,
-        cache: &[String],
-        export: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<PathBuf> {
-        let root = self.check_root();
-        fs::create_dir_all(root)?;
-        if !directory_path(root, &self.parent, false)? {
-            clear_export(&self.parent)?;
-            fs::create_dir(&self.parent)?;
-        }
-        self.record_repository();
-        // Git writes into a unique stage. If the engine dies during the export, an old Git process cannot write
-        // into the next holder's checkout. Keep the path short for Git object paths on Windows.
-        let stage = StagedExport::new(&self.parent)?;
-        let staging = stage.0.as_path();
-        export(staging)?;
-        crate::boundary::cut("check export staging");
-        let checkout = self.parent.join("checkout");
-        let cache_receipt = ".git/zodchi-check-cache.json";
-        let has_previous = directory_path(root, &checkout.join(".git"), false)?;
-        let previous = has_previous
-            .then(|| read_stored(&checkout.join(cache_receipt)))
-            .flatten()
-            .unwrap_or(Value::Null);
-        let snapshot = Git::new(staging);
-        let mut eligible = Vec::new();
-        for entry in cache {
-            if directory_path(staging, &staging.join(entry), true)?
-                && ignored_cache(&snapshot, entry)?
-            {
-                eligible.push(entry);
-            }
-        }
-        eligible.sort();
-        fs::write(staging.join(cache_receipt), json!(eligible).to_string())?;
-        // Invalidate the old workspace before moving any of its generated files.
-        if has_previous {
-            match fs::remove_file(checkout.join(CHECK_WORKSPACE)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        // Park caches at a fixed path until the new checkout is in place. If the engine is cut between these
-        // moves, the next step can still restore them without involving the interrupted export.
-        let parked = self.parent.with_extension("cache");
-        for entry in &eligible {
-            let from = checkout.join(entry);
-            if previous
-                .as_array()
-                .is_some_and(|paths| paths.iter().any(|path| path == entry.as_str()))
-                && directory_path(&checkout, &from, false)?
-            {
-                let to = parked.join(entry);
-                if directory_path(root, &to, true)? {
-                    move_cache(&from, &to)?;
-                }
-            }
-        }
-        for entry in fs::read_dir(&self.parent)? {
-            let path = entry?.path();
-            if path != staging && path != self.parent.join("repository.json") {
-                clear_export(&path)?;
-            }
-        }
-        stage.rename_checkout(&checkout, pause).map_err(|e| {
-            GatewayError(format!(
-                "Cannot publish the check checkout {}: {e}",
-                checkout.display()
-            ))
-        })?;
-        remove_stage_marker(staging)?;
-        for entry in eligible {
-            let from = parked.join(entry);
-            if directory_path(root, &from, false)? {
-                move_cache(&from, &checkout.join(entry))?;
-            }
-        }
-        clear_export(&parked)?;
-        Ok(checkout)
-    }
-}
-
 const CHECK_WORKSPACE: &str = ".git/zodchi-check-workspace.json";
 const ERROR_SHARING_VIOLATION: i32 = 32;
 
 struct StagedExport(PathBuf);
 
-pub(crate) fn is_check_stage(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(".p-"))
-        .is_some_and(|nonce| {
-            nonce.len() == 8
-                && nonce
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-}
-
-fn stage_marker(path: &Path) -> PathBuf {
-    let repo = path.parent().expect("stage parent");
-    let mut name = repo.file_name().expect("repository slug").to_os_string();
-    name.push(".stage-");
-    name.push(path.file_name().expect("stage name"));
-    repo.with_file_name(name)
-}
-
-pub(crate) fn is_repo_check_stage(path: &Path) -> Result<bool> {
-    if !is_check_stage(path) {
-        return Ok(false);
-    }
-    match fs::symlink_metadata(stage_marker(path)) {
-        Ok(meta) if meta.is_file() => return Ok(true),
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    // Old exports have no marker. A published checkout can have sibling fixtures with the same spelling.
-    let repo = path.parent().expect("stage parent");
-    Ok(!directory_path(repo, &repo.join("checkout/.git"), false)?)
-}
-
-fn remove_stage_marker(path: &Path) -> io::Result<()> {
-    match fs::remove_file(stage_marker(path)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-pub(crate) fn clear_repo_check_stage(path: &Path) -> Result<()> {
-    clear_export(path)?;
-    Ok(remove_stage_marker(path)?)
-}
-
-impl StagedExport {
-    fn new(root: &Path) -> Result<Self> {
-        for entry in fs::read_dir(root)? {
-            let path = entry?.path();
-            if is_repo_check_stage(&path)? && directory_path(root, &path, false)? {
-                clear_repo_check_stage(&path)?;
-            }
-        }
-        loop {
-            let path = root.join(format!(".p-{:08x}", rand::random::<u32>()));
-            match fs::symlink_metadata(&path) {
-                Ok(_) => continue,
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            let marker = stage_marker(&path);
-            match File::create_new(&marker) {
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
-            if let Err(error) = fs::create_dir(&path) {
-                let _ = fs::remove_file(&marker);
-                return Err(error.into());
-            }
-            return Ok(Self(path));
-        }
-    }
-
-    fn rename_checkout(&self, checkout: &Path, mut wait: impl FnMut(u64)) -> io::Result<()> {
-        let parent = self.0.parent().expect("stage parent");
-        let marker = stage_marker(&self.0);
-        let mut delays = [50, 100, 150, 200, 250, 250].into_iter();
-        loop {
-            // The slot is held. Require this stage's marker and check for any new destination entry.
-            if !ordinary_directory(&fs::symlink_metadata(parent)?)
-                || !ordinary_directory(&fs::symlink_metadata(&self.0)?)
-                || !fs::symlink_metadata(&marker)?.is_file()
-            {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "the check stage is no longer owned",
-                ));
-            }
-            match fs::symlink_metadata(checkout) {
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        "destination already exists",
-                    ))
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            match fs::rename(&self.0, checkout) {
-                Err(error)
-                    if cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
-                {
-                    let Some(delay) = delays.next() else {
-                        return Err(error);
-                    };
-                    wait(delay);
-                }
-                result => return result,
-            }
-        }
-    }
-}
-
 impl Drop for StagedExport {
     fn drop(&mut self) {
         let _ = clear_repo_check_stage(&self.0);
     }
-}
-
-fn move_cache(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to.parent().expect("cache parent"))?;
-    fs::rename(from, to).map_err(|e| {
-        GatewayError(format!(
-            "Cannot move the check cache {} to {}: {e}",
-            from.display(),
-            to.display()
-        ))
-    })
-}
-
-fn ignored_cache(snapshot: &Git, entry: &str) -> Result<bool> {
-    let out = snapshot.output(
-        &[
-            "-c",
-            "core.excludesFile=",
-            "check-ignore",
-            "--no-index",
-            "-q",
-            "--",
-            &format!("{entry}/"),
-        ],
-        &[("GIT_LITERAL_PATHSPECS", "0".into())],
-        None,
-    )?;
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => fail(format!(
-            "Git could not check whether {entry:?} is ignored: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-    }
-}
-
-fn ordinary_directory(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        } // Reparse point.
-    }
-    meta.is_dir()
-}
-
-fn ordinary_file(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    meta.is_file()
-}
-
-/// An existing directory path, or a vacant path with ordinary directory ancestors.
-fn directory_path(root: &Path, path: &Path, vacant: bool) -> Result<bool> {
-    let mut current = root.to_path_buf();
-    for part in path
-        .strip_prefix(root)
-        .expect("path under root")
-        .components()
-    {
-        current.push(part);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if ordinary_directory(&meta) => {}
-            Ok(_) => return Ok(false),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vacant),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(!vacant)
-}
-
-pub(crate) fn clear_export(path: &Path) -> Result<()> {
-    match remove_entry(path) {
-        Ok(()) => Ok(()),
-        Err(error)
-            if error.kind() == ErrorKind::NotFound
-                && fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
-        {
-            Ok(())
-        }
-        Err(error) => fail(format!(
-            "Cannot clear the previous check export {}: {error}",
-            path.display()
-        )),
-    }
-}
-
-fn remove_entry(path: &Path) -> std::io::Result<()> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if ordinary_directory(&meta) {
-        let result = fs::remove_dir_all(path);
-        #[cfg(windows)]
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
-        {
-            // Git's loose objects are read-only on Windows, as some generated files can be.
-            remove_read_only_files(path)?;
-            return fs::remove_dir_all(path);
-        }
-        return result;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x10 != 0 {
-            // Directory link or junction.
-            return fs::remove_dir(path);
-        }
-        if meta.file_attributes() & 0x400 == 0 && meta.permissions().readonly() {
-            return remove_read_only_file(path);
-        }
-    }
-    fs::remove_file(path)
-}
-
-#[cfg(windows)]
-fn remove_read_only_files(path: &Path) -> std::io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
-    let meta = fs::symlink_metadata(path)?;
-    if ordinary_directory(&meta) {
-        for entry in fs::read_dir(path)? {
-            remove_read_only_files(&entry?.path())?;
-        }
-    } else if meta.file_attributes() & 0x400 == 0 && meta.permissions().readonly() {
-        remove_read_only_file(path)?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn remove_read_only_file(path: &Path) -> std::io::Result<()> {
-    use std::ffi::c_void;
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetFileInformationByHandle(
-            file: *mut c_void,
-            class: i32,
-            info: *mut u32,
-            size: u32,
-        ) -> i32;
-    }
-    const DELETE: u32 = 0x0001_0000;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_DISPOSITION_INFO_EX: i32 = 21;
-    const FILE_DISPOSITION_DELETE: u32 = 0x01;
-    const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x02;
-    const FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE: u32 = 0x10;
-    // Delete this directory entry without changing the attributes of any other hardlinks to the file.
-    let file = OpenOptions::new()
-        .access_mode(DELETE | FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let mut flags = FILE_DISPOSITION_DELETE
-        | FILE_DISPOSITION_POSIX_SEMANTICS
-        | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FILE_DISPOSITION_INFO_EX,
-            &mut flags,
-            std::mem::size_of::<u32>() as u32,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// What the journal is told about a check command: it started (its pid), or its process tree has ended.
@@ -1338,122 +152,15 @@ pub enum Phase {
     Ended,
 }
 
-pub fn record_process(
-    journal: &mut crate::journal::Journal,
-    step: &str,
-    attempt: u32,
-    phase: Phase,
-    pid: u32,
-) -> bool {
-    let event = match phase {
-        Phase::Started => {
-            json!({ "kind": "check started", "step": step, "attempt": attempt, "pid": pid, "start": process_start(pid) })
-        }
-        Phase::Ended => {
-            json!({ "kind": "check ended", "step": step, "attempt": attempt, "pid": pid })
-        }
-    };
-    journal.append(event).is_ok()
-}
-
 /// The gate every check command passes: bash waits for the engine's word on stdin and only then runs the command
 /// (`$1`) in its own place (the same pid). The engine gives the word after the pid and start time are in the journal;
 /// when the engine is gone first, stdin closes and the gate exits 125 without running anything.
 const GATE: &str = "IFS= read -r go || exit 125; [ \"$go\" = go ] || exit 125; set -- \"$BASH\" \"$@\"; for assignment in \"${@:3}\"; do export \"$assignment\" || exit 125; done; exec \"$1\" -c \"$2\" </dev/null";
 
-/// Ends what a check command left in its process group (Unix: a check leads its own group). An error only when the
-/// group could not be signalled at all; no group left is not one.
-pub fn end_group(pid: u32) -> std::result::Result<(), String> {
-    #[cfg(unix)]
-    {
-        // Exit 1 is "no such group" (or not ours): nothing of the check runs there.
-        let status = command_without_window("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .stderr(Stdio::null())
-            .status();
-        if let Err(e) = status {
-            return Err(format!(
-                "kill could not start for the process group {pid}: {e}"
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-    Ok(())
-}
-
-/// Settle commands from earlier attempts before executing checks again.
-pub fn reap_unended(journal: &mut crate::journal::Journal) -> Result<()> {
-    let events = journal.events();
-    let open: Vec<_> = events
-        .iter()
-        .filter(|start| start["kind"] == "check started")
-        .filter(|start| {
-            !events.iter().any(|end| {
-                end["kind"] == "check ended"
-                    && end["step"] == start["step"]
-                    && end["attempt"] == start["attempt"]
-                    && end["pid"] == start["pid"]
-                    && end["seq"].as_u64().unwrap_or(0) > start["seq"].as_u64().unwrap_or(0)
-            })
-        })
-        .cloned()
-        .collect();
-    for event in open {
-        let state = settle_process(&event, event["step"].as_str().unwrap_or("?"))?;
-        journal.append(json!({ "kind": "check ended", "step": event["step"], "attempt": event["attempt"], "pid": event["pid"], "reaped": state }))?;
-    }
-    Ok(())
-}
-
-fn settle_process(event: &Value, step: &str) -> Result<&'static str> {
-    #[cfg(windows)]
-    if let Some(name) = event["job"].as_str() {
-        windows_job::settle_named(name).map_err(|error| {
-            GatewayError(format!(
-                "Cannot settle the process job of {step} left by an earlier run: {error}."
-            ))
-        })?;
-        return Ok("stopped");
-    }
-    let pid = event["pid"].as_i64().unwrap_or(0);
-    let state = stop_process(pid, event["start"].as_str());
-    // On Unix a check owns its process group, which can outlive the group leader.
-    let group = match state {
-        "absent" | "stopped" => end_group(pid as u32),
-        "other" => Ok(()),
-        _ => Err(format!(
-            "it is still running and could not be stopped ({state})"
-        )),
-    };
-    group.map_err(|why| GatewayError(format!("a check command (pid {pid}) of {step} left by an earlier run: {why}. Stop it, then resume")))?;
-    Ok(state)
-}
-
 #[derive(Default)]
 pub struct CommandEnvironment<'a> {
     pub repo: Option<&'a Path>,
     pub extra: Option<&'a BTreeMap<String, String>>,
-}
-
-pub(crate) fn keep_environment(command: &mut Command) {
-    command.env_clear();
-    for key in KEEP {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-}
-
-fn check_environment(command: &mut Command, descendant_dir: Option<&Path>) {
-    keep_environment(command);
-    if let Some(dir) = descendant_dir {
-        command.env(CHECK_SLOT_DIR, dir);
-        command.env(NESTED_CHECK_SLOT, "1");
-    }
-    // The check job owns the lifetime of its descendants, including detached Flow workers.
-    #[cfg(windows)]
-    command.env("ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS", "1");
 }
 
 #[derive(Default)]
@@ -1465,328 +172,9 @@ struct CommandExit {
     excerpt: Option<String>,
 }
 
-impl CommandExit {
-    fn evidence(&self, cmd: &str, source: &str, log: &Path) -> Value {
-        let mut result = json!({ "command": cmd, "source": source, "exitCode": self.code, "log": log.display().to_string(),
-            "ms": self.ms, "note": self.note });
-        if let Some(excerpt) = &self.excerpt {
-            result["safeExcerpt"] = json!(excerpt);
-        }
-        result
-    }
-}
-
-/// Interpret the runner's receipt, including older receipts that record failures in the note.
-pub fn command_failure(item: &Value) -> &'static str {
-    match item["exitCode"].as_i64() {
-        // Windows STATUS_DLL_INIT_FAILED can be stored as either signed or unsigned.
-        Some(-1073741502 | 3221225794) => return "shell_start",
-        Some(code) if code != 0 => return "command_exit",
-        _ => {}
-    }
-    match item["note"]
-        .as_str()
-        .unwrap_or_default()
-        .lines()
-        .next()
-        .unwrap_or_default()
-    {
-        "the log could not be created" | "the log could not be opened twice" => "log_setup",
-        note if note.starts_with("bash could not start (")
-            || note.starts_with("Cannot create the check process job:")
-            || note.starts_with("Cannot open the check gate:")
-            || note == "The check gate has no input pipe." =>
-        {
-            "process_start"
-        }
-        note if note.starts_with("stopped at its time limit") => "timeout",
-        note if note.starts_with("waiting for it failed:") => "process_wait",
-        _ => "unknown",
-    }
-}
-
 pub const STOPPED_EXCERPT_LIMIT: usize = 1024;
 
-fn stopped_excerpt(mut log: File, cwd: &Path, repo: Option<&Path>) -> Option<String> {
-    let config = zodchi_core::config::Config::new(Some(cwd)).ok()?;
-    let scrubber = crate::input_common::Scrubber::new(&config).ok()?;
-    let places =
-        crate::input_common::places(&config, &[json!({ "root": cwd }), json!({ "root": repo })]);
-    log.rewind().ok()?;
-    let mut screened = false;
-    let excerpt = read_review_output(log, STOPPED_EXCERPT_LIMIT - 80, |raw| {
-        // Control sequences can hide text from both the scrubber and the terminal reader.
-        let raw = raw.replace("\r\n", "\n");
-        if raw
-            .chars()
-            .any(|ch| ch == '\u{fffd}' || ch.is_control() && !matches!(ch, '\n' | '\t'))
-        {
-            return String::new();
-        }
-        let withheld: Vec<_> = scrubber.input_withholdings(&raw).collect();
-        let redacted = crate::input_common::Scrubber::redact_lines(&raw, &withheld);
-        let clean = scrubber.text(&redacted, &places);
-        screened = !clean.trim().is_empty();
-        clean
-    })
-    .ok()?;
-    (screened && excerpt.len() <= STOPPED_EXCERPT_LIMIT).then_some(excerpt)
-}
-
-/// Open the gate only once the child is contained and the journal has its identity.
-/// Return evidence only after the shell and anything it started have been stopped.
-#[allow(clippy::too_many_arguments)]
-fn run_one(
-    bash: &Path,
-    cmd: &str,
-    cwd: &Path,
-    log: &Path,
-    limit: Duration,
-    environment: &CommandEnvironment<'_>,
-    descendant_dir: Option<&Path>,
-    on_start: impl FnOnce(u32, Option<&str>) -> Result<()>,
-) -> Result<CommandExit> {
-    let started = Instant::now();
-    let no_start = |note: String| {
-        Ok(CommandExit {
-            note,
-            ..CommandExit::default()
-        })
-    };
-    // Keep the new log open through settlement so a path replacement cannot redirect the excerpt.
-    let (file, owned_log) = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(log)
-    {
-        Ok(file) => (file, true),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let Ok(file) = File::create(log) else {
-                return no_start("the log could not be created".into());
-            };
-            (file, false)
-        }
-        Err(_) => return no_start("the log could not be created".into()),
-    };
-    let mut c = command_without_window(bash);
-    c.arg("-c")
-        .arg(GATE)
-        .arg("zodchi-check")
-        .arg(cmd)
-        .current_dir(cwd);
-    check_environment(&mut c, descendant_dir);
-    if let Some(log_dir) = log.parent() {
-        c.env("LOG_DIR", log_dir);
-    }
-    if let Some(repo) = environment.repo {
-        c.env("ZODCHI_VERIFY_REPOSITORY", repo);
-    }
-    // The declared variables reach Bash only after the pid and start time have been recorded.
-    for (key, value) in environment.extra.into_iter().flatten() {
-        c.arg(format!("{key}={value}"));
-    }
-    #[cfg(windows)]
-    let job = windows_job::Job::new()
-        .map_err(|error| GatewayError(format!("Cannot create the check process job: {error}.")))?;
-    #[cfg(windows)]
-    let spawned = job
-        .spawn(&c, &file)
-        .map(|(child, stdin)| (child, Some(stdin)));
-    #[cfg(not(windows))]
-    let spawned = {
-        let (Ok(out), Ok(err)) = (file.try_clone(), file.try_clone()) else {
-            return no_start("the log could not be opened twice".into());
-        };
-        c.stdin(Stdio::piped())
-            .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            c.process_group(0);
-        }
-        c.spawn().map(|mut child| {
-            let stdin = child.stdin.take();
-            (child, stdin)
-        })
-    };
-    let (mut child, mut stdin) = match spawned {
-        Ok(spawned) => spawned,
-        Err(e) => return no_start(format!("bash could not start ({}): {e}", bash.display())),
-    };
-    let pid = child.id();
-    #[cfg(windows)]
-    let job_name = Some(job.name());
-    #[cfg(not(windows))]
-    let job_name = None;
-    let go = on_start(pid, job_name).and_then(|_| {
-        stdin
-            .as_mut()
-            .ok_or_else(|| GatewayError("The check gate has no input pipe.".into()))?
-            .write_all(b"go\n")
-            .map_err(|error| GatewayError(format!("Cannot open the check gate: {error}.")))
-    });
-    drop(stdin);
-    let (code, note, shell_ended) = if go.is_ok() {
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break (status.code(), String::new(), true),
-                Ok(None) if started.elapsed() > limit => {
-                    break (
-                        None,
-                        format!("stopped at its time limit of {} s", limit.as_secs()),
-                        false,
-                    )
-                }
-                Ok(None) => pause(100),
-                Err(e) => break (None, format!("waiting for it failed: {e}"), false),
-            }
-        }
-    } else {
-        (None, String::new(), false)
-    };
-    #[cfg(windows)]
-    {
-        let _ = shell_ended;
-        drop(child);
-        job.settle().map_err(|error| {
-            GatewayError(format!("Cannot settle the check process job: {error}."))
-        })?;
-    }
-    #[cfg(not(windows))]
-    {
-        end_group(pid).map_err(GatewayError)?;
-        if !shell_ended {
-            let _ = child.kill();
-            child.wait()?;
-        }
-    }
-    go?;
-    let ms = started.elapsed().as_millis() as u64;
-    let excerpt = if owned_log && code != Some(0) {
-        stopped_excerpt(file, cwd, environment.repo)
-    } else {
-        None
-    };
-    Ok(CommandExit {
-        pid: Some(pid),
-        code,
-        ms,
-        note,
-        excerpt,
-    })
-}
-
-/// Runs a list of commands in order, each to its end. Every entry of the evidence holds the command, its source,
-/// its real exit code (null when it did not end by itself) and its log. `on` records the start and the end of each
-/// command; the second value is false when it could not, and then no further command starts.
-pub fn run_list(
-    cmds: &[String],
-    source: &str,
-    cwd: &Path,
-    logs: &Path,
-    limit: Duration,
-    on: &mut dyn FnMut(Phase, u32) -> bool,
-) -> (Vec<Value>, bool) {
-    run_legacy_commands(cmds, source, cwd, logs, limit, false, on)
-}
-
-pub fn run_setup(
-    cmds: &[String],
-    source: &str,
-    cwd: &Path,
-    logs: &Path,
-    limit: Duration,
-    on: &mut dyn FnMut(Phase, u32) -> bool,
-) -> (Vec<Value>, bool) {
-    run_legacy_commands(cmds, source, cwd, logs, limit, true, on)
-}
-
-fn run_legacy_commands(
-    cmds: &[String],
-    source: &str,
-    cwd: &Path,
-    logs: &Path,
-    limit: Duration,
-    stop_on_failure: bool,
-    on: &mut dyn FnMut(Phase, u32) -> bool,
-) -> (Vec<Value>, bool) {
-    run_commands(
-        cmds,
-        source,
-        cwd,
-        logs,
-        limit,
-        &CommandEnvironment::default(),
-        stop_on_failure,
-        &mut |phase, pid, _| {
-            if on(phase, pid) {
-                Ok(())
-            } else {
-                fail("Could not record the check process.")
-            }
-        },
-    )
-}
-
 type ProcessObserver<'a> = dyn FnMut(Phase, u32, Option<&str>) -> Result<()> + 'a;
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_commands(
-    cmds: &[String],
-    source: &str,
-    cwd: &Path,
-    logs: &Path,
-    limit: Duration,
-    environment: &CommandEnvironment<'_>,
-    stop_on_failure: bool,
-    on: &mut ProcessObserver<'_>,
-) -> (Vec<Value>, bool) {
-    let bash = find_bash();
-    let _ = fs::create_dir_all(logs);
-    let mut out = Vec::new();
-    for (i, cmd) in cmds.iter().enumerate() {
-        let log = command_log(logs, source, i + 1);
-        let exit = run_one(
-            &bash,
-            cmd,
-            cwd,
-            &log,
-            limit,
-            environment,
-            None,
-            |pid, job| on(Phase::Started, pid, job),
-        );
-        let exit = match exit {
-            Ok(exit) => exit,
-            Err(error) => {
-                // A failed start record leaves the gate closed. Keep the attempted command and its log in the evidence.
-                let failed = CommandExit {
-                    note: error.0,
-                    ..CommandExit::default()
-                };
-                out.push(failed.evidence(cmd, source, &log));
-                return (out, false);
-            }
-        };
-        out.push(exit.evidence(cmd, source, &log));
-        if exit
-            .pid
-            .is_some_and(|pid| on(Phase::Ended, pid, None).is_err())
-        {
-            return (out, false);
-        }
-        if stop_on_failure && exit.code != Some(0) {
-            break;
-        }
-    }
-    (out, true)
-}
-
-fn command_log(logs: &Path, source: &str, number: usize) -> PathBuf {
-    logs.join(format!("{}-{number}.log", source.replace(['.', ' '], "-")))
-}
 
 #[cfg(windows)]
 mod windows_job {
@@ -1848,6 +236,13 @@ mod windows_job {
         total_processes: u32,
         active_processes: u32,
         terminated_processes: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AccountingAndIo {
+        basic: Accounting,
+        io: [u64; 6],
     }
 
     #[repr(C)]
@@ -1974,6 +369,30 @@ mod windows_job {
     }
 
     impl Job {
+        pub(super) fn set_cpu_hard_cap(&self, rate: u32) -> io::Result<()> {
+            #[repr(C)]
+            struct CpuRate {
+                flags: u32,
+                rate: u32,
+            }
+            let info = CpuRate {
+                flags: 0x1 | 0x4,
+                rate,
+            };
+            if unsafe {
+                SetInformationJobObject(
+                    self.handle.as_raw_handle(),
+                    15,
+                    (&info as *const CpuRate).cast(),
+                    size_of_val(&info) as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
         pub fn new() -> io::Result<Self> {
             let name = format!("Global\\zodchi-check-{:032x}", rand::random::<u128>());
             let wide = wide(OsStr::new(&name))?;
@@ -2099,7 +518,38 @@ mod windows_job {
         }
 
         pub fn settle(&self) -> io::Result<()> {
-            settle(&self.handle)
+            settle(&self.handle)?;
+            collect_accounting(&self.handle);
+            Ok(())
+        }
+    }
+
+    fn collect_accounting(handle: &OwnedHandle) {
+        let mut info = AccountingAndIo::default();
+        let ok = unsafe {
+            QueryInformationJobObject(
+                handle.as_raw_handle(),
+                8,
+                (&mut info as *mut AccountingAndIo).cast(),
+                size_of_val(&info) as u32,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            super::accounting::set_unavailable(format!(
+                "job accounting query failed: {}",
+                io::Error::last_os_error()
+            ));
+        } else {
+            super::accounting::set_measurement(
+                (info.basic.times[0]
+                    .saturating_add(info.basic.times[1])
+                    .max(0) as u64)
+                    / 10_000,
+                info.io[4],
+                info.io[1],
+                info.io[3],
+            );
         }
     }
 
@@ -2196,7 +646,9 @@ mod windows_job {
             };
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        settle(&handle)
+        settle(&handle)?;
+        collect_accounting(&handle);
+        Ok(())
     }
 
     fn active_processes(job: Handle) -> io::Result<u32> {
@@ -2267,486 +719,12 @@ pub(crate) struct AdditionalChecks<'a> {
 
 type CommandGroup<'a> = (&'a str, &'a [String], bool);
 
-impl CheckBatch<'_> {
-    pub fn run(
-        &self,
-        slot: &mut CheckSlot,
-        journal: &mut Journal,
-        paths: &ProjectPaths,
-        cache: &[String],
-        export: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<CheckOutcome> {
-        self.run_prepared(
-            slot,
-            journal,
-            paths,
-            cache,
-            AdditionalChecks::default(),
-            export,
-        )
-    }
-
-    pub(crate) fn run_prepared(
-        &self,
-        slot: &mut CheckSlot,
-        journal: &mut Journal,
-        paths: &ProjectPaths,
-        cache: &[String],
-        additional: AdditionalChecks<'_>,
-        export: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<CheckOutcome> {
-        let groups = [
-            ("setup", additional.setup, true),
-            (self.checks.0, self.checks.1, false),
-            (self.verify.0, self.verify.1, false),
-            ("project.full", additional.full, false),
-        ];
-        slot.set_repository(paths)?;
-        let step = self.step;
-        let attempt = self.attempt;
-        let tree = self.tree;
-        let intent = journal.last("intent", step, attempt);
-        if intent.is_some_and(|event| event["tree"] != tree) {
-            return Ok(CheckOutcome::Unknown(
-                "the candidate tree changed after this check attempt began".into(),
-            ));
-        }
-        let mut evidence = match self.recover(journal, &groups) {
-            Ok(evidence) => evidence,
-            Err(why) => return Ok(CheckOutcome::Unknown(why)),
-        };
-        let mut checkout = paths.parent.join("checkout");
-        if next_command(&groups, &evidence).is_some() {
-            if evidence.is_empty() {
-                let workspace = match intent.and_then(|event| event["workspaceId"].as_str()) {
-                    Some(id) => id.to_string(),
-                    None => {
-                        let id = format!("{:032x}", rand::random::<u128>());
-                        journal.append(json!({ "kind": "intent", "step": step, "round": self.round, "attempt": attempt,
-                            "effect": "run checks", "digest": sha256_hex(tree), "tree": tree, "head": self.head, "workspaceId": id }))?;
-                        id
-                    }
-                };
-                checkout = paths.checkout(cache, |staging| {
-                    export(staging)?;
-                    if Git::new(staging).rev("HEAD^{tree}")? != tree {
-                        return fail(
-                            "The verification checkout does not match the pinned candidate tree.",
-                        );
-                    }
-                    write_json_atomic(
-                        &staging.join(CHECK_WORKSPACE),
-                        &json!({ "id": workspace, "tree": tree }),
-                    )
-                })?;
-            } else {
-                let workspace = intent
-                    .and_then(|event| event["workspaceId"].as_str())
-                    .unwrap_or("");
-                if !paths.resume_checkout(workspace, tree)? {
-                    return Ok(CheckOutcome::Unknown("the checkout of the completed commands was replaced or no longer matches the candidate; pending commands may need its files".into()));
-                }
-            }
-            if let Some(env) = self.environment.extra {
-                paths.create_env_cache(env)?;
-            }
-            let bash = find_bash();
-            let _ = fs::create_dir_all(self.logs);
-            let descendant_dir = slot.descendant_dir(paths.check_root())?.to_path_buf();
-            while let Some((source, cmd, number)) = next_command(&groups, &evidence) {
-                let log = command_log(self.logs, source, number);
-                let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
-                let exit = run_one(
-                    &bash,
-                    cmd,
-                    &checkout,
-                    &log,
-                    self.limit,
-                    &self.environment,
-                    Some(&descendant_dir),
-                    |pid, job| slot.record_start(journal, event.clone(), pid, job),
-                )?;
-                let mut result = exit.evidence(cmd, source, &log);
-                if evidence.is_empty() {
-                    slot.annotate_damage(std::slice::from_mut(&mut result));
-                }
-                event["pid"] = json!(exit.pid);
-                event["result"] = result.clone();
-                slot.record_end(journal, event)?;
-                crate::boundary::cut(&format!("{step} {source} #{number}"));
-                evidence.push(result);
-            }
-        }
-        slot.annotate_damage(&mut evidence);
-        slot.release_and_sweep(journal, paths);
-        Ok(CheckOutcome::Finished { checkout, evidence })
-    }
-
-    /// A start without a result is ambiguous even after reaping. Only replay a complete prefix of receipts.
-    fn recover(
-        &self,
-        journal: &Journal,
-        groups: &[CommandGroup<'_>],
-    ) -> std::result::Result<Vec<Value>, String> {
-        let mut evidence = Vec::new();
-        let mut started = None;
-        let unknown = |index| {
-            format!("check command {index} has no matching result for this candidate; inspect the logs before rerunning")
-        };
-        for event in journal.events().iter().filter(|event| {
-            event["step"] == self.step
-                && event["attempt"] == self.attempt
-                && matches!(
-                    event["kind"].as_str(),
-                    Some("check started" | "check ended")
-                )
-        }) {
-            let index = evidence.len() + 1;
-            let Some((source, cmd, number)) = next_command(groups, &evidence) else {
-                return Err(unknown(index));
-            };
-            if event["tree"] != self.tree || event["commandIndex"] != index {
-                return Err(unknown(index));
-            }
-            let pid = event["pid"].as_u64();
-            if event["kind"] == "check started" {
-                if started.is_some() || pid.is_none() {
-                    return Err(unknown(index));
-                }
-                started = pid;
-            } else {
-                let result = &event["result"];
-                let log = command_log(self.logs, source, number);
-                if pid != started
-                    || result["command"] != cmd
-                    || result["source"] != source
-                    || result["log"] != log.display().to_string()
-                    || result.get("exitCode").is_none()
-                {
-                    return Err(unknown(index));
-                }
-                evidence.push(result.clone());
-                started = None;
-            }
-        }
-        if started.is_some() {
-            return Err(unknown(evidence.len() + 1));
-        }
-        Ok(evidence)
-    }
-}
-
-/// Each group needs successful results from the previous groups. Setup also stops on its first failure.
-fn next_command<'a>(
-    groups: &[CommandGroup<'a>],
-    mut evidence: &[Value],
-) -> Option<(&'a str, &'a str, usize)> {
-    for &(source, commands, stop_on_failure) in groups {
-        let index = evidence.len();
-        if let Some(command) = commands.get(index) {
-            return (!stop_on_failure || passed(evidence)).then_some((
-                source,
-                command.as_str(),
-                index + 1,
-            ));
-        }
-        if !passed(&evidence[..commands.len()]) {
-            return None;
-        }
-        evidence = &evidence[commands.len()..];
-    }
-    None
-}
-
-/// A stable label for a command in the evidence, such as "args.verify #1".
-pub fn name(evidence: &[Value], i: usize) -> String {
-    let source = evidence[i]["source"].as_str().unwrap_or("?");
-    let n = evidence[..=i]
-        .iter()
-        .filter(|e| e["source"].as_str() == Some(source))
-        .count();
-    format!("{source} #{n}")
-}
-
 pub const WITHHELD_LINE: &str = "[source line withheld]";
 pub const LEGACY_WITHHELD_LINE: &str = "[a line that may hold a credential is left out]";
-
-/// Output of a check made fit for a model: the known private folders (`places`: a path and the word that stands for
-/// it) replaced in any spelling of the path, and every line that may hold a credential (a password, token, key,
-/// secret, cookie or a URL with a user) left out whole.
-pub fn sanitize(text: &str, places: &[(String, &str)]) -> String {
-    let lines = text.lines().map(|line| {
-        if credential_line(line) {
-            WITHHELD_LINE
-        } else {
-            line
-        }
-    });
-    screen_paths(lines, places)
-}
-
-pub(crate) fn credential_url(line: &str) -> bool {
-    line.match_indices("://").any(|(i, _)| {
-        line[i..]
-            .split_whitespace()
-            .next()
-            .is_some_and(|u| u.contains('@'))
-    })
-}
-
-pub fn credential_line(line: &str) -> bool {
-    const MARKERS: [&str; 12] = [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "api-key",
-        "authorization",
-        "bearer",
-        "private key",
-        "credential",
-        "cookie",
-    ];
-    let low = line
-        .to_ascii_lowercase()
-        .replace(LEGACY_WITHHELD_LINE, WITHHELD_LINE);
-    credential_url(&low) || MARKERS.iter().any(|m| low.contains(m))
-}
-
-pub fn screen_paths<'a>(text: impl Iterator<Item = &'a str>, places: &[(String, &str)]) -> String {
-    let mut spellings: Vec<(String, &str)> = Vec::new();
-    for (path, word) in places {
-        let mut add = |fwd: &str| {
-            if fwd.len() < 2 {
-                return;
-            }
-            spellings.push((fwd.to_string(), *word));
-            // Git for Windows may use the drive letter as the first folder.
-            let bytes = fwd.as_bytes();
-            if bytes.len() > 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-                spellings.push((
-                    format!("/{}{}", (bytes[0] as char).to_ascii_lowercase(), &fwd[2..]),
-                    *word,
-                ));
-            }
-        };
-        for path in [Some(path.clone()), resolved_spelling(Path::new(path))]
-            .into_iter()
-            .flatten()
-        {
-            let forward = path.replace('\\', "/");
-            let forward = forward.trim_end_matches('/');
-            add(forward);
-            if let Some(path) = forward.strip_prefix("//?/") {
-                if let Some(unc) = path.strip_prefix("UNC/") {
-                    add(&format!("//{unc}"));
-                } else {
-                    add(path);
-                }
-            }
-        }
-    }
-    // The longest first: a folder inside another is named by its own word.
-    spellings.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
-    let mut lines = Vec::new();
-    for line in text {
-        let mut out = line.to_string();
-        for (form, word) in &spellings {
-            out = replace_screened_path(&out, form, word);
-        }
-        lines.push(out);
-    }
-    lines.join("\n")
-}
-
-/// Checkouts may already be removed when their logs reach the reviewer. Their existing parent still resolves
-/// aliases such as a Windows short directory name or the macOS system temporary directory.
-fn resolved_spelling(path: &Path) -> Option<String> {
-    if !path.is_absolute() {
-        return None;
-    }
-    path.ancestors().find_map(|ancestor| {
-        let base = fs::canonicalize(ancestor).ok()?;
-        let suffix = path.strip_prefix(ancestor).ok()?;
-        Some(base.join(suffix).to_string_lossy().into_owned())
-    })
-}
-
-/// Match paths ignoring ASCII case and mixed path separators. Each folded byte keeps its original offset.
-fn replace_screened_path(text: &str, needle: &str, with: &str) -> String {
-    let low = text.to_ascii_lowercase().replace('\\', "/");
-    let n = needle.to_ascii_lowercase();
-    let mut out = String::new();
-    let mut at = 0;
-    while let Some(i) = low[at..].find(&n) {
-        out.push_str(&text[at..at + i]);
-        out.push_str(with);
-        at += i + n.len();
-    }
-    out.push_str(&text[at..]);
-    out
-}
-
-pub fn passed(evidence: &[Value]) -> bool {
-    evidence.iter().all(|e| e["exitCode"] == json!(0))
-}
-
-/// The end of a log, for the writer that fixes a failure.
-pub fn tail(log: &str, max: usize) -> String {
-    let text = fs::read(log)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
-    tail_text(&text, max)
-}
-
-fn tail_text(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut start = text.len() - max;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("... ({} bytes before)\n{}", start, &text[start..])
-}
-
-/// Read from the beginning so the scrubber sees multiline credentials before anything is clipped for review.
-pub fn review_output(log: &Path, budget: usize, clean: impl FnOnce(&str) -> String) -> String {
-    File::open(log)
-        .and_then(|file| read_review_output(file, budget, clean))
-        .unwrap_or_else(|_| "[log unavailable]".into())
-}
-
-fn read_review_output(
-    log: File,
-    budget: usize,
-    clean: impl FnOnce(&str) -> String,
-) -> io::Result<String> {
-    const READ_LIMIT: u64 = 128 * 1024;
-    let mut bytes = Vec::new();
-    log.take(READ_LIMIT + 1).read_to_end(&mut bytes)?;
-    let clipped = bytes.len() as u64 > READ_LIMIT;
-    if clipped {
-        // Keep complete lines from the bounded read. Do not expose an incomplete value at its boundary.
-        bytes.truncate(bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0));
-    }
-    let text = clean(&String::from_utf8_lossy(&bytes));
-    let excerpt = tail_text(&text, budget);
-    Ok(if clipped {
-        format!("{excerpt}\n[remaining log omitted]")
-    } else {
-        excerpt
-    })
-}
-
-pub fn temp_dir(run: &str, tag: &str) -> Result<PathBuf> {
-    let root = std::env::temp_dir();
-    // macOS supplies TMPDIR below /var, an alias for /private/var. Use its
-    // physical path so Git's attribute checks can still reject links inside it.
-    #[cfg(unix)]
-    let root = root.canonicalize()?;
-    let dir = root.join(format!(
-        "zodchi-flow-{run}-{}-{:08x}",
-        tag.replace([' ', '.'], "-"),
-        rand::random::<u32>()
-    ));
-    fs::create_dir(&dir)?;
-    Ok(dir)
-}
-
-pub fn remove(dir: &Path) {
-    for _ in 0..5 {
-        if fs::remove_dir_all(dir).is_ok() || !dir.exists() {
-            return;
-        }
-        pause(200);
-    }
-}
-
-pub fn result(evidence: &[Value]) -> Result<Value> {
-    Ok(json!({ "ok": passed(evidence), "evidence": evidence }))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn check_environment_owns_windows_workers_and_reserves_the_name() {
-        const NAME: &str = "ZODCHI_FLOW_WINDOWS_HOST_OWNS_WORKERS";
-        let mut command = Command::new("unused");
-        // Model a caller without the variable without mutating the shared process environment.
-        command.env_remove(NAME);
-        check_environment(&mut command, None);
-        let value = command
-            .get_envs()
-            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(NAME))
-            .and_then(|(_, value)| value);
-        if cfg!(windows) {
-            assert_eq!(value, Some(std::ffi::OsStr::new("1")));
-        } else {
-            assert_eq!(value, None);
-        }
-
-        let fixture = Fixture::new();
-        let repo = fixture.0.join("repo");
-        fs::create_dir_all(repo.join(".zodchi")).unwrap();
-        let git = Git::new(&repo);
-        git.run(&["init", "--quiet", "--template="]).unwrap();
-        let policy = repo.join(".zodchi/verify.json");
-        fs::write(&policy, r#"{"checks":["exit 0"]}"#).unwrap();
-        git.run(&["add", "--force", "--", ".zodchi/verify.json"])
-            .unwrap();
-        let commit = || {
-            git.run(&[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "-m",
-                "fixture",
-            ])
-            .unwrap();
-        };
-        commit();
-        let expected = format!(
-            ".zodchi/verify.json.env contains an invalid, reserved or duplicate name {NAME:?}."
-        );
-        let overrides = json!({ "env": { (NAME): "1" } });
-        let error = crate::verify::prepare(
-            "HEAD",
-            Some(&repo),
-            &overrides,
-            crate::verify::Selection::All,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.to_string(), expected);
-
-        fs::write(
-            &policy,
-            json!({ "checks": ["exit 0"], "env": { (NAME): "1" } }).to_string(),
-        )
-        .unwrap();
-        git.run(&["add", "--force", "--", ".zodchi/verify.json"])
-            .unwrap();
-        commit();
-        let error = crate::verify::prepare(
-            "HEAD",
-            Some(&repo),
-            &json!({}),
-            crate::verify::Selection::All,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.to_string(), expected);
-    }
 
     struct Fixture(PathBuf);
 
@@ -2793,7 +771,8 @@ mod tests {
                 Some(&dir),
                 |_, _| Ok(()),
             )
-            .unwrap();
+            .unwrap()
+            .0;
             assert_eq!(exit.code, Some(0), "{}", exit.note);
             let output = fs::read_to_string(log).unwrap();
             let mut lines = output.lines();
@@ -2879,6 +858,7 @@ mod tests {
             1,
             vec![files],
             true,
+            None,
         )
         .unwrap();
         let second_dir = middle.descendant_dir(&root).unwrap().to_path_buf();
@@ -3424,7 +1404,8 @@ mod tests {
             Some(&dir),
             |_, _| Ok(()),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(
             exit.code,
             Some(0),
@@ -3485,7 +1466,8 @@ mod tests {
                 None,
                 |_, _| Ok(()),
             )
-            .unwrap();
+            .unwrap()
+            .0;
             assert_eq!(
                 exit.code,
                 Some(0),
@@ -4111,6 +2093,43 @@ mod tests {
         fs::write(fixture.0.join("release"), "").unwrap();
         assert!(!zodchi_core::process::alive(worker));
         assert!(!fixture.0.join("late-write").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_records_named_job_accounting_after_settlement() {
+        let fixture = Fixture::new();
+        let mut journal = fixture.journal("recovery");
+        let job = windows_job::Job::new().unwrap();
+        let log = File::create(fixture.0.join("job.log")).unwrap();
+        let (mut leader, mut gate) = job.spawn(&job_fixture(&fixture.0, "leader"), &log).unwrap();
+        journal
+            .append(json!({"kind":"check started", "step":"checks", "attempt":1,
+            "commandIndex":1, "pid":leader.id(), "job":job.name()}))
+            .unwrap();
+        gate.write_all(b"g").unwrap();
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = leader.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            pause(25);
+        }
+        reap_unended(&mut journal).unwrap();
+        let events = journal.events();
+        let ended = events
+            .iter()
+            .position(|event| event["kind"] == "check ended")
+            .unwrap();
+        let measured = &events[ended + 1];
+        assert_eq!(measured["kind"], "accounting");
+        assert_eq!(measured["action"], "command");
+        assert_eq!(measured["commandIndex"], 1);
+        assert!(measured["cpuMs"].as_u64().is_some());
+        assert!(measured["writeBytes"].as_u64().is_some());
     }
 
     #[test]

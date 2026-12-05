@@ -681,6 +681,12 @@
    "nodeReplayRevision": "900850ee9d20c97e7757d8e509df0142afd3a198"
   },
   {
+   "id": "flow-design-brief-level",
+   "rust": {
+    "file": "rust/crates/zodchi-e2e/src/scenarios/flow_design_brief_level.rs"
+   }
+  },
+  {
    "id": "flow-design-brief-unfit-plan",
    "source": "scripts/e2e/scenarios/flow-design-brief.mjs",
    "rust": {

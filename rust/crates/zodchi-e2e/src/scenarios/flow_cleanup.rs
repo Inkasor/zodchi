@@ -887,7 +887,7 @@ while (!fs.existsSync({release_literal})) {{
             let saved_record: Value = serde_json::from_str(&saved)?;
             w.assertion(
                 "checkout publication preserves the repository record".into(),
-                row_at(&saved_record, &f.repo),
+                row_at(&saved_record, &fs::canonicalize(f.repo.join(".git"))?),
             )?;
             observations.insert(
                 "busyRecord".into(),

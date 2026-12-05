@@ -52,7 +52,11 @@ fn stopped_command_evidence() {
     let Some(home) = std::env::var_os(FIXTURE_HOME).map(std::path::PathBuf::from) else {
         let root = checks::temp_dir("test", "stopped-evidence").unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "stopped_command_evidence", "--nocapture"])
+            .args([
+                "--exact",
+                "stopped_command_evidence::stopped_command_evidence",
+                "--nocapture",
+            ])
             .env(FIXTURE_HOME, &root)
             .env("ZODCHI_HOME", &root)
             .env("ZODCHI_DENYLIST", root.join("private-words.txt"))

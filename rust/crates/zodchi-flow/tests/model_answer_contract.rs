@@ -9,8 +9,7 @@ use std::{
 use zodchi_core::util::sha256_hex;
 use zodchi_flow_engine::{checks, gateway, review_contract::check_review};
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 const SOURCE: &str = "export const limit = 10;";
 const MODEL_INPUT: &str = "the copper sundial in the garden";

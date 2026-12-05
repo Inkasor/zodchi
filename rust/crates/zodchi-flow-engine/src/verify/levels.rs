@@ -1,9 +1,27 @@
 //! Committed verification policy and a candidate-specific integration plan.
+mod named;
+mod package_selection;
+pub mod pre_review;
+pub(crate) use named::valid_name;
+pub use named::NamedPhase;
+
 use super::{parse_config, Args, Git, Plan, ProjectPaths, ProjectSettings, WriterSettings, CONFIG};
+use crate::checks::TimedCheck;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use zodchi_core::util::{fail, GatewayError, Result};
+
+impl Plan {
+    pub fn writer_blocks_rust_build(&self) -> bool {
+        ["cargo", "rustc"].iter().all(|tool| {
+            self.writer
+                .blocked_tools
+                .iter()
+                .any(|blocked| blocked == tool)
+        })
+    }
+}
 
 pub const MODE: &str = "tiered-v1";
 const PACKAGE_SOURCE: &str = "project.levels.package";
@@ -25,12 +43,25 @@ struct Area {
 
 #[derive(Debug)]
 pub struct Policy {
+    package_selection: bool,
+    package_checks: Vec<String>,
+    package_sources: BTreeMap<String, Vec<String>>,
     trust: String,
     seed: String,
     blob: String,
     areas: Vec<Area>,
     fallback: Coverage,
     release: ReleasePolicy,
+    pre_review: Option<pre_review::PreReview>,
+    named: named::NamedPolicy,
+    verify_names: Vec<String>,
+}
+
+fn reject_legacy_names(args: &Args) -> Result<()> {
+    if !args.verify_names.is_empty() {
+        return fail(format!("args.verifyNames requires {CONFIG}.levels."));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -312,7 +343,8 @@ fn policy_blob(git: &Git, commit: &str) -> Result<Option<String>> {
     }
 }
 
-fn read_config(git: &Git, blob: &str) -> Result<Value> {
+#[doc(hidden)]
+pub fn read_config(git: &Git, blob: &str) -> Result<Value> {
     let output = git.output(
         &["--no-replace-objects", "cat-file", "blob", blob],
         &[],
@@ -336,10 +368,14 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
     // The JSON was already validated. Consume complete string tokens, and
     // track object fields by scope so escaped spellings count as the same key.
     static TOKENS: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
-        regex::bytes::Regex::new(r#"(?-u:("(?:[^"\\]|\\.)*")[ \r\n\t]*:|"(?:[^"\\]|\\.)*"|[{}])"#)
-            .expect("JSON token pattern")
+        regex::bytes::Regex::new(
+            r#"(?-u:("(?:[^"\\]|\\.)*")[ \r\n\t]*:|"(?:[^"\\]|\\.)*"|[{}\[\]])"#,
+        )
+        .expect("JSON token pattern")
     });
     let mut objects = Vec::<BTreeSet<String>>::new();
+    let mut scopes = Vec::<bool>::new();
+    let mut pending = false;
     for token in TOKENS.captures_iter(bytes) {
         if let Some(key) = token.get(1) {
             let key: String = serde_json::from_slice(key.as_bytes()).expect("validated JSON key");
@@ -348,17 +384,37 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
                 .expect("JSON object key scope")
                 .insert(key.clone())
             {
+                let section = if scopes.last().copied().unwrap_or(false) {
+                    " preReview"
+                } else {
+                    ""
+                };
                 return fail(format!(
-                    "{CONFIG}: duplicate field {key:?} in the committed policy."
+                    "{CONFIG}: duplicate field {key:?} in the committed{section} policy."
                 ));
             }
+            pending = key == "preReview";
         } else {
             match token.get(0).unwrap().as_bytes() {
-                b"{" => objects.push(BTreeSet::new()),
+                b"{" => {
+                    objects.push(BTreeSet::new());
+                    scopes.push(pending || scopes.last().copied().unwrap_or(false));
+                    pending = false;
+                }
                 b"}" => {
                     objects.pop();
+                    scopes.pop();
                 }
-                _ => {}
+                b"[" => {
+                    scopes.push(pending || scopes.last().copied().unwrap_or(false));
+                    pending = false;
+                }
+                b"]" => {
+                    scopes.pop();
+                }
+                _ => {
+                    pending = false;
+                }
             }
         }
     }
@@ -366,6 +422,14 @@ fn reject_duplicate_fields(bytes: &[u8]) -> Result<()> {
 }
 
 impl Policy {
+    pub fn gap_check_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.named.gap_check_ids()
+    }
+
+    pub fn blob_id(&self) -> &str {
+        &self.blob
+    }
+
     pub(super) fn for_release(git: &Git, trust: &str) -> Result<(String, ReleasePolicy, Value)> {
         let blob = policy_blob(git, trust)?
             .ok_or_else(|| GatewayError(format!("The trusted commit {trust} has no {CONFIG}.")))?;
@@ -384,10 +448,12 @@ impl Policy {
         paths: &ProjectPaths,
     ) -> Result<Option<(Self, Plan)>> {
         let Some(blob) = policy_blob(git, trust)? else {
+            reject_legacy_names(args)?;
             return Ok(None);
         };
         let config = read_config(git, &blob)?;
         if config.get("levels").is_none() {
+            reject_legacy_names(args)?;
             return Ok(None);
         }
         Self::load(git, trust, seed, blob, &config, args, paths).map(Some)
@@ -407,9 +473,13 @@ impl Policy {
             None if run.get("verificationMode").is_none()
                 && run.get("verificationPolicy").is_none() =>
             {
-                return Ok(None)
+                reject_legacy_names(args)?;
+                return Ok(None);
             }
-            Some("legacy") if run.get("verificationPolicy").is_none() => return Ok(None),
+            Some("legacy") if run.get("verificationPolicy").is_none() => {
+                reject_legacy_names(args)?;
+                return Ok(None);
+            }
             Some(MODE) => {}
             _ => return fail("The run has an invalid pinned verification mode."),
         }
@@ -418,8 +488,16 @@ impl Policy {
                 "The pinned {MODE} policy is missing {CONFIG} in {trust}."
             ))
         })?;
-        let config = read_config(git, &blob)?;
-        let (policy, plan) = Self::load(git, trust, seed, blob, &config, args, paths)?;
+        let mut config = read_config(git, &blob)?;
+        if run["verificationPlan"].get("candidateFormatter").is_none() {
+            if let Some(object) = config.as_object_mut() {
+                object.remove("candidateFormatter");
+            }
+        }
+        let (policy, mut plan) = Self::load(git, trust, seed, blob, &config, args, paths)?;
+        if run["verificationPlan"].get("checkEnvTemplate").is_none() {
+            plan.check_env_template = None;
+        }
         if run["verificationPolicy"] != policy.pin() || run["verificationPlan"] != plan.to_json() {
             return fail(format!("The pinned {MODE} verification policy or package plan is missing or differs from {CONFIG} at {trust}."));
         }
@@ -438,7 +516,10 @@ impl Policy {
         if trust != seed && policy_blob(git, seed)?.as_deref() != Some(blob.as_str()) {
             return fail(format!("The seed {seed} must carry {CONFIG} blob {blob} from the trusted base {trust}. Start with a seed that carries the admitted policy."));
         }
-        let (policy, checks) = Self::parse(trust, seed, blob, &config["levels"])?;
+        let (mut policy, checks) = Self::parse(trust, seed, blob, &config["levels"])?;
+        if policy.package_selection {
+            policy.bind_committed_package_manifest(git)?;
+        }
         for (field, commands) in [
             ("setup", &args.setup),
             ("checks", &args.checks),
@@ -448,9 +529,16 @@ impl Policy {
                 return fail(format!("args.{field} cannot contain commands under {CONFIG}.levels. Commit verification commands to the trusted policy."));
             }
         }
+        policy.named.validate_loop(&args.verify_names)?;
+        policy.verify_names.clone_from(&args.verify_names);
         let mut plan = Plan::from_commands(vec![], checks, vec![]);
+        plan.candidate_formatter =
+            super::parse_candidate_formatter(config.get("candidateFormatter"))?;
         plan.check_source = PACKAGE_SOURCE;
-        plan.project = ProjectSettings::configured(config, &paths.cache)?;
+        let mut template = BTreeMap::new();
+        plan.project =
+            ProjectSettings::configured_retaining(config, &paths.cache, Some(&mut template))?;
+        plan.check_env_template = Some(template);
         let browser = args.browser.as_ref().map(|(name, _)| name.as_str());
         let writer = WriterSettings::configured(config, &paths.cache, browser)?;
         if args.agent {
@@ -461,14 +549,32 @@ impl Policy {
         Ok((policy, plan))
     }
 
-    fn parse(trust: &str, seed: &str, blob: String, value: &Value) -> Result<(Self, Vec<String>)> {
+    #[doc(hidden)]
+    pub fn parse(
+        trust: &str,
+        seed: &str,
+        blob: String,
+        value: &Value,
+    ) -> Result<(Self, Vec<String>)> {
         object(
             value,
             "policy",
-            &["version", "package", "integration", "release"],
+            &[
+                "version",
+                "package",
+                "integration",
+                "release",
+                "preReview",
+                "namedChecks",
+                "pathChecks",
+                "packageSelection",
+            ],
         )?;
         if value["version"].as_u64() != Some(1) {
             return Err(invalid("version", "expected version 1"));
+        }
+        if value.get("packageSelection").is_some_and(|v| v != true) {
+            return Err(invalid("packageSelection", "expected true"));
         }
         let checks = commands(&value["package"], "package")?;
         let integration = &value["integration"];
@@ -495,6 +601,10 @@ impl Policy {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let pre_review = value
+            .get("preReview")
+            .map(|v| pre_review::PreReview::parse(v, &areas))
+            .transpose()?;
         let field = "integration.fallback";
         object(
             &integration["fallback"],
@@ -528,8 +638,15 @@ impl Policy {
                 ))
             }
         };
+        let named = named::NamedPolicy::parse(value)?;
         Ok((
             Self {
+                package_selection: value.get("packageSelection") == Some(&Value::Bool(true)),
+                package_checks: checks.clone(),
+                package_sources: BTreeMap::new(),
+                pre_review,
+                named,
+                verify_names: Vec::new(),
                 trust: trust.into(),
                 seed: seed.into(),
                 blob,
@@ -548,10 +665,42 @@ impl Policy {
     pub fn pin(&self) -> Value {
         let mut pin = self.binding();
         pin["release"] = self.release.to_json();
+        if !self.verify_names.is_empty() {
+            pin["verifyNames"] = json!(self.verify_names);
+        }
         pin
     }
 
+    pub fn resolve_named(
+        &self,
+        phase: NamedPhase<'_>,
+        changed_paths: &[&str],
+    ) -> Result<Vec<TimedCheck>> {
+        self.named.resolve(phase, changed_paths, &self.verify_names)
+    }
+
+    pub fn landing_timed_checks(
+        &self,
+        changed_paths: &[&str],
+    ) -> Result<(Vec<TimedCheck>, Vec<TimedCheck>)> {
+        let pre_review = pre_review::select_pre_review(changed_paths, self)
+            .map(|selection| selection.checks)
+            .unwrap_or_default();
+        let land = self.resolve_named(NamedPhase::Land, changed_paths)?;
+        Ok((pre_review, land))
+    }
+
     pub fn select(&self, git: &Git, tree: &str) -> Result<Value> {
+        Ok(self.plan(
+            tree,
+            self.diff_paths(git, tree)?
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        ))
+    }
+
+    fn diff_paths(&self, git: &Git, tree: &str) -> Result<Vec<String>> {
         // Disable rename collapsing so a move contributes both its old and new paths.
         let output = git.output(
             &[
@@ -581,8 +730,7 @@ impl Policy {
                 "Cannot select integration coverage for a Git path that is not UTF-8.".into(),
             )
         })?;
-        let paths = diff.split_terminator('\0').collect();
-        Ok(self.plan(tree, paths))
+        Ok(diff.split_terminator('\0').map(str::to_owned).collect())
     }
 
     pub fn replay(&self, tree: &str, saved: &Value) -> Result<Vec<String>> {

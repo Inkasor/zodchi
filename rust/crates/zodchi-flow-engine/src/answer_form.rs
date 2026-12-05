@@ -45,11 +45,12 @@ pub struct ParsedAnswer {
     pub choice: String,
     pub argument: Option<u32>,
     pub fields: BTreeMap<String, Vec<Value>>,
+    pub explanation: String,
 }
 
 impl ParsedAnswer {
     pub fn to_json(&self) -> Value {
-        json!({ "choice": self.choice, "argument": self.argument, "fields": self.fields })
+        json!({ "choice": self.choice, "argument": self.argument, "fields": self.fields, "explanation": self.explanation })
     }
 }
 
@@ -99,6 +100,25 @@ impl AnswerForm {
     }
 
     pub fn parse(&self, bytes: &[u8], max_chars: usize, max_bytes: usize) -> Result<ParsedAnswer> {
+        self.parse_inner(bytes, max_chars, max_bytes, false)
+    }
+
+    pub fn parse_with_explanation(
+        &self,
+        bytes: &[u8],
+        max_chars: usize,
+        max_bytes: usize,
+    ) -> Result<ParsedAnswer> {
+        self.parse_inner(bytes, max_chars, max_bytes, true)
+    }
+
+    fn parse_inner(
+        &self,
+        bytes: &[u8],
+        max_chars: usize,
+        max_bytes: usize,
+        allow_explanation: bool,
+    ) -> Result<ParsedAnswer> {
         if bytes.len() > max_bytes {
             return fail(format!("Answer exceeds {max_bytes} bytes."));
         }
@@ -132,15 +152,28 @@ impl AnswerForm {
             return fail("Unexpected answer choice argument.");
         }
         let mut fields: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut explanation = Vec::new();
         for line in lines {
-            let (name, value) = line
-                .split_once(':')
-                .ok_or_else(|| GatewayError("Malformed answer field.".into()))?;
-            let field = choice
-                .fields
-                .iter()
-                .find(|field| field.name == name)
-                .ok_or_else(|| GatewayError("Unknown answer field.".into()))?;
+            let Some((name, value)) = line.split_once(':') else {
+                if !allow_explanation {
+                    return fail("Malformed answer field.");
+                }
+                explanation.push(line);
+                continue;
+            };
+            let name = name.trim();
+            let Some(field) = choice.fields.iter().find(|field| field.name == name) else {
+                if !allow_explanation
+                    || choice
+                        .fields
+                        .iter()
+                        .any(|field| similar_name(name, &field.name))
+                {
+                    return fail("Unknown answer field.");
+                }
+                explanation.push(line);
+                continue;
+            };
             if value.contains('\r') {
                 return fail("Malformed answer field.");
             }
@@ -176,8 +209,42 @@ impl AnswerForm {
             choice: choice.name.clone(),
             argument,
             fields,
+            explanation: explanation.join("\n"),
         })
     }
+}
+
+fn similar_name(a: &str, b: &str) -> bool {
+    let a: Vec<char> = a.to_ascii_lowercase().chars().collect();
+    let b: Vec<char> = b.to_ascii_lowercase().chars().collect();
+    if a.len() == b.len() {
+        let differences: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        if differences.len() == 2 {
+            let (i, j) = (differences[0], differences[1]);
+            if j == i + 1 && a[i] == b[j] && a[j] == b[i] {
+                return true;
+            }
+        }
+    }
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let (mut i, mut j, mut edits) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        edits += 1;
+        if a.len() >= b.len() {
+            i += 1;
+        }
+        if b.len() >= a.len() {
+            j += 1;
+        }
+    }
+    edits + (a.len() - i) + (b.len() - j) <= 1
 }
 
 #[cfg(test)]
@@ -259,6 +326,54 @@ mod tests {
         assert!(template.contains("Command flags (not file contents): --answered all"));
         assert!(template.contains("Close command: zodchi flow close run"));
         assert!(template.contains("direction: <one sentence> (optional)"));
+    }
+
+    #[test]
+    fn indented_model_field_is_recognized_and_misspelling_rejected() {
+        let mut form = form();
+        form.choices[0].fields[0].name = "model".into();
+        let parsed = form
+            .parse(b"continue 1\n  model: chosen", 100, 100)
+            .unwrap();
+        assert_eq!(parsed.fields["model"], vec![json!("chosen")]);
+        assert!(form
+            .parse(b"continue 1\n  modle: chosen", 100, 100)
+            .is_err());
+        assert!(form
+            .parse(b"continue 1\nmodel: a\n  model: b", 100, 100)
+            .is_err());
+    }
+
+    #[test]
+    fn explanation_lines_are_retained_and_close_field_names_rejected() {
+        let mut form = form();
+        form.choices.push(Choice {
+            name: "accept".into(),
+            description: "Accept".into(),
+            argument: None,
+            fields: vec![],
+        });
+        let answer = form
+            .parse_with_explanation(b"accept\nReason: reviewed\nMore context", 100, 100)
+            .unwrap();
+        assert_eq!(
+            answer.to_json()["explanation"],
+            "Reason: reviewed\nMore context"
+        );
+        let answer = form
+            .parse_with_explanation(
+                b"continue 1\nContext: reviewed\ndirection: proceed",
+                100,
+                100,
+            )
+            .unwrap();
+        assert_eq!(answer.explanation, "Context: reviewed");
+        assert!(form
+            .parse_with_explanation(b"continue 1\ndirecton: proceed", 100, 100)
+            .is_err());
+        assert!(form
+            .parse_with_explanation(b"continue 1\ndireciton: proceed", 100, 100)
+            .is_err());
     }
 
     #[test]

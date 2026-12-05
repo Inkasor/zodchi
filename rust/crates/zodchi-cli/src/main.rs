@@ -1,6 +1,14 @@
 //! The `zodchi` command: one call to a Codex model in a named role. Commands and options are those of the
 //! reference gateway, so workflows and skills do not notice the replacement.
 
+mod claude_channel;
+#[cfg(test)]
+mod claude_channel_tests;
+mod claude_monitor;
+#[cfg(test)]
+mod claude_monitor_tests;
+#[cfg(test)]
+mod claude_monitor_wiring_tests;
 mod expert;
 mod release;
 
@@ -1539,9 +1547,25 @@ fn status(args: &[String], agent: bool) -> CliResult<u8> {
     }
 }
 
+fn flow_command(
+    home: &Path,
+    args: &[String],
+    mut host: Option<&mut claude_monitor::host::HostBinding>,
+) -> Result<(zodchi_flow::Exit, Option<String>)> {
+    let (mut exit, text) = claude_monitor::with_cli_owner(home, host.as_deref_mut(), || {
+        zodchi_flow::terminal_cli(args)
+    })?;
+    if args.iter().any(|arg| arg == "--detach") {
+        claude_monitor::mark_owner_delivery(home, host, &mut exit.result);
+    }
+    Ok((exit, text))
+}
 fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
     if let Some(code) = release::route(args, agent)? {
         return Ok(code);
+    }
+    if args.first().map(String::as_str) == Some("claude-monitor") {
+        return Ok(claude_monitor::run(&args[1..])?);
     }
     let Some(name) = args.first() else {
         println!("{USAGE}");
@@ -1571,7 +1595,17 @@ fn main_inner(args: &[String], agent: bool) -> CliResult<u8> {
         return Ok(0);
     }
     if command == Some(Command::Flow) {
-        let (exit, text) = zodchi_flow::terminal_cli(&args[1..]).map_err(|error| {
+        let flow_args = &args[1..];
+        let home = std::env::var_os("ZODCHI_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| zodchi_core::config::user_home().join(".zodchi"));
+        let mut host = if zodchi_flow::starts_run(flow_args) {
+            claude_monitor::host::HostBinding::capture()
+        } else {
+            None
+        };
+        let (exit, text) = flow_command(&home, flow_args, host.as_mut()).map_err(|error| {
             if agent {
                 if let Some(provider) = SignIn::for_gate(&error.0) {
                     return Failure::sign_in(provider);
@@ -1701,6 +1735,15 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["claude-channel", "stdio"] {
+        return match claude_channel::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let agent =
         agent_requested() || (!std::io::stdout().is_terminal() && requests_status_json(&args));
     match main_inner(&args, agent) {

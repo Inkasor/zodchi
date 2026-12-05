@@ -93,9 +93,9 @@ test("selected launch uses the custom candidate and keeps the caller's trace fil
 
 test("builds the locked workspace binaries and routes all scenarios using Cargo's artifact directory", t => {
   const { work, launch } = fixture(t);
-  for (const [flags, profile] of [[[], "flow-check"], [["--cargo-profile", "debug"], "dev"],
+  for (const [flags, profile] of [[[], "e2e-check"], [["--cargo-profile", "debug"], "dev"],
     [["--cargo-profile", "release"], "release"]]) {
-    const result = launch(flags);
+    const result = launch(flags, { ZODCHI_E2E_JOBS: "1" });
     assert.equal(result.status, 0, result.stderr);
     const cargoArgs = JSON.parse(fs.readFileSync(path.join(work, "cargo-args.json"), "utf8"));
     assert.deepEqual(cargoArgs, ["build", "--profile", profile, "--locked", "--manifest-path",
@@ -124,7 +124,7 @@ test("no-build resolves the debug and release directories and reports missing na
 
 test("single-scenario recording passes explicit paths and rejects an occupied scratch root", t => {
   const { work, makeBinaries, launch } = fixture(t);
-  makeBinaries(path.join(work, "cargo target", "flow-check"));
+  makeBinaries(path.join(work, "cargo target", "e2e-check"));
   const scratch = path.join(work, "scratch [one]");
   fs.mkdirSync(scratch);
   const options = ["--no-build", "--record", "raw record.json", "--scratch-root", "scratch [one]"];
@@ -148,7 +148,7 @@ test("reports the Cargo failure and its log before invoking the suite", t => {
   const { work, launch } = fixture(t);
   const result = launch(["--out", "trace", "cli-status"], { STUB_CARGO_FAIL: "1" });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /Cargo build --profile flow-check failed \(exit 101\)/);
+  assert.match(result.stderr, /Cargo build --profile e2e-check failed \(exit 101\)/);
   assert.equal(result.dispatch, null);
   const traces = path.join(work, "trace");
   const [run] = fs.readdirSync(traces);

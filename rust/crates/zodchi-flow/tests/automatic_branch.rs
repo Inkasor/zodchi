@@ -144,7 +144,7 @@ fn standalone_branch_admission_is_pinned_and_queues_approvals_once() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "standalone_branch_admission_is_pinned_and_queues_approvals_once",
+                "automatic_branch::standalone_branch_admission_is_pinned_and_queues_approvals_once",
                 "--nocapture",
             ])
             .current_dir(root.join("repo"))

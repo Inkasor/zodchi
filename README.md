@@ -29,7 +29,9 @@ zodchi flow code-package --args package.json --dry-run
 zodchi flow code-package --args package.json
 ```
 
-To run it in the background yourself, start it with `--detach` and wait with `zodchi flow wait <run-id>`.
+In Claude Code, a run started from the conversation is pinned to it; the plugin monitor delivers questions, stops and finishes. In Codex Desktop, use `--detach --notify-origin` for delivery to the originating conversation. For other detached runs, use `zodchi flow wait <run-id>`.
+
+Set the project level in `.zodchi/verify.json`; a brief can also state `Level: working` or another level. The reviewer applies the must-fix rule for the level Flow supplies, falling back to the brief's level when Flow supplies none. If a writer needs another file, Flow can approve eligible small scope extensions automatically; other requests go to you.
 
 ```json
 {
@@ -65,7 +67,7 @@ Agents can set `ZODCHI_AGENT=1` for JSON errors on stderr, and `zodchi --usage` 
 
 ## Workflows
 
-Run `zodchi flow list` to see the workflows available to your project and `zodchi flow <workflow> --help` for one of them. The same [start and resume commands](docs/flow.md#running-it) work in Codex and Claude Code.
+Zodchi's shared skill assists the lead model and the person directing the work. Run `zodchi flow list` to see the workflows available to your project and `zodchi flow <workflow> --help` for one of them. The same [start and resume commands](docs/flow.md#running-it) work in Codex and Claude Code.
 
 | Task | Guide |
 | --- | --- |

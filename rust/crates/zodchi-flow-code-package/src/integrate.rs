@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 use zodchi_core::util::{fail, Result};
 use zodchi_flow_engine::{
-    checks::{self, CheckBatch, CheckOutcome, CheckSlot, CommandEnvironment, ProjectPaths},
+    checks::{self, CheckBatch, CheckOutcome, CommandEnvironment, ProjectPaths},
     git::Git,
     journal::{is_run_id, Journal},
     package_source::Source,
@@ -32,6 +32,11 @@ pub(crate) enum Request<'a> {
     },
     Drain {
         target: &'a str,
+    },
+    Withdraw {
+        id: &'a str,
+        target: &'a str,
+        reason: &'a str,
     },
     ResolveHead {
         id: &'a str,
@@ -88,6 +93,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Request<'_>> {
                 Ok(Request::ResolveHead { id, target, replacement: None, reason })
             }
             _ => fail("Expected integrate --skip <run-id> --onto refs/heads/<branch> --reason <text>."),
+        },
+        Some("--withdraw") => return match args {
+            [_, id, onto, target, flag, reason]
+                if onto == "--onto" && flag == "--reason" && is_run_id(id) && !target.is_empty() =>
+            {
+                Ok(Request::Withdraw { id, target, reason })
+            }
+            _ => fail("Expected integrate --withdraw <run-id> --onto refs/heads/<branch> --reason <text>."),
         },
         Some("--replace") => return match args {
             [_, id, with, replacement, onto, target, flag, reason]
@@ -206,6 +219,20 @@ pub(crate) struct TreeChecks<'a> {
     pub limit: Duration,
 }
 
+enum TreeCheckAdmission<'a> {
+    Production(&'a Path),
+    #[cfg(test)]
+    Explicit {
+        home: &'a Path,
+        selection: (
+            &'a [std::path::PathBuf],
+            bool,
+            Option<&'a std::ffi::OsStr>,
+            bool,
+        ),
+    },
+}
+
 impl TreeChecks<'_> {
     pub(crate) fn run(
         &self,
@@ -216,8 +243,25 @@ impl TreeChecks<'_> {
         tree: &str,
         attempt: u32,
     ) -> Result<CheckOutcome> {
-        let mut slot = CheckSlot::acquire(home, journal, step, attempt)?;
-        checks::reap_unended(journal)?;
+        self.run_with(
+            TreeCheckAdmission::Production(home),
+            git,
+            journal,
+            step,
+            tree,
+            attempt,
+        )
+    }
+
+    fn run_with(
+        &self,
+        admission: TreeCheckAdmission<'_>,
+        git: &Git,
+        journal: &mut Journal,
+        step: &str,
+        tree: &str,
+        attempt: u32,
+    ) -> Result<CheckOutcome> {
         let logs = journal.file(&format!("logs/{step}"));
         let batch = CheckBatch {
             step,
@@ -234,13 +278,31 @@ impl TreeChecks<'_> {
             checks: self.commands,
             verify: ("integration.verify", &[]),
         };
-        batch.run(
-            &mut slot,
-            journal,
-            self.paths,
-            &self.plan.project().cache,
-            |staging| git.checkout_for_checks(tree, staging),
-        )
+        let (outcome, _) = match admission {
+            TreeCheckAdmission::Production(home) => batch.run_admitted(
+                home,
+                journal,
+                self.paths,
+                &self.plan.project().cache,
+                Some(self.plan),
+                (&[], &[]),
+                &[],
+                |staging: &Path| git.checkout_for_checks(tree, staging),
+            ),
+            #[cfg(test)]
+            TreeCheckAdmission::Explicit { home, selection } => batch.run_admitted_in(
+                home,
+                journal,
+                self.paths,
+                &self.plan.project().cache,
+                Some(self.plan),
+                (&[], &[]),
+                &[],
+                selection,
+                |staging: &Path| git.checkout_for_checks(tree, staging),
+            ),
+        }?;
+        Ok(outcome)
     }
 }
 
@@ -274,6 +336,7 @@ pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 /// `integrate --enqueue <run-id> --onto refs/heads/<branch>` records an approval.
 /// `integrate --queue-status refs/heads/<branch>` lists queued approvals in order.
 /// `integrate --drain refs/heads/<branch>` checks the next queued approval.
+/// `integrate --withdraw <run-id> --onto refs/heads/<branch> --reason <text>` removes an admission.
 pub fn integrate(args: &[String]) -> Result<zodchi_flow_engine::boundary::Exit> {
     let is_status = args
         .first()
@@ -379,6 +442,9 @@ pub(crate) fn integrate_request(git: &Git, home: &Path, request: Request<'_>) ->
         }
         Request::QueueStatus { target } => return branch_integration::status(git, home, target),
         Request::Drain { target } => return branch_integration::drain(git, home, target),
+        Request::Withdraw { id, target, reason } => {
+            return branch_integration::withdraw(git, home, target, id, reason);
+        }
         Request::ResolveHead {
             id,
             target,
@@ -781,3 +847,7 @@ mod tests {
         assert!(parse_land(&args(&["ref", "--expect", ""])).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "integrate/admitted_tests.rs"]
+mod admitted_tests;

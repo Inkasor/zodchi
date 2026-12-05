@@ -28,7 +28,7 @@ pub fn flow_protected(bin: &Path, out: &Path, scratch: Option<&Path>) -> io::Res
             ),
         )?;
         let args = w.dir.join(ARGS_FILE);
-        f.args(&args, &json!({"files": [MATH, CHECK]}))?;
+        f.args(&args, &json!({"files": [MATH]}))?;
         let (code, waiting) = f.run(w, exe, &args, &[])?;
         let waiting = waiting.unwrap_or(Value::Null);
         w.assertion(
@@ -92,7 +92,7 @@ pub fn flow_protected_worktree(bin: &Path, out: &Path, scratch: Option<&Path>) -
         let f = FlowWorld::create(w)?;
         answer_math_patch(&f)?;
         f.answer("review 1", &FlowWorld::review("approved", vec![]))?;
-        let run_id = cut_after_write_submission(w, &f, exe, &json!({"files": [MATH, CHECK]}))?;
+        let run_id = cut_after_write_submission(w, &f, exe, &json!({"files": [MATH]}))?;
         fs::write(f.repo.join(CHECK), REPLACEMENT_CHECK)?;
         let (code, resumed) = f.resume(w, exe, &run_id, &[])?;
         let resumed = resumed.unwrap_or(Value::Null);

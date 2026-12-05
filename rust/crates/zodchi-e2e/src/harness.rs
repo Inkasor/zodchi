@@ -12,6 +12,184 @@ use std::{
 
 // A harness process runs one scenario against the build selected by its runner.
 static BIN_DIR: OnceLock<PathBuf> = OnceLock::new();
+static OWNED_WORLD: OnceLock<PathBuf> = OnceLock::new();
+const FAILED_MARKER: &str = ".zodchi-e2e-failed";
+const DELETE_PREFIX: &str = ".zodchi-delete-";
+
+pub(crate) fn remove_with_retry(root: &Path) -> io::Result<()> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| io::Error::other("missing world parent"))?;
+    let name = root
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing world name"))?;
+    let record = parent.join(format!("{DELETE_PREFIX}{}", name.to_string_lossy()));
+    if let Err(error) = fs::write(&record, b"zodchi cleanup\n") {
+        removed_or_absent(root, Err(error))?;
+    }
+    finish_removal(root, &record)
+}
+
+// Another shard may have completed either step. A missing descendant during
+// recursive removal is only a success if the target itself has disappeared.
+fn removed_or_absent(path: &Path, result: io::Result<()>) -> io::Result<()> {
+    result.or_else(|error| match fs::symlink_metadata(path) {
+        Err(check) if check.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
+    })
+}
+
+fn finish_removal(root: &Path, record: &Path) -> io::Result<()> {
+    removed_or_absent(root, fs::remove_dir_all(root))?;
+    removed_or_absent(record, fs::remove_file(record))
+}
+
+fn native_world_name(name: &str) -> bool {
+    name.starts_with("zodchi-e2e-") || name.starts_with("zodchi-native-owner-")
+}
+
+fn retry_removals(parent: &Path, eligible: impl Fn(&str) -> bool) -> io::Result<()> {
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(target_name) = name.strip_prefix(DELETE_PREFIX) else {
+            continue;
+        };
+        if !eligible(target_name)
+            || Path::new(target_name).file_name().is_none()
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            || fs::read(entry.path()).ok().as_deref() != Some(b"zodchi cleanup\n")
+        {
+            continue;
+        }
+        let target = parent.join(target_name);
+        match fs::symlink_metadata(&target) {
+            Ok(info) if plain_directory(&info) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => continue,
+        }
+        let _ = finish_removal(&target, &entry.path());
+    }
+    Ok(())
+}
+
+// Only an explicitly completed failure receives a marker. An interrupted process
+// has no marker and is never mistaken for an expired failure.
+pub(crate) fn expire_failed_worlds(parent: &Path) -> io::Result<()> {
+    let now = std::time::SystemTime::now();
+    retry_removals(parent, native_world_name)?;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !native_world_name(&name) {
+            continue;
+        }
+        let metadata = match fs::symlink_metadata(entry.path()) {
+            Ok(info) => info,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !plain_directory(&metadata) {
+            continue;
+        }
+        if name.starts_with("zodchi-native-owner-") {
+            let owner = entry.path();
+            let _ = retry_removals(&owner, |_| true);
+            if let Ok(children) = fs::read_dir(&owner) {
+                for child in children.flatten() {
+                    let Ok(info) = fs::symlink_metadata(child.path()) else {
+                        continue;
+                    };
+                    if !plain_directory(&info) {
+                        continue;
+                    }
+                    let marker = child.path().join(FAILED_MARKER);
+                    let expired = fs::symlink_metadata(marker)
+                        .ok()
+                        .filter(|m| m.file_type().is_file())
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|age| age >= Duration::from_secs(7 * 24 * 60 * 60));
+                    if expired {
+                        let _ = remove_with_retry(&child.path());
+                    }
+                }
+            }
+            let owned =
+                fs::read(owner.join(".zodchi-owner")).ok().as_deref() == Some(b"native scratch\n");
+            let empty = fs::read_dir(&owner).ok().is_some_and(|entries| {
+                entries.into_iter().all(|entry| {
+                    entry.ok().is_some_and(|item| {
+                        item.file_name() == "bin" || item.file_name() == ".zodchi-owner"
+                    })
+                })
+            });
+            if owned && empty {
+                let _ = remove_with_retry(&owner);
+                continue;
+            }
+        }
+        let marker = entry.path().join(FAILED_MARKER);
+        let Ok(info) = fs::symlink_metadata(marker) else {
+            continue;
+        };
+        if !info.file_type().is_file() {
+            continue;
+        }
+        let Ok(age) = info
+            .modified()
+            .and_then(|time| now.duration_since(time).map_err(io::Error::other))
+        else {
+            continue;
+        };
+        if age >= Duration::from_secs(7 * 24 * 60 * 60) {
+            // A failure to remove one world must not stop a later scenario.
+            let _ = remove_with_retry(&entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn plain_directory(metadata: &fs::Metadata) -> bool {
+    metadata.is_dir() && !metadata.file_type().is_symlink() && !reparse_point(metadata)
+}
+
+#[cfg(windows)]
+fn reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn reparse_point(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+pub(crate) fn mark_failed_world(root: &Path) -> io::Result<()> {
+    fs::write(root.join(FAILED_MARKER), b"failed\n")
+}
+
+pub(crate) fn finish_owned_world(passed: bool) {
+    let Some(root) = OWNED_WORLD.get() else {
+        return;
+    };
+    finish_world(root, passed, env::var_os("ZODCHI_E2E_KEEP").is_some());
+}
+
+fn finish_world(root: &Path, passed: bool, keep: bool) {
+    if keep {
+        return;
+    }
+    if passed {
+        if let Err(error) = remove_with_retry(root) {
+            eprintln!("could not remove world {}: {error}", root.display());
+        }
+    } else if let Err(error) = mark_failed_world(root) {
+        eprintln!("could not mark world {}: {error}", root.display());
+    }
+}
 
 pub fn set_bin_dir(bin: PathBuf) {
     BIN_DIR.set(bin).expect("binary directory selected once");
@@ -191,7 +369,11 @@ impl World {
             loop {
                 let candidate = base.join(format!("zodchi-e2e-{}-{i}", std::process::id()));
                 match fs::create_dir(&candidate) {
-                    Ok(()) => break real_path(&candidate)?,
+                    Ok(()) => {
+                        let root = real_path(&candidate)?;
+                        let _ = OWNED_WORLD.set(root.clone());
+                        break root;
+                    }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => i += 1,
                     Err(e) => return Err(e),
                 }
@@ -323,6 +505,8 @@ impl World {
             .env("USERPROFILE", &self.home)
             .env("ZODCHI_HOME", &self.zhome)
             .env("CODEX_HOME", &self.codex)
+            .env_remove("ZODCHI_CHECK_SLOTS")
+            .env_remove("ZODCHI_CHECK_SLOT_DIR")
             .env("ZODCHI_CHECK_SLOT_DIR", self.dir.join("check-slot"))
             .env_remove("ZODCHI_CODEX_BIN")
             .env(
@@ -659,6 +843,72 @@ mod tests {
 
     fn node(script: &str) -> (PathBuf, Vec<String>) {
         (PathBuf::from("node"), vec!["-e".into(), script.into()])
+    }
+
+    #[test]
+    fn world_retention_respects_completion_and_keep() -> io::Result<()> {
+        let parent = env::temp_dir().join(format!("zodchi-retention-test-{}", std::process::id()));
+        fs::create_dir_all(&parent)?;
+        let passed = parent.join("zodchi-e2e-pass");
+        let failed = parent.join("zodchi-e2e-fail");
+        let kept = parent.join("zodchi-e2e-kept");
+        let interrupted = parent.join("zodchi-e2e-interrupted");
+        for root in [&passed, &failed, &kept, &interrupted] {
+            fs::create_dir_all(root)?;
+        }
+        finish_world(&passed, true, false);
+        finish_world(&failed, false, false);
+        finish_world(&kept, true, true);
+        expire_failed_worlds(&parent)?;
+        assert!(!passed.exists());
+        assert!(failed.exists() && kept.exists() && interrupted.exists());
+        let marker = fs::OpenOptions::new()
+            .write(true)
+            .open(failed.join(FAILED_MARKER))?;
+        marker
+            .set_times(fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60),
+            ))?;
+        expire_failed_worlds(&parent)?;
+        assert!(!failed.exists());
+        assert!(kept.exists() && interrupted.exists());
+        fs::remove_dir_all(parent)?;
+        Ok(())
+    }
+
+    #[test]
+    fn retry_requires_cleanup_record() -> io::Result<()> {
+        let parent = env::temp_dir().join(format!("zodchi-retry-test-{}", std::process::id()));
+        fs::create_dir_all(&parent)?;
+        let unrelated = parent.join("zodchi-delete-world-operator");
+        let retry = parent.join("zodchi-e2e-retry");
+        fs::create_dir(&unrelated)?;
+        fs::create_dir(&retry)?;
+        fs::write(
+            parent.join(".zodchi-delete-zodchi-e2e-retry"),
+            b"zodchi cleanup\n",
+        )?;
+        expire_failed_worlds(&parent)?;
+        assert!(unrelated.exists());
+        assert!(!retry.exists());
+        fs::remove_dir_all(parent)
+    }
+
+    #[test]
+    fn recorded_removal_accepts_a_completed_retry() -> io::Result<()> {
+        let parent = env::temp_dir().join(format!("zodchi-shard-retry-{}", std::process::id()));
+        fs::create_dir_all(&parent)?;
+        let target = parent.join("zodchi-e2e-pass");
+        let record = parent.join(".zodchi-delete-zodchi-e2e-pass");
+        fs::create_dir(&target)?;
+        fs::write(&record, b"zodchi cleanup\n")?;
+        retry_removals(&parent, native_world_name)?;
+        // The owner resumes after another shard consumed both the target and record.
+        finish_removal(&target, &record)?;
+        remove_with_retry(&target)?;
+        assert!(!record.exists());
+        assert!(!target.exists());
+        fs::remove_dir_all(parent)
     }
 
     #[test]

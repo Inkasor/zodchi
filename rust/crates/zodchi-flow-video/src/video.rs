@@ -243,7 +243,9 @@ fn expert_role(cfg: &Config, entry: &Value, pick: &Value) -> Result<Value> {
     let provider = media::text(&pick["provider"], "provider")?;
     let model = media::text(&pick["model"], "model")?;
     let effort = media::text(&pick["effort"], "effort")?;
-    if !["codex", "claude"].contains(&provider) || (provider == "claude" && effort == "ultra") {
+    if !["codex", "claude"].contains(&provider)
+        || (provider == "claude" && ["none", "ultra"].contains(&effort))
+    {
         return fail("Choose codex or claude and an effort supported by the provider.");
     }
     let role = load_role(
@@ -971,8 +973,8 @@ pub fn record_reply(waiting: &Value, raw: &str) -> Result<()> {
             media::text(&reply["model"], "model")?;
             if choice != "replace"
                 || !["codex", "claude"].contains(&provider)
-                || !["low", "medium", "high", "xhigh", "max", "ultra"].contains(&effort)
-                || provider == "claude" && effort == "ultra"
+                || !["none", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&effort)
+                || provider == "claude" && ["none", "ultra"].contains(&effort)
             {
                 return fail("Choose skip or replace with an explicit provider, model and effort.");
             }
@@ -1127,4 +1129,56 @@ pub fn record_stats(id: &str, raw: &Value) -> Result<Exit> {
         code: 0,
         result: json!({"runId": id, "sample": sample, "comparisons": comparisons}),
     })
+}
+
+#[cfg(test)]
+mod none_effort_tests {
+    use super::*;
+
+    #[test]
+    fn expert_role_accepts_codex_none_and_rejects_claude_none() {
+        let root = std::env::temp_dir().join(format!("video-none-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("expert.json"),
+            json!({ "mode": "expert", "kind": "text", "model": "model", "effort": "high" })
+                .to_string(),
+        )
+        .unwrap();
+        let cfg = Config {
+            root: None,
+            jobs_dir: None,
+            home: root.clone(),
+            roles_dir: root.clone(),
+            codex_bin: root.join("unused"),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+        };
+        let entry = json!({ "role": "expert" });
+        let pick =
+            |provider: &str| json!({ "provider": provider, "model": "model", "effort": "none" });
+        assert_eq!(
+            expert_role(&cfg, &entry, &pick("codex")).unwrap()["effort"],
+            "none"
+        );
+        assert_eq!(
+            expert_role(&cfg, &entry, &pick("claude")).unwrap_err().0,
+            "Choose codex or claude and an effort supported by the provider."
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn replacement_accepts_codex_none_and_rejects_claude_none() {
+        let waiting = json!({ "video": { "stage": "expert" } });
+        let reply = |provider: &str| {
+            json!({
+                "decision": "replace", "ownerWords": "Choose this model", "provider": provider,
+                "model": "model", "effort": "none"
+            })
+            .to_string()
+        };
+        assert!(record_reply(&waiting, &reply("codex")).is_ok());
+        assert!(record_reply(&waiting, &reply("claude")).is_err());
+    }
 }

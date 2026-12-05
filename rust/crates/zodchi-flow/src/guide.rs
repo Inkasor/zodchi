@@ -100,11 +100,12 @@ fn guide(directory: &Path) -> Result<Value> {
         },
         "recover": {
             "reply": command(&["reply", "<run-id>", "--file", "<answer-file>"]),
+            "reviewGapReply": command(&["reply", "<run-id>", "--file", "<answer-file>", "--context", "<path>"]),
             "scopeReply": command(&["reply", "<run-id>", "--allow-files", "<paths.json>"]),
             "resume": command(&["<workflow>", "--resume", "<run-id>"]),
             "rerun": command(&["<workflow>", "--resume", "<run-id>", "--rerun", "<step>"]),
             "waveResume": command(&["wave", "resume", "<wave-id>"]),
-            "policy": "Use the offered answer form. For an approved scope extension, supply a JSON array of exact paths. Record the reply, then resume with the same ID. Rerun the exact stopped step when the run calls for an explicit retry.",
+            "policy": "Use the offered answer form. For an approved scope extension, supply a JSON array of exact paths. For a review-gap reply, repeat --context for each exact path in the checked candidate. Record the reply, then resume with the same ID. Rerun the exact stopped step when the run calls for an explicit retry.",
         },
         "work": {
             "runs": scoped_work("runs", root),
@@ -349,7 +350,14 @@ fn render(guide: &Value) -> String {
         label(&supervise["cursorPolicy"])
     );
     let _ = writeln!(out, "\nrecover");
-    for key in ["reply", "scopeReply", "resume", "rerun", "waveResume"] {
+    for key in [
+        "reply",
+        "reviewGapReply",
+        "scopeReply",
+        "resume",
+        "rerun",
+        "waveResume",
+    ] {
         let _ = writeln!(out, "  {}", argv(&recover[key]));
     }
     let _ = writeln!(out, "  {}\n\nwork", label(&recover["policy"]));

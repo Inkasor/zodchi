@@ -113,7 +113,11 @@ impl Fixture {
     fn child(&self, args: &[&str], cut: Option<&str>) -> Output {
         let mut command = self.command(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "release_cli_process", "--nocapture"])
+            .args([
+                "--exact",
+                "release_gate::release_cli_process",
+                "--nocapture",
+            ])
             .env(CHILD_ARGS, json!(args).to_string());
         if let Some(point) = cut {
             command.env("ZODCHI_FLOW_CUT", point);

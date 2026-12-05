@@ -18,8 +18,7 @@ fn checkout() -> &'static Path {
         .unwrap()
 }
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 use fixture_binaries::binaries;
 
 struct Fixture {

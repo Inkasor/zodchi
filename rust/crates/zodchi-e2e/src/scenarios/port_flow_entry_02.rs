@@ -505,10 +505,10 @@ pub fn flow_entry_failing_verify(bin: &Path, out: &Path, scratch: Option<&Path>)
                 && status["reason"] == "check fix limit"
                 && status["question"].as_str().is_some_and(|question| {
                     question.contains("fix 1")
-                        && question.contains("fix 5")
+                        && question.contains("fix 3")
                         && question.contains("close")
                 })
-                && form.contains("fix <1..5>")
+                && form.contains("fix <1..3>")
                 && form.contains("direction: <one sentence>"),
         )?;
         let handoff = invoke(

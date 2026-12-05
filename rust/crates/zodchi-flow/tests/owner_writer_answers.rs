@@ -19,8 +19,7 @@ use zodchi_flow_engine::{
 const CHARS: usize = 100;
 const BYTES: usize = 300;
 
-#[path = "support/fixture_binaries.rs"]
-mod fixture_binaries;
+use crate::fixture_binaries;
 
 fn checkout() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))

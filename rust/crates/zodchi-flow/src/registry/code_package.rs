@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     control,
-    input::{self, Reply, ReplyPolicy, ReplyRun},
+    input::{self, Reply, ReplyRun},
     journal::Journal,
     Exit,
 };
@@ -46,7 +46,11 @@ pub(super) const ENTRY: Entry = Entry {
 
 /// Starts a new run from its arguments: the gate, then the journal, the claim and the machine.
 pub fn start(args: &Value) -> Result<Exit> {
-    package::start(args, require_workflow)
+    if zodchi_flow_engine::journal::owner_delivery::owner_start_pending() {
+        start_detached(args)
+    } else {
+        package::start(args, require_workflow)
+    }
 }
 
 pub fn start_detached(args: &Value) -> Result<Exit> {
@@ -83,7 +87,11 @@ fn handle_reply(journal: &mut Journal, target: &ReplyRun<'_>, reply: &Reply<'_>)
             max_bytes: input::MAX_INPUT_BYTES,
         },
         |journal, file, approval| {
-            input::record_standard_reply(journal, target, file, reply, ReplyPolicy::TEXT, approval)
+            let scrubber = zodchi_flow_engine::input_common::Scrubber::for_owner_input(
+                target.config,
+                target.run,
+            )?;
+            input::record_package_reply(journal, target, file, reply, approval, &scrubber)
         },
     )
 }

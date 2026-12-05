@@ -98,8 +98,9 @@ Each attention row includes `lastWriteAt` and `ageDays` in whole days. Waiting r
 
 ## Claude Code
 
-Call Claude Code's Bash tool with `run_in_background: true` so you can handle other work until the result arrives.
-For the first call, use `start` in place of the cursor if you want the earlier transitions too.
+For a run pinned to the current Claude Code conversation, the plugin monitor delivers questions, stops and finishes;
+no `flow wait` is needed. For an unpinned run, use a background wait. For the first call, use `start` in place of
+the cursor if you want the earlier transitions too.
 
 ```sh
 zodchi flow wait --all --on stage --after "$cursor" --json
@@ -107,7 +108,8 @@ zodchi flow wait --all --on stage --after "$cursor" --json
 
 ## Codex
 
-Use a bounded foreground wait and repeat with the returned cursor after a timeout.
+In Codex Desktop, start a code package with `--detach --notify-origin` to request delivery to the originating
+conversation. Otherwise use a bounded foreground wait and repeat with the returned cursor after a timeout.
 
 ```sh
 zodchi flow wait "$run_a" "$run_b" --on stage --after "$cursor" --timeout-min 1 --json

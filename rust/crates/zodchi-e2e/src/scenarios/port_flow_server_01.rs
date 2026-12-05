@@ -300,7 +300,11 @@ fn approve(
         json!(["code-review", "fake-reviewer"]),
         "the review job",
     )?;
-    let review_schema = schema(w, "v1/review.schema.json")?;
+    let mut review_schema = schema(w, "v1/review.schema.json")?;
+    review_schema["properties"]["gaps"]["items"]["required"]
+        .as_array_mut()
+        .ok_or_else(|| io::Error::other("missing gap schema requirements"))?
+        .push(json!("candidateFiles"));
     equal(
         w,
         observations,

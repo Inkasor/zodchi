@@ -62,13 +62,30 @@ pub fn launch(
                 code: 0,
             })
         }
-        Err(error) => {
-            let result = json!({
-                "runId": id, "status": "stopped", "stoppedAt": "start worker", "infra": error.0,
-                "next": "Resume this run to start its worker."
-            });
-            journal.write_value("worker-result.json", &result)?;
-            Ok(Exit { result, code: 2 })
-        }
+        Err(error) => flow_spawn_failure(journal, id, error),
     }
 }
+
+fn flow_spawn_failure(
+    journal: &Journal,
+    id: &str,
+    error: zodchi_core::util::GatewayError,
+) -> Result<Exit> {
+    if error.0 == zodchi_core::job::FLOW_WINDOWS_DETACH_REFUSED
+        && journal
+            .read_value("run.json")
+            .is_some_and(|run| run["workflow"] == WORKFLOW && run["runId"] == id)
+    {
+        return Err(error);
+    }
+    let result = json!({
+        "runId": id, "status": "stopped", "stoppedAt": "start worker", "infra": error.0,
+        "next": "Resume this run to start its worker."
+    });
+    journal.write_value("worker-result.json", &result)?;
+    Ok(Exit { result, code: 2 })
+}
+
+#[cfg(test)]
+#[path = "boundary_detach_refusal_tests.rs"]
+mod boundary_detach_refusal_tests;

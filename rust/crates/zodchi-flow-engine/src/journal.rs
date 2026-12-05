@@ -4,6 +4,7 @@
 //! attempt, input digest, intended effect and gateway key, and after it the validated result or the Git receipt.
 //! One process at a time works on a run: `lock/` holds its pid and start.
 
+pub mod owner_delivery;
 use crate::{
     boundary::{Exit, WORKFLOW},
     budget::Budget,
@@ -14,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use zodchi_core::config::Config;
 use zodchi_core::process::{alive, process_start, reused_after_reboot};
 use zodchi_core::util::{
@@ -26,9 +27,100 @@ pub struct Journal {
     events: Vec<Value>,
 }
 
+/// Most recent report that contains leftovers or a deletion failure.
+pub fn latest_temp_leftovers(events: &[Value]) -> Option<Value> {
+    let data = events
+        .iter()
+        .rev()
+        .filter_map(|event| match event["kind"].as_str() {
+            Some("temp leftovers") => Some(event),
+            Some("check temp leftovers") => event.get("tempLeftovers"),
+            Some("cleanup") if event["action"] == "check temp leftovers" => {
+                event.get("tempLeftovers")
+            }
+            _ => None,
+        })
+        .find(|data| {
+            data["count"].as_u64().unwrap_or(0) > 0 || data["deletionError"].is_string()
+        })?;
+    Some(json!({
+        "count": data["count"], "bytes": data["bytes"], "prefixes": data["prefixes"],
+        "deletionError": data.get("deletionError")
+    }))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectLevel {
+    Prototype,
+    Working,
+    Production,
+    Enterprise,
+}
+
+impl ProjectLevel {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "prototype" => Some(Self::Prototype),
+            "working" => Some(Self::Working),
+            "production" => Some(Self::Production),
+            "enterprise" => Some(Self::Enterprise),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prototype => "prototype",
+            Self::Working => "working",
+            Self::Production => "production",
+            Self::Enterprise => "enterprise",
+        }
+    }
+}
+
+pub fn read_project_level(run: &Value) -> Result<Option<ProjectLevel>> {
+    let Some(value) = run
+        .get("inputs")
+        .and_then(|inputs| inputs.get("projectLevel"))
+    else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(ProjectLevel::from_name)
+        .map(Some)
+        .ok_or_else(|| {
+            GatewayError(
+                "run.json inputs.projectLevel: expected prototype, working, production, or enterprise."
+                    .into(),
+            )
+        })
+}
+
+thread_local! {
+    static LAUNCH_PROJECT_LEVEL: std::cell::Cell<Option<ProjectLevel>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct RestoreProjectLevel(Option<ProjectLevel>);
+
+impl Drop for RestoreProjectLevel {
+    fn drop(&mut self) {
+        LAUNCH_PROJECT_LEVEL.with(|level| level.set(self.0));
+    }
+}
+
+pub fn with_project_level<T>(level: Option<ProjectLevel>, start: impl FnOnce() -> T) -> T {
+    let old = LAUNCH_PROJECT_LEVEL.with(|slot| slot.replace(level));
+    let _restore = RestoreProjectLevel(old);
+    start()
+}
+
 // A durable journal event that can be written while events.jsonl is held by the worker.
 pub const SHUTDOWN_REQUEST: &str = "shutdown-request.json";
 pub const PENDING_REMARKS: &str = "pending-remarks";
+/// A newly created lock directory may still be waiting for its owner file.
+pub const OWNERLESS_LOCK_GRACE: Duration = Duration::from_secs(60);
 
 pub fn flows_dir(home: &Path) -> PathBuf {
     home.join("flows")
@@ -100,12 +192,16 @@ pub fn last_state_event(events: &[Value]) -> Option<&Value> {
         .rev()
         .find(|event| match event["kind"].as_str() {
             Some(
-                "owner clarification"
+                "scope auto-approved"
+                | "owner clarification"
+                | "accounting"
                 | "cleanup"
                 | "cancel requested"
                 | "remarks attached"
                 | "writer thread"
                 | "writer thread deletion"
+                | "check temp leftovers"
+                | "temp leftovers"
                 | crate::writer_guard::DENIAL,
             ) => false,
             Some("scope allowed") => event["awaitingReply"] != true,
@@ -144,11 +240,21 @@ mod thread_state_tests {
             assert_eq!(status_outcome(last, finished, false, false), expected);
         }
     }
+
+    #[test]
+    fn accounting_does_not_change_the_last_state() {
+        let state = json!({"kind": "waiting", "step": "verify"});
+        let events = vec![
+            state.clone(),
+            json!({"kind": "accounting", "action": "round"}),
+        ];
+        assert_eq!(last_state_event(&events), Some(&state));
+    }
 }
 
 pub fn scope_approvals(events: &[Value]) -> impl Iterator<Item = &Value> {
     events.iter().filter_map(|event| {
-        if event["kind"] == "scope allowed" {
+        if event["kind"] == "scope allowed" || event["kind"] == "scope auto-approved" {
             Some(event)
         } else {
             event.get("scopeApproval")
@@ -232,16 +338,23 @@ pub fn safety_block(events: &[Value]) -> Option<Value> {
     })
 }
 
+pub type JournalDetailsHook = fn(&Journal, &Value, &[Value], &mut Value);
+
 /// Optional workflow projections applied at the same points as the common status fields.
 #[derive(Default)]
 pub struct StatusHooks {
     pub check_result: Option<fn(&Value, Value) -> Value>,
     pub details: Option<fn(&Value, &[Value], &mut Value)>,
+    pub journal_details: Option<JournalDetailsHook>,
     pub stop_details: Option<fn(&Value, &Value, &mut Value)>,
 }
 
 pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
-    let (journal, run) = Journal::open(&Config::new(None)?.home, id)?;
+    status_at(&Config::new(None)?.home, id, hooks)
+}
+
+pub fn status_at(home: &Path, id: &str, hooks: StatusHooks) -> Result<Exit> {
+    let (journal, run) = Journal::open(home, id)?;
     // The finished event precedes the completion receipt. Sample worker state first
     // so that a completion receipt cannot be paired with a pre-finish snapshot.
     let active = journal.active();
@@ -266,6 +379,23 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
         "status": outcome, "step": last["step"], "event": last["kind"], "models": run["pair"],
         "journal": journal.dir.display().to_string(),
     });
+    let approvals: Vec<String> = events
+        .iter()
+        .filter(|event| event["kind"] == "scope auto-approved")
+        .map(|event| {
+            format!(
+                "{}: {}",
+                event["path"].as_str().unwrap_or(""),
+                event["kindOfChange"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    if !approvals.is_empty() {
+        result["scopeAutoApproved"] = json!(approvals);
+    }
+    if let Some(leftovers) = latest_temp_leftovers(&events) {
+        result["tempLeftovers"] = leftovers;
+    }
     if let Some(commit) = run.get("buildCommit") {
         result["buildCommit"] = commit.clone();
     }
@@ -277,6 +407,9 @@ pub fn status(id: &str, hooks: StatusHooks) -> Result<Exit> {
     }
     if let Some(details) = hooks.details {
         details(&run, &events, &mut result);
+    }
+    if let Some(details) = hooks.journal_details {
+        details(&journal, &run, &events, &mut result);
     }
     if let Some(block) = safety_block(&events) {
         result["safetyBlock"] = block;
@@ -565,13 +698,19 @@ impl Journal {
         };
         fs::create_dir(&dir)
             .map_err(|e| GatewayError(format!("Cannot make the journal {}: {e}", dir.display())))?;
+        // Take the pending owner only once the folder is ours: a refused create leaves it
+        // for the caller, which replays the refusal instead of losing the start.
+        let pinned_run = owner_delivery::pin_for_create(run);
+        let run = &pinned_run;
         fs::File::create(dir.join("events.jsonl"))?.sync_all()?;
-        let pinned = zodchi_core::config::dev_build_commit(home).map(|commit| {
-            let mut run = run.clone();
-            run["buildCommit"] = json!(commit);
-            run
-        });
-        write_json_atomic(&dir.join("run.json"), pinned.as_ref().unwrap_or(run))?;
+        let mut pinned = run.clone();
+        if let Some(commit) = zodchi_core::config::dev_build_commit(home) {
+            pinned["buildCommit"] = json!(commit);
+        }
+        if let Some(level) = LAUNCH_PROJECT_LEVEL.with(|slot| slot.get()) {
+            pinned["inputs"]["projectLevel"] = json!(level.as_str());
+        }
+        write_json_atomic(&dir.join("run.json"), &pinned)?;
         if run["workflow"] == WORKFLOW {
             crate::cleanup::note_package_home(home, id);
         }
@@ -720,7 +859,7 @@ impl Journal {
                             .and_then(|m| m.modified())
                             .ok()
                             .and_then(|t| t.elapsed().ok());
-                        if age.is_none_or(|a| a.as_secs() < 60) {
+                        if age.is_none_or(|a| a < OWNERLESS_LOCK_GRACE) {
                             return fail(
                                 "Another process is taking the lock of this run; one at a time.",
                             );

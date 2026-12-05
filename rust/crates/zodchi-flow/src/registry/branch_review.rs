@@ -55,7 +55,11 @@ fn answer_form(id: &str, _run: &Value, waiting: &Value) -> Option<AnswerForm> {
                     repeated: true,
                 }],
             ),
-            choice("stop", "Stop this review", vec![]),
+            choice(
+                "stop",
+                "Stop this review; optional explanation lines may follow",
+                vec![],
+            ),
         ],
         command: ["zodchi", "flow", "reply", id, "--file", "<answer.txt>"]
             .into_iter()
@@ -86,8 +90,20 @@ fn handle_reply(journal: &mut Journal, target: &ReplyRun<'_>, reply: &Reply<'_>)
         .ok_or_else(|| GatewayError("This review is not waiting for a privacy answer.".into()))?;
     let form = answer_form(target.id, target.run, waiting).expect("privacy form");
     let raw = input::read_input(reply.file.expect("answer file"), false)?;
+    let (answer_text, explanation) = match raw.split_once('\n') {
+        Some((header, rest)) if header.trim().eq_ignore_ascii_case("stop") => {
+            (header, rest.trim_end_matches('\n'))
+        }
+        _ => (raw.as_str(), ""),
+    };
+    if raw.len() > input::MAX_INPUT_BYTES
+        || raw.chars().count() > input::MAX_TEXT_CHARS
+        || raw.contains('\0')
+    {
+        return fail("Answer exceeds the input limits or contains NUL.");
+    }
     let answer = form.parse(
-        raw.as_bytes(),
+        answer_text.as_bytes(),
         input::MAX_TEXT_CHARS,
         input::MAX_INPUT_BYTES,
     )?;
@@ -153,7 +169,7 @@ fn handle_reply(journal: &mut Journal, target: &ReplyRun<'_>, reply: &Reply<'_>)
         journal,
         target.id,
         json!({"kind": "rerun", "step": PRIVACY_STEP,
-        "answerType": PRIVACY_STEP, "ownerAnswer": answer.choice, "head": head, "lines": selected}),
+        "answerType": PRIVACY_STEP, "ownerAnswer": answer.choice, "explanation": explanation, "head": head, "lines": selected}),
         None,
     )
 }
