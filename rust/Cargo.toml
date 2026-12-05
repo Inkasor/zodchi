@@ -62,3 +62,11 @@ lto = false
 codegen-units = 16
 incremental = true
 strip = false
+
+[profile.alpha]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = true
+debug = 0

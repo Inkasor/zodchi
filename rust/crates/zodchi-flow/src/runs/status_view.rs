@@ -212,6 +212,17 @@ fn operator_status_at(home: &Path, id: &str) -> Result<(Exit, String)> {
         text.push_str(&line);
         text.push('\n');
     }
+    let withheld = snapshot
+        .records
+        .iter()
+        .filter(|event| event["kind"] == "privacy" && event["action"] == "base line withheld")
+        .count();
+    if withheld > 0 {
+        text.push_str(&format!(
+            "privacy: {withheld} base lines withheld from review\n"
+        ));
+        current["privacyBaseLinesWithheld"] = json!(withheld);
+    }
     if let Some(leftovers) = zodchi_flow_engine::journal::latest_temp_leftovers(snapshot.records) {
         let mut notes: Vec<_> = leftovers["prefixes"]
             .as_object()

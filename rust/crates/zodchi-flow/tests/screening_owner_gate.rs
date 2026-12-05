@@ -1074,6 +1074,19 @@ fn base_withholding_reaches_review_and_modified_line_requires_choice() {
         );
         let id = result["runId"].as_str().unwrap();
         let events = f.events(id);
+        let count = events
+            .iter()
+            .filter(|event| event["kind"] == "privacy" && event["action"] == "base line withheld")
+            .count();
+        let status = f.flow_output(&["status", id, "--text"]);
+        assert!(status.status.success());
+        let text = String::from_utf8_lossy(&status.stdout);
+        assert_eq!(
+            text.lines()
+                .filter(|line| *line == format!("privacy: {count} base lines withheld from review"))
+                .count(),
+            1
+        );
         assert!(events.iter().any(|event| event["kind"] == "privacy"
             && event["action"] == "base line withheld"
             && event["file"] == "value.mjs"

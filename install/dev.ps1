@@ -87,7 +87,7 @@ try {
   $staging = Join-Path $packages ('.prepare-' + [Guid]::NewGuid().ToString('N'))
   if (-not (Test-Path -LiteralPath $output)) {
     $null = New-Item -ItemType Directory -Path $staging
-    $bundle = & (Join-Path $PSScriptRoot 'install.ps1') -Out (Join-Path $staging 'bundle') -Archive | ConvertFrom-Json
+    $bundle = & (Join-Path $PSScriptRoot 'install.ps1') -Out (Join-Path $staging 'bundle') -Archive -Profile alpha | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $record = Get-Content -Raw -LiteralPath (Join-Path $bundle.root 'marketplace/plugins/zodchi/zodchi-build.json') | ConvertFrom-Json
     if ($record.sourceCommit -cne $commit) { throw 'The checkout changed while building.' }
