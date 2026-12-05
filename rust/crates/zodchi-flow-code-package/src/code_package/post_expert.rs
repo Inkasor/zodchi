@@ -235,7 +235,7 @@ pub(crate) fn record_post_expert_answer(
     }
     journal.append(
         json!({"kind": "rerun", "step": waiting["step"], "answerType": "post-expert",
-        "ownerAnswer": parsed.choice, "questionSeq": waiting["seq"],
+        "ownerAnswer": parsed.choice, "explanation": parsed.explanation, "questionSeq": waiting["seq"],
         "questionDigest": sha256_hex(waiting.to_string()), "correction": correction}),
     )?;
     Ok(Exit {

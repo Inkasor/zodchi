@@ -65,8 +65,22 @@ impl CheckSlot {
             repo: None,
             extra: Some(&extra),
         };
+        let mut index = 0usize;
         let mut on = |phase: Phase, pid: u32, job: Option<&str>| {
-            self.record(journal, step, attempt, phase, pid, job)
+            if matches!(phase, Phase::Started) {
+                index += 1;
+                accounting::reset();
+            }
+            let event =
+                json!({ "step": step, "attempt": attempt, "pid": pid, "commandIndex": index });
+            match phase {
+                Phase::Started => self.record_start(journal, event, pid, job)?,
+                Phase::Ended => self.record_end(journal, event)?,
+            }
+            if matches!(phase, Phase::Ended) {
+                accounting::command(journal, step, attempt, index, accounting::take())?;
+            }
+            Ok(())
         };
         let result = run_commands_with_descendant(
             &plan.setup,
@@ -316,6 +330,7 @@ pub fn reap_unended(journal: &mut crate::journal::Journal) -> Result<()> {
         .cloned()
         .collect();
     for event in open {
+        accounting::reset();
         let state = settle_process(&event, event["step"].as_str().unwrap_or("?"))?;
         if let (Some(step), Some(attempt)) = (
             event["step"].as_str(),
@@ -329,6 +344,18 @@ pub fn reap_unended(journal: &mut crate::journal::Journal) -> Result<()> {
             }
         }
         journal.append(json!({ "kind": "check ended", "step": event["step"], "attempt": event["attempt"], "pid": event["pid"], "reaped": state }))?;
+        if let (Some(step), Some(attempt), Some(index)) = (
+            event["step"].as_str(),
+            event["attempt"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+            event["commandIndex"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0),
+        ) {
+            accounting::command(journal, step, attempt, index, accounting::take())?;
+        }
     }
     Ok(())
 }
@@ -1053,6 +1080,78 @@ impl RoundTemp {
 #[cfg(test)]
 mod temp_recovery_tests {
     use super::*;
+
+    #[test]
+    fn writer_setup_records_each_command_measurement_after_end() {
+        let root = temp_dir("test", "writer-setup-accounting").unwrap();
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let writer = root.join("writer");
+        for dir in [&home, &repo, &writer] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let paths = ProjectPaths::from_top(&home, repo.to_str().unwrap()).unwrap();
+        let mut journal = Journal::create(&home, "setup-accounting", &json!({})).unwrap();
+        let mut slot = CheckSlot::acquire_production_in_for(
+            &home,
+            &mut journal,
+            "setup",
+            1,
+            &[root.join("slot")],
+            false,
+            Some(std::ffi::OsStr::new("1")),
+            &paths,
+            None,
+            false,
+        )
+        .unwrap();
+        let plan = crate::verify::Plan::from_pin(&json!({
+            "setup": ["exit 0", "exit 7", "exit 99"], "setupSource": "args.setup",
+            "checks": [], "checkSource": "checks", "verify": [], "verifySource": "args.verify",
+            "fullLocal": [], "fullInCi": false, "env": {}, "checkEnvTemplate": {}, "writerEnv": {}
+        }), None).unwrap();
+        let prepared = slot.prepare_writer_setup(&paths, &plan).unwrap();
+        let (evidence, recorded) = slot
+            .run_writer_setup_commands(
+                &mut journal,
+                "setup",
+                1,
+                &plan,
+                &writer,
+                &root.join("logs"),
+                Duration::from_secs(10),
+                &prepared,
+            )
+            .unwrap();
+        assert!(recorded);
+        assert_eq!(evidence.len(), 2);
+        for index in 1..=2 {
+            let start = journal
+                .events()
+                .iter()
+                .find(|row| row["kind"] == "check started" && row["commandIndex"] == index)
+                .unwrap();
+            let end = journal
+                .events()
+                .iter()
+                .find(|row| row["kind"] == "check ended" && row["commandIndex"] == index)
+                .unwrap();
+            let measure = journal
+                .events()
+                .iter()
+                .find(|row| {
+                    row["kind"] == "accounting"
+                        && row["action"] == "command"
+                        && row["commandIndex"] == index
+                })
+                .unwrap();
+            assert!(start["seq"].as_u64().unwrap() < end["seq"].as_u64().unwrap());
+            assert!(end["seq"].as_u64().unwrap() < measure["seq"].as_u64().unwrap());
+            assert!(measure["cpuMs"].is_u64() || measure["cpuMs"] == "unavailable");
+        }
+        drop(slot);
+        remove(&root);
+    }
 
     #[test]
     fn temp_is_ignored_by_git_and_recovered_after_receipt_boundary() {

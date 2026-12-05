@@ -179,8 +179,14 @@ pub fn choice_form(id: &str, run: &Value, waiting: &Value) -> Option<AnswerForm>
     }
     if waiting["reason"] == CHECK_FIX_LIMIT {
         let action = check_fix_snapshot(run, waiting, None).0;
+        let mut choices = check_fix_choices(action);
+        for choice in &mut choices {
+            choice
+                .description
+                .push_str("; optional explanation lines may follow");
+        }
         return Some(AnswerForm {
-            choices: check_fix_choices(action),
+            choices,
             command: vec![
                 "zodchi".into(),
                 "flow".into(),
@@ -536,7 +542,7 @@ fn handle_reply_inner(
         }) {
             return fail("Check timeout retry evidence is inconsistent.");
         }
-        let event = json!({ "kind": "rerun", "answerType": CHECK_TIMEOUT, "ownerAnswer": "retry", "step": waiting["step"], "round": waiting["round"], "privacyCycle": waiting["privacyCycle"], "originAttempt": waiting["originAttempt"], "tree": waiting["tree"], "originDoneSeq": waiting["originDoneSeq"], "policyDigest": waiting["policyDigest"], "questionSeq": waiting["seq"] });
+        let event = json!({ "kind": "rerun", "answerType": CHECK_TIMEOUT, "ownerAnswer": "retry", "explanation": parsed.explanation, "step": waiting["step"], "round": waiting["round"], "privacyCycle": waiting["privacyCycle"], "originAttempt": waiting["originAttempt"], "tree": waiting["tree"], "originDoneSeq": waiting["originDoneSeq"], "policyDigest": waiting["policyDigest"], "questionSeq": waiting["seq"] });
         let mut result = (input.record_answer)(journal, id, event, None)?;
         result.result["answeredQuestions"] = json!([1]);
         result.result["resumeCommand"] = json!(resume_command(id));
@@ -638,7 +644,7 @@ fn handle_reply_inner(
             selected.push(entry.clone());
         }
         let event = json!({
-            "kind": "rerun", "step": waiting["step"], "ownerAnswer": parsed.choice,
+            "kind": "rerun", "step": waiting["step"], "ownerAnswer": parsed.choice, "explanation": parsed.explanation,
             "answerType": PRIVACY_GATE, "questionSeq": waiting["seq"],
             "candidate": waiting["candidate"], "tree": waiting["tree"],
             "round": waiting["round"], "lines": selected,
@@ -722,12 +728,35 @@ fn handle_reply_inner(
         {
             return fail("Reply needs an answer within the input limits and without NUL.");
         }
-        let parsed = check_fix_snapshot(run, waiting, Some(&raw))
+        let form = choice_form(id, run, waiting).expect("check-fix choice form");
+        let text = if raw.trim().eq_ignore_ascii_case("expert") {
+            raw.trim()
+        } else {
+            &raw
+        };
+        let answer = form
+            .parse_with_explanation(text.as_bytes(), input.max_chars, input.max_bytes)
+            .map_err(
+                |error| match check_fix_snapshot(run, waiting, Some(&raw)).1 {
+                    Some(Err(why)) => GatewayError(format!("Reply needs {why}")),
+                    _ => error,
+                },
+            )?;
+        let mut structured = answer.choice.clone();
+        if let Some(argument) = answer.argument {
+            structured.push_str(&format!(" {argument}"));
+        }
+        for (name, values) in &answer.fields {
+            for value in values {
+                structured.push_str(&format!("\n{name}: {}", value.as_str().unwrap_or_default()));
+            }
+        }
+        let parsed = check_fix_snapshot(run, waiting, Some(&structured))
             .1
             .expect("supplied reply")
             .map_err(|why| GatewayError(format!("Reply needs {why}")))?;
         let mut event = json!({ "step": waiting["step"], "round": waiting["round"],
-            "privacyCycle": waiting["privacyCycle"], "fixesUsed": waiting["fixesUsed"], "questionSeq": waiting["seq"] });
+            "privacyCycle": waiting["privacyCycle"], "fixesUsed": waiting["fixesUsed"], "questionSeq": waiting["seq"], "explanation": answer.explanation });
         let (direction, field) = match parsed {
             CheckFixReply::Grant { turns, direction } => {
                 event["kind"] = json!("writer grant");
@@ -797,7 +826,7 @@ fn handle_reply_inner(
                     GatewayError(format!("Reply needs a valid answer. {}", error.0))
                 }
             })?;
-        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument });
+        let mut event = json!({ "kind": if waiting["reason"] == WRITER_LIMIT { "writer grant" } else { "rerun" }, "step": waiting["step"], "writerStep": waiting["writerStep"], "ownerAnswer": parsed.choice, "turns": parsed.argument, "explanation": parsed.explanation });
         if waiting["reason"] == REVIEW_ROUND_LIMIT {
             event["answerType"] = json!(REVIEW_ROUND_LIMIT);
             event["round"] = waiting["round"].clone();
@@ -963,3 +992,64 @@ fn check_repair_reply_open(journal: &Journal, id: &str, input: &ReplyHooks) -> R
 #[cfg(test)]
 #[path = "owner_io_repair_boundary_tests.rs"]
 mod repair_boundary_tests;
+
+#[cfg(test)]
+mod explanation_tests {
+    use super::*;
+
+    #[test]
+    fn check_fix_explanation_is_saved_with_grant() {
+        let id = journal::new_run_id();
+        let home = checks::temp_dir(&id, "check-fix-explanation").unwrap();
+        let config = Config {
+            root: None,
+            jobs_dir: None,
+            roles_dir: home.clone(),
+            codex_bin: PathBuf::new(),
+            accounts: vec![],
+            max_parallel_jobs: 1,
+            standalone: true,
+            home: home.clone(),
+        };
+        let run = json!({"workflow": "code-package", "version": "1", "inputs": {"args": {}}});
+        let mut journal = Journal::create(&home, &id, &run).unwrap();
+        journal.append(json!({"kind": "waiting", "step": "checks", "reason": CHECK_FIX_LIMIT, "fixesUsed": 1, "fixesGranted": 0})).unwrap();
+        let file = journal.file("answer.txt");
+        std::fs::write(&file, "fix 1\nPlease retain this context.").unwrap();
+        let hooks = ReplyHooks {
+            check_reply_open: |_, _| Ok(()),
+            no_scope_wait: |id| GatewayError(format!("No scope: {id}")),
+            read_input: |path, _| Ok(std::fs::read_to_string(path)?),
+            private_places: |_, _| [(String::new(), "<one>"), (String::new(), "<two>")],
+            record_answer: |journal, id, event, _| {
+                journal.append(event)?;
+                Ok(Exit {
+                    code: 0,
+                    result: json!({"runId": id}),
+                })
+            },
+            max_chars: 1000,
+            max_bytes: 1000,
+        };
+        handle_reply(
+            &mut journal,
+            ReplyInput {
+                id: &id,
+                config: &config,
+                run: &run,
+                file: file.to_str(),
+                allow_files: None,
+                answered: None,
+                no_new_decisions: false,
+            },
+            &hooks,
+            |_, _, _| unreachable!(),
+        )
+        .unwrap();
+        let events = journal.snapshot().unwrap();
+        let saved = events.last().unwrap();
+        assert_eq!(saved["ownerAnswer"], "fix");
+        assert_eq!(saved["explanation"], "Please retain this context.");
+        checks::remove(&home);
+    }
+}

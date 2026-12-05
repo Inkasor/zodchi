@@ -469,7 +469,14 @@ fn usage_failure_is_auxiliary_to_a_passing_shared_run() {
     assert!(journal.events().iter().all(|event| {
         matches!(
             event["kind"].as_str(),
-            Some("check slot acquired" | "intent" | "check started" | "check ended" | "cleanup")
+            Some(
+                "check slot acquired"
+                    | "intent"
+                    | "check started"
+                    | "check ended"
+                    | "cleanup"
+                    | "accounting"
+            )
         )
     }));
     assert_eq!(

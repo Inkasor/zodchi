@@ -59,6 +59,7 @@ pub fn status(id: &str) -> Result<Exit> {
         exit.result["projectLevel"] = json!(level.as_str());
     }
     let events = journal.snapshot()?;
+    crate::runs::attach_accounting(&mut exit.result, &events);
     add_check_slot_skips(&events, &mut exit.result);
     if exit.result["status"] == "waiting" {
         if let Some(event) = crate::runs::current_status_event(&events)
@@ -383,6 +384,9 @@ pub(crate) fn render_run(row: &Value) -> String {
             "\n  application: {}",
             finish["applicationStatus"].as_str().unwrap_or("unrecorded")
         );
+    }
+    if let Some(line) = crate::runs::accounting_line(row) {
+        let _ = write!(text, "\n{line}");
     }
     text
 }

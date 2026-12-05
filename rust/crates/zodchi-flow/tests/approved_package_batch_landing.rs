@@ -267,7 +267,7 @@ fn verifies_prefix_union_once_and_replays_only_the_same_batch() {
     assert_eq!(
         f.scenario.git(&["show", "-s", "--format=%B", commit]),
         format!(
-            "Land approved packages\n\nZodchi-Run: {}\nZodchi-Run: {}",
+            "batch-first (run {})\n\nEdited\n\nbatch-second (run {})\n\nEdited",
             f.ids[0], f.ids[1]
         )
     );
@@ -288,6 +288,9 @@ fn verifies_prefix_union_once_and_replays_only_the_same_batch() {
 
     let rows = f.journal().snapshot().unwrap();
     assert_check_starts(&rows, 6);
+    assert!(rows
+        .iter()
+        .any(|row| row["kind"] == "accounting" && row["action"] == "round"));
     let position = |kind: &str| rows.iter().position(|row| row["kind"] == kind).unwrap();
     let green = position("package landing green");
     let intent = position("package landing publish intent");

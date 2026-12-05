@@ -1,6 +1,10 @@
 //! Landing an approved package on a separately pinned branch.
 
 mod batch;
+use batch::{
+    ancestor, commit_message, landing_message, merge, object, parents, policy_entry, wrapper,
+    wrapper_with_message,
+};
 mod landing_policy;
 
 use landing_policy::stage;
@@ -26,8 +30,8 @@ use zodchi_flow_engine::{
 
 const POLICY: &str = ".zodchi/verify.json";
 const USAGE: &str =
-    "Usage: zodchi flow land-package <run-id> --onto <branch-ref> --expect <full-oid>";
-const SOURCE: &str = "land-package: source not approved";
+    "Usage: zodchi flow land-package <run-id> --onto <branch-ref> --expect <full-oid> [--owner-accepted]";
+const SOURCE: &str = "land-package: source run could not be opened";
 const MANIFEST: &str = "land-package: unsupported source manifest";
 const PROVENANCE: &str = "land-package: missing provenance";
 const TARGET: &str = "land-package: target changed";
@@ -44,9 +48,15 @@ struct Request<'a> {
     id: &'a str,
     branch: &'a str,
     expect: &'a str,
+    owner_accepted: bool,
 }
 
 fn parse(args: &[String]) -> Result<Request<'_>> {
+    let (args, owner_accepted) = if args.last().is_some_and(|arg| arg == "--owner-accepted") {
+        (&args[..args.len() - 1], true)
+    } else {
+        (args, false)
+    };
     let [id, onto, branch, expect_flag, expect] = args else {
         return fail(USAGE);
     };
@@ -57,7 +67,12 @@ fn parse(args: &[String]) -> Result<Request<'_>> {
     {
         return fail(USAGE);
     }
-    Ok(Request { id, branch, expect })
+    Ok(Request {
+        id,
+        branch,
+        expect,
+        owner_accepted,
+    })
 }
 
 pub fn land_package(args: &[String]) -> Result<Exit> {
@@ -229,6 +244,17 @@ fn valid_manifest(run: &Value) -> bool {
             .is_some_and(|map| map.keys().all(|key| POLICY_FIELDS.contains(&key.as_str())))
 }
 
+fn require_owner_acceptance(result: &Value, allowed: bool) -> Result<()> {
+    if result["ownerDecision"] == "accept" && !allowed {
+        let count = result["openFindings"]
+            .as_array()
+            .or_else(|| result["acceptedFindings"].as_array())
+            .map_or(0, Vec::len);
+        return fail(format!("land-package: owner accepted the run with {count} open findings; use --owner-accepted to land it"));
+    }
+    Ok(())
+}
+
 fn load_source(
     home: &Path,
     git: &Git,
@@ -238,14 +264,17 @@ fn load_source(
 ) -> Result<(Source, ApprovedCandidate)> {
     let result = journal
         .read_value("result.json")
-        .ok_or_else(|| GatewayError(SOURCE.into()))?;
-    if result["runId"] != request.id
-        || result["approved"] != true
-        || result["verdict"] != "approved"
-        || finished_event(journal.events(), Some(&result))
-            .is_none_or(|event| event["verdict"] != "approved")
+        .ok_or_else(|| GatewayError("land-package: source has no result".into()))?;
+    if result["runId"] != request.id {
+        return fail("land-package: source result has the wrong run id");
+    }
+    if result["approved"] != true || result["verdict"] != "approved" {
+        return fail("land-package: source result is not approved");
+    }
+    if finished_event(journal.events(), Some(&result))
+        .is_none_or(|event| event["verdict"] != "approved")
     {
-        return fail(SOURCE);
+        return fail("land-package: source has no approved finished event");
     }
     if !valid_manifest(run) {
         return fail(MANIFEST);
@@ -269,18 +298,19 @@ fn load_source(
     }
     raw["repo"] = run["repo"].clone();
     zodchi_flow_engine::args::parse(&raw).map_err(|_| GatewayError(MANIFEST.into()))?;
-    let mut source =
-        Source::load(home, repo, request.id).map_err(|_| GatewayError(SOURCE.into()))?;
+    let mut source = Source::load(home, repo, request.id)
+        .map_err(|_| GatewayError("land-package: source could not be loaded".into()))?;
     if finished_event(journal.events(), Some(&source.result))
         .is_none_or(|event| event["verdict"] != "approved")
         || source.result["approved"] != true
-        || !source.args.isolated
-        || source.run["isolated"] != true
         || source.result["verdict"] != "approved"
-        || source.result["ownerDecision"] == "accept"
     {
-        return fail(SOURCE);
+        return fail("land-package: source result or finished event is not approved");
     }
+    if !source.args.isolated || source.run["isolated"] != true {
+        return fail("land-package: source is not isolated");
+    }
+    require_owner_acceptance(&source.result, request.owner_accepted)?;
     source.args.allow_owner_check_changes(journal.events());
     for value in [
         &run["base"],
@@ -317,11 +347,11 @@ fn load_source(
     let review = source.review_context();
     let round = review["round"]
         .as_u64()
-        .ok_or_else(|| GatewayError(SOURCE.into()))?;
+        .ok_or_else(|| GatewayError("land-package: source review round is missing".into()))?;
     let recorded = source.result["rounds"]
         .as_array()
         .and_then(|rows| rows.iter().rev().find(|row| row["review"].is_object()))
-        .ok_or_else(|| GatewayError(SOURCE.into()))?;
+        .ok_or_else(|| GatewayError("land-package: source review record is missing".into()))?;
     let review_index = journal.events().iter().rposition(|event| {
         event["kind"] == "done"
             && event["step"]
@@ -364,7 +394,7 @@ fn load_source(
     });
     if review["reviewedCommit"] != candidate.commit
         || recorded["n"] != round
-        || recorded["verdict"] != "approved"
+        || (recorded["verdict"] != "approved" && source.result["ownerDecision"] != "accept")
         || recorded["commit"]["tree"] != candidate.tree
         || review_step.is_none_or(|event| {
             event["round"] != round || event["result"]["verdict"] != review["reviewVerdict"]
@@ -385,7 +415,7 @@ fn load_source(
                     != Some(candidate.commit.as_str())
         })
     {
-        return fail(SOURCE);
+        return fail("land-package: source review provenance does not match the candidate");
     }
     let paths = ProjectPaths::new(home, &Git::new(repo))?;
     let seed = run["seed"].as_str().unwrap_or(&candidate.base);
@@ -846,6 +876,11 @@ fn run(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
         return fail(UNRESOLVED);
     }
     journal.load_for_shutdown()?;
+    if let Some(result) = journal.read_value("result.json") {
+        if result["approved"] == true && result["verdict"] == "approved" {
+            require_owner_acceptance(&result, request.owner_accepted)?;
+        }
+    }
     let identity = json!({"runId": request.id, "gitCommonDir": common, "branch": request.branch, "expect": request.expect});
     let prior = journal
         .events()
@@ -961,7 +996,7 @@ fn run(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
             .map_err(|_| GatewayError(TARGET.into()))?;
         LandingPlan::load(git, &paths, &source, request.expect, &target_tree)?;
         std::fs::create_dir_all(journal.file("landing"))?;
-        let (commit, tree) = stage(
+        let (staging_commit, tree) = stage(
             git,
             &candidate.base,
             &candidate.commit,
@@ -970,6 +1005,16 @@ fn run(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
             &journal.file("landing"),
         )?
         .ok_or_else(|| GatewayError("land-package: staging conflict".into()))?;
+        let commit = if staging_commit == request.expect {
+            staging_commit
+        } else {
+            wrapper_with_message(
+                git,
+                &tree,
+                request.expect,
+                &landing_message(&source, request.id),
+            )?
+        };
         let plan = LandingPlan::load(git, &paths, &source, request.expect, &tree)?;
         let red_parent = if ancestor(git, &candidate.base, request.expect)? {
             None
@@ -979,7 +1024,7 @@ fn run(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
         let row = json!({"kind": "package landing staged", "identity": identity,
             "sourceBase": candidate.base, "sourceCommit": candidate.commit, "sourceTree": candidate.tree,
             "redParent": red_parent,
-            "commit": commit, "tree": tree, "plan": plan.pin(), "placement": placement_value(&placement), "checkRepo": source.args.repo,
+            "commit": commit, "tree": tree, "plan": plan.pin(), "messageVersion": 1, "placement": placement_value(&placement), "checkRepo": source.args.repo,
             "retentionRef": format!("refs/zodchi/land-package/{:032x}", rand::random::<u128>()),
             "step": format!("land-package-check-{:032x}", rand::random::<u128>()), "attempt": 1});
         journal.append(row.clone())?;
@@ -1009,7 +1054,15 @@ fn run(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
         &journal.file("landing"),
     )?
     .ok_or_else(|| GatewayError("land-package: staging conflict".into()))?;
-    if rebuilt != (commit.to_owned(), tree.to_owned()) {
+    if rebuilt.1 != tree
+        || ((rebuilt.0 == request.expect) != (commit == request.expect))
+        || (commit != request.expect
+            && (parents(git, commit)?.as_slice() != [request.expect]
+                || object(git, &format!("{commit}^{{tree}}"))? != tree
+                || (commit_message(git, commit)? != landing_message(&source, request.id)
+                    && !(staged["messageVersion"].is_null()
+                        && commit == wrapper(git, tree, request.expect)?))))
+    {
         return fail(UNRESOLVED);
     }
     retain(git, &mut journal, &staged, commit)?;
@@ -1153,118 +1206,6 @@ fn run(git: &Git, home: &Path, request: Request<'_>) -> Result<Value> {
         row
     };
     finish_publication(git, &mut journal, &request, &intent, commit, tree)
-}
-
-fn object(git: &Git, expression: &str) -> Result<String> {
-    Ok(git
-        .run(&[
-            "--no-replace-objects",
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            expression,
-        ])?
-        .trim()
-        .to_owned())
-}
-
-fn policy_entry(git: &Git, tree: &str) -> Result<Option<(String, String, String)>> {
-    let output = git.run(&["--no-replace-objects", "ls-tree", "-z", tree, "--", POLICY])?;
-    if output.is_empty() {
-        return Ok(None);
-    }
-    let entry = output
-        .strip_suffix('\0')
-        .ok_or_else(|| GatewayError(DRIFT.into()))?;
-    let (meta, path) = entry
-        .split_once('\t')
-        .ok_or_else(|| GatewayError(DRIFT.into()))?;
-    let fields: Vec<_> = meta.split(' ').collect();
-    if path != POLICY
-        || fields.len() != 3
-        || fields[1] != "blob"
-        || !matches!(fields[0], "100644" | "100755")
-        || !super::runner::oid(fields[2])
-    {
-        return fail(DRIFT);
-    }
-    Ok(Some((
-        fields[0].to_owned(),
-        fields[1].to_owned(),
-        fields[2].to_owned(),
-    )))
-}
-
-fn parents(git: &Git, commit: &str) -> Result<Vec<String>> {
-    let line = git.run(&[
-        "--no-replace-objects",
-        "rev-list",
-        "--parents",
-        "-n",
-        "1",
-        commit,
-    ])?;
-    let mut fields = line.split_whitespace();
-    if fields.next() != Some(commit) {
-        return fail("Invalid commit provenance.");
-    }
-    Ok(fields.map(str::to_owned).collect())
-}
-
-fn ancestor(git: &Git, base: &str, tip: &str) -> Result<bool> {
-    git.test(&[
-        "--no-replace-objects",
-        "merge-base",
-        "--is-ancestor",
-        base,
-        tip,
-    ])
-}
-
-fn wrapper(git: &Git, tree: &str, parent: &str) -> Result<String> {
-    wrapper_with_message(git, tree, parent, "Package landing staging\n")
-}
-
-fn wrapper_with_message(git: &Git, tree: &str, parent: &str, message: &str) -> Result<String> {
-    let body = format!(
-        "tree {tree}\nparent {parent}\nauthor Zodchi <flow@localhost> 0 +0000\ncommitter Zodchi <flow@localhost> 0 +0000\n\n{message}"
-    );
-    Ok(git
-        .run_env(
-            &["hash-object", "-t", "commit", "-w", "--stdin"],
-            &[],
-            Some(body.as_bytes()),
-        )?
-        .trim()
-        .to_owned())
-}
-
-fn merge(git: &Git, base: &str, ours: &str, theirs: &str) -> Result<Option<String>> {
-    let base_arg = format!("--merge-base={base}");
-    let output = git.output(
-        &[
-            "--no-replace-objects",
-            "merge-tree",
-            "--write-tree",
-            "--no-messages",
-            &base_arg,
-            ours,
-            theirs,
-        ],
-        &[],
-        None,
-    )?;
-    match output.status.code() {
-        Some(1) => Ok(None),
-        Some(0) => {
-            let tree = std::str::from_utf8(&output.stdout).unwrap_or("").trim();
-            if !super::runner::oid(tree) || object(git, &format!("{tree}^{{tree}}"))? != tree {
-                return fail("Invalid merged tree.");
-            }
-            Ok(Some(tree.to_owned()))
-        }
-        _ => fail("Cannot merge staged trees."),
-    }
 }
 
 mod publish {

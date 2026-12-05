@@ -14,7 +14,7 @@ pub(crate) const DETAILED_USAGE: &str = "zodchi flow status <run-id> [--short [-
        zodchi flow wait --all --on stage [--repo <directory>] [--after <cursor|start>] [--timeout-min N] [--json]
        zodchi flow budget <run-id> --add-calls <n> [--add-minutes <n>]
        zodchi flow budget <run-id> --add-minutes <n>
-       zodchi flow land-package <run-id> --onto <branch-ref> --expect <full-oid>";
+       zodchi flow land-package <run-id> --onto <branch-ref> --expect <full-oid> [--owner-accepted]";
 
 pub(crate) fn is_control(name: &str) -> bool {
     matches!(

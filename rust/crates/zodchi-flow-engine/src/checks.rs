@@ -6,6 +6,9 @@
 //! Known limit of this version: nothing isolates the network or the file system; a command can still reach the
 //! network and read what the user can read. Recorded in docs/flow.md.
 
+mod accounting;
+#[cfg(test)]
+mod accounting_tests;
 mod batch;
 pub use self::batch::{TimedCheck, TimeoutRetry, PRE_REVIEW_SOURCE};
 mod checkout;
@@ -233,6 +236,13 @@ mod windows_job {
         total_processes: u32,
         active_processes: u32,
         terminated_processes: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AccountingAndIo {
+        basic: Accounting,
+        io: [u64; 6],
     }
 
     #[repr(C)]
@@ -508,7 +518,38 @@ mod windows_job {
         }
 
         pub fn settle(&self) -> io::Result<()> {
-            settle(&self.handle)
+            settle(&self.handle)?;
+            collect_accounting(&self.handle);
+            Ok(())
+        }
+    }
+
+    fn collect_accounting(handle: &OwnedHandle) {
+        let mut info = AccountingAndIo::default();
+        let ok = unsafe {
+            QueryInformationJobObject(
+                handle.as_raw_handle(),
+                8,
+                (&mut info as *mut AccountingAndIo).cast(),
+                size_of_val(&info) as u32,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            super::accounting::set_unavailable(format!(
+                "job accounting query failed: {}",
+                io::Error::last_os_error()
+            ));
+        } else {
+            super::accounting::set_measurement(
+                (info.basic.times[0]
+                    .saturating_add(info.basic.times[1])
+                    .max(0) as u64)
+                    / 10_000,
+                info.io[4],
+                info.io[1],
+                info.io[3],
+            );
         }
     }
 
@@ -605,7 +646,9 @@ mod windows_job {
             };
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        settle(&handle)
+        settle(&handle)?;
+        collect_accounting(&handle);
+        Ok(())
     }
 
     fn active_processes(job: Handle) -> io::Result<u32> {
@@ -2050,6 +2093,43 @@ mod tests {
         fs::write(fixture.0.join("release"), "").unwrap();
         assert!(!zodchi_core::process::alive(worker));
         assert!(!fixture.0.join("late-write").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_records_named_job_accounting_after_settlement() {
+        let fixture = Fixture::new();
+        let mut journal = fixture.journal("recovery");
+        let job = windows_job::Job::new().unwrap();
+        let log = File::create(fixture.0.join("job.log")).unwrap();
+        let (mut leader, mut gate) = job.spawn(&job_fixture(&fixture.0, "leader"), &log).unwrap();
+        journal
+            .append(json!({"kind":"check started", "step":"checks", "attempt":1,
+            "commandIndex":1, "pid":leader.id(), "job":job.name()}))
+            .unwrap();
+        gate.write_all(b"g").unwrap();
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = leader.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            pause(25);
+        }
+        reap_unended(&mut journal).unwrap();
+        let events = journal.events();
+        let ended = events
+            .iter()
+            .position(|event| event["kind"] == "check ended")
+            .unwrap();
+        let measured = &events[ended + 1];
+        assert_eq!(measured["kind"], "accounting");
+        assert_eq!(measured["action"], "command");
+        assert_eq!(measured["commandIndex"], 1);
+        assert!(measured["cpuMs"].as_u64().is_some());
+        assert!(measured["writeBytes"].as_u64().is_some());
     }
 
     #[test]

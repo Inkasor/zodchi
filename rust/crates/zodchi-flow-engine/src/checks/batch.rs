@@ -147,6 +147,7 @@ impl CheckBatch<'_> {
         }
         RoundTemp::reconcile(&checkout, journal, step, attempt);
         slot.annotate_damage(&mut evidence);
+        accounting::round(journal, step, attempt, &evidence)?;
         slot.release_and_sweep(journal, paths);
         Ok(CheckOutcome::Finished { checkout, evidence })
     }
@@ -258,6 +259,7 @@ impl CheckBatch<'_> {
             while let Some((source, cmd, number)) = next_combined(groups, evidence) {
                 let log = command_log(self.logs, source, number);
                 let mut event = json!({ "step": step, "attempt": attempt, "tree": tree, "commandIndex": evidence.len() + 1 });
+                accounting::reset();
                 let (pid, mut result) = run_one_for_batch(
                     &bash,
                     cmd,
@@ -285,6 +287,13 @@ impl CheckBatch<'_> {
                 event["result"] = result.clone();
                 slot.record_end(journal, event)?;
                 crate::boundary::cut(&format!("{step} {source} #{number}"));
+                accounting::command(
+                    journal,
+                    step,
+                    attempt,
+                    evidence.len() + 1,
+                    accounting::take(),
+                )?;
                 evidence.push(result);
                 if single {
                     break;
@@ -318,7 +327,14 @@ impl CheckBatch<'_> {
         let unknown = |index| {
             format!("check command {index} has no matching result for this candidate; inspect the logs before rerunning")
         };
-        for event in journal.events().iter().filter(|event| {
+        let snapshot;
+        let events = if journal.events().is_empty() {
+            snapshot = journal.snapshot().map_err(|error| error.to_string())?;
+            &snapshot
+        } else {
+            journal.events()
+        };
+        for event in events.iter().filter(|event| {
             event["step"] == self.step
                 && event["attempt"] == self.attempt
                 && matches!(

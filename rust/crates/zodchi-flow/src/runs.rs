@@ -13,7 +13,9 @@ use self::snapshot::*;
 pub(crate) use self::snapshot::{current_status_event, discard_stale_receipt};
 use self::stage_replay::*;
 use self::status_view::*;
-pub(crate) use self::status_view::{operator_status, short_status};
+pub(crate) use self::status_view::{
+    accounting_line, attach_accounting, operator_status, short_status,
+};
 
 use crate::{
     control,

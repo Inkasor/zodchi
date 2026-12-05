@@ -3,8 +3,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-const USAGE: &str = "Usage: zodchi flow land-package --batch <run-id> <run-id> [<run-id> ...] --onto <branch-ref> --expect <full-oid>";
-const SOURCE: &str = "land-package batch: source not approved";
+const USAGE: &str = "Usage: zodchi flow land-package --batch <run-id> <run-id> [<run-id> ...] --onto <branch-ref> --expect <full-oid> [--owner-accepted]";
+const SOURCE: &str = "land-package batch: source run could not be opened";
 const MANIFEST: &str = "land-package batch: unsupported source manifest";
 const PROVENANCE: &str = "land-package batch: missing provenance";
 const TARGET: &str = "land-package batch: target changed";
@@ -22,6 +22,7 @@ struct BatchRequest<'a> {
     ids: &'a [String],
     branch: &'a str,
     expect: &'a str,
+    owner_accepted: bool,
 }
 
 struct Prepared {
@@ -62,6 +63,11 @@ pub(super) fn execute(args: &[String]) -> Result<Exit> {
 }
 
 fn parse(args: &[String]) -> Result<BatchRequest<'_>> {
+    let (args, owner_accepted) = if args.last().is_some_and(|arg| arg == "--owner-accepted") {
+        (&args[..args.len() - 1], true)
+    } else {
+        (args, false)
+    };
     if !(6..=68).contains(&args.len()) {
         return fail(USAGE);
     }
@@ -81,6 +87,7 @@ fn parse(args: &[String]) -> Result<BatchRequest<'_>> {
         ids,
         branch,
         expect,
+        owner_accepted,
     })
 }
 
@@ -219,6 +226,26 @@ fn combined_plan(
     Ok(plan)
 }
 
+fn legacy_batch_wrapper(
+    git: &Git,
+    commit: &str,
+    tree: &str,
+    parent: &str,
+    ids: &[String],
+) -> Result<bool> {
+    let trailers = ids
+        .iter()
+        .map(|id| format!("Zodchi-Run: {id}\n"))
+        .collect::<String>();
+    let body = format!("tree {tree}\nparent {parent}\nauthor Zodchi <flow@localhost> 0 +0000\ncommitter Zodchi <flow@localhost> 0 +0000\n\nLand approved packages\n\n{trailers}");
+    let expected = git.run_env(
+        &["hash-object", "-t", "commit", "--stdin"],
+        &[],
+        Some(body.as_bytes()),
+    )?;
+    Ok(expected.trim() == commit)
+}
+
 fn prepare(
     git: &Git,
     home: &Path,
@@ -226,6 +253,7 @@ fn prepare(
     sources: &BTreeMap<&str, Journal>,
     scratch: &Path,
     progress: &mut [Value],
+    existing: (Option<&str>, bool),
 ) -> Result<Prepared> {
     let translate = |error: GatewayError| {
         GatewayError(match error.0.as_str() {
@@ -235,6 +263,11 @@ fn prepare(
             super::DRIFT => DRIFT.into(),
             "land-package: target policy requires levels" => {
                 "land-package batch: target policy requires levels".into()
+            }
+            _ if error.0.starts_with("land-package: source")
+                || error.0.starts_with("land-package: owner accepted") =>
+            {
+                error.0.replacen("land-package:", "land-package batch:", 1)
             }
             _ => UNRESOLVED.into(),
         })
@@ -255,6 +288,7 @@ fn prepare(
             id,
             branch: request.branch,
             expect: request.expect,
+            owner_accepted: request.owner_accepted,
         };
         let result = (|| {
             let (_, manifest) = Journal::open(home, id).map_err(|_| GatewayError(SOURCE.into()))?;
@@ -334,13 +368,22 @@ fn prepare(
     let check_repo = PathBuf::from(repo.ok_or_else(|| GatewayError(UNRESOLVED.into()))?);
     let paths = ProjectPaths::new(home, &Git::new(&check_repo))?;
     let plan = combined_plan(git, &paths, &loaded[0].0, request.expect, &trees, &tree)?;
-    let mut message = String::from("Land approved packages\n\n");
-    for id in request.ids {
-        message.push_str(&format!("Zodchi-Run: {id}\n"));
-    }
-    let commit = wrapper_with_message(git, &tree, request.expect, &message)?;
+    let message = loaded
+        .iter()
+        .zip(request.ids.iter())
+        .map(|((source, _), id)| landing_message(source, id).trim_end().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let message = format!("{message}\n");
+    let commit = match existing.0 {
+        Some(commit) => commit.to_owned(),
+        None => wrapper_with_message(git, &tree, request.expect, &message)?,
+    };
     if object(git, &format!("{commit}^{{tree}}"))? != tree
         || parents(git, &commit)?.as_slice() != [request.expect]
+        || (commit_message(git, &commit)? != message
+            && !(existing.1
+                && legacy_batch_wrapper(git, &commit, &tree, request.expect, request.ids)?))
     {
         return fail(UNRESOLVED);
     }
@@ -434,6 +477,13 @@ fn run(
                 Journal::open(home, id).map_err(|_| GatewayError(SOURCE.into()))?;
             let lock = journal.lock().map_err(|_| GatewayError(SOURCE.into()))?;
             load_journal(&mut journal)?;
+            if let Some(result) = journal.read_value("result.json") {
+                if result["approved"] == true && result["verdict"] == "approved" {
+                    require_owner_acceptance(&result, request.owner_accepted).map_err(|error| {
+                        GatewayError(error.0.replacen("land-package:", "land-package batch:", 1))
+                    })?;
+                }
+            }
             Ok((journal, lock))
         })();
         let (journal, lock) = match opened {
@@ -448,7 +498,11 @@ fn run(
         source_locks.push(lock);
         sources.insert(id, journal);
     }
-    let scratch = batch_home.join("scratch");
+    // Keep alternate-index paths short enough for Git on Windows. The batch
+    // journal path includes both a full digest and object ID.
+    let scratch = home
+        .join("landing-scratch")
+        .join(&sha256_hex(identity.to_string())[..16]);
     let prior = batch
         .as_ref()
         .and_then(|journal| journal.events().first())
@@ -479,9 +533,17 @@ fn run(
             .map_err(|_| GatewayError(UNSAFE.into()))?;
         publish::fresh_clean(&placement, request.expect)
             .map_err(|_| GatewayError(UNSAFE.into()))?;
-        let prepared = prepare(git, home, request, &sources, &scratch, progress)?;
+        let prepared = prepare(
+            git,
+            home,
+            request,
+            &sources,
+            &scratch,
+            progress,
+            (None, false),
+        )?;
         let row = json!({"kind": "package landing staged", "identity": identity, "entries": prepared.entries, "progress": progress,
-            "commit": prepared.commit, "tree": prepared.tree, "plan": prepared.plan.pin(),
+            "commit": prepared.commit, "tree": prepared.tree, "plan": prepared.plan.pin(), "messageVersion": 1,
             "placement": placement_value(&placement), "checkRepo": prepared.check_repo,
             "retentionRef": batch_ref,
             "step": format!("land-package-check-{:032x}", rand::random::<u128>()), "attempt": 1});
@@ -634,6 +696,11 @@ fn run(
                     return fail(CHECKS);
                 }
             }
+            Some("accounting") if phase == 2 && check_workspace => {
+                if row["step"] != step || row["attempt"] != 1 {
+                    return fail(CHECKS);
+                }
+            }
             Some("cleanup") if phase == 2 && check_workspace => {
                 if !matches!(
                     row["action"].as_str(),
@@ -697,7 +764,15 @@ fn run(
     }
     let prepared = match initial {
         Some(prepared) => prepared,
-        None => prepare(git, home, request, &sources, &scratch, progress)?,
+        None => prepare(
+            git,
+            home,
+            request,
+            &sources,
+            &scratch,
+            progress,
+            (Some(commit), staged["messageVersion"].is_null()),
+        )?,
     };
     if prepared.commit != commit
         || prepared.tree != tree
@@ -771,7 +846,15 @@ fn run(
         }
         intent
     } else {
-        let rebuilt = prepare(git, home, request, &sources, &scratch, progress)?;
+        let rebuilt = prepare(
+            git,
+            home,
+            request,
+            &sources,
+            &scratch,
+            progress,
+            (Some(commit), staged["messageVersion"].is_null()),
+        )?;
         if rebuilt.commit != commit
             || rebuilt.tree != tree
             || json!(rebuilt.entries) != staged["entries"]
@@ -873,6 +956,180 @@ fn finish(
     }
 }
 
+pub(super) fn object(git: &Git, expression: &str) -> Result<String> {
+    Ok(git
+        .run(&[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            expression,
+        ])?
+        .trim()
+        .to_owned())
+}
+
+pub(super) fn policy_entry(git: &Git, tree: &str) -> Result<Option<(String, String, String)>> {
+    let output = git.run(&["--no-replace-objects", "ls-tree", "-z", tree, "--", POLICY])?;
+    if output.is_empty() {
+        return Ok(None);
+    }
+    let entry = output
+        .strip_suffix('\0')
+        .ok_or_else(|| GatewayError(DRIFT.into()))?;
+    let (meta, path) = entry
+        .split_once('\t')
+        .ok_or_else(|| GatewayError(DRIFT.into()))?;
+    let fields: Vec<_> = meta.split(' ').collect();
+    if path != POLICY
+        || fields.len() != 3
+        || fields[1] != "blob"
+        || !matches!(fields[0], "100644" | "100755")
+        || !super::super::runner::oid(fields[2])
+    {
+        return fail(DRIFT);
+    }
+    Ok(Some((
+        fields[0].to_owned(),
+        fields[1].to_owned(),
+        fields[2].to_owned(),
+    )))
+}
+
+pub(super) fn parents(git: &Git, commit: &str) -> Result<Vec<String>> {
+    let line = git.run(&[
+        "--no-replace-objects",
+        "rev-list",
+        "--parents",
+        "-n",
+        "1",
+        commit,
+    ])?;
+    let mut fields = line.split_whitespace();
+    if fields.next() != Some(commit) {
+        return fail("Invalid commit provenance.");
+    }
+    Ok(fields.map(str::to_owned).collect())
+}
+
+pub(super) fn ancestor(git: &Git, base: &str, tip: &str) -> Result<bool> {
+    git.test(&[
+        "--no-replace-objects",
+        "merge-base",
+        "--is-ancestor",
+        base,
+        tip,
+    ])
+}
+
+pub(super) fn wrapper(git: &Git, tree: &str, parent: &str) -> Result<String> {
+    let body = format!("tree {tree}\nparent {parent}\nauthor Zodchi <flow@localhost> 0 +0000\ncommitter Zodchi <flow@localhost> 0 +0000\n\nPackage landing staging\n");
+    Ok(git
+        .run_env(
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            &[],
+            Some(body.as_bytes()),
+        )?
+        .trim()
+        .to_owned())
+}
+
+pub(super) fn wrapper_with_message(
+    git: &Git,
+    tree: &str,
+    parent: &str,
+    message: &str,
+) -> Result<String> {
+    let name = git
+        .run(&["config", "--get", "user.name"])
+        .unwrap_or_default();
+    let email = git
+        .run(&["config", "--get", "user.email"])
+        .unwrap_or_default();
+    let name = if name.trim().is_empty() {
+        "Zodchi"
+    } else {
+        name.trim()
+    };
+    let email = if email.trim().is_empty() {
+        "flow@localhost"
+    } else {
+        email.trim()
+    };
+    let name_config = format!("user.name={name}");
+    let email_config = format!("user.email={email}");
+    let ident = git.run(&[
+        "-c",
+        &name_config,
+        "-c",
+        &email_config,
+        "var",
+        "GIT_COMMITTER_IDENT",
+    ])?;
+    let date = ident
+        .trim()
+        .rsplit_once("> ")
+        .map(|(_, date)| date)
+        .ok_or_else(|| GatewayError("Cannot obtain Git commit date.".into()))?;
+    let ident = format!("{name} <{email}> {date}");
+    let body =
+        format!("tree {tree}\nparent {parent}\nauthor {ident}\ncommitter {ident}\n\n{message}");
+    Ok(git
+        .run_env(
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            &[],
+            Some(body.as_bytes()),
+        )?
+        .trim()
+        .to_owned())
+}
+
+pub(super) fn landing_message(source: &Source, id: &str) -> String {
+    let summary = source.result["write"]["summary"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    let summary: String = summary.chars().take(4000).collect();
+    format!("{} (run {id})\n\n{}\n", source.args.label, summary.trim())
+}
+
+pub(super) fn commit_message(git: &Git, commit: &str) -> Result<String> {
+    let raw = git.run(&["cat-file", "commit", commit])?;
+    Ok(raw
+        .split_once("\n\n")
+        .map_or("", |(_, message)| message)
+        .to_owned())
+}
+
+pub(super) fn merge(git: &Git, base: &str, ours: &str, theirs: &str) -> Result<Option<String>> {
+    let base_arg = format!("--merge-base={base}");
+    let output = git.output(
+        &[
+            "--no-replace-objects",
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            &base_arg,
+            ours,
+            theirs,
+        ],
+        &[],
+        None,
+    )?;
+    match output.status.code() {
+        Some(1) => Ok(None),
+        Some(0) => {
+            let tree = std::str::from_utf8(&output.stdout).unwrap_or("").trim();
+            if !super::super::runner::oid(tree) || object(git, &format!("{tree}^{{tree}}"))? != tree
+            {
+                return fail("Invalid merged tree.");
+            }
+            Ok(Some(tree.to_owned()))
+        }
+        _ => fail("Cannot merge staged trees."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,6 +1137,44 @@ mod tests {
     use std::fs;
 
     const BRANCH: &str = "refs/heads/target";
+
+    #[test]
+    fn legacy_batch_wrapper_requires_original_headers_and_message() {
+        let replay = Replay::new();
+        let tree = object(&replay.git, &format!("{}^{{tree}}", replay.expect)).unwrap();
+        let trailers = replay
+            .ids
+            .iter()
+            .map(|id| format!("Zodchi-Run: {id}\n"))
+            .collect::<String>();
+        let body = format!("tree {tree}\nparent {}\nauthor Zodchi <flow@localhost> 0 +0000\ncommitter Zodchi <flow@localhost> 0 +0000\n\nLand approved packages\n\n{trailers}", replay.expect);
+        let commit = replay
+            .git
+            .run_env(
+                &["hash-object", "-t", "commit", "-w", "--stdin"],
+                &[],
+                Some(body.as_bytes()),
+            )
+            .unwrap();
+        assert!(legacy_batch_wrapper(
+            &replay.git,
+            commit.trim(),
+            &tree,
+            &replay.expect,
+            &replay.ids
+        )
+        .unwrap());
+        let mut reversed = replay.ids.clone();
+        reversed.reverse();
+        assert!(!legacy_batch_wrapper(
+            &replay.git,
+            commit.trim(),
+            &tree,
+            &replay.expect,
+            &reversed
+        )
+        .unwrap());
+    }
 
     struct Replay {
         git: Git,
@@ -942,6 +1237,7 @@ mod tests {
                 ids: &self.ids,
                 branch: BRANCH,
                 expect: &self.expect,
+                owner_accepted: false,
             };
             let mut progress = self
                 .ids

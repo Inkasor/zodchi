@@ -99,7 +99,7 @@ pub(in crate::code_package) fn proceed(
         return Err(invalid());
     }
     let event = json!({ "kind": "rerun", "step": STEP, "answerType": FAILED,
-        "ownerAnswer": "proceed", "questionSeq": waiting["seq"], "tree": waiting["tree"] });
+        "ownerAnswer": "proceed", "explanation": parsed.explanation, "questionSeq": waiting["seq"], "tree": waiting["tree"] });
     let mut result = (hooks.record_answer)(journal, reply.id, event, None)?;
     result.result["answeredQuestions"] = json!([1]);
     Ok(result)

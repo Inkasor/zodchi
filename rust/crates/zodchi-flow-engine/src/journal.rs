@@ -193,6 +193,7 @@ pub fn last_state_event(events: &[Value]) -> Option<&Value> {
         .find(|event| match event["kind"].as_str() {
             Some(
                 "owner clarification"
+                | "accounting"
                 | "cleanup"
                 | "cancel requested"
                 | "remarks attached"
@@ -237,6 +238,16 @@ mod thread_state_tests {
             assert_eq!(last, &state);
             assert_eq!(status_outcome(last, finished, false, false), expected);
         }
+    }
+
+    #[test]
+    fn accounting_does_not_change_the_last_state() {
+        let state = json!({"kind": "waiting", "step": "verify"});
+        let events = vec![
+            state.clone(),
+            json!({"kind": "accounting", "action": "round"}),
+        ];
+        assert_eq!(last_state_event(&events), Some(&state));
     }
 }
 

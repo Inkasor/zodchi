@@ -8,7 +8,7 @@ use zodchi_flow::journal::Journal;
 const TARGET: &str = "refs/heads/release";
 const POLICY: &str = ".zodchi/verify.json";
 const USAGE: &str =
-    "Usage: zodchi flow land-package <run-id> --onto <branch-ref> --expect <full-oid>";
+    "Usage: zodchi flow land-package <run-id> --onto <branch-ref> --expect <full-oid> [--owner-accepted]";
 const OBSERVE: &str = concat!(
     r#"test "$(cat code.txt)" = candidate"#,
     r#" && test "$(cat red.txt)" = frozen"#,
@@ -24,6 +24,49 @@ const INTERRUPTED_WORKTREE: &str = concat!(
 
 fn policy_path(repo: &Path) -> std::path::PathBuf {
     repo.join(".zodchi").join("verify.json")
+}
+
+#[test]
+fn branch_review_preserves_stop_explanation_in_journal() {
+    let fixture = crate::review_screening_gate::Fixture::new();
+    let id = fixture.start();
+    assert!(fixture
+        .events(&id)
+        .iter()
+        .any(|event| event["kind"] == "waiting" && event["step"] == "review privacy"));
+    fixture.answer(&id, "stop\nNeed another review.", true);
+    let event = fixture
+        .events(&id)
+        .into_iter()
+        .find(|event| event["ownerAnswer"] == "stop")
+        .unwrap();
+    assert_eq!(event["explanation"], "Need another review.");
+}
+
+#[test]
+fn status_command_keeps_redirected_and_explicit_json_equivalent() {
+    let f = Fixture::new();
+    let (mut journal, _) = f.journal();
+    let _lock = journal.lock().unwrap();
+    journal.load().unwrap();
+    journal.append(json!({"kind":"accounting", "action":"round", "step":"verify", "attempt":1,
+        "cpuMs":2500, "writeBytes":2097152,
+        "largest":{"step":"verify", "commandIndex":1, "command":"cargo check", "writeBytes":2097152}})).unwrap();
+    drop(_lock);
+    let plain = f
+        .scenario
+        .invoke(&["flow", "status", &f.id])
+        .expect_code(0)
+        .json();
+    let explicit = f
+        .scenario
+        .invoke(&["flow", "status", &f.id, "--json"])
+        .expect_code(0)
+        .json();
+    assert_eq!(plain["accounting"], explicit["accounting"]);
+    assert_eq!(plain["accounting"]["cpuMs"], 2500);
+    assert_eq!(plain["accounting"]["writeBytes"], 2097152);
+    assert_eq!(plain["accounting"]["largest"]["command"], "cargo check");
 }
 
 fn policy() -> Value {
@@ -87,6 +130,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_owner_acceptance(false)
+    }
+
+    fn with_owner_acceptance(owner_acceptance: bool) -> Self {
         let scenario = Scenario::copy_from(
             Template::prepared("approved-package-landing", build),
             "Change code.txt. Keep the tests and policy unchanged.",
@@ -109,7 +156,7 @@ impl Fixture {
 
         scenario.git(&["switch", "prepared"]);
         scenario.writer("write", "candidate\n");
-        scenario.review(1, true);
+        scenario.review(1, !owner_acceptance);
         let model = |name| json!({"provider": "codex", "model": name, "effort": "medium"});
         let result = scenario
             .start(
@@ -121,14 +168,38 @@ impl Fixture {
                     "files": ["code.txt"],
                     "mode": "agent",
                     "isolated": true,
+                    "rounds": 1,
                     "models": {
                         "writer": {"candidates": [model("fake-writer")]},
                         "reviewer": {"candidates": [model("fake-reviewer")]}
                     }
                 }),
             )
-            .expect_code(0)
+            .expect_code(if owner_acceptance { 2 } else { 0 })
             .json();
+        let result = if owner_acceptance {
+            let id = result["runId"].as_str().unwrap();
+            scenario
+                .reply(id, "expert\nmodle: codex example medium")
+                .expect_code(1);
+            assert!(!scenario
+                .events(id)
+                .iter()
+                .any(|event| event["answerType"] == "review round limit"));
+            scenario
+                .reply(id, "accept\nReviewed the remaining finding.")
+                .expect_code(1);
+            scenario.reply(id, "accept").expect_code(0);
+            let event = scenario
+                .events(id)
+                .into_iter()
+                .find(|event| event["answerType"] == "review round limit")
+                .unwrap();
+            assert_eq!(event["explanation"], "");
+            scenario.resume(id).expect_code(0).json()
+        } else {
+            result
+        };
         assert_eq!(result["approved"], true);
         assert!(result["candidate"]["commit"].is_string());
         let id = result["runId"].as_str().unwrap().into();
@@ -149,6 +220,22 @@ impl Fixture {
                 TARGET,
                 "--expect",
                 &self.expect,
+            ])
+            .expect_code(code)
+            .json()
+    }
+
+    fn land_owner_accepted(&self, code: i32) -> Value {
+        self.scenario
+            .invoke(&[
+                "flow",
+                "land-package",
+                &self.id,
+                "--onto",
+                TARGET,
+                "--expect",
+                &self.expect,
+                "--owner-accepted",
             ])
             .expect_code(code)
             .json()
@@ -597,7 +684,7 @@ fn unfinished_unapproved_missing_base_and_drifted_run_policy_stop_before_checks(
         .position(|row| row["kind"] == "finished")
         .unwrap();
     f.replace_events(&rows[..before_finished]);
-    f.refuse("land-package: source not approved");
+    f.refuse("land-package: source has no approved finished event");
     f.replace_events(&rows);
 
     let (journal, run) = f.journal();
@@ -606,7 +693,7 @@ fn unfinished_unapproved_missing_base_and_drifted_run_policy_stop_before_checks(
     unapproved["approved"] = json!(false);
     unapproved["ownerDecision"] = json!("accept");
     f.write_journal("result.json", &unapproved);
-    f.refuse("land-package: source not approved");
+    f.refuse("land-package: source result is not approved");
     f.write_journal("result.json", &approved);
 
     let mut future = run.clone();
@@ -625,6 +712,52 @@ fn unfinished_unapproved_missing_base_and_drifted_run_policy_stop_before_checks(
     f.write_journal("run.json", &drifted);
     f.refuse("land-package: policy drift");
     assert_eq!(f.starts(), 0);
+}
+
+#[test]
+fn owner_accepted_requires_explicit_flag() {
+    let f = Fixture::with_owner_acceptance(true);
+    f.refuse("land-package: owner accepted the run with 1 open findings; use --owner-accepted to land it");
+    f.assert_landed(&f.land_owner_accepted(0));
+}
+
+#[test]
+fn published_commit_uses_repository_identity_and_package_summary() {
+    let f = Fixture::new();
+    f.scenario.git(&["config", "user.name", "Landing Author"]);
+    let email = ["landing", "example.test"].join("@");
+    f.scenario.git(&["config", "user.email", &email]);
+    let (journal, _) = f.journal();
+    let result = journal.read_value("result.json").unwrap();
+    let landed = f.land(0);
+    let commit = landed["commit"].as_str().unwrap();
+    assert_eq!(
+        f.scenario
+            .git(&["show", "-s", "--format=%an <%ae>", commit]),
+        format!("Landing Author <{}>", email)
+    );
+    assert_eq!(
+        f.scenario
+            .git(&["show", "-s", "--format=%cn <%ce>", commit]),
+        format!("Landing Author <{}>", email)
+    );
+    assert!(
+        f.scenario
+            .git(&["show", "-s", "--format=%at", commit])
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        f.scenario.git(&["show", "-s", "--format=%s", commit]),
+        format!("approved-package-landing (run {})", f.id)
+    );
+    let body = f.scenario.git(&["show", "-s", "--format=%b", commit]);
+    let summary = result["write"]["summary"].as_str().unwrap().trim();
+    assert_eq!(
+        body.trim(),
+        summary.chars().take(4000).collect::<String>().trim()
+    );
 }
 
 #[test]
@@ -705,6 +838,7 @@ fn land_package_is_a_control_command_with_its_own_help_and_strict_arguments() {
     for flag in [
         json!({"name": "--onto", "valueKind": "branch-ref"}),
         json!({"name": "--expect", "valueKind": "full-oid"}),
+        json!({"name": "--owner-accepted", "valueKind": "boolean"}),
     ] {
         assert!(command["flags"].as_array().unwrap().contains(&flag));
     }

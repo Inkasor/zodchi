@@ -19,14 +19,14 @@ fn checkout() -> &'static Path {
         .unwrap()
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     root: PathBuf,
     repo: PathBuf,
     base: String,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let root = checks::temp_dir("test", "branch-privacy").unwrap();
         for dir in ["repo", "home", "zodchi", "codex/fake-flow", "slot"] {
             fs::create_dir_all(root.join(dir)).unwrap();
@@ -132,7 +132,7 @@ impl Fixture {
         serde_json::from_str(&stdout).unwrap_or(Value::Null)
     }
 
-    fn start(&self) -> String {
+    pub(crate) fn start(&self) -> String {
         let args = self.write(
             "args.json",
             &json!({"repo": self.repo, "base": self.base,
@@ -144,7 +144,7 @@ impl Fixture {
         run["runId"].as_str().unwrap().to_owned()
     }
 
-    fn events(&self, id: &str) -> Vec<Value> {
+    pub(crate) fn events(&self, id: &str) -> Vec<Value> {
         let text =
             fs::read_to_string(self.root.join(format!("zodchi/flows/{id}/events.jsonl"))).unwrap();
         assert!(!text.contains(FIRST) && !text.contains(SECOND));
@@ -166,7 +166,7 @@ impl Fixture {
             .clone()
     }
 
-    fn answer(&self, id: &str, text: &str, success: bool) {
+    pub(crate) fn answer(&self, id: &str, text: &str, success: bool) {
         let file = self.write("answer.txt", text);
         self.flow(&["reply", id, "--file", file.to_str().unwrap()], success);
     }
@@ -204,7 +204,7 @@ fn branch_privacy_answers_are_bound_replayed_and_never_journal_line_text() {
         &format!("allow\n{}", Fixture::line(&other[0])),
         false,
     );
-    fixture.answer(&first_run, "stop\nextra: value", false);
+    fixture.answer(&first_run, "stop extra", false);
     fixture.answer(&first_run, "allow\nline: source.txt:2:wrong\0", false);
     let invalid = fixture.root.join("invalid.txt");
     fs::write(&invalid, [0xff]).unwrap();
@@ -246,11 +246,15 @@ fn branch_privacy_answers_are_bound_replayed_and_never_journal_line_text() {
         turns
     );
 
-    fixture.answer(&other_run, "stop", true);
+    let explanation = "Reason: keep the listed lines out of this review.";
+    fixture.answer(&other_run, &format!("stop\n{explanation}"), true);
     let stopped = fixture.flow(&["branch-review", "--resume", &other_run], false);
     assert_eq!(stopped["stoppedAt"], "privacy screening");
     assert_eq!(stopped["privacyLocations"].as_array().unwrap().len(), 2);
     let stopped_events = fixture.events(&other_run);
+    assert!(stopped_events
+        .iter()
+        .any(|event| event["ownerAnswer"] == "stop" && event["explanation"] == explanation));
     assert!(!stopped_events
         .iter()
         .any(|event| event["kind"] == "finished"));

@@ -12,6 +12,7 @@ pub struct CandidateCheckLane {
     slot: CheckSlot,
     bound: ProjectPaths,
     prefix_workspace_id: Option<String>,
+    prefix_steps: Vec<String>,
 }
 
 impl CheckBatch<'_> {
@@ -53,6 +54,20 @@ impl CheckBatch<'_> {
             ));
         }
         paths.bind_slot(&slot, None)?;
+        let prefix_steps = [
+            format!("format candidate for {}", self.step),
+            format!("metadata for {}", self.step),
+        ]
+        .into_iter()
+        .filter(|step| {
+            journal.events().iter().any(|row| {
+                row["kind"] == "check ended"
+                    && row["step"] == *step
+                    && row["attempt"] == self.attempt
+                    && row["result"].is_object()
+            })
+        })
+        .collect();
         Ok(Ok(CandidateCheckLane {
             slot,
             bound: ProjectPaths {
@@ -61,6 +76,7 @@ impl CheckBatch<'_> {
                 repository: paths.repository.clone(),
             },
             prefix_workspace_id: None,
+            prefix_steps,
         }))
     }
 
@@ -129,6 +145,7 @@ impl CheckBatch<'_> {
         };
         let log = command_log(self.logs, "project.formatter", 1);
         let mut event = json!({ "step": child_step, "round": self.round, "attempt": self.attempt, "tree": self.tree, "commandIndex": 1 });
+        accounting::reset();
         let outcome = super::super::runner::run_one(
             &find_bash(),
             &formatter.cmd,
@@ -155,6 +172,10 @@ impl CheckBatch<'_> {
         event["pid"] = json!(pid);
         event["result"] = result.clone();
         lane.slot.record_end(journal, event)?;
+        accounting::command(journal, child_step, self.attempt, 1, accounting::take())?;
+        if !lane.prefix_steps.iter().any(|step| step == child_step) {
+            lane.prefix_steps.push(child_step.to_owned());
+        }
         Ok(result)
     }
 
@@ -346,6 +367,13 @@ impl CheckBatch<'_> {
         }
         RoundTemp::reconcile(&checkout, journal, self.step, self.attempt);
         lane.slot.annotate_damage(&mut evidence);
+        accounting::round_with_prefix(
+            journal,
+            self.step,
+            self.attempt,
+            &evidence,
+            &lane.prefix_steps,
+        )?;
         lane.slot.release_and_sweep_selected(journal, paths, None);
         Ok((CheckOutcome::Finished { checkout, evidence }, Some(places)))
     }
@@ -453,6 +481,7 @@ impl CheckBatch<'_> {
             return fail("tests-first: preparation outcome unknown");
         }
         if result.is_ok() {
+            accounting::round(journal, self.step, self.attempt, &evidence)?;
             // Capture decides success, including a tests-first command expected to fail.
             // Leave its sources in place so the next checkout fences every restoration.
             if let Err(error) = bound.settle_round(&workspace, cargo.as_ref()) {
@@ -1145,6 +1174,7 @@ impl CheckBatch<'_> {
         if retry.is_none() {
             slot.annotate_damage(&mut evidence);
         }
+        accounting::round(journal, self.step, self.attempt, &evidence)?;
         if pending || retry.is_some() || policy.is_some() {
             slot.release_and_sweep_selected(
                 journal,

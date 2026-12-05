@@ -548,17 +548,17 @@ fn wave(args: &[String]) -> Result<Exit> {
 
 /// Return a structured result, including for commands that default to text in the terminal.
 pub fn cli(args: &[String]) -> Result<Exit> {
-    dispatch(args, None)
+    dispatch(args, None, false)
 }
 
 /// Dispatch for the terminal, which can print a requested text form in place of JSON.
 pub fn terminal_cli(args: &[String]) -> Result<(Exit, Option<String>)> {
     let mut text = None;
-    let exit = dispatch(args, Some(&mut text))?;
+    let exit = dispatch(args, Some(&mut text), io::stdout().is_terminal())?;
     Ok((exit, text))
 }
 
-fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> {
+fn dispatch(args: &[String], text: Option<&mut Option<String>>, interactive: bool) -> Result<Exit> {
     let Some(name) = args.first() else {
         return fail(USAGE);
     };
@@ -657,7 +657,22 @@ fn dispatch(args: &[String], text: Option<&mut Option<String>>) -> Result<Exit> 
                 result: catalog::project(std::path::Path::new(root), compiled_catalog)?,
             });
         }
-        [command, id] if command == "status" => return control::status(id),
+        [command, id] if command == "status" => {
+            let exit = control::status(id)?;
+            if let Some(text) = text.filter(|_| interactive) {
+                let mut rendered = serde_json::to_string_pretty(&exit.result)
+                    .map_err(|error| GatewayError(error.to_string()))?;
+                if let Some(line) = runs::accounting_line(&exit.result) {
+                    rendered.push('\n');
+                    rendered.push_str(&line);
+                }
+                *text = Some(rendered);
+            }
+            return Ok(exit);
+        }
+        [command, id, flag] if command == "status" && flag == "--json" => {
+            return control::status(id)
+        }
         [command, id, flag] if command == "status" && flag == "--operator" => {
             let (exit, rendered) = runs::operator_status(id)?;
             if let Some(text) = text {
