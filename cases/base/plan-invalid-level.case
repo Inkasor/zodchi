@@ -1,0 +1,5 @@
+args: plan work-ing missing
+file: @expect=
+exit: 2
+stdout:
+stderr: z3: plan: invalid level\n

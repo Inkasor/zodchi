@@ -1,0 +1,5 @@
+args: resume 1
+file: @fault=open
+exit: 2
+stdout:
+stderr: z3: journal: storage error\n

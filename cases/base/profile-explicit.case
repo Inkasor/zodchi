@@ -1,0 +1,5 @@
+args: profile table use_openai
+file: table=default anthropic\nopenai plan sol high\nopenai write terra medium\nopenai project luna low\nopenai web luna medium\nanthropic plan opus high\nanthropic write sonnet medium\nanthropic project haiku low\nanthropic web sonnet medium\n
+exit: 0
+stdout: p1_sol_high_terra_medium_luna_low_luna_medium\n
+stderr:

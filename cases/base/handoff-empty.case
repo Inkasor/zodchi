@@ -1,0 +1,5 @@
+args: handoff
+file: @expect=O
+exit: 0
+stdout: zodchi 1.0.12\ncapabilities index\nNo runs.\n
+stderr:

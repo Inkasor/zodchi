@@ -1,70 +1,176 @@
-# Install and connect Zodchi
+# Установка Зодчего 1.0.12
 
-[Русский](install.ru.md) · [Project home](https://github.com/Inkasor/zodchi)
+## macOS
 
-Send this request to your agent along with the repository link.
+На [странице версии](https://github.com/Inkasor/zodchi/releases/tag/v1.0.12) выберите `zodchi-1.0.12-macos-arm64.pkg` для Apple Silicon или `zodchi-1.0.12-macos-x64.pkg` для Intel. Тип процессора указан в меню Apple → «Об этом Mac». Скачайте также одноимённый файл с окончанием `.sha256`. Из папки загрузки выполните `shasum -a 256 -c zodchi-1.0.12-macos-arm64.pkg.sha256` (на Intel замените arm64 на x64).
 
-> Install and connect Zodchi on this computer. Follow the installation guide and verify the CLI and the plugins for the clients installed here.
+Откройте PKG через Finder и пройдите шаги установщика. Пакет не подписан Developer ID и не прошёл нотариализацию Apple. Если macOS блокирует запуск, не отключайте защиту. Программа устанавливается в `/usr/local/lib/zodchi`, команда — в `/usr/local/bin/zodchi`. Нужны права администратора. Проверка после установки — `zodchi --version`, затем `zodchi demo` с Git и Node.js 24 или новее. Из каталога своего проекта выполните `zodchi onboard`.
 
-The release includes the Rust CLI, workflow catalog, model roles and a shared plugin for Codex and Claude Code. Run the setup on the computer where you use those clients.
+## Linux x64
 
-## Install a release
+Скачайте `zodchi-1.0.12-linux-x64.tar.gz` и соответствующий файл суммы из того же выпуска. Проверьте `sha256sum -c zodchi-1.0.12-linux-x64.tar.gz.sha256`. Распакуйте архив в пустой каталог и выполните из него `./bin/zodchi --version` и `./bin/zodchi demo` (Git и Node.js 24+).
 
-1. Download the executable and archive for your system from [the latest stable release](https://github.com/Inkasor/zodchi/releases/latest). Check the SHA-256 of both files against the digests shown by GitHub.
+На macOS и Linux для подключения агента можно указать локальный marketplace из каталога `lib/zodchi` внутри установки. Плагин и обновления устанавливаются отдельно. Следующие команды PowerShell относятся к Windows.
 
-   | System | Executable | Archive |
-   | --- | --- | --- |
-   | Windows x64 | `zodchi-win32-x64.exe` | `zodchi-win32-x64.bundle.json.gz` |
-   | Linux x64 | `zodchi-linux-x64` | `zodchi-linux-x64.bundle.json.gz` |
-   | macOS Apple Silicon | `zodchi-darwin-arm64` | `zodchi-darwin-arm64.bundle.json.gz` |
-   | macOS Intel | `zodchi-darwin-x64` | `zodchi-darwin-x64.bundle.json.gz` |
+## Windows x64
 
-2. Run the downloaded executable with `release install`. Pass the archive's published digest without the `sha256:` prefix. Include the client names you want to connect. Omit `--clients` for CLI-only use.
+Репозиторий находится по адресу https://github.com/Inkasor/zodchi. Инструкция подходит пользователю и ИИ-агенту. Права администратора не нужны, запускай обычный PowerShell.
 
-   Run this in PowerShell on Windows.
+## Перед запуском
 
-   ```powershell
-   $archiveSha256 = '<published archive SHA-256>'
-   .\zodchi-win32-x64.exe release install --archive .\zodchi-win32-x64.bundle.json.gz --sha256 $archiveSha256 --clients 'codex,claude'
-   ```
+Если владелец просит установить для текущего клиента, выбери его. Уточни выбор только при неоднозначности.
 
-   For Linux x64, use these filenames.
+- `codex` или `claude` проверяет программы и подключает плагин. Нужны установленный клиент и Node.js 24 или новее.
+- `cli` только распаковывает и проверяет программы.
 
-   ```sh
-   archive_sha256='<published archive SHA-256>'
-   chmod +x ./zodchi-linux-x64
-   ./zodchi-linux-x64 release install --archive ./zodchi-linux-x64.bundle.json.gz --sha256 "$archive_sha256" --clients codex,claude
-   ```
+## Скачать и прочитать
 
-   On macOS use the corresponding executable and archive names. For a source build or a system outside the table, see [Build from source](install-from-source.md).
+```powershell
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path $env:TEMP "zodchi-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Path $dir | Out-Null
+$script = Join-Path $dir 'install.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Inkasor/zodchi/v1.0.12/scripts/install.ps1' -OutFile $script
+Get-Content -LiteralPath $script -Raw -Encoding UTF8
+```
 
-3. Add the directory of the returned `launcher` to your user PATH. It defaults to `~/.zodchi/bin` and follows `ZODCHI_HOME` if set. Run `zodchi release current` and `zodchi flow list`. Configure provider sign-in and roles as needed. [Model roles](model-roles.md) · [Claude executor](flow-claude.md)
+Прочитай весь файл. Агент объясняет владельцу, что скрипт скачивает архив, записывает файлы в `%LOCALAPPDATA%\Zodchi`, запускает проверки, по умолчанию добавляет проверку обновлений в планировщик Windows и для `codex` или `claude` меняет настройки плагинов. Прямая просьба установить и подключить плагин уже даёт это разрешение.
 
-## Git version
+## Установить
 
-Zodchi needs Git 2.39 or newer on PATH on every system. A launch checks the version and stops with a plain message when Git is older.
+В той же сессии PowerShell выполни строку для выбранного клиента. Для Claude Code замени codex на claude, для одних программ укажи cli.
 
-## Windows prerequisites
+```powershell
+& $script -Client codex
+```
 
-Flow uses Git Bash for project checks. When building or checking Zodchi with Rust's
-`x86_64-pc-windows-gnu` toolchain, add the folder containing GNU Binutils' `dlltool.exe` and `as.exe` to
-the PATH that launches Zodchi. Alternatively, select the `x86_64-pc-windows-msvc` toolchain with its
-MSVC build tools. The packaged CLI can run project checks once their declared tools are on PATH.
+## Из скачанных файлов
 
-## Load the plugin in your client
+Скачай в одну папку [ZIP](https://github.com/Inkasor/zodchi/releases/download/v1.0.12/zodchi-1.0.12-windows-x64.zip) и [SHA-256](https://github.com/Inkasor/zodchi/releases/download/v1.0.12/zodchi-1.0.12-windows-x64.zip.sha256), сохранив их имена. Скрипт получи и прочитай, как описано выше. Замени путь и клиент на свои.
 
-- Claude Code can load it in the open chat with `/reload-plugins`. [Claude Code commands](https://code.claude.com/docs/en/commands)
-- In Codex, start a new chat in the same project to load the plugin's skills. Restart the desktop app if its terminal still has its previous PATH. [Codex plugins](https://learn.chatgpt.com/docs/plugins)
+```powershell
+& $script -Client cli -Archive '.\zodchi-1.0.12-windows-x64.zip'
+```
 
-Use `zodchi flow status <run-id>` from either client to inspect an existing run. Resume it with the same run ID. The journal is shared locally.
+## Проверить
 
-## Steps for an agent
+Успешный запуск выводит строку `Verified` с полным путём к `zodchi.exe`. Установщик не меняет `PATH`, для следующих запусков используй стабильную команду `& "$env:LOCALAPPDATA\Zodchi\zodchi.ps1" version`.
 
-1. Check the local OS, architecture, installed `codex` and `claude` commands and any existing Zodchi setup. For a working managed installation, verify the active build and use the [update procedure](flow.md#client-packages). Follow the install steps below for a fresh setup.
-2. Read the latest release metadata and select the two assets named in the platform table. Download each `browser_download_url` from this repository and compare its bytes with the matching published `digest`. Run the executable after both checks pass. [Release metadata](https://api.github.com/repos/Inkasor/zodchi/releases/latest) · [GitHub release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)
-3. Execute `release install` with the verified archive digest and only the installed clients requested by the user. Add the reported launcher directory to the user's PATH and preserve the current PATH entries.
-4. Verify the CLI with `zodchi release current` and `zodchi flow list`. Use the reported absolute launcher path if the current chat still has its startup environment. Confirm `zodchi@zodchi-local` with `codex plugin list --json` or `claude plugin list --json` for each connected client. Report the version, launcher path, connected clients and how to load the skills in the chat. Use the client's sign-in for any account step that needs the user.
+Для `codex` или `claude` открой новый чат и попроси вызвать `zodchi-brief` для выбранного проекта. Статус `local adapter unavailable` ожидаем без локального адаптера.
 
-## Startup build note
+Сразу проверь [одну задачу владельца](try.md), если есть подходящие входные данные. Для разовой сводки без перезапуска клиента используй [инструкцию агента](for-agents.md#необязательный-навык-для-codex-и-claude-code) из каталога установки. Различай проверку комплекта и результат в проекте. Установка не разрешает запуск платных работ или изменение проекта.
 
-The shared plugin installs a `SessionStart` hook matching `startup`. It runs `zodchi release notes --hook` from PATH with a short timeout and provides a brief public build note. Client hook trust and approval follow the normal Codex or Claude Code settings. Run `zodchi release notes` for JSON, or `zodchi release current` for the selected build details.
+## Проверка и установка инструментов
+
+Команды этого раздела требуют обёртку `zodchi.ps1` с поддержкой инструментов. Их наличие в релизе 1.0.12 эта инструкция не подтверждает. Команда `doctor` из установленной обёртки требует Node.js 24, он нужен и для режима `project`.
+
+Примеры выполняют из корня доверенной чистой копии репозитория Зодчего.
+
+```powershell
+$zodchi = "$env:LOCALAPPDATA\Zodchi\zodchi.ps1"
+& $zodchi doctor core
+& $zodchi doctor profile config/engine.json
+& $zodchi doctor profile config/project-tools.json
+& $zodchi doctor profile config/gateway.json --provider claude
+```
+
+`doctor` только проверяет инструменты. `project check` выполняет проверки профиля с правами текущего пользователя, поэтому сначала прочитайте профиль.
+
+```powershell
+$env:Z3_TRUSTED_ROOT = (Get-Location).Path
+& $zodchi project check config/gateway.json
+```
+
+Слоты и состояния описаны [в инструкции по проверке](verify.md#инструменты-и-слоты).
+
+### Инструменты игрового проекта
+
+```powershell
+& $zodchi doctor game
+```
+
+`doctor game` только читает и проверяет инструменты игрового проекта. Файлы проекта он не меняет и инструменты не устанавливает. Результат не подтверждает работоспособность или качество игры.
+
+[Из какого каталога запускать команду для игрового проекта, здесь пока не описано.]
+
+### Явные пути
+
+`doctor` поддерживает переменные `ZODCHI_CLAUDE_BIN` и `ZODCHI_CODEX_BIN` с путями к `claude` и `codex`. В `ZODCHI_TOOL_ESLINT` задают абсолютный путь к `eslint/bin/eslint.js`, в `ZODCHI_TOOL_BSL_LANGUAGE_SERVER` задают абсолютный путь к нативному исполняемому файлу BSL Language Server. Указывайте только файлы, происхождение которых проверили. Файлы `.cmd` не подходят. JavaScript-инструменты запускаются через Node.js по известному входному файлу пакета npm.
+
+Примеры ниже задают переменные только для текущей сессии PowerShell. Каждую команду с `Read-Host` выполняйте отдельно.
+
+```powershell
+$env:ZODCHI_TOOL_ESLINT = Read-Host 'Абсолютный путь к eslint/bin/eslint.js'
+```
+
+```powershell
+$env:ZODCHI_TOOL_BSL_LANGUAGE_SERVER = Read-Host 'Абсолютный путь к BSL Language Server'
+```
+
+```powershell
+& $zodchi doctor js
+& $zodchi doctor bsl
+```
+
+### Установка
+
+Устанавливается только один указанный инструмент из встроенного каталога. Сначала посмотрите план.
+
+```powershell
+& $zodchi install-tool rustfmt
+```
+
+`planned` означает, что команда показана, но не выполнена, а `ready` означает, что инструмент уже готов. Если вы согласны с командой, повторите запрос с `--yes`.
+
+```powershell
+& $zodchi install-tool rustfmt --yes
+```
+
+`installed` сообщает о выполненной установке. Для `rustfmt` нужен `rustup`. Инструменты без команды установки в каталоге ставят вручную по подсказке `doctor`. Без вашей команды с `--yes` Зодчий ничего не устанавливает и сам не повышает права. Установленный инструмент не добавляется в профиль автоматически.
+
+В исходной копии те же проверки и установка доступны через `node scripts/tools.mjs`, где вместо `install-tool` используется `install`.
+
+## Повторный запуск и ошибки
+
+Повтори ту же команду. Без `-Archive` файлы релиза скачиваются снова. Существующая установка сверяется с архивом и при различиях не перезаписывается.
+
+- Если релиз или файл недоступен, остановись и сообщи владельцу. Другую версию не подставляй.
+- Если политика PowerShell запрещает запуск, не меняй её. Сверь SHA-256 архива командой `Get-FileHash` с опубликованной суммой, распакуй в новый постоянный каталог и используй [ручную настройку](for-agents.md#необязательный-навык-для-codex-и-claude-code). При несовпадении суммы остановись.
+- Если `zodchi-local` указывает на другой каталог, скрипт остановится. Решение об изменении принимает владелец.
+- При другой ошибке передай владельцу её текст.
+
+## Ограничения
+
+Установщик PowerShell предназначен для Windows x64. SHA-256 проверяет соответствие архива файлу суммы, но не подтверждает авторство. Для project run команда zodchi.ps1 находит установленный шлюз автоматически. Доступ к выбранному провайдеру настраивается отдельно. Перед внедрением выполните [проверку gateway](verify.md#проверка-gateway-перед-внедрением).
+
+## Автоматическое обновление
+
+Обновление включено по умолчанию. Задача планировщика Windows запускается при входе в систему и ежедневно в 12:00. Если на GitHub вышел новый стабильный релиз, `update.ps1` скачивает его, проверяет SHA-256 и работу программ, затем переключает версию CLI и шлюза через `current.json`. Старые версии остаются. Открытые процессы продолжают работу на прежней версии. Новый запуск через zodchi.ps1 выбирает активную версию. Сам навык и сценарий обновления остаются от исходной установки. Для изменений в плагине может понадобиться отдельная установка и новая сессия клиента. Регистрацию плагина в Codex и Claude обновление не меняет.
+
+Параметр `-NoAutoUpdate` пропускает создание задачи при установке. Уже существующую задачу он не отключает. Если установщик предупредил об ошибке планирования, проверьте задачу.
+
+Проверка версии и последнего запуска (`LastTaskResult`, равный `0`, означает успешное завершение)
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'Zodchi'
+$v = (Get-Content "$root\current.json" -Raw | ConvertFrom-Json).version
+& "$root\$v\bin\zodchi.exe" version
+& "$root\$v\bin\zodchi-gateway.exe" --version
+$id = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Get-ScheduledTask -TaskName "Zodchi Update $id"
+Get-ScheduledTaskInfo -TaskName "Zodchi Update $id"
+```
+
+Отключение
+
+```powershell
+& "$root\1.0.12\scripts\schedule.ps1" -InstallRoot $root -Disable
+```
+
+Включение
+
+```powershell
+& "$root\1.0.12\scripts\schedule.ps1" -InstallRoot $root
+```
+
+Если выбрана другая папка установки, укажите её в `$root`.

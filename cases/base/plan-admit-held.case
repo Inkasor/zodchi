@@ -1,0 +1,5 @@
+args: resume 1
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 235:4768720914547403302:+%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%case shown cases/base/y-1.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%case held cases/base/z_2.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%declare 57 6 13\n%%notes\nNotes.\n:3498751616861889417:235\n
+exit: 0
+stdout: plan: admitted; 3 cases, 1 held; exe_growth_bytes=57 hot_check_added_ms=6 changed_lines=13; next: prove-cases-fail\n
+stderr:

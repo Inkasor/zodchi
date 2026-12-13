@@ -1,0 +1,4 @@
+args: capabilities verify
+exit: 0
+stdout: {"local":["node","scripts/gate.mjs","verify"],"release":["pwsh","-File","scripts/verify.ps1"],"needsTrustedCheckout":true,"modelCalls":0}\n
+stderr:

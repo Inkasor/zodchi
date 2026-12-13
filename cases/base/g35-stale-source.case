@@ -1,0 +1,15 @@
+args: resume last
+file: goal=Stage
+file: z3-write.txt=a
+file: a=old
+file: @snapshot=
+file: @in-place=
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @model=+%%edits\n%%edit a\n%%find\n|old\n%%replace\n|new\n%%done
+file: @disk/z3-gate.txt=format	fmt	{changed}\ncheck	check\nwrites
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @disk/a=old\r\n
+file: @snapshot-trace=Op
+exit: 2
+stdout:
+stderr: z3: gate: cannot prepare trial: base drift: a; next: gate\n

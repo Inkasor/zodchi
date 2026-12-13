@@ -1,0 +1,4 @@
+args: capabilities events
+exit: 0
+stdout: {"cursor":["cursor"],"changes":["since","N"],"lookup":["run-status","N"],"unit":"run","readOnly":true}\n
+stderr:

@@ -1,0 +1,16 @@
+args: resume 1
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 101:15922245033924745168:+%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%declare 0 0 1\n%%notes\n:9745364021497598631:101\nZ1 1 D 9745364021497598631 73:14914456734379939434:+1 cases, 0 held; exe_growth_bytes=0 hot_check_added_ms=0 changed_lines=1:909300849640018050:73\n
+file: @trial-declared=cases\n
+file: z3-cases.txt=cases	target/debug/z3-cases	{cases}	target/debug/zodchi.exe
+file: @trial-bodies=cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n
+file: @wire=target/debug/z3-cases\ntrial-folder\ntarget/debug/zodchi.exe
+file: @process=1
+file: @out=case x failed 8\ndetail failure\\nnext\n{"cases":1,"failed":1,"starts":0,"elapsed_us":4}\n
+file: @trial-clear=1
+file: @fault=ORTSW
+file: @then=2:resume 1
+file: @expect=ORTSWOCR
+file: @trial-v=Z1 1 V 909300849640018050 7:2978468777965634560:+proved:16987696970214530296:7\n
+exit: 2
+stdout:
+stderr: z3: journal: storage error\nz3: writer: cannot read z3-write.txt\n

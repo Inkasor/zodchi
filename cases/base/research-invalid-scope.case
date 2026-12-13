@@ -1,0 +1,5 @@
+args: research local person working q
+file: q=Where is entry defined?\n
+exit: 2
+stdout:
+stderr: z3: research: invalid scope (use project, web or both)\n

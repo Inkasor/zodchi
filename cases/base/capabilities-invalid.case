@@ -1,0 +1,4 @@
+args: capabilities xml
+exit: 2
+stdout:
+stderr: z3: expected capabilities [json]\n

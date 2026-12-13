@@ -1,0 +1,13 @@
+args: resume last
+file: goal=Snapshot
+file: z3-write.txt=a
+file: a=old
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @model=+%%edits\n%%edit a\n%%find\n|old\n%%replace\n|new\n%%done
+file: @disk/z3-gate.txt=format	fmt	{changed}\ncheck	check\nwrites	SUITE/base/x.case
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @snapshot=
+file: @snapshot-trace=Oprr
+exit: 2
+stdout:
+stderr: z3: gate: cannot prepare trial: overlapping snapshot paths; next: gate\n

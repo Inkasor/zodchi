@@ -1,0 +1,5 @@
+args: asset-lod pairs
+file: pairs=town 7 7\nwatch 10 11\n
+exit: 1
+stdout: town fail\nwatch fail\n
+stderr:

@@ -1,0 +1,16 @@
+args: research web planner working q
+file: q=What is UTF-8?
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: planner\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nWhat is UTF-8?
+file: @inputs=z3-local-7248688271513036723
+file: @wire=custom gateway.exe\nrun\n--context\nproject space\n--key\nz3-local-7248688271513036723\n--role\nhome space/z3-local-7248688271513036723.json\n--model\ngpt-6-luna\n--effort\nmedium\n--prompt\nhome space/.z3-local-7248688271513036723.prompt\n--answer\n--wait-sec\n30
+file: @program=custom gateway.exe
+file: @process=3
+file: @out={"state":"running"}
+file: @then=2:resume last
+file: @then-question=changed
+file: @then-process=2
+file: @then-err=zodchi: failed: quota exhausted\n
+file: @expect=OWRWWMpdSOMpdSDPW:Z1 1 B 0 21:3893152849576898032:web planner working q:7360597807020646980:21\nZ1 1 Q 7360597807020646980 15:7346197149055368353:+What is UTF-8?:17649792404588020070:15\nZ1 1 I 17649792404588020070 515:10747698723765860588:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: planner\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nWhat is UTF-8?:13629220243039802897:515\nZ1 1 A 13629220243039802897 55:9937371665205708770:-model: gateway exit 2: zodchi: failed: quota exhausted:14567506843403831683:55\n
+exit: 2
+stdout:
+stderr: z3: search-web: model: still working; z3 resume last asks again\nz3: search-web: model: gateway exit 2: zodchi: failed: quota exhausted\n

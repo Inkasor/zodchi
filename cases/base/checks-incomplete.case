@@ -1,0 +1,5 @@
+args: checks report
+file: report=types fail\nmesh skip\n
+exit: 1
+stdout: ok 0 fail 1 skip 1\n
+stderr:

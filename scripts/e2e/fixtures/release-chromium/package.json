@@ -1,7 +1,0 @@
-{
-  "name": "zodchi-release-chromium",
-  "private": true,
-  "dependencies": {
-    "playwright": "1.65.1"
-  }
-}

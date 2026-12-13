@@ -1,0 +1,6 @@
+args: budget limits actual
+file: limits=tris = 5\n
+file: actual=tris = 1\ntris = 2\n
+exit: 2
+stdout:
+stderr: z3: invalid budget\n

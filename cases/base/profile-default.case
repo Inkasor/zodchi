@@ -1,0 +1,5 @@
+args: profile table working
+file: table=default anthropic\nopenai plan sol high\nopenai write terra medium\nopenai project luna low\nopenai web luna medium\nanthropic plan opus high\nanthropic write sonnet medium\nanthropic project haiku low\nanthropic web sonnet medium\n
+exit: 0
+stdout: p1_opus_high_sonnet_medium_haiku_low_sonnet_medium\n
+stderr:

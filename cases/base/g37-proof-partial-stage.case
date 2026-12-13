@@ -1,0 +1,17 @@
+args: resume last
+file: @proof=
+file: goal=Proof
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%case held cases/base/y.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @staged/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @staged/suite/base/y.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @wire=check\nsuite
+file: @process=1
+file: @out=case x failed 1\ndetail x\ncase y failed 2\ndetail y\n{"cases":2,"failed":2,"starts":0,"elapsed_us":3}\n
+file: @stage-fault=OWww
+file: @no-quiet=OWww
+file: @then=2:resume last
+file: @snapshot-trace=OWwwOwwwTSwwW
+exit: 0
+stdout: plan: cases proved; next: send-to-writers\n
+stderr: z3: plan: cannot restore case trial: workspace not quiescent; next: prove-cases-fail\n

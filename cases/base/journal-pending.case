@@ -1,0 +1,6 @@
+args: research project dev working q
+file: @journal=Z1 1 B 0 9:3556409904269228336:web a b f:11861618645596612671:9\n
+file: @expect=O
+exit: 2
+stdout:
+stderr: z3: journal: resume 1 first\n

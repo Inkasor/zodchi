@@ -1,0 +1,15 @@
+args: resume 1
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 101:15922245033924745168:+%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%declare 0 0 1\n%%notes\n:9745364021497598631:101\nZ1 1 D 9745364021497598631 73:14914456734379939434:+1 cases, 0 held; exe_growth_bytes=0 hot_check_added_ms=0 changed_lines=1:909300849640018050:73\n
+file: @trial-declared=custom/Source_2\ny x
+file: z3-cases.txt=custom/Source_2	bin/run-2.exe	--literal two spaces	{cases}	x{cases}\r\n
+file: @trial-bodies=cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n
+file: @wire=bin/run-2.exe\n--literal two spaces\ntrial-folder\nx{cases}
+file: @process=1
+file: @out=case x ok 0\r\nstart y ok 8\r\nstart x failed 1\r\ndetail bad\\nline\r\n{"cases":2,"failed":1,"starts":2,"elapsed_us":4}\r\n
+file: @trial-clear=1
+file: @then=0:resume last
+file: @expect=ORTSWCOCR
+file: @trial-v=Z1 1 V 909300849640018050 7:2978468777965634560:+proved:16987696970214530296:7\n
+exit: 2
+stdout: plan: cases proved; next: send-to-writers\n
+stderr: z3: writer: cannot read z3-write.txt\n

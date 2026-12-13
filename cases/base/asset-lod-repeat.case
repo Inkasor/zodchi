@@ -1,0 +1,5 @@
+args: asset-lod pairs
+file: pairs=town 10 9\ntown 10 8\n
+exit: 2
+stdout:
+stderr: z3: invalid lod\n

@@ -1,0 +1,4 @@
+args: defaults use_anthropic
+exit: 0
+stdout: p1_opus_high_sonnet_medium_haiku_low_haiku_low\n
+stderr:

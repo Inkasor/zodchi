@@ -1,0 +1,14 @@
+args: resume last
+file: @proof=
+file: goal=Proof
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @staged/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @wire=check\nsuite
+file: @process=0
+file: @out=case x ok 1\n{"cases":1,"failed":0,"starts":0,"elapsed_us":1}\n
+file: @then=2:status
+file: @snapshot-trace=OWwTSwWO
+exit: 0
+stdout: run 1: refused; next: plan-again; reason: "new case passed: x"\n
+stderr: z3: plan: case proof refused: new case passed: x; next: plan-again\n

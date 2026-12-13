@@ -1,0 +1,12 @@
+args: research project person working q
+file: q=Go.
+file: @real=reply
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nGo.
+file: @inputs=z3-local-7248688271513036723
+file: @wire=zodchi-gateway\nrun\n--context\nproject space\n--key\nz3-local-7248688271513036723\n--role\ntext\n--provider\nclaude\n--model\nhaiku\n--effort\nlow\n--prompt\nhome space/.z3-local-7248688271513036723.prompt\n--answer\n--wait-sec\n30
+file: @process=1
+file: @out=z3 port: stdout marker\n
+file: @port-err=z3 port: stderr marker\n
+exit: 2
+stdout:
+stderr: z3: gather-project: model: gateway exit 1: z3 port: stderr marker\n

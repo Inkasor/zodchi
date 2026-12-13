@@ -1,0 +1,4 @@
+args: capabilities contract
+exit: 0
+stdout: {"goalFirstLine":"Require args: <command>","match":"at least one exact args line","before":"writer"}\n
+stderr:

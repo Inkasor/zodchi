@@ -1,0 +1,10 @@
+args: resume 1
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 11:9435244754105694274:+not a plan:4384150546283546513:11\nZ1 1 D 4384150546283546513 9:139612212904776913:+admitted:10638234105178912087:9\n
+file: @trial-declared=cases\n
+file: z3-cases.txt=cases	target/debug/z3-cases	{cases}	target/debug/zodchi.exe
+file: @trial-clear=1
+file: @expect=ORWC
+file: @trial-v=Z1 1 V 10638234105178912087 19:38858146549831445:-invalid saved plan:15497039242863930145:19\n
+exit: 2
+stdout:
+stderr: z3: plan: case proof refused: invalid saved plan; next: plan-again\n

@@ -1,0 +1,10 @@
+D1 | owner | 2026-12-12 | hot_check_ms <= 1000 | Checks on a hot build take one second
+D2 | owner | 2026-12-12 | edit_build_ms <= 15000 | A build after an edit is incremental and takes at most fifteen seconds
+D3 | owner | 2026-12-12 | text | A piece that breaks the frames goes back to planning with the reason
+D4 | owner | 2026-12-12 | text | No advance estimates. Each executable may grow by at most ten percent over the landed base. Hot check time growth above ten percent calls for investigation only. Absolute limits remain binding.
+D5 | owner | 2026-12-12 | text | A failed piece is written again from zero with changed requirements, not repaired
+D6 | owner | 2026-12-12 | text | Formatting is done by the program, never by a model
+D7 | owner | 2026-12-12 | text | The working build after an edit has a hard time limit. Measure and report release build time without a time limit. Enforce release size and the growth limits of both executables.
+D8 | owner | 2026-12-12 | text | Measured costs go to the models at once; the user is shown only what they need to decide
+D9 | owner | 2026-12-12 | text | Facts inside a project are gathered by Haiku low with tools supplied by the program; web search by Luna medium
+D10 | owner | 2026-12-12 | target_bytes <= 209715200 | The compiler cache stays on; the build folder of the working and release builds together stays under 200 MiB

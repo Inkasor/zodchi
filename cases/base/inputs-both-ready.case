@@ -1,0 +1,11 @@
+args: research both x y q
+file: q=why?
+file: @project=other
+file: @request=z3:other:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: x\nLevel: y\nUse web search and name the pages you read in your answer.\nQuestion:\nwhy?
+file: @inputs=z3-other-6847988283662693920
+file: @model=+
+file: @then=0:status
+file: @expect=OWRWWMpdWO:Z1 1 B 0 10:4518362649003562932:both x y q:14086853366008351847:10\nZ1 1 Q 14086853366008351847 5:13879655406679135987:+why?:14370006209064296780:5\nZ1 1 I 14370006209064296780 494:6490675251093417415:z3:other:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: x\nLevel: y\nUse web search and name the pages you read in your answer.\nQuestion:\nwhy?:12811724058880166166:494\nZ1 1 A 12811724058880166166 1:15904567133871989558:+:708141803314155071:1\n
+exit: 0
+stdout: run 1: answered; next: none\n
+stderr:

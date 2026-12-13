@@ -1,0 +1,6 @@
+args: checks-diff before after
+file: before=a fail\nb ok\n
+file: after=a ok\nb ok\n
+exit: 0
+stdout: a fail ok\n
+stderr:

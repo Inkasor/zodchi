@@ -1,0 +1,5 @@
+args: checks-issues report
+file: report=trees ok\n
+exit: 0
+stdout:
+stderr:

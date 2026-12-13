@@ -1,0 +1,11 @@
+args: resume 1
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 101:15922245033924745168:+%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%declare 0 0 1\n%%notes\n:9745364021497598631:101\nZ1 1 D 9745364021497598631 73:14914456734379939434:+1 cases, 0 held; exe_growth_bytes=0 hot_check_added_ms=0 changed_lines=1:909300849640018050:73\nZ1 1 V 909300849640018050 7:2978468777965634560:+proved:16987696970214530296:7\nZ1 1 W 16987696970214530296 163:10088067453977113618:z3:local:1:write\nP\n\nLevel: working\nScope: web\n\n%%brief 6\nWrite.\n%%file z 14\nλ\r\n%%done\n|a\n\n%%file a 7\naaaa\nx\n\n%%case cases/base/x.case 18\n%%file hidden 1\nh\n\n%%end\n:3827330166989805132:163\n
+file: @request=z3:local:1:write\nP\n\nLevel: working\nScope: web\n\n%%brief 6\nWrite.\n%%file z 14\nλ\r\n%%done\n|a\n\n%%file a 7\naaaa\nx\n\n%%case cases/base/x.case 18\n%%file hidden 1\nh\n\n%%end\n
+file: @model=+%%edits\n%%edit a\n%%find\n|x\n%%replace\n|y\n%%done
+file: @cut=OMWW
+file: @then=2:status
+file: @expect=OMWWO
+file: @trial-v=Z1 1 Y 3827330166989805132 47:237155298102063013:+%%edits\n%%edit a\n%%find\n|x\n%%replace\n|y\n%%done:9566517341735189952:47\n
+exit: 0
+stdout: run 1: waiting; next: admit-edits\n
+stderr: z3: journal: storage error\n

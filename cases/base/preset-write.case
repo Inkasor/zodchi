@@ -1,0 +1,4 @@
+args: preset p1_sol_high_terra_medium_haiku_low_luna_medium write
+exit: 0
+stdout: --provider codex --model gpt-6.1-terra --effort medium\n
+stderr:

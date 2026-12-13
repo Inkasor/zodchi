@@ -1,0 +1,5 @@
+args: preflight abc
+file: @revision=def
+exit: 2
+stdout:
+stderr: z3: preflight: revision changed\n

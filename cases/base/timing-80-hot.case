@@ -1,0 +1,4 @@
+args: timing 80 hot_check_ms
+exit: 0
+stdout: wait\n
+stderr:

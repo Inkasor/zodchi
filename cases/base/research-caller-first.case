@@ -1,0 +1,4 @@
+args: research web plan-ner Invalid missing
+exit: 2
+stdout:
+stderr: z3: research: invalid caller\n

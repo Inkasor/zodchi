@@ -1,0 +1,5 @@
+args: workflow library anthropic static3d analyst
+file: library=anthropic shared web haiku low\nanthropic static3d analyst sonnet medium\nopenai static3d analyst terra medium\n
+exit: 0
+stdout: --provider claude --model sonnet --effort medium\n
+stderr:

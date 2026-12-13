@@ -1,0 +1,4 @@
+args: same-key a:plan hello a:plan hello
+exit: 0
+stdout: same\n
+stderr:

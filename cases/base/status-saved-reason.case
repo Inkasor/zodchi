@@ -1,0 +1,6 @@
+args: status
+file: @journal=Z1 1 B 0 9:3556409904269228336:web a b f:11861618645596612671:9\nZ1 1 Q 11861618645596612671 19:1268994784350961480:-custom: E=7\nline\\x:3538066065071393701:19\n
+file: @expect=O
+exit: 0
+stdout: run 1: refused; next: none; reason: "custom: E=7\\nline\\\\x"\n
+stderr:

@@ -1,0 +1,6 @@
+args: budget limits actual
+file: limits=tris = 500\n
+file: actual=tris = 500\n
+exit: 0
+stdout: tris ok\n
+stderr:

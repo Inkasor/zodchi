@@ -1,0 +1,6 @@
+args: decisions check reg claims
+file: reg=D1 | owner | 2026-12-12 | speed <= 5 | Fast\n
+file: claims=speed = nope\n
+exit: 2
+stdout:
+stderr: z3: claims:1: invalid claim\n

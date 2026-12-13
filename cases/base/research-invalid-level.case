@@ -1,0 +1,4 @@
+args: research both internal work-ing missing
+exit: 2
+stdout:
+stderr: z3: research: invalid level\n

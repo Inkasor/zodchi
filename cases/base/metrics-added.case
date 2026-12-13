@@ -1,0 +1,6 @@
+args: metrics-diff old new
+file: old=tris = 500\n
+file: new=bytes = 60\n
+exit: 0
+stdout: bytes missing 60\ntris 500 missing\n
+stderr:

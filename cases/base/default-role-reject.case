@@ -1,0 +1,4 @@
+args: defaults working typo
+exit: 2
+stdout:
+stderr: z3: invalid preset\n

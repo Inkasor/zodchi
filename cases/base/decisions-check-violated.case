@@ -1,0 +1,6 @@
+args: decisions check reg claims
+file: reg=D1 | owner | 2026-12-12 | hot_check_ms <= 1000 | Check\nD2 | owner | 2026-12-12 | writer_repairs = 0 | Repair\n
+file: claims=hot_check_ms = 1001\nwriter_repairs = 1\n
+exit: 1
+stdout: D1 hot_check_ms: decided <= 1000, claimed 1001\nD2 writer_repairs: decided = 0, claimed 1\ndecisions checked: 2, violated: 2\n
+stderr:

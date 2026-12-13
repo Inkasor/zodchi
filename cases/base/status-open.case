@@ -1,0 +1,6 @@
+args: status
+file: @fault=open
+file: @expect=O
+exit: 2
+stdout:
+stderr: z3: journal: storage error\n

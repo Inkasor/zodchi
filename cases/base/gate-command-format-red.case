@@ -1,0 +1,13 @@
+args: resume last
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 101:15922245033924745168:+%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%declare 0 0 1\n%%notes\n:9745364021497598631:101\nZ1 1 D 9745364021497598631 73:14914456734379939434:+1 cases, 0 held; exe_growth_bytes=0 hot_check_added_ms=0 changed_lines=1:909300849640018050:73\nZ1 1 V 909300849640018050 7:2978468777965634560:+proved:16987696970214530296:7\nZ1 1 W 16987696970214530296 163:10088067453977113618:z3:local:1:write\nP\n\nLevel: working\nScope: web\n\n%%brief 6\nWrite.\n%%file z 14\nλ\r\n%%done\n|a\n\n%%file a 7\naaaa\nx\n\n%%case cases/base/x.case 18\n%%file hidden 1\nh\n\n%%end\n:3827330166989805132:163\nZ1 1 Y 3827330166989805132 47:237155298102063013:+%%edits\n%%edit a\n%%find\n|x\n%%replace\n|y\n%%done:9566517341735189952:47\nZ1 1 E 9566517341735189952 24:8011779253380978674:+1 1\n%%file a 7\naaaa\ny\n\n:10741195994295328063:24\n
+file: @gate-input=1\n%%file a 7 7\naaaa\nx\n\naaaa\ny\n\n%%case cases/base/x.case 30\nargs:\nexit: 0\nstdout:\nstderr:\n\n
+file: @gate-commands=
+file: z3-gate.txt=format	fmt	--edition 2021	{changed}\ncheck	check
+file: @gate-wire-1=fmt\n--edition 2021\na
+file: @gate-code-1=7
+file: @gate-out-1={ "cases": 2, "verdict": "green", "reason": null, "failed_step": null, "hot_check_ms": 201, "case_failures": 0, "breaches": [], "extra": {"rate":1.5e-2,"flags":[true,false,null]} }
+file: @expect=OpRWtSWuW
+file: @trial-v=Z1 1 G 10741195994295328063 47:9682887418342746049:format	fmt	--edition 2021	{changed}\ncheck	check:10127068141866634710:47\nZ1 1 H 10127068141866634710 145:6667023802946618857:-format: exit 7\n{"verdict":"failed","failed_step":"format","reason":"exit 7","hot_check_ms":null,"cases":null,"case_failures":null,"breaches":[]}:11599423508122869726:145\nZ1 1 J 11599423508122869726 8:15339426849700956633:restored:139990306062849172:8\n
+exit: 2
+stdout:
+stderr: z3: gate: failed: format: exit 7; next: write-again\n

@@ -1,0 +1,5 @@
+args: decisions show reg
+file: reg=D1 | owner | 2026-12-12 | text | First\nD3 | owner | 2026-12-12 | text | Third\n
+exit: 2
+stdout:
+stderr: z3: reg:2: id out of order\n

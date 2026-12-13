@@ -1,0 +1,21 @@
+args: resume last
+file: goal=Stage
+file: z3-write.txt=a
+file: a=old
+file: @snapshot=
+file: @in-place=
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @model=+%%edits\n%%edit a\n%%find\n|old\n%%replace\n|new\n%%done
+file: @disk/z3-gate.txt=format	fmt	{changed}\ncheck	check\nwrites
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @disk/a=old
+file: @disk/suite/base/x.case=
+file: @staged/a=new
+file: @staged/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @gate-result=-cases: x failed\n{"verdict":"failed","failed_step":"cases","reason":"x failed","hot_check_ms":12,"cases":1,"case_failures":1,"breaches":[]}
+file: @stage-fault=OpWtwwWuww
+file: @then=2:resume last
+file: @snapshot-trace=OpWtwwWuwwOuwW
+exit: 2
+stdout:
+stderr: z3: gate: cannot restore trial: cannot replace suite/base/x.case; next: gate\nz3: gate: failed: cases: x failed; next: write-again\n

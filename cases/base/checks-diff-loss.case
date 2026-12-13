@@ -1,0 +1,6 @@
+args: checks-diff before after
+file: before=z ok\nb ok\n
+file: after=b skip\na ok\n
+exit: 1
+stdout: a missing ok\nb ok skip\nz ok missing\n
+stderr:

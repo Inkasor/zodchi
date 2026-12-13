@@ -1,0 +1,12 @@
+args: research project person working q
+file: q=Try again?
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nTry again?
+file: @inputs=z3-local-7248688271513036723
+file: @wire=custom gateway.exe\nrun\n--context\nproject space\n--key\nz3-local-7248688271513036723\n--role\ntext\n--provider\nclaude\n--model\nhaiku\n--effort\nlow\n--prompt\nhome space/.z3-local-7248688271513036723.prompt\n--answer\n--wait-sec\n30
+file: @program=custom gateway.exe
+file: @process=1
+file: @err=A new request needs a new key.
+file: @expect=OWRWWMpSPW:Z1 1 B 0 24:3890340298832501969:project person working q:10374165389397582578:24\nZ1 1 Q 10374165389397582578 11:7565391437536404301:+Try again?:12455579017441785208:11\nZ1 1 I 12455579017441785208 455:3429550990805640819:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nTry again?:14757522697635732818:455\nZ1 1 A 14757522697635732818 54:3177472816425281397:-model: gateway exit 1: A new request needs a new key.:95687823084757078:54\n
+exit: 2
+stdout:
+stderr: z3: gather-project: model: gateway exit 1: A new request needs a new key.\n

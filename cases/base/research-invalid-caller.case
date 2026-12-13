@@ -1,0 +1,4 @@
+args: research project 2planner working missing
+exit: 2
+stdout:
+stderr: z3: research: invalid caller\n

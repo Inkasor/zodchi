@@ -1,0 +1,16 @@
+args: research project person working q
+file: q=Find λ\nthen explain it.
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nFind λ\nthen explain it.
+file: @inputs=z3-local-7248688271513036723
+file: @wire=custom gateway.exe\nrun\n--context\nproject space\n--key\nz3-local-7248688271513036723\n--role\ntext\n--provider\nclaude\n--model\nhaiku\n--effort\nlow\n--prompt\nhome space/.z3-local-7248688271513036723.prompt\n--answer\n--wait-sec\n30
+file: @program=custom gateway.exe
+file: @process=3
+file: @out={"state":"running"}
+file: @then=2:resume last
+file: @then-question=changed
+file: @then-process=0
+file: @then-out=Now ready.\n
+file: @expect=OWRWWMpSOMpSPW:Z1 1 B 0 24:3890340298832501969:project person working q:10374165389397582578:24\nZ1 1 Q 10374165389397582578 25:6912454153875001928:+Find λ\nthen explain it.:12904466647692393784:25\nZ1 1 I 12904466647692393784 469:5638839097340719229:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nFind λ\nthen explain it.:5940202350099606877:469\nZ1 1 A 5940202350099606877 12:12556193147450614933:+Now ready.\n:2846877786706240244:12\n
+exit: 0
+stdout: Now ready.\n
+stderr: z3: gather-project: model: still working; z3 resume last asks again\n

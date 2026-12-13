@@ -1,0 +1,4 @@
+args: capabilities
+exit: 0
+stdout: zodchi 1.0.12\nstart working <goal-file> [attachments...] - trusted clean Git project, checks and local commit\nstatus - list runs and next actions\nresume last - continue interrupted work\n
+stderr:

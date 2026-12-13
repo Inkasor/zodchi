@@ -1,0 +1,5 @@
+args: resume 1
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 39:18058425324144752215:+Goal:\nRequire args: capabilities index:2821885187724115872:39\nZ1 1 I 2821885187724115872 23:8507866451231729762:z3:local:1:plan\nfixture:13162271908624863748:23\nZ1 1 A 13162271908624863748 98:17071225072391870987:+%%brief\nWrite.\n%%case shown cases/base/x.case\nargs: capabilities\nexit: 0\nstdout:\nstderr:\n%%notes\n:10861912115479224013:98\n
+exit: 2
+stdout:
+stderr: z3: plan: refused: required args missing; next: plan-again\n

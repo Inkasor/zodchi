@@ -1,0 +1,6 @@
+args: checks-merge visual technical
+file: visual=mesh ok\n
+file: technical=mesh ok\n
+exit: 2
+stdout:
+stderr: z3: duplicate check\n

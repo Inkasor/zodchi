@@ -1,0 +1,53 @@
+{
+ "version": 1,
+ "name": "engine",
+ "files": [
+  "engine/src/lib.rs",
+  "engine/src/run.rs",
+  "engine/src/journal.rs",
+  "engine/src/ports.rs",
+  "engine/src/main.rs",
+  "engine/src/process.rs",
+  "engine/scenario/main.rs",
+  "engine/src/workspace.rs",
+  "engine/scenario/legacy.rs"
+ ],
+ "tools": {
+  "build": "cargo",
+  "format": "rustfmt",
+  "analysis": "cargo",
+  "lint": "clippy",
+  "lsp": "rust-analyzer"
+ },
+ "checks": [
+  {
+   "name": "fmt",
+   "slot": "format",
+   "argv": ["cargo", "fmt", "--manifest-path", "engine/Cargo.toml", "--check"],
+   "timeoutMs": 60000
+  },
+  {
+   "name": "analysis",
+   "slot": "analysis",
+   "argv": ["cargo", "check", "--manifest-path", "engine/Cargo.toml", "--locked", "--offline", "--all-targets"],
+   "timeoutMs": 900000
+  },
+  {
+   "name": "clippy",
+   "slot": "lint",
+   "argv": ["cargo", "clippy", "--manifest-path", "engine/Cargo.toml", "--locked", "--offline", "--all-targets", "--", "-D", "warnings"],
+   "timeoutMs": 900000
+  },
+  {
+   "name": "build",
+   "slot": "build",
+   "argv": ["cargo", "build", "--manifest-path", "engine/Cargo.toml", "--locked", "--offline", "--bins"],
+   "timeoutMs": 900000
+  },
+  {
+   "name": "gate",
+   "argv": ["node", "scripts/gate.mjs", "verify"],
+   "timeoutMs": 900000
+  }
+ ]
+}

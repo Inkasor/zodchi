@@ -1,0 +1,44 @@
+// Run from the trusted project root on Windows. Use explicit tool paths.
+import fs from 'node:fs';
+import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import assert from 'node:assert/strict';
+import {fileURLToPath} from 'node:url';
+if(process.argv[2]==='project'){
+ try{
+  const names=Object.keys(process.env).filter(name=>/^GIT_CONFIG_/i.test(name));
+  if(names.length){
+   const raw=process.env.GIT_CONFIG_COUNT??'',count=Number(raw),refusal='unsupported GIT_CONFIG environment';
+   assert(/^(0|[1-9]\d*)$/.test(raw)&&names.length===count*2+1&&names.includes('GIT_CONFIG_COUNT'),refusal);
+   for(let i=0;i<count;i++)assert(names.includes('GIT_CONFIG_KEY_'+i)&&names.includes('GIT_CONFIG_VALUE_'+i)&&/^(credential|http)\../.test(process.env['GIT_CONFIG_KEY_'+i]),refusal);
+   for(const name of names)delete process.env[name];
+  }
+  const {project}=await import('./project-cycle.mjs');
+  project(process.argv.slice(3));
+ }catch(error){
+  console.error(error instanceof Error?error.message:String(error));
+  process.exit(1);
+ }
+ process.exit(process.exitCode??0);
+}
+const cwd=fs.realpathSync('.');
+assert(process.platform==='win32'&&cwd===fs.realpathSync(path.join(path.dirname(fileURLToPath(import.meta.url)),'..')));
+assert(process.env.Z3_TRUSTED_ROOT && fs.realpathSync(process.env.Z3_TRUSTED_ROOT)===cwd,'set Z3_TRUSTED_ROOT');
+const args=process.argv.slice(2);
+assert(['start','resume','status','retry'].includes(args[0]),'expected start <level> <goal> [attachments], resume last, retry last or status');
+function call(exe,argv,env=process.env){
+ const child=spawnSync(exe,argv,{env,windowsHide:true,stdio:'inherit'});
+ if(child.status!==0)process.exit(child.status??2);
+}
+const exe='target/zodchi-controller.exe';
+if(args[0]==='start'){
+ for(const key of ['Z3_GATEWAY','Z3_RUSTFMT','Z3_GREP','ZODCHI_DENYLIST']){
+  const value=process.env[key];assert(value&&path.isAbsolute(value)&&fs.statSync(value).isFile(),'missing '+key);
+ }
+ call('git',['diff','--quiet','HEAD','--']);
+ call('cargo',['build','--manifest-path','engine/Cargo.toml','--target-dir','target','--locked','--offline','--bins']);
+ fs.copyFileSync('target/debug/zodchi.exe',exe);
+}
+// Status may use the built binary before the first start. Resume and retry need the saved controller.
+const program=args[0]==='status'&&!fs.existsSync(exe)?'target/debug/zodchi.exe':exe;
+call(path.resolve(program),args,{...process.env,Z3_NODE:process.execPath});

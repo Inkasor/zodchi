@@ -1,0 +1,16 @@
+args: research web planner_2 draft_3 docs
+file: docs=  First line.\nScope: project  \n
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: planner_2\nLevel: draft_3\nUse web search and name the pages you read in your answer.\nQuestion:\nFirst line.\nScope: project
+file: @inputs=z3-local-7248688271513036723
+file: @wire=custom gateway.exe\nrun\n--context\nproject space\n--key\nz3-local-7248688271513036723\n--role\nhome space/z3-local-7248688271513036723.json\n--model\ngpt-6-luna\n--effort\nmedium\n--prompt\nhome space/.z3-local-7248688271513036723.prompt\n--answer\n--wait-sec\n30
+file: @program=custom gateway.exe
+file: @process=3
+file: @out={"state":"running"}
+file: @then=2:resume last
+file: @then-question=changed
+file: @then-process=0
+file: @then-out=Read https://example.test/page\n
+file: @expect=OWRWWMpdSOMpdSDPW:Z1 1 B 0 26:3888369973995126307:web planner_2 draft_3 docs:17201619199439463574:26\nZ1 1 Q 17201619199439463574 32:12922192685919565596:+  First line.\nScope: project  \n:10968605850334484324:32\nZ1 1 I 10968605850334484324 529:15545311957449296507:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: planner_2\nLevel: draft_3\nUse web search and name the pages you read in your answer.\nQuestion:\nFirst line.\nScope: project:9238419082752928096:529\nZ1 1 A 9238419082752928096 32:10576998544403935663:+Read https://example.test/page\n:5426071401712762328:32\n
+exit: 0
+stdout: Read https://example.test/page\n
+stderr: z3: search-web: model: still working; z3 resume last asks again\n

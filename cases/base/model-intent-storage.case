@@ -1,0 +1,10 @@
+args: research web a b f
+file: f=go
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: a\nLevel: b\nUse web search and name the pages you read in your answer.\nQuestion:\ngo
+file: @model=+Not shown.
+file: @fault=OWRWW
+file: @then=2:research web a b f
+file: @expect=OWRWWO:Z1 1 B 0 9:3556409904269228336:web a b f:11861618645596612671:9\nZ1 1 Q 11861618645596612671 3:14446129282713037981:+go:1779495336691208982:3\nZ1 1 I 1779495336691208982 491:3166239643747461271:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: a\nLevel: b\nUse web search and name the pages you read in your answer.\nQuestion:\ngo:267867109209542922:491\n
+exit: 2
+stdout:
+stderr: z3: journal: storage error\nz3: journal: resume 1 first\n

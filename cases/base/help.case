@@ -1,0 +1,4 @@
+args: --help
+exit: 0
+stdout: usage: zodchi [--help]\n       zodchi decisions show <register>\n       zodchi decisions check <register> <claims>\n
+stderr:

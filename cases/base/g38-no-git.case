@@ -1,0 +1,5 @@
+args: start working goal
+file: @snapshot-trace=
+exit: 2
+stdout:
+stderr: z3: start: cannot verify Git workspace\n

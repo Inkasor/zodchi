@@ -1,0 +1,1 @@
+cases	target/debug/z3-cases	{cases}	target/debug/zodchi.exe

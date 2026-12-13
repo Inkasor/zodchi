@@ -1,0 +1,4 @@
+args: capabilities planner
+exit: 0
+stdout: {"kind":"text","mode":"expert","fast":false}\n
+stderr:

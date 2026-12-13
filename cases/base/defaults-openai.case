@@ -1,0 +1,4 @@
+args: defaults working
+exit: 0
+stdout: p1_sol_high_terra_medium_luna_high_luna_medium\n
+stderr:

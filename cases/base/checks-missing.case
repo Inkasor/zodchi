@@ -1,0 +1,6 @@
+args: checks report required
+file: report=types ok\n
+file: required=z\ntypes\na\n
+exit: 1
+stdout: ok 1 fail 0 skip 0 missing 2\nmissing a\nmissing z\n
+stderr:

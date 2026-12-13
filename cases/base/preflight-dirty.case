@@ -1,0 +1,5 @@
+args: preflight abc
+file: @revision=dirty
+exit: 2
+stdout:
+stderr: z3: start: uncommitted changes\n

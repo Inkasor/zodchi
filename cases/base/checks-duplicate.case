@@ -1,0 +1,5 @@
+args: checks report
+file: report=mesh ok\nmesh ok\n
+exit: 2
+stdout:
+stderr: z3: invalid checks\n

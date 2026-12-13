@@ -1,0 +1,4 @@
+args: defaults use_missing
+exit: 2
+stdout:
+stderr: z3: invalid profile\n

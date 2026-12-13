@@ -1,0 +1,6 @@
+args: research project person working q
+file: q=Go.
+file: @real=missing
+exit: 2
+stdout:
+stderr: z3: gather-project: model: cannot start gateway\n

@@ -1,0 +1,5 @@
+args: start working
+file: @snapshot-trace=
+exit: 2
+stdout:
+stderr: z3: start: expected <level> <goal-file> [<attached-file> ...]\n

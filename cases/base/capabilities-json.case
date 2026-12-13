@@ -1,0 +1,4 @@
+args: capabilities json
+exit: 0
+stdout: {"version":"1.0.12","start":["start","working","<goal-file>"],"status":["status"],"resume":["resume","last"],"requires":["trusted-root","clean-git","gateway"],"localCommit":true}\n
+stderr:

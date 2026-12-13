@@ -1,0 +1,24 @@
+args: resume last
+file: goal=Stage
+file: z3-write.txt=a
+file: a=old
+file: @snapshot=
+file: @in-place=
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @model=+%%edits\n%%edit a\n%%find\n|old\n%%replace\n|new\n%%done
+file: @disk/z3-gate.txt=format	fmt	{changed}\ncheck	check\nwrites
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @disk/a=old
+file: @staged/a=new
+file: @staged/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @gate-result=-cases: x failed\n{"verdict":"failed","failed_step":"cases","reason":"x failed","hot_check_ms":12,"cases":1,"case_failures":1,"breaches":[]}
+file: @cut=OpWtwwW
+file: @then=2:resume last
+file: @after/other=foreign
+file: @final/a=new
+file: @final/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @final/other=foreign
+file: @snapshot-trace=OpWtwwWOu
+exit: 2
+stdout:
+stderr: z3: journal: storage error\nz3: gate: cannot restore trial: unrelated workspace drift; next: gate\n

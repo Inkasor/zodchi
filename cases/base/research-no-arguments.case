@@ -1,0 +1,4 @@
+args: research
+exit: 2
+stdout:
+stderr: z3: research: expected <scope> <caller> <level> <question-file>\n

@@ -1,0 +1,7 @@
+args: resume last
+file: @journal=Z1 1 B 0 9:3556409904269228336:web a b f:11861618645596612671:9\nZ1 1 Q 11861618645596612671 13:1274773817467703146:-f: not found:6361887131074983155:13\n
+file: f=now here
+file: @expect=O
+exit: 2
+stdout:
+stderr: z3: f: not found\n

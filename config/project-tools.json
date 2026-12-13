@@ -1,0 +1,32 @@
+{
+ "version": 1,
+ "name": "project-tools",
+ "files": [
+  "scripts/tool-doctor.mjs",
+  "scripts/tool-slots.mjs"
+ ],
+ "tools": {
+  "analysis": "node",
+  "test": "node"
+ },
+ "checks": [
+  {
+   "name": "check-tool-doctor",
+   "slot": "analysis",
+   "argv": ["node", "--check", "scripts/tool-doctor.mjs"],
+   "timeoutMs": 60000
+  },
+  {
+   "name": "check-tool-slots",
+   "slot": "analysis",
+   "argv": ["node", "--check", "scripts/tool-slots.mjs"],
+   "timeoutMs": 60000
+  },
+  {
+   "name": "test",
+   "slot": "test",
+   "argv": ["node", "--test", "scripts/test-tools.mjs"],
+   "timeoutMs": 300000
+  }
+ ]
+}

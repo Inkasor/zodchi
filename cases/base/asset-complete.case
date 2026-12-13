@@ -1,0 +1,6 @@
+args: asset-required list assets
+file: list=inn\n
+file: assets=inn aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n
+exit: 0
+stdout: inn ok\n
+stderr:

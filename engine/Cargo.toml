@@ -1,0 +1,43 @@
+[workspace]
+
+[package]
+name = "zodchi"
+version = "1.0.12"
+edition = "2021"
+license = "MIT"
+publish = false
+autobins = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[lib]
+name = "z3"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zodchi"
+path = "src/main.rs"
+
+[[bin]]
+name = "z3-cases"
+path = "scenario/main.rs"
+
+[profile.dev]
+incremental = true
+opt-level = "s"
+debug = false
+strip = "symbols"
+panic = "abort"
+overflow-checks = true
+lto = false
+codegen-units = 8
+
+[profile.release]
+opt-level = "z"
+debug = false
+strip = "symbols"
+panic = "abort"
+lto = true
+codegen-units = 1
+incremental = false

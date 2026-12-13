@@ -1,0 +1,4 @@
+args: preset p1_opus_high_sonnet_medium_haiku_low_sonnet_medium plan
+exit: 0
+stdout: --provider claude --model opus --effort high\n
+stderr:

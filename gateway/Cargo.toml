@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "zodchi-gateway"
+version = "1.0.12"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+base64 = "0.22"
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust"] }
+
+[profile.dev]
+debug = false
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = "off"
+codegen-units = 1
