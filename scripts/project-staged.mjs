@@ -174,7 +174,8 @@ export function staged(args,project){
   summary=summarize();
  }catch(error){
   if(phase==='commit'&&data.review?.approved===false)fs.writeSync(1,JSON.stringify(summarize())+'\n');
-  const reason=error instanceof Refusal||phase==='state'?error.message:'step failed';
+  const safe=error instanceof Refusal||phase==='state'||((phase==='write'||phase==='commit')&&error.safeDiagnostic===true);
+  const reason=safe?error.message:'step failed';
   throw new Error(`staged ${phase} phase failed: ${reason}; resume key ${key}`);
  }finally{
   state?.close();

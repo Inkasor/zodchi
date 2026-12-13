@@ -113,7 +113,7 @@ function fixture(t,review=APPROVED){
   env.FAKE_REVIEW=JSON.stringify(APPROVED);
   fs.writeFileSync(calls,'xx');
  };
- return {goal,read,git,ok,fails,snapshot,count,stateDir,approveNext};
+ return {env,goal,read,git,ok,fails,snapshot,count,stateDir,approveNext};
 }
 
 test('stages stop and resume, then commit without repeated model calls',t=>{
@@ -183,6 +183,17 @@ test('corrupt state is refused',t=>{
  assert.match(f.fails('--resume',key,'--commit'),/corrupt state/);
  fs.writeFileSync(file,'not json');
  assert.match(f.fails('--resume',key,'--commit'),/corrupt file/);
+ assert.equal(f.count(),1);
+});
+
+test('dependency failure in write reports phase, cache hint and resume key',t=>{
+ const f=fixture(t);
+ const key=f.ok('--stop-after','plan');
+ f.env.Z3_PROJECT_DEPS='npm';
+ const output=f.fails('--resume',key,'--stop-after','write');
+ assert.match(output,/staged write phase failed: project failed in dependencies phase, receipt key /);
+ assert.match(output,/offline dependency cache \(Z3_NPM_CACHE for npm\)/);
+ assert.ok(output.includes('resume key '+key));
  assert.equal(f.count(),1);
 });
 

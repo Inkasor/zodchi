@@ -292,6 +292,11 @@ export function project(args,{silent=false}={}){
   receipt.failure??='receipt';
  }
  if(!silent)fs.writeSync(1,JSON.stringify(receipt)+'\n');
- if(failed)throw failed;
+ if(failed){
+  if(!silent)throw failed;
+  // A silent caller gets no receipt, so report only values produced by this module.
+  const hint=receipt.failure==='dependencies'?'; check the offline dependency cache (Z3_NPM_CACHE for npm)':'';
+  throw Object.assign(new Error(`project failed in ${receipt.failure} phase, receipt key ${key}${hint}`),{safeDiagnostic:true});
+ }
  return receipt;
 }
