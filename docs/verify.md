@@ -162,9 +162,9 @@ project staged PROFILE GOAL [--resume UUID] [--stop-after plan|write|review] [--
 
 | Роль | Модель | Усилие |
 | --- | --- | --- |
-| `plan` | `gpt-6.2-astra` | `high` |
+| `plan` | `gpt-6.3-astra` | `high` |
 | `write` | `gpt-6.1-terra` | `medium` |
-| `review` | `gpt-6.2-astra` | `high` |
+| `review` | `gpt-6.3-astra` | `high` |
 
 Полный набор `Z3_PROVIDER`, `Z3_MODEL` и `Z3_EFFORT` заменяет настройки всех трёх ролей. Именованный workflow (`ZODCHI_WORKFLOW` и `ZODCHI_PRESET`) должен задавать `plan`, `write` и `review`. Не смешивайте эти способы. Для Claude выберите его явно.
 
