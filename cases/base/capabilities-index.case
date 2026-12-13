@@ -1,4 +1,4 @@
 args: capabilities index
 exit: 0
-stdout: {"version":"1.0.12","topics":["json","monitor","events","planner","rebuild"],"preflight":["preflight","EXPECTED"],"trust":"explicit","writes":"start/resume/retry"}\n
+stdout: {"version":"1.0.13","topics":["json","monitor","events","planner","rebuild"],"preflight":["preflight","EXPECTED"],"trust":"explicit","writes":"start/resume/retry"}\n
 stderr:

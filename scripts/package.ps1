@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force -Path "$dir/bin","$dir/roles","$dir/docs",$d
  Copy-Item -LiteralPath LICENSE,README.md,CONTRIBUTING.md -Destination $dir
  Copy-Item -LiteralPath docs/marketing.md,docs/onboard.md,docs/presentation.json,docs/lod.md,docs/for-agents.md,docs/verify.md,docs/release.md,docs/try.md,docs/install.md,docs/layout.md,docs/privacy.md -Destination "$dir/docs"
  New-Item -ItemType Directory -Path "$dir/scripts"|Out-Null
- Copy-Item -LiteralPath scripts/install.ps1,scripts/schedule.ps1,scripts/update.ps1,scripts/zodchi.ps1 -Destination "$dir/scripts"
+ Copy-Item -LiteralPath scripts/install.ps1,scripts/schedule.ps1,scripts/update.ps1,scripts/zodchi.ps1,scripts/project-defaults.json -Destination "$dir/scripts"
  $modules=@(Get-ChildItem -LiteralPath scripts -File -Filter *.mjs|Where-Object{$_.Name -cmatch '^(content|content-asset|content-motion|content-encode|marketing|marketing-[a-z]+|youtube-(auth|upload)|tools|cycle|tool-.+|project-.+)\.mjs$' -and $_.Name -notmatch '[.-](test|spec)\.mjs$'})
  Copy-Item -LiteralPath $modules.FullName -Destination "$dir/scripts"
  New-Item -ItemType Directory -Path "$dir/examples"|Out-Null

@@ -21,7 +21,7 @@ foreach ($part in $parts) {
 }
 if ($item.PSIsContainer) { throw "Executable not found: $exe" }
 $defaults = @{}
-if ($command -ceq 'project' -and $args.Count -gt 1 -and [string]$args[1] -ceq 'run') {
+if ($command -ceq 'project' -and $args.Count -gt 1 -and [string]$args[1] -cin 'run', 'staged') {
     $targets = @{
         Z3_GATEWAY = $version, 'bin', 'zodchi-gateway.exe'
         ZODCHI_ROLES = $version, 'roles'

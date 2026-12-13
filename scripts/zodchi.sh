@@ -46,7 +46,7 @@ case ${1-} in
     run_js marketing.mjs "$@"
     ;;
   project)
-    if [ "${2-}" = run ]; then
+    if [ "${2-}" = run ] || [ "${2-}" = staged ]; then
       : "${Z3_GATEWAY:=$lib/bin/zodchi-gateway}"
       : "${ZODCHI_ROLES:=$lib/roles}"
       export Z3_GATEWAY ZODCHI_ROLES

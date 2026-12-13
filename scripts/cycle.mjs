@@ -14,7 +14,22 @@ if(process.argv[2]==='project'){
    for(const name of names)delete process.env[name];
   }
   const {project}=await import('./project-cycle.mjs');
-  project(process.argv.slice(3));
+  if(process.argv[3]==='staged'){
+   // Older installed launchers set these defaults only for run.
+   const module=fileURLToPath(import.meta.url),scripts=path.dirname(module),root=path.dirname(scripts);
+   if(process.platform==='win32'&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(path.basename(root)))try{
+    const bin=path.join(root,'bin'),roles=path.join(root,'roles'),gateway=path.join(bin,'zodchi-gateway.exe');
+    // lstat does not follow symlinks or junctions, so linked entries fail these checks.
+    if([root,scripts,bin,roles].every(item=>fs.lstatSync(item).isDirectory())&&
+       [module,path.join(root,'release.json'),gateway].every(item=>fs.lstatSync(item).isFile())&&
+       fs.readdirSync(roles,{withFileTypes:true}).every(entry=>!entry.isSymbolicLink())){
+     process.env.Z3_GATEWAY??=gateway;
+     process.env.ZODCHI_ROLES??=roles;
+    }
+   }catch{ /* Incomplete or unreadable packages get no defaults. */ }
+   const {staged}=await import('./project-staged.mjs');
+   await staged(process.argv.slice(4),project);
+  }else project(process.argv.slice(3));
  }catch(error){
   console.error(error instanceof Error?error.message:String(error));
   process.exit(1);

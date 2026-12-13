@@ -92,7 +92,7 @@ function locked(store,action){
  finally{fs.closeSync(handle);fs.unlinkSync(lock);}
 }
 
-export function project(args){
+export function project(args,{silent=false}={}){
  let retry;
  if(args[0]==='run'&&args[3]==='--retry'){
   retry=args[4];
@@ -139,7 +139,8 @@ export function project(args){
   let input=mode==='check'?null:readText(inputPath);
   if(mode==='run'){
    need(input.trim(),'goal is empty');
-   if(process.env.ZODCHI_WORKFLOW!==undefined||process.env.ZODCHI_PRESET!==undefined)selection=writer();
+   const unset=name=>process.env[name]===undefined;
+   if(!unset('ZODCHI_WORKFLOW')||!unset('ZODCHI_PRESET')||['Z3_PROVIDER','Z3_MODEL','Z3_EFFORT'].every(unset))selection=writer();
    receipt.model=['provider','model','effort'].map(name=>{
     const value=selection?selection[name]:process.env['Z3_'+name.toUpperCase()];
     need(value&&value.length<=128&&!/[\x00-\x1f|]/.test(value),'set '+name);
@@ -290,7 +291,12 @@ export function project(args){
   receipt.ok=false;
   receipt.failure??='receipt';
  }
- fs.writeSync(1,JSON.stringify(receipt)+'\n');
- if(failed)throw failed;
+ if(!silent)fs.writeSync(1,JSON.stringify(receipt)+'\n');
+ if(failed){
+  if(!silent)throw failed;
+  // A silent caller gets no receipt, so report only values produced by this module.
+  const hint=receipt.failure==='dependencies'?'; check the offline dependency cache (Z3_NPM_CACHE for npm)':'';
+  throw Object.assign(new Error(`project failed in ${receipt.failure} phase, receipt key ${key}${hint}`),{safeDiagnostic:true});
+ }
  return receipt;
 }

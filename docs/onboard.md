@@ -4,17 +4,17 @@
 
 ## Если вы пока только изучаете GitHub
 
-Посмотрите [сравнение двух решений](https://github.com/Inkasor/zodchi/blob/v1.0.12/docs/try.md) и [пример профиля](https://github.com/Inkasor/zodchi/blob/v1.0.12/config/project-tools.json). В примере агент может менять два модуля. На каждую правку приходятся две проверки синтаксиса и запуск тестов. Если вы уже повторяете такую последовательность, её можно сохранить один раз.
+Посмотрите [сравнение двух решений](https://github.com/Inkasor/zodchi/blob/v1.0.13/docs/try.md) и [пример профиля](https://github.com/Inkasor/zodchi/blob/v1.0.13/config/project-tools.json). В примере агент может менять два модуля. На каждую правку приходятся две проверки синтаксиса и запуск тестов. Если вы уже повторяете такую последовательность, её можно сохранить один раз.
 
 Если сценарии из npm test напрямую импортируют выбранный модуль, Зодчий предлагает второй черновик `suggestedProfile` с командами запуска этих тестов. Он не запускает их сам. Проверьте код, порядок команд и доступность зависимостей, затем согласуйте профиль. [Настройка кэша npm](verify.md).
 
 ## Как попробовать
 
-1. В [выпуске 1.0.12](https://github.com/Inkasor/zodchi/releases/tag/v1.0.12) найдите `zodchi-1.0.12-onboard.zip` и его `.sha256`. Если их нет, эта версия пробы ещё недоступна. Не подменяйте её старым выпуском.
+1. В [выпуске 1.0.13](https://github.com/Inkasor/zodchi/releases/tag/v1.0.13) найдите `zodchi-1.0.13-onboard.zip` и его `.sha256`. Если их нет, эта версия пробы ещё недоступна. Не подменяйте её старым выпуском.
 2. С согласия владельца скачайте оба файла в отдельную временную папку. В ней выполните в PowerShell
 
 ```powershell
-$file = 'zodchi-1.0.12-onboard.zip'
+$file = 'zodchi-1.0.13-onboard.zip'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw).Trim() -split '\s+')[0]
 if ($expected -notmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) { throw 'SHA-256 mismatch' }
 if (Test-Path -LiteralPath ./trial) { throw 'Choose an empty location' }
@@ -41,4 +41,4 @@ node $probe
 
 ## Перейти к работе
 
-Если задача полезна, [установите полный комплект](https://github.com/Inkasor/zodchi/blob/v1.0.12/docs/install.md) с разрешения владельца. Используйте выбранный профиль или согласуйте и сохраните один объект — `profile` или `suggestedProfile` как отслеживаемый JSON. В чистом доверенном проекте начните с [проверки без коммита](https://github.com/Inkasor/zodchi/blob/v1.0.12/docs/verify.md). Сравните время и число обращений к модели до принятого результата с обычной работой, включая подготовку.
+Если задача полезна, [установите полный комплект](https://github.com/Inkasor/zodchi/blob/v1.0.13/docs/install.md) с разрешения владельца. Используйте выбранный профиль или согласуйте и сохраните один объект — `profile` или `suggestedProfile` как отслеживаемый JSON. В чистом доверенном проекте начните с [проверки без коммита](https://github.com/Inkasor/zodchi/blob/v1.0.13/docs/verify.md). Сравните время и число обращений к модели до принятого результата с обычной работой, включая подготовку.

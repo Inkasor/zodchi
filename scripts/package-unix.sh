@@ -14,7 +14,7 @@ lib="$root/lib/zodchi"
 mkdir -p "$lib/bin" "$lib/scripts" "$root/bin" dist
 cp engine/target/release/zodchi gateway/target/release/zodchi-gateway "$lib/bin/"
 cp -R roles plugins docs LICENSE README.md .agents .claude-plugin "$lib/"
-cp scripts/{content*,marketing*,youtube-*,tools,tool-*,cycle,project-*}.mjs "$lib/scripts/"
+cp scripts/{content*,marketing*,youtube-*,tools,tool-*,cycle,project-*}.mjs scripts/project-defaults.json "$lib/scripts/"
 cp scripts/zodchi.sh "$root/bin/zodchi"
 chmod 755 "$root/bin/zodchi"
 embedded="$lib/plugins/zodchi/skills/zodchi-brief/scripts/onboard"

@@ -1,4 +1,4 @@
 args: version
 exit: 0
-stdout: zodchi 1.0.12\n
+stdout: zodchi 1.0.13\n
 stderr:
