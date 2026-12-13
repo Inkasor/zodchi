@@ -130,11 +130,17 @@ test('onboard prioritizes direct test imports without enabling or executing pack
   assert.deepEqual(data.task.testHint,{file:'src/zoom.js',tests:['checks/one.mjs','checks/two.mjs'],executed:false});
   assert.deepEqual(data.profile.files,['src/zoom.js']);
   assert.deepEqual(data.profile.checks.map(c=>c.argv),[['node','--check','src/zoom.js']]);
+  assert.deepEqual(data.suggestedProfile, {...data.profile, checks:[
+    ...data.profile.checks,
+    {name:'linked-1',argv:['node','checks/one.mjs'],timeoutMs:120000},
+    {name:'linked-2',argv:['node','checks/two.mjs'],timeoutMs:120000}
+  ]});
 });
 
 test('Node-проект без профиля получает черновик', t => {
   const data = onboard(repo(t, NODE_PROJECT), 'draft');
   assert.notEqual(data.profile, null);
+  assert.equal(data.suggestedProfile, undefined);
   assert.match(JSON.stringify(data.profile), /javascript-root/);
 });
 
