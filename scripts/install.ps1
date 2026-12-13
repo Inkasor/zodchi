@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT' -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64'){throw 'Windows x64 required'}
-$version='1.0.13'
+$version='1.0.14'
 $file="zodchi-$version-windows-x64.zip"
 $url="https://github.com/Inkasor/zodchi/releases/download/v$version/$file"
 $market='zodchi-local'
