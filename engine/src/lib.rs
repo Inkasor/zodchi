@@ -584,10 +584,10 @@ fn dispatch(args: &[String], files: &dyn Files, out: &mut dyn Write) -> Result<u
         [cmd, rest @ ..] if cmd == "capabilities" => {
             match rest {
                 [] => {
-                    let _ = out.write_all(b"zodchi 1.0.13\nstart working <goal-file> [attachments...] - trusted clean Git project, checks and local commit\nstatus - list runs and next actions\nresume last - continue interrupted work\n");
+                    let _ = out.write_all(b"zodchi 1.0.14\nstart working <goal-file> [attachments...] - trusted clean Git project, checks and local commit\nstatus - list runs and next actions\nresume last - continue interrupted work\n");
                 }
                 [format] if format == "json" => {
-                    let _ = out.write_all(b"{\"version\":\"1.0.13\",\"start\":[\"start\",\"working\",\"<goal-file>\"],\"status\":[\"status\"],\"resume\":[\"resume\",\"last\"],\"requires\":[\"trusted-root\",\"clean-git\",\"gateway\"],\"localCommit\":true}\n");
+                    let _ = out.write_all(b"{\"version\":\"1.0.14\",\"start\":[\"start\",\"working\",\"<goal-file>\"],\"status\":[\"status\"],\"resume\":[\"resume\",\"last\"],\"requires\":[\"trusted-root\",\"clean-git\",\"gateway\"],\"localCommit\":true}\n");
                 }
                 [format] if format == "rebuild" => {
                     let _ = writeln!(out, "cargo {}", PROOF_BUILD.join(" "));
@@ -605,7 +605,7 @@ fn dispatch(args: &[String], files: &dyn Files, out: &mut dyn Write) -> Result<u
                     let _ = out.write_all(b"{\"goalFirstLine\":\"Require args: <command>\",\"match\":\"at least one exact args line\",\"before\":\"writer\"}\n");
                 }
                 [format] if format == "index" => {
-                    let _ = out.write_all(b"{\"version\":\"1.0.13\",\"topics\":[\"json\",\"monitor\",\"events\",\"planner\",\"rebuild\"],\"preflight\":[\"preflight\",\"EXPECTED\"],\"trust\":\"explicit\",\"writes\":\"start/resume/retry\"}\n");
+                    let _ = out.write_all(b"{\"version\":\"1.0.14\",\"topics\":[\"json\",\"monitor\",\"events\",\"planner\",\"rebuild\"],\"preflight\":[\"preflight\",\"EXPECTED\"],\"trust\":\"explicit\",\"writes\":\"start/resume/retry\"}\n");
                 }
                 _ => return Err("expected capabilities [json]".to_owned()),
             }
@@ -1034,7 +1034,7 @@ fn dispatch(args: &[String], files: &dyn Files, out: &mut dyn Write) -> Result<u
         [cmd] if cmd == "handoff" => {
             let mut rows: Vec<u8> = Vec::new();
             let code = dispatch(&["latest".to_owned()], files, &mut rows)?;
-            let _ = out.write_all(b"zodchi 1.0.13\ncapabilities index\n");
+            let _ = out.write_all(b"zodchi 1.0.14\ncapabilities index\n");
             let _ = out.write_all(&rows);
             return Ok(code);
         }
@@ -1120,7 +1120,7 @@ pub fn entry(args: &[String], files: &dyn Files, out: &mut dyn Write, err: &mut 
         args if args.is_empty()
             || matches!(args, [arg] if arg == "version" || arg == "--version") =>
         {
-            let _ = out.write_all(b"zodchi 1.0.13\n");
+            let _ = out.write_all(b"zodchi 1.0.14\n");
             0
         }
         [arg] if arg == "--help" => {

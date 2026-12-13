@@ -2,7 +2,7 @@
 
 [package]
 name = "zodchi"
-version = "1.0.13"
+version = "1.0.14"
 edition = "2021"
 license = "MIT"
 publish = false

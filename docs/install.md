@@ -1,14 +1,14 @@
-# Установка Зодчего 1.0.13
+# Установка Зодчего 1.0.14
 
 ## macOS
 
-На [странице версии](https://github.com/Inkasor/zodchi/releases/tag/v1.0.13) выберите `zodchi-1.0.13-macos-arm64.pkg` для Apple Silicon или `zodchi-1.0.13-macos-x64.pkg` для Intel. Тип процессора указан в меню Apple → «Об этом Mac». Скачайте также одноимённый файл с окончанием `.sha256`. Из папки загрузки выполните `shasum -a 256 -c zodchi-1.0.13-macos-arm64.pkg.sha256` (на Intel замените arm64 на x64).
+На [странице версии](https://github.com/Inkasor/zodchi/releases/tag/v1.0.14) выберите `zodchi-1.0.14-macos-arm64.pkg` для Apple Silicon или `zodchi-1.0.14-macos-x64.pkg` для Intel. Тип процессора указан в меню Apple → «Об этом Mac». Скачайте также одноимённый файл с окончанием `.sha256`. Из папки загрузки выполните `shasum -a 256 -c zodchi-1.0.14-macos-arm64.pkg.sha256` (на Intel замените arm64 на x64).
 
 Откройте PKG через Finder и пройдите шаги установщика. Пакет не подписан Developer ID и не прошёл нотариализацию Apple. Если macOS блокирует запуск, не отключайте защиту. Программа устанавливается в `/usr/local/lib/zodchi`, команда — в `/usr/local/bin/zodchi`. Нужны права администратора. Проверка после установки — `zodchi --version`, затем `zodchi demo` с Git и Node.js 24 или новее. Из каталога своего проекта выполните `zodchi onboard`.
 
 ## Linux x64
 
-Скачайте `zodchi-1.0.13-linux-x64.tar.gz` и соответствующий файл суммы из того же выпуска. Проверьте `sha256sum -c zodchi-1.0.13-linux-x64.tar.gz.sha256`. Распакуйте архив в пустой каталог и выполните из него `./bin/zodchi --version` и `./bin/zodchi demo` (Git и Node.js 24+).
+Скачайте `zodchi-1.0.14-linux-x64.tar.gz` и соответствующий файл суммы из того же выпуска. Проверьте `sha256sum -c zodchi-1.0.14-linux-x64.tar.gz.sha256`. Распакуйте архив в пустой каталог и выполните из него `./bin/zodchi --version` и `./bin/zodchi demo` (Git и Node.js 24+).
 
 На macOS и Linux для подключения агента можно указать локальный marketplace из каталога `lib/zodchi` внутри установки. Плагин и обновления устанавливаются отдельно. Следующие команды PowerShell относятся к Windows.
 
@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 $dir = Join-Path $env:TEMP "zodchi-$([guid]::NewGuid())"
 New-Item -ItemType Directory -Path $dir | Out-Null
 $script = Join-Path $dir 'install.ps1'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Inkasor/zodchi/v1.0.13/scripts/install.ps1' -OutFile $script
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Inkasor/zodchi/v1.0.14/scripts/install.ps1' -OutFile $script
 Get-Content -LiteralPath $script -Raw -Encoding UTF8
 ```
 
@@ -46,10 +46,10 @@ Get-Content -LiteralPath $script -Raw -Encoding UTF8
 
 ## Из скачанных файлов
 
-Скачай в одну папку [ZIP](https://github.com/Inkasor/zodchi/releases/download/v1.0.13/zodchi-1.0.13-windows-x64.zip) и [SHA-256](https://github.com/Inkasor/zodchi/releases/download/v1.0.13/zodchi-1.0.13-windows-x64.zip.sha256), сохранив их имена. Скрипт получи и прочитай, как описано выше. Замени путь и клиент на свои.
+Скачай в одну папку [ZIP](https://github.com/Inkasor/zodchi/releases/download/v1.0.14/zodchi-1.0.14-windows-x64.zip) и [SHA-256](https://github.com/Inkasor/zodchi/releases/download/v1.0.14/zodchi-1.0.14-windows-x64.zip.sha256), сохранив их имена. Скрипт получи и прочитай, как описано выше. Замени путь и клиент на свои.
 
 ```powershell
-& $script -Client cli -Archive '.\zodchi-1.0.13-windows-x64.zip'
+& $script -Client cli -Archive '.\zodchi-1.0.14-windows-x64.zip'
 ```
 
 ## Проверить
@@ -62,7 +62,7 @@ Get-Content -LiteralPath $script -Raw -Encoding UTF8
 
 ## Проверка и установка инструментов
 
-Команды этого раздела требуют обёртку `zodchi.ps1` с поддержкой инструментов. Их наличие в релизе 1.0.13 эта инструкция не подтверждает. Команда `doctor` из установленной обёртки требует Node.js 24, он нужен и для режима `project`.
+Команды этого раздела требуют обёртку `zodchi.ps1` с поддержкой инструментов. Их наличие в релизе 1.0.14 эта инструкция не подтверждает. Команда `doctor` из установленной обёртки требует Node.js 24, он нужен и для режима `project`.
 
 Примеры выполняют из корня доверенной чистой копии репозитория Зодчего.
 
@@ -164,13 +164,13 @@ Get-ScheduledTaskInfo -TaskName "Zodchi Update $id"
 Отключение
 
 ```powershell
-& "$root\1.0.13\scripts\schedule.ps1" -InstallRoot $root -Disable
+& "$root\1.0.14\scripts\schedule.ps1" -InstallRoot $root -Disable
 ```
 
 Включение
 
 ```powershell
-& "$root\1.0.13\scripts\schedule.ps1" -InstallRoot $root
+& "$root\1.0.14\scripts\schedule.ps1" -InstallRoot $root
 ```
 
 Если выбрана другая папка установки, укажите её в `$root`.
