@@ -54,6 +54,8 @@ function fixture(t,review=APPROVED){
  Object.assign(env,{
   HOME:home,USERPROFILE:home,XDG_CONFIG_HOME:home,TEMP:tmp,TMP:tmp,TMPDIR:tmp,
   GIT_ALLOW_PROTOCOL:'file',Z3_TRUSTED_ROOT:root,
+  // The offline fixture only needs a native --version probe. Gateway calls are mocked above.
+  ZODCHI_CLAUDE_BIN:process.execPath,
   Z3_PROVIDER:'claude',Z3_MODEL:'sonnet',Z3_EFFORT:'medium',Z3_GATEWAY:gateway,ZODCHI_ROLES:roles,
   NODE_OPTIONS:'--require '+JSON.stringify(preload),
   FAKE_CALLS:calls,FAKE_REVIEW:JSON.stringify(review)
