@@ -38,7 +38,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
   native:
-    name: build and test (${{ matrix.os }})
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
