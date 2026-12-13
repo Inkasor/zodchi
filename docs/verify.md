@@ -79,9 +79,9 @@ node scripts/tools.mjs doctor profile config/engine.json
 
 Для нового модуля добавьте в профиль `"create":["src/total.mjs"]`. Нужен точный свободный путь в существующем каталоге под Git. Игнорируемые пути исключены. Укажите одну правку с пустым `old` и полным непустым текстом в `new`. После коммита этот путь больше не доступен для создания. Для чтения и дальнейших правок явно включите файл в `files`, убрав его из `create`.
 
-Установленный `zodchi.ps1 project run` находит шлюз и роли своей версии автоматически. Переменные окружения для этих путей имеют приоритет. Для запуска из исходников задайте пути самостоятельно. Доверие к корню проекта и выбор провайдера остаются явными.
+Установленный `zodchi.ps1 project run` находит шлюз и роли своей версии автоматически. Переменные окружения для этих путей имеют приоритет. Для запуска из исходников задайте пути самостоятельно. Доверие к корню проекта и выбор провайдера остаются явными; значения по умолчанию для `project staged` описаны [ниже](#поэтапный-режим-project-staged).
 
-Вместо трёх переменных выбора модели можно задать `ZODCHI_WORKFLOW` (абсолютный путь к доверенной таблице) и `ZODCHI_PRESET` (имя пресета). Например, строка `studio software write sonnet medium` назначает автора для пресета `studio`. Не смешивайте оба способа. Другие роли автоматически не запускаются.
+Вместо трёх переменных выбора модели можно задать `ZODCHI_WORKFLOW` (абсолютный путь к доверенной таблице) и `ZODCHI_PRESET` (имя пресета). Например, строка `studio software write sonnet medium` назначает автора для пресета `studio`. Не смешивайте оба способа. `project run` другие роли не запускает; для [`project staged`](#поэтапный-режим-project-staged) нужны роли `plan`, `write` и `review`.
 
 ```powershell
 & $zodchi project run $profile $goal --save-patch $out
@@ -92,7 +92,7 @@ node scripts/tools.mjs doctor profile config/engine.json
 
 После отказа проверки повторите `project run PROFILE GOAL --retry KEY --save-patch OUT` с ключом предыдущей квитанции и новым путём вывода. Это новый вызов с именами и кодами упавших проверок. База, профиль, цель и модель должны совпадать. Сырые логи и текст предыдущего патча автоматически не передаются. При наличии данных шлюза `usage` показывает расход токенов и длительность вызова. Это не замер остатка подписки.
 
-Только `project run` запрашивает правку у модели через [шлюз](../gateway/README.md). Для прямого выбора автора задайте `Z3_PROVIDER`, `Z3_MODEL` и `Z3_EFFORT`. Для `codex` шлюз использует Codex app-server. Настройки Claude ему не нужны. Команды `project check` и `project apply` работают без шлюза.
+`project run` и `project staged` запрашивают правку у модели через [шлюз](../gateway/README.md). Для прямого выбора автора задайте `Z3_PROVIDER`, `Z3_MODEL` и `Z3_EFFORT`. Для `codex` шлюз использует Codex app-server. Настройки Claude ему не нужны. Команды `project check` и `project apply` работают без шлюза.
 
 **Пример для Claude Code**. Ниже выбран провайдер `claude`, модель `sonnet` и усилие `medium`. Следующие два абзаца относятся только к этому провайдеру.
 
@@ -148,6 +148,54 @@ node scripts/cycle.mjs project apply config/gateway.json $patchFile --commit
 
 Прохождение проверок относится только к заданным командам и проверенной версии кода.
 
+### Поэтапный режим project staged
+
+Новое в 1.0.13:
+
+```text
+project staged PROFILE GOAL [--resume UUID] [--stop-after plan|write|review] [--commit]
+```
+
+`--stop-after` останавливает работу после выбранного этапа и не сочетается с `--commit`. `--resume UUID` продолжает сохранённый запуск. Ревью выполняет отдельный независимый вызов gateway и только после проверок. После одобрения явный `--commit` повторяет проверки и переносит тот же патч.
+
+По умолчанию используется OpenAI через Codex с настройками из `scripts/project-defaults.json`:
+
+| Роль | Модель | Усилие |
+| --- | --- | --- |
+| `plan` | `gpt-6.2-astra` | `high` |
+| `write` | `gpt-6.1-terra` | `medium` |
+| `review` | `gpt-6.2-astra` | `high` |
+
+Полный набор `Z3_PROVIDER`, `Z3_MODEL` и `Z3_EFFORT` заменяет настройки всех трёх ролей. Именованный workflow (`ZODCHI_WORKFLOW` и `ZODCHI_PRESET`) должен задавать `plan`, `write` и `review`. Не смешивайте эти способы. Claude не обязателен; его можно выбрать явно.
+
+Пример из корня исходной копии с настройками по умолчанию. Переменные выбора модели и workflow не должны быть заданы.
+
+```powershell
+cargo build --manifest-path gateway/Cargo.toml --release --locked
+
+$root = (Get-Location).Path
+$env:Z3_TRUSTED_ROOT = $root
+$env:Z3_GATEWAY = Join-Path $root 'gateway/target/release/zodchi-gateway.exe'
+$env:ZODCHI_ROLES = Join-Path $root 'roles'
+$goalFile = Join-Path $env:TEMP 'zodchi-goal.txt'
+
+# Stop after planning
+node scripts/cycle.mjs project staged config/gateway.json $goalFile --stop-after plan
+
+$id = 'UUID' # replace with the saved run UUID
+
+# Resume and stop after writing
+node scripts/cycle.mjs project staged config/gateway.json $goalFile --resume $id --stop-after write
+
+# Resume and stop after review
+node scripts/cycle.mjs project staged config/gateway.json $goalFile --resume $id --stop-after review
+
+# After approval: repeat checks and land the same patch
+node scripts/cycle.mjs project staged config/gateway.json $goalFile --resume $id --commit
+```
+
+**Приватность.** Патч, цель и план сохраняются в `.git/zodchi-project`. Это закрытые данные: не публикуйте их. Входные данные вызовов модели передаются настроенному провайдеру. Убедитесь, что это разрешено, и не включайте в них секреты.
+
 ## Игровой проект и зависимости JavaScript
 
 Все команды этого раздела запускайте из корня доверенного репозитория с чистой рабочей копией. Инструменты проверяет `doctor game`, состав группы описан [в инструкции по установке](install.md#инструменты-игрового-проекта). В исходной копии Зодчего вместо `zodchi.ps1 doctor game` используйте `node scripts/tools.mjs doctor game`. Если каталог `zodchi.ps1` не входит в `PATH`, укажите полный путь.
@@ -178,7 +226,7 @@ Remove-Item Env:Z3_PROJECT_DEPS
 
 Это не сетевая изоляция и не песочница. Команды проверок выполняются с правами текущего пользователя. Успешная установка и проверки не гарантируют, что игра работает, в том числе потому, что скрипты пакетов при установке не выполнялись.
 
-Для `project run` нужен собранный gateway. Задайте в `Z3_GATEWAY` абсолютный путь к `gateway/target/release/zodchi-gateway.exe` в исходной копии Зодчего и остальные переменные из раздела о режиме project. Командам `check` и `apply` gateway не нужен.
+Для `project run` и `project staged` нужен собранный gateway. Задайте в `Z3_GATEWAY` абсолютный путь к `gateway/target/release/zodchi-gateway.exe` в исходной копии Зодчего и остальные переменные из раздела о режиме project. Командам `check` и `apply` gateway не нужен.
 
 ## Подсказка профиля
 

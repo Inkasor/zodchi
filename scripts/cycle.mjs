@@ -14,7 +14,10 @@ if(process.argv[2]==='project'){
    for(const name of names)delete process.env[name];
   }
   const {project}=await import('./project-cycle.mjs');
-  project(process.argv.slice(3));
+  if(process.argv[3]==='staged'){
+   const {staged}=await import('./project-staged.mjs');
+   await staged(process.argv.slice(4),project);
+  }else project(process.argv.slice(3));
  }catch(error){
   console.error(error instanceof Error?error.message:String(error));
   process.exit(1);

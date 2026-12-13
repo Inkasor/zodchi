@@ -10,6 +10,8 @@ const EFFORTS = {
 const EXECUTABLE = process.platform === 'win32' ? 'zodchi.exe' : 'zodchi';
 const BINARIES = [`../bin/${EXECUTABLE}`, `../target/release/${EXECUTABLE}`];
 const DIRECT = ['Z3_PROVIDER', 'Z3_MODEL', 'Z3_EFFORT'];
+const STAGES = ['plan', 'write', 'review'];
+const DEFAULTS = new URL('project-defaults.json', import.meta.url);
 const FLAGS = /^--provider (codex|claude) --model (\S+) --effort (\S+)\r?\n?$/;
 
 function fail(message) {
@@ -35,11 +37,16 @@ function binary() {
   return fail(`${EXECUTABLE} is not available`);
 }
 
-export function writer(env = process.env) {
+export function writer(env = process.env, stage = 'write') {
   const {ZODCHI_WORKFLOW: workflow, ZODCHI_PRESET: preset} = env;
+  if (!STAGES.includes(stage)) fail('writer stage must be plan, write or review');
 
   if (workflow === undefined && preset === undefined) {
-    return checked(env.Z3_PROVIDER, env.Z3_MODEL, env.Z3_EFFORT);
+    if (DIRECT.some((name) => env[name] !== undefined)) {
+      return checked(env.Z3_PROVIDER, env.Z3_MODEL, env.Z3_EFFORT);
+    }
+    const {provider, model, effort} = JSON.parse(fs.readFileSync(DEFAULTS, 'utf8'))[stage] ?? {};
+    return checked(provider, model, effort);
   }
   if (workflow === undefined || preset === undefined) {
     fail('ZODCHI_WORKFLOW and ZODCHI_PRESET must be set together');
@@ -52,7 +59,7 @@ export function writer(env = process.env) {
   }
   if (!/^[a-z][a-z0-9_]*$/.test(preset)) fail('ZODCHI_PRESET is invalid');
 
-  const child = spawnSync(binary(), ['workflow', workflow, preset, 'software', 'write'], {
+  const child = spawnSync(binary(), ['workflow', workflow, preset, 'software', stage], {
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
