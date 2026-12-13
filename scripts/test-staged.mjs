@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {writer} from './project-role.mjs';
 
 const scripts=path.dirname(fileURLToPath(import.meta.url));
 const SOURCE="export const greeting = 'hello';\n";
@@ -100,9 +101,19 @@ function fixture(t,review=APPROVED){
   const before=snapshot(),result=cli(...args);
   assert.notEqual(result.status,0,result.stdout);
   assert.deepEqual(snapshot(),before);
+  return result.stderr+result.stdout;
  };
  const count=()=>fs.readFileSync(calls,'utf8').length;
- return {goal,read,git,ok,fails,snapshot,count};
+ const stateDir=key=>{
+  const store=path.join(home,'.zodchi','project-staged');
+  return path.join(store,fs.readdirSync(store)[0],'state-'+key);
+ };
+ // Rewinds the fake gateway so that a repeated review call would approve.
+ const approveNext=()=>{
+  env.FAKE_REVIEW=JSON.stringify(APPROVED);
+  fs.writeFileSync(calls,'xx');
+ };
+ return {goal,read,git,ok,fails,snapshot,count,stateDir,approveNext};
 }
 
 test('stages stop and resume, then commit without repeated model calls',t=>{
@@ -124,13 +135,15 @@ test('stages stop and resume, then commit without repeated model calls',t=>{
  assert.equal(f.read('app/greet.js').replaceAll('\r\n','\n'),PATCHED);
 });
 
-test('rejected review blocks commit',t=>{
+test('rejected review blocks commit and cannot be resumed as approved',t=>{
  const f=fixture(t,REJECTED);
  const key=f.ok('--stop-after','write');
  assert.equal(f.count(),2);
  f.fails('--resume',key,'--commit');
  assert.equal(f.count(),3);
- f.fails('--resume',key,'--commit');
+ f.approveNext();
+ assert.match(f.fails('--resume',key,'--commit'),/review rejected/);
+ assert.equal(f.count(),2);
 });
 
 test('resume with a changed goal fails before any model call',t=>{
@@ -139,4 +152,61 @@ test('resume with a changed goal fails before any model call',t=>{
  fs.writeFileSync(f.goal,'change something else\n');
  f.fails('--resume',key,'--commit');
  assert.equal(f.count(),1);
+});
+
+test('tampered saved patch is neither reviewed nor committed',t=>{
+ const f=fixture(t);
+ const key=f.ok('--stop-after','write');
+ const files=path.join(f.stateDir(key),'files');
+ const patch=fs.readdirSync(files).find(name=>name.startsWith('patch-'));
+ assert.ok(patch);
+ fs.appendFileSync(path.join(files,patch),' ');
+ assert.match(f.fails('--resume',key,'--commit'),/saved patch changed/);
+ assert.equal(f.count(),2);
+});
+
+test('resume after HEAD changed is refused',t=>{
+ const f=fixture(t);
+ const key=f.ok('--stop-after','review');
+ f.git('commit','--allow-empty','-qm','moved');
+ assert.match(f.fails('--resume',key,'--commit'),/identity changed/);
+ assert.equal(f.count(),3);
+});
+
+test('corrupt state is refused',t=>{
+ const f=fixture(t);
+ const key=f.ok('--stop-after','plan');
+ const file=path.join(f.stateDir(key),'state.json');
+ const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+ saved.data.review=APPROVED;
+ fs.writeFileSync(file,JSON.stringify(saved));
+ assert.match(f.fails('--resume',key,'--commit'),/corrupt state/);
+ fs.writeFileSync(file,'not json');
+ assert.match(f.fails('--resume',key,'--commit'),/corrupt file/);
+ assert.equal(f.count(),1);
+});
+
+const STAGES=['plan','write','review'];
+
+test('default roles are OpenAI roles from the defaults file',()=>{
+ const defaults=JSON.parse(fs.readFileSync(path.join(scripts,'project-defaults.json'),'utf8'));
+ for(const stage of STAGES){
+  const role=writer({},stage);
+  assert.equal(role.provider,'codex');
+  assert.deepEqual(role,{provider:defaults[stage].provider,model:defaults[stage].model,effort:defaults[stage].effort});
+ }
+});
+
+test('explicit role overrides defaults, partial or mixed settings are refused',()=>{
+ const direct={Z3_PROVIDER:'claude',Z3_MODEL:'sonnet',Z3_EFFORT:'medium'};
+ for(const stage of STAGES){
+  assert.deepEqual(writer(direct,stage),{provider:'claude',model:'sonnet',effort:'medium'});
+  for(const name of Object.keys(direct)){
+   assert.throws(()=>writer({[name]:direct[name]},stage),/writer (provider|model|effort)/);
+   assert.throws(()=>writer({...direct,[name]:undefined},stage),/writer (provider|model|effort)/);
+  }
+  assert.throws(()=>writer({ZODCHI_WORKFLOW:'workflow'},stage),/must be set together/);
+  assert.throws(()=>writer({ZODCHI_PRESET:'preset'},stage),/must be set together/);
+  assert.throws(()=>writer({...direct,ZODCHI_WORKFLOW:'workflow',ZODCHI_PRESET:'preset'},stage),/cannot be combined/);
+ }
 });

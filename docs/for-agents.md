@@ -28,7 +28,7 @@
 
 ### Поэтапный запуск с ревью
 
-С версии 1.0.13 доступна команда `project staged PROFILE GOAL [--resume UUID] [--stop-after plan|write|review] [--commit]`. Ревью выполняет отдельный независимый вызов gateway и только после проверок. После одобрения явный `--commit` повторяет проверки и переносит тот же патч. `--stop-after` и `--commit` вместе не используются.
+Для разовой правки с готовыми проверками хватит `project run`. Для задачи с согласованием плана и отдельным ревью с версии 1.0.13 доступна команда `project staged PROFILE GOAL [--resume UUID] [--stop-after plan|write|review] [--commit]`. Ревью выполняет отдельный независимый вызов gateway и только после проверок. После одобрения явный `--commit` повторяет проверки и переносит тот же патч. `--stop-after` и `--commit` вместе не используются.
 
 ```powershell
 $goalFile = Join-Path $env:TEMP 'zodchi-goal.txt'

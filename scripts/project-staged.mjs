@@ -8,6 +8,7 @@ import {readProfile} from './project-profile.mjs';
 import {writer} from './project-role.mjs';
 import {expert} from './project-expert.mjs';
 import {openState} from './project-state.mjs';
+import {usage as modelUsage} from './project-usage.mjs';
 
 const usage='usage project staged PROFILE GOAL [--resume UUID] [--stop-after plan|write|review] [--commit]';
 const UUID=/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -91,6 +92,8 @@ export function staged(args,project){
  const store=path.join(process.env.ZODCHI_HOME||path.join(os.homedir(),'.zodchi'),'project-staged',sha(root).slice(0,16));
  need(!inside(root,store),'state directory must be outside the repository');
  let phase='state',state,data,summary;
+ const summarize=()=>({key,phase,roles,plan:data.plan,write:data.write?.receipt??null,review:data.review??null,commit:data.commit??null,
+  planJob:data.planJob??null,reviewJob:data.reviewJob??null,applyChecks:data.applyChecks??null});
  try{
   fs.mkdirSync(store,{recursive:true,mode:0o700});
   state=openState(store,key,identity,resume!==null);
@@ -101,7 +104,18 @@ export function staged(args,project){
   };
   persist({});
   fs.writeSync(2,'staged key '+key+'\n');
-  const ask=(stage,extra)=>expert(stage,root,profile,goal,randomUUID(),fs.mkdtempSync(path.join(state.dir,stage+'-')),roles[stage],extra);
+  const ask=(stage,extra)=>{
+   const field=stage+'Job',job=randomUUID();
+   persist({[field]:{key:job,usage:null}});
+   try{return expert(stage,root,profile,goal,job,fs.mkdtempSync(path.join(state.dir,stage+'-')),roles[stage],extra);}
+   catch(error){
+    // Only short gateway messages are repeated, anything else may carry secrets.
+    const reason=/^gateway [\w (),-]{1,160}$/.test(error.message)?error.message:'expert call failed';
+    throw new Refusal(reason+'; gateway key '+job);
+   }finally{
+    persist({[field]:{key:job,usage:modelUsage(root,job,process.env.Z3_GATEWAY)}});
+   }
+  };
   const patchFile=()=>path.join(state.dir,path.basename(data.write.file));
   // Verifies the saved patch against the state and the base before every use.
   const load=()=>{
@@ -155,10 +169,11 @@ export function staged(args,project){
    load();
    const applied=project(['apply',profileName,patchFile(),'--commit'],{silent:true});
    need(applied?.commit,'no commit was made');
-   persist({commit:applied.commit});
+   persist({commit:applied.commit,applyChecks:applied.checks});
   }
-  summary={key,phase,roles,plan:data.plan,write:data.write?.receipt??null,review:data.review??null,commit:data.commit??null};
+  summary=summarize();
  }catch(error){
+  if(phase==='commit'&&data.review?.approved===false)fs.writeSync(1,JSON.stringify(summarize())+'\n');
   const reason=error instanceof Refusal||phase==='state'?error.message:'step failed';
   throw new Error(`staged ${phase} phase failed: ${reason}; resume key ${key}`);
  }finally{
