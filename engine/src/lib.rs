@@ -163,7 +163,7 @@ fn resolve_pair<'a>(alias: &'a str, effort: &'a str) -> Option<[&'a str; 6]> {
     let (provider, model) = match alias {
         "opus" | "sonnet" | "haiku" | "fable" => ("claude", alias),
         "sol" => ("codex", "gpt-6.2-sol"),
-        "astra" => ("codex", "gpt-6.2-astra"),
+        "astra" => ("codex", "gpt-6.3-astra"),
         "terra" => ("codex", "gpt-6.1-terra"),
         "luna" => ("codex", "gpt-6-luna"),
         _ => return None,

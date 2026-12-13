@@ -1,5 +1,5 @@
 {
-  "plan": {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high"},
+  "plan": {"provider": "codex", "model": "gpt-6.3-astra", "effort": "high"},
   "write": {"provider": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
-  "review": {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high"}
+  "review": {"provider": "codex", "model": "gpt-6.3-astra", "effort": "high"}
 }
