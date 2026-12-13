@@ -1,0 +1,6 @@
+args: checks-merge visual technical
+file: visual=sketch skip\n
+file: technical=mesh ok\n
+exit: 1
+stdout: mesh ok\nsketch skip\n
+stderr:

@@ -1,0 +1,20 @@
+args: resume last
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 166:14741800554100206405:+%%brief\nWrite.\n%%case shown cases/base/z.case\nargs:\nexit: 2\nstdout:\nstderr: λ\\n\n%%case held cases/base/b.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%declare 0 0 1\n%%notes\n:7548651588404406555:166\nZ1 1 D 7548651588404406555 73:16003619197006293441:+2 cases, 1 held; exe_growth_bytes=0 hot_check_added_ms=0 changed_lines=1:112926071764691446:73\nZ1 1 V 112926071764691446 7:13236577723032323138:+proved:14140434230079479030:7\nZ1 1 W 14140434230079479030 180:15861643458160496764:z3:local:1:write\nP\n\nLevel: working\nScope: web\n\n%%brief 6\nWrite.\n%%file z 14\nλ\r\n%%done\n|a\n\n%%file a 7\naaaa\nx\n\n%%case cases/base/z.case 35\nargs:\nexit: 2\nstdout:\nstderr: λ\\n\n\n%%end\n:481716836561914584:180\nZ1 1 Y 481716836561914584 81:3192545850342693596:+%%edits\n%%edit z\n%%find\n||a\n%%replace\n||b\n%%edit a\n%%find\n|x\n%%replace\n|y\n%%done:2428293759569798470:81\nZ1 1 E 2428293759569798470 51:7261016867448855434:+2 2\n%%file a 7\naaaa\ny\n\n%%file z 14\nλ\r\n%%done\n|b\n\n:4859621750836646692:51\n
+file: @gate-input=1\n%%file a 7 7\naaaa\nx\n\naaaa\ny\n\n%%file z 14 14\nλ\r\n%%done\n|a\n\nλ\r\n%%done\n|b\n\n%%case cases/base/b.case 30\nargs:\nexit: 0\nstdout:\nstderr:\n\n%%case cases/base/z.case 35\nargs:\nexit: 2\nstdout:\nstderr: λ\\n\n\n
+file: @gate-commands=
+file: z3-gate.txt=format	fmt tool	--group=a b	{changed}\r\ncheck	check tool	--quick\r\n
+file: @gate-wire-1=fmt tool\n--group=a b\na\nz
+file: @gate-code-1=0
+file: @gate-out-1=ignored
+file: @gate-err-1=formatter notes
+file: @gate-wire-2=check tool\n--quick
+file: @gate-code-2=0
+file: @gate-out-2={"verdict":"refused","failed_step":"frames","reason":"hot_check_ms 300 > 286","hot_check_ms":300,"cases":1,"case_failures":0,"breaches":["hot_check_ms"]}\r\n{ "cases": 2, "verdict": "green", "reason": null, "failed_step": null, "hot_check_ms": 201, "case_failures": 0, "breaches": [], "extra": {"rate":1.5e-2,"flags":[true,false,null]} }\r\n
+file: @gate-err-2=check notes
+file: @cut=OpRWtSSW
+file: @then=2:resume last
+file: @expect=OpRWtSSWOutSSW
+file: @trial-v=Z1 1 G 4859621750836646692 65:17405245830167170290:format	fmt tool	--group=a b	{changed}\r\ncheck	check tool	--quick\r\n:2985028419551814181:65\nZ1 1 H 2985028419551814181 182:9863229344914579552:+\n{ "cases": 2, "verdict": "green", "reason": null, "failed_step": null, "hot_check_ms": 201, "case_failures": 0, "breaches": [], "extra": {"rate":1.5e-2,"flags":[true,false,null]} }:5316241011082130617:182\n
+exit: 0
+stdout: gate: green; next: land\n
+stderr: z3: journal: storage error\n

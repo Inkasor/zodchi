@@ -1,0 +1,6 @@
+args: asset-required list assets
+file: list=inn\ninn\n
+file: assets=inn aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n
+exit: 2
+stdout:
+stderr: z3: invalid required\n

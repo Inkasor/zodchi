@@ -1,0 +1,5 @@
+args: decisions show reg
+file: reg=D1 | owner | 2026-12-12 | hot_check_ms <= 1000 | Checks on a hot build take one second\nD2 | owner | 2026-12-12 | writer_repairs = 0 | A failed piece is written again from zero, not repaired\nD3 | owner | 2026-12-12 | text | Formatting is done by the program, never by a model\n
+exit: 0
+stdout: Approved decisions (binding; only the owner changes them):\nD1 (owner, 2026-12-12) hot_check_ms <= 1000: Checks on a hot build take one second\nD2 (owner, 2026-12-12) writer_repairs = 0: A failed piece is written again from zero, not repaired\nD3 (owner, 2026-12-12): Formatting is done by the program, never by a model\n
+stderr:

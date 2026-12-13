@@ -1,0 +1,13 @@
+args: resume last
+file: @proof=
+file: goal=Proof
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @trial=+
+file: @fault=OW
+file: @proof-off=
+file: @then=2:resume last
+file: @snapshot-trace=OWO
+exit: 2
+stdout:
+stderr: z3: journal: storage error\nz3: plan: case trial unavailable\n

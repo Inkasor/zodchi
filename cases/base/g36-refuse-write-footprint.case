@@ -1,0 +1,16 @@
+args: resume last
+file: goal=Refuse
+file: z3-write.txt=a.rs
+file: a.rs=fn old(){}\n
+file: @snapshot=
+file: @in-place=
+file: @format-stdin=
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @model=+%%edits\n%%edit a.rs\n%%find\n|fn old(){}\n%%replace\n|fn new(){}\n%%done
+file: @disk/z3-gate.txt=format-stdin	rustfmt	--emit	stdout	--edition	2021\ncheck	check\nwrites	other.rs
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @disk/a.rs=fn old(){}\n
+file: @snapshot-trace=Op
+exit: 2
+stdout:
+stderr: z3: gate: cannot prepare trial: invalid z3-gate.txt; next: gate\n

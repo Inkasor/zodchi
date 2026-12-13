@@ -1,0 +1,8 @@
+args: resume 1
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 101:15922245033924745168:+%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%declare 0 0 1\n%%notes\n:9745364021497598631:101\n
+file: @cut=OW
+file: @then=2:status
+file: @expect=OWO
+exit: 0
+stdout: run 1: waiting; next: admit-plan\n
+stderr: z3: journal: storage error\n

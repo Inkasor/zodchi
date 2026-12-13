@@ -1,0 +1,49 @@
+{
+ "version": 1,
+ "name": "gateway",
+ "files": [
+  "gateway/src/provider.rs",
+  "gateway/src/roles.rs",
+  "gateway/src/jobs.rs"
+ ],
+ "tools": {
+  "build": "cargo",
+  "format": "rustfmt",
+  "analysis": "cargo",
+  "lint": "clippy",
+  "lsp": "rust-analyzer",
+  "test": "cargo"
+ },
+ "checks": [
+  {
+   "name": "fmt",
+   "slot": "format",
+   "argv": ["cargo", "fmt", "--manifest-path", "gateway/Cargo.toml", "--check"],
+   "timeoutMs": 60000
+  },
+  {
+   "name": "analysis",
+   "slot": "analysis",
+   "argv": ["cargo", "check", "--manifest-path", "gateway/Cargo.toml", "--locked", "--offline", "--all-targets"],
+   "timeoutMs": 900000
+  },
+  {
+   "name": "clippy",
+   "slot": "lint",
+   "argv": ["cargo", "clippy", "--manifest-path", "gateway/Cargo.toml", "--locked", "--offline", "--all-targets", "--", "-D", "warnings"],
+   "timeoutMs": 900000
+  },
+  {
+   "name": "test",
+   "slot": "test",
+   "argv": ["cargo", "test", "--manifest-path", "gateway/Cargo.toml", "--locked", "--offline"],
+   "timeoutMs": 900000
+  },
+  {
+   "name": "release",
+   "slot": "build",
+   "argv": ["cargo", "build", "--manifest-path", "gateway/Cargo.toml", "--locked", "--offline", "--release"],
+   "timeoutMs": 900000
+  }
+ ]
+}

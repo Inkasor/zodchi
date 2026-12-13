@@ -1,0 +1,9 @@
+args: research project person working q
+file: q=Go.
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nGo.
+file: @start=missing gateway.exe
+file: @then=2:resume last
+file: @expect=OWRWWMSPWO:Z1 1 B 0 24:3890340298832501969:project person working q:10374165389397582578:24\nZ1 1 Q 10374165389397582578 4:11040987036985574877:+Go.:1214348491414065765:4\nZ1 1 I 1214348491414065765 448:15483292801241517247:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nGo.:11827266084822588027:448\nZ1 1 A 11827266084822588027 28:16811603123409563219:-model: cannot start gateway:13892569987419515059:28\n
+exit: 2
+stdout:
+stderr: z3: gather-project: model: cannot start gateway\nz3: gather-project: model: cannot start gateway\n

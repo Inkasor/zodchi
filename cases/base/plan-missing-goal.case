@@ -1,0 +1,6 @@
+args: plan working g
+file: @then=2:status
+file: @expect=OWRWO:Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 13:789313179515343299:-g: not found:15182776836342590449:13\n
+exit: 0
+stdout: run 1: refused; next: none; reason: "g: not found"\n
+stderr: z3: g: not found\n

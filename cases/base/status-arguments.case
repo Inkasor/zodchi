@@ -1,0 +1,6 @@
+args: status last
+file: @fault=busy
+file: @expect=
+exit: 2
+stdout:
+stderr: z3: status: expected no arguments\n

@@ -1,0 +1,4 @@
+args: capabilities monitor
+exit: 0
+stdout: status - list runs and next actions\nlatest - last run and next action\nsince N - runs after N (0 for all)\n
+stderr:

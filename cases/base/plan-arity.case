@@ -1,0 +1,5 @@
+args: plan working
+file: @expect=
+exit: 2
+stdout:
+stderr: z3: plan: expected <level> <goal-file> [<attached-file> ...]\n

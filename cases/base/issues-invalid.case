@@ -1,0 +1,5 @@
+args: checks-issues report
+file: report=a fail\nb invalid\n
+exit: 2
+stdout:
+stderr: z3: invalid checks\n

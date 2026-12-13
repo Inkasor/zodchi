@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "name": "marketing",
+  "files": [
+    "scripts/marketing-plan.mjs"
+  ],
+  "tools": {
+    "analysis": "node",
+    "test": "node"
+  },
+  "checks": [
+    {
+      "name": "syntax",
+      "slot": "analysis",
+      "argv": [
+        "node",
+        "--check",
+        "scripts/marketing-plan.mjs"
+      ],
+      "timeoutMs": 15000
+    },
+    {
+      "name": "script",
+      "slot": "test",
+      "argv": [
+        "node",
+        "--test",
+        "scripts/test-marketing.mjs"
+      ],
+      "timeoutMs": 30000
+    }
+  ]
+}

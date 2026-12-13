@@ -1,0 +1,6 @@
+args: asset-diff before after
+file: before=oak bad\n
+file: after=oak aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n
+exit: 2
+stdout:
+stderr: z3: invalid manifest\n

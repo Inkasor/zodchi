@@ -1,0 +1,15 @@
+args: start working goal
+file: @revision=abc
+file: goal=Seal
+file: z3-write.txt=a.rs\nz.rs
+file: a.rs=fn old(){}\n
+file: z.rs=// remove\n
+file: @snapshot=
+file: @in-place=
+file: @format-stdin=
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @later=dirty
+file: @snapshot-trace=OWRWWMWW
+exit: 2
+stdout: plan: admitted; 1 cases, 0 held; next: prove-cases-fail\n
+stderr: z3: start: uncommitted changes\n

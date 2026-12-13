@@ -1,0 +1,5 @@
+args: research project person working q extra
+file: q=Where is entry defined?\n
+exit: 2
+stdout:
+stderr: z3: research: expected <scope> <caller> <level> <question-file>\n

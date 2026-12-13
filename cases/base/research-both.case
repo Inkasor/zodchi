@@ -1,0 +1,8 @@
+args: research both internal working ask
+file: ask=Does src\\lib.rs\nmatch the docs?
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: internal\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nDoes src\\lib.rs\nmatch the docs?
+file: @model=+Code and docs checked.\n
+file: @expect=OWRWWMW:Z1 1 B 0 25:3889361733483583404:both internal working ask:6522461532754113070:25\nZ1 1 Q 6522461532754113070 32:9593398689773231407:+Does src\\lib.rs\nmatch the docs?:7068068208438917276:32\nZ1 1 I 7068068208438917276 534:14025587996081831740:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: internal\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nDoes src\\lib.rs\nmatch the docs?:1298646512840956470:534\nZ1 1 A 1298646512840956470 24:501121718771169569:+Code and docs checked.\n:8654271106941949461:24\n
+exit: 0
+stdout: Code and docs checked.\n
+stderr:

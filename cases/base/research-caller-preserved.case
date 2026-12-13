@@ -1,0 +1,8 @@
+args: research project planner_2 working q
+file: q=Where is entry defined?\n
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: planner_2\nLevel: working\nQuestion:\nWhere is entry defined?
+file: @model=+In src/lib.rs.\n
+file: @expect=OWRWWMW:Z1 1 B 0 27:3887382612553182054:project planner_2 working q:16147487119302158831:27\nZ1 1 Q 16147487119302158831 25:6570664957457862299:+Where is entry defined?\n:17340194642888902060:25\nZ1 1 I 17340194642888902060 471:3772791769985085818:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: planner_2\nLevel: working\nQuestion:\nWhere is entry defined?:8583976043245076493:471\nZ1 1 A 8583976043245076493 16:1678731356856331438:+In src/lib.rs.\n:11116151352412988781:16\n
+exit: 0
+stdout: In src/lib.rs.\n
+stderr:

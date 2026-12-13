@@ -1,0 +1,4 @@
+args: defaults use_anthropic web
+exit: 0
+stdout: --provider claude --model haiku --effort low\n
+stderr:

@@ -1,0 +1,6 @@
+args: checks report required
+file: report=types ok\nmesh ok\n
+file: required=types\n
+exit: 0
+stdout: ok 2 fail 0 skip 0 missing 0\n
+stderr:

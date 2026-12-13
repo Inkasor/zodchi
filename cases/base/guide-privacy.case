@@ -1,0 +1,4 @@
+args: capabilities privacy
+exit: 0
+stdout: {"gateway":{"storesPrompts":true,"storesAttachments":true,"externalModelCalls":true,"retentionGuaranteed":false}}\n
+stderr:

@@ -1,0 +1,4 @@
+args: defaults working project
+exit: 0
+stdout: --provider codex --model gpt-6-luna --effort high\n
+stderr:

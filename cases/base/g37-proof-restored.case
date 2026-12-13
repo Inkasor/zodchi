@@ -1,0 +1,19 @@
+args: resume last
+file: @proof=
+file: goal=Proof
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%case held cases/base/y.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @disk/z3-cases.txt=nested/suite	check	--fast	{cases}
+file: @disk/nested/suite/base/a.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @disk/nested/suite/base/x.case=!utf8-crlf
+file: @staged/nested/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @staged/nested/suite/base/y.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @wire=check\n--fast\nnested/suite
+file: @process=1
+file: @out=case a ok 1\ncase x failed 2\ndetail x\ncase y failed 3\ndetail y\n{"cases":3,"failed":2,"starts":0,"elapsed_us":6}\n
+file: z3-write.txt=a
+file: a=old
+file: @then=0:resume last
+file: @snapshot-trace=OWwwTSwwWORRW
+exit: 0
+stdout: plan: cases proved; next: send-to-writers\nwriter: request sealed; next: ask-writer\n
+stderr:

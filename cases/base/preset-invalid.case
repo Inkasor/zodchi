@@ -1,0 +1,4 @@
+args: preset p1_opus_high_sonnet_medium_haiku_low_luna_invalid plan
+exit: 2
+stdout:
+stderr: z3: invalid preset\n

@@ -1,0 +1,10 @@
+args: research both reviewer working q
+file: q=Compare.
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: reviewer\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nCompare.
+file: @start=missing gateway.exe
+file: @role=
+file: @deny-remove=
+file: @expect=OWRWWMSDPW:Z1 1 B 0 23:3891332058320959066:both reviewer working q:14226683446316645278:23\nZ1 1 Q 14226683446316645278 9:13842016934152161413:+Compare.:15222840039376617202:9\nZ1 1 I 15222840039376617202 511:15909494007370107047:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: reviewer\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nCompare.:4611913103036465304:511\nZ1 1 A 4611913103036465304 28:13759799134279194558:-model: cannot start gateway:13344714401828572359:28\n
+exit: 2
+stdout:
+stderr: z3: gather-both: model: cannot start gateway\n

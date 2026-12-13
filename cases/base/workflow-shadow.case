@@ -1,0 +1,5 @@
+args: workflow library anthropic software web
+file: library=anthropic shared web haiku low\nanthropic software web opus high\n
+exit: 2
+stdout:
+stderr: z3: invalid workflow\n

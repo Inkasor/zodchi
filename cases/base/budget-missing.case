@@ -1,0 +1,6 @@
+args: budget limits actual
+file: limits=tris = 100\nbytes = 3\n
+file: actual=tris = 101\n
+exit: 1
+stdout: tris fail\nbytes skip\n
+stderr:

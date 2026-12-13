@@ -1,0 +1,4 @@
+args: capabilities workflows
+exit: 0
+stdout: {"resolve":["workflow","FILE","PRESET","PROCESS","ROLE"],"shared":["web","project","dispatch"],"fallback":"shared","fast":false}\n
+stderr:

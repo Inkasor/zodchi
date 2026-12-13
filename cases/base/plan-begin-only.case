@@ -1,0 +1,7 @@
+args: plan working g
+file: @fault=OW
+file: @then=2:status
+file: @expect=OWO:Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\n
+exit: 0
+stdout: run 1: waiting; next: read-goal (z3 resume 1)\n
+stderr: z3: journal: storage error\n

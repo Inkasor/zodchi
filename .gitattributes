@@ -7,4 +7,8 @@
 *.ps1 text eol=crlf
 *.rs text eol=lf
 *.toml text eol=lf
-*.sh text eol=lf
+
+*.case text eol=lf
+*.txt text eol=lf
+*.lock text eol=lf
+*.yml text eol=lf

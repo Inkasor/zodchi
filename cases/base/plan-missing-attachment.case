@@ -1,0 +1,6 @@
+args: plan working g absent
+file: g=go
+file: @expect=OWRRW:Z1 1 B 0 21:3893152849576898032:plan\nworking\ng\nabsent:17279662889353698442:21\nZ1 1 Q 17279662889353698442 18:2946272198762651338:-absent: not found:11462484562278219328:18\n
+exit: 2
+stdout:
+stderr: z3: absent: not found\n

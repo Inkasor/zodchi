@@ -1,0 +1,8 @@
+args: research web planner_2 draft_3 docs.txt
+file: docs.txt=  What  is UTF-8?  \n
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: planner_2\nLevel: draft_3\nUse web search and name the pages you read in your answer.\nQuestion:\nWhat  is UTF-8?
+file: @model=+A Unicode encoding.
+file: @expect=OWRWWMW:Z1 1 B 0 30:3239390932194526634:web planner_2 draft_3 docs.txt:3110569310138035966:30\nZ1 1 Q 3110569310138035966 21:16418179968708206939:+  What  is UTF-8?  \n:3156717575434580577:21\nZ1 1 I 3156717575434580577 518:10575371553325257722:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: planner_2\nLevel: draft_3\nUse web search and name the pages you read in your answer.\nQuestion:\nWhat  is UTF-8?:4233728697713465278:518\nZ1 1 A 4233728697713465278 20:6909214830529997902:+A Unicode encoding.:759203102928059352:20\n
+exit: 0
+stdout: A Unicode encoding.
+stderr:

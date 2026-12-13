@@ -1,0 +1,6 @@
+args: handoff
+file: @fault=busy
+file: @expect=O
+exit: 2
+stdout:
+stderr: z3: journal: busy\n

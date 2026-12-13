@@ -1,0 +1,13 @@
+args: research both person working q
+file: q=Go.
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: person\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nGo.
+file: @inputs=z3-local-7248688271513036723
+file: @wire=zodchi-gateway\nrun\n--context\nproject space\n--key\nz3-local-7248688271513036723\n--role\nhome space/z3-local-7248688271513036723.json\n--model\ngpt-6-luna\n--effort\nmedium\n--prompt\nhome space/.z3-local-7248688271513036723.prompt\n--answer\n--wait-sec\n30
+file: @process=1
+file: @out=Do not print this.
+file: @err=!utf8-crlf
+file: @absent=D
+file: @expect=OWRWWMpdSDPW:Z1 1 B 0 21:3893152849576898032:both person working q:2833054088177494026:21\nZ1 1 Q 2833054088177494026 4:11159362844330827659:+Go.:17400543537451273829:4\nZ1 1 I 17400543537451273829 504:8596635785151918569:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: person\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nGo.:7121217301388941171:504\nZ1 1 A 7121217301388941171 27:7444348164420980534:-model: gateway exit 1: �:15267801432681863578:27\n
+exit: 2
+stdout:
+stderr: z3: gather-both: model: gateway exit 1: �\n

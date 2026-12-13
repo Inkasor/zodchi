@@ -1,0 +1,4 @@
+args: research project person _draft missing
+exit: 2
+stdout:
+stderr: z3: research: invalid level\n

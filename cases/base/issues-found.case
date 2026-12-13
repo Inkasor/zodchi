@@ -1,0 +1,5 @@
+args: checks-issues report
+file: report=trees fail\nbytes skip\nclip ok\n
+exit: 1
+stdout: bytes skip\ntrees fail\n
+stderr:

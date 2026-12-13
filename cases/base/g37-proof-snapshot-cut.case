@@ -1,0 +1,15 @@
+args: resume last
+file: @proof=
+file: goal=Proof
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @staged/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @wire=check\nsuite
+file: @process=1
+file: @out=case x failed 1\ndetail x\n{"cases":1,"failed":1,"starts":0,"elapsed_us":1}\n
+file: @cut=OW
+file: @then=2:resume last
+file: @snapshot-trace=OWOWwTSwW
+exit: 0
+stdout: plan: cases proved; next: send-to-writers\n
+stderr: z3: journal: storage error\n

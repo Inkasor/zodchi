@@ -1,0 +1,6 @@
+args: asset-match chosen available
+file: chosen=inn aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n
+file: available=inn bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n
+exit: 1
+stdout: inn fail\n
+stderr:

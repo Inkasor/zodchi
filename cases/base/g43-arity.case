@@ -1,0 +1,4 @@
+args: retry 1
+exit: 2
+stdout:
+stderr: z3: retry: expected last\n

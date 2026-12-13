@@ -1,0 +1,10 @@
+args: resume 1
+file: @journal=Z1 1 B 0 14:4522153765096877560:plan\nworking\ng:9582226734971824417:14\nZ1 1 Q 9582226734971824417 9:390723645469585544:+Goal:\ngo:12821044721411478481:9\nZ1 1 I 12821044721411478481 23:10544906027692949671:z3:local:1:plan\nfixture:6300912736769956225:23\nZ1 1 A 6300912736769956225 103:15920283505180395194:+%%brief\nWrite.\n%%case shown cases/base/con.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%declare 0 0 1\n%%notes\n:6364616057551539085:103\nZ1 1 D 6364616057551539085 73:17682011541946052574:+1 cases, 0 held; exe_growth_bytes=0 hot_check_added_ms=0 changed_lines=1:7369117056627955445:73\n
+file: z3-cases.txt=cases	bin/check.exe	{cases}
+file: @stage=
+file: @trial-clear=1
+file: @expect=OXRWC
+file: @trial-v=Z1 1 V 7369117056627955445 31:16805878313096787349:-unsafe case filename: con.case:12663975988872256932:31\n
+exit: 2
+stdout:
+stderr: z3: plan: case proof refused: unsafe case filename: con.case; next: plan-again\n

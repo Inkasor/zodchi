@@ -1,0 +1,5 @@
+args: decisions show reg
+file: reg=D1 | lead | 2026-12-12 | text | Example\n
+exit: 2
+stdout:
+stderr: z3: reg:1: approver is not owner\n

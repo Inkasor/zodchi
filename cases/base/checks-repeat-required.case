@@ -1,0 +1,6 @@
+args: checks report required
+file: report=types ok\n
+file: required=types\ntypes\n
+exit: 2
+stdout:
+stderr: z3: invalid required\n

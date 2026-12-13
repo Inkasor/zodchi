@@ -1,0 +1,5 @@
+args: research project planner_2 draft_3 ask
+file: ask=\n   \n  \n
+exit: 2
+stdout:
+stderr: z3: ask: empty question\n

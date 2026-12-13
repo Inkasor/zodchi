@@ -1,0 +1,10 @@
+args: research both writer draft_3 ask
+file: ask=Code and docs?
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: writer\nLevel: draft_3\nUse web search and name the pages you read in your answer.\nQuestion:\nCode and docs?
+file: @inputs=z3-local-7248688271513036723
+file: @wire=zodchi-gateway\nrun\n--context\nproject space\n--key\nz3-local-7248688271513036723\n--role\nhome space/z3-local-7248688271513036723.json\n--model\ngpt-6-luna\n--effort\nmedium\n--prompt\nhome space/.z3-local-7248688271513036723.prompt\n--answer\n--wait-sec\n30
+file: @process=0
+file: @expect=OWRWWMpdSDPW:Z1 1 B 0 23:3891332058320959066:both writer draft_3 ask:128974477893230046:23\nZ1 1 Q 128974477893230046 15:15918354720698754252:+Code and docs?:12327302811701479332:15\nZ1 1 I 12327302811701479332 515:15732587589113200911:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: writer\nLevel: draft_3\nUse web search and name the pages you read in your answer.\nQuestion:\nCode and docs?:9950561608500950668:515\nZ1 1 A 9950561608500950668 1:11512176588008054159:+:5528921169110712423:1\n
+exit: 0
+stdout:
+stderr:

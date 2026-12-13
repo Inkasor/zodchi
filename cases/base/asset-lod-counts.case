@@ -1,0 +1,5 @@
+args: asset-lod pairs
+file: pairs=town 42688 23270\ninn 8164 2804\n
+exit: 0
+stdout: inn ok\ntown ok\n
+stderr:

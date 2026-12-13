@@ -1,0 +1,6 @@
+args: start working goal
+file: @revision=dirty
+file: @snapshot-trace=
+exit: 2
+stdout:
+stderr: z3: start: uncommitted changes\n

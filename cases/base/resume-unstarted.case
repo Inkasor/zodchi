@@ -1,0 +1,5 @@
+args: resume last
+file: @journal=Z1 1 B 0 9:35564
+exit: 2
+stdout:
+stderr: z3: resume: run not found\n

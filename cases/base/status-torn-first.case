@@ -1,0 +1,6 @@
+args: status
+file: @journal=Z
+file: @expect=O
+exit: 0
+stdout: No runs.\njournal: incomplete tail, 1 bytes\n
+stderr:

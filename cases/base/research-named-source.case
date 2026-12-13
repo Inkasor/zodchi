@@ -1,0 +1,9 @@
+args: research web person working alternate
+file: q=Where is entry defined?\n
+file: alternate=\n  Объяснить x=y\n  и a=b  \n
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: person\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nОбъяснить x=y\n  и a=b
+file: @model=+Ответ: x=y\\a=b\n
+file: @expect=OWRWWMW:Z1 1 B 0 28:3886549182739187341:web person working alternate:6982953108516311706:28\nZ1 1 Q 6982953108516311706 38:9626221067427214898:+\n  Объяснить x=y\n  и a=b  \n:9171192444181067022:38\nZ1 1 I 9171192444181067022 531:5440311989118926174:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: web\nCaller: person\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nОбъяснить x=y\n  и a=b:6185748864671381064:531\nZ1 1 A 6185748864671381064 21:14657526780073550922:+Ответ: x=y\\a=b\n:11354766988953611324:21\n
+exit: 0
+stdout: Ответ: x=y\\a=b\n
+stderr:

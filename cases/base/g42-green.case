@@ -1,0 +1,33 @@
+args: start working goal
+file: @revision=abc
+file: goal=Seal
+file: z3-write.txt=a.rs\nz.rs
+file: a.rs=fn old(){}\n
+file: z.rs=// remove\n
+file: @snapshot=
+file: @in-place=
+file: @format-stdin=
+file: @snapshot-plan=%%brief\nWrite.\n%%case shown cases/base/x.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @model=+%%edits\n%%edit z.rs\n%%find\n|// remove\n%%replace\n%%edit a.rs\n%%find\n|fn old(){}\n%%replace\n|fn new(){}\n%%done
+file: @disk/z3-gate.txt=format-stdin	rustfmt	--emit	stdout	--edition	2021\ncheck	check\nwrites
+file: @disk/z3-cases.txt=suite	check	{cases}
+file: @disk/a.rs=fn old(){}\n
+file: @disk/z.rs=// remove\n
+file: @stdin-in-1=fn new(){}\n
+file: @stdin-in-2=\n
+file: @stdin-code-1=0
+file: @stdin-code-2=0
+file: @stdin-out-1=fn new() {} // λ\n
+file: @stdin-out-2=
+file: @stdin-err-1=formatter notes\n
+file: @staged/a.rs=fn new() {} // λ\n
+file: @staged/z.rs=
+file: @staged/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @final/a.rs=fn new() {} // λ\n
+file: @final/z.rs=
+file: @final/suite/base/x.case=args:\nexit: 0\nstdout:\nstderr:\n
+file: @gate-result=+\n{"verdict":"green","failed_step":null,"reason":null,"hot_check_ms":12,"cases":1,"case_failures":0,"breaches":[]}
+file: @land=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+exit: 0
+stdout: plan: admitted; 1 cases, 0 held; next: prove-cases-fail\nplan: cases proved; next: send-to-writers\nwriter: request sealed; next: ask-writer\nwriter: admitted; 2 edits over 2 files; next: gate\nlanded: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; next: none\n
+stderr:

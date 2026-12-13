@@ -1,0 +1,9 @@
+args: research both checker working ask
+file: ask=Compare code and docs.
+file: @request=z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: checker\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nCompare code and docs.
+file: @inputs=z3-local-7248688271513036723
+file: @input-fault=d
+file: @expect=OWRWWMpdDPW:Z1 1 B 0 24:3890340298832501969:both checker working ask:11354001330484304642:24\nZ1 1 Q 11354001330484304642 23:3122848284016579727:+Compare code and docs.:2564398785868619722:23\nZ1 1 I 2564398785868619722 524:27484453997877893:z3:local:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: both\nCaller: checker\nLevel: working\nUse web search and name the pages you read in your answer.\nQuestion:\nCompare code and docs.:1193770979150743514:524\nZ1 1 A 1193770979150743514 30:11880424499243786686:-model: cannot write role file:765774961009925380:30\n
+exit: 2
+stdout:
+stderr: z3: gather-both: model: cannot write role file\n

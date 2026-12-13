@@ -1,0 +1,5 @@
+args: workflow library openai static3d project
+file: library=openai shared project luna high\nopenai software plan sol high\n
+exit: 0
+stdout: --provider codex --model gpt-6-luna --effort high\n
+stderr:

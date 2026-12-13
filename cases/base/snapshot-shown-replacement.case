@@ -1,0 +1,17 @@
+args: resume last
+file: goal=Snapshot
+file: z3-write.txt=a
+file: a=old
+file: @snapshot-plan=%%brief\nWrite.\n%%case held cases/base/first.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%case shown cases/base/second.case\nargs:\nexit: 0\nstdout:\nstderr:\n%%notes
+file: @model=+%%edits\n%%edit a\n%%find\n|old\n%%replace\n|new\n%%done
+file: @disk/z3-gate.txt=format	fmt	--edition 2021	{changed}\ncheck	check\nwrites	tmp.rs
+file: @disk/z3-cases.txt=tests/suite	check	{cases}\n
+file: @disk/a=old
+file: @disk/tests/suite/base/second.case=λ\r\n
+file: @snapshot=S1\n47\nformat	fmt	--edition 2021	{changed}\ncheck	check\na	+6f6c64\ntests/suite/base/first.case	-\ntests/suite/base/second.case	+cebb0d0a\ntmp.rs	-\n
+file: @fault=OprrrrrrW
+file: @then=2:resume last
+file: @snapshot-trace=OprrrrrrWOu
+exit: 2
+stdout:
+stderr: z3: journal: storage error\nz3: gate: cannot restore trial: snapshot only; next: gate\n

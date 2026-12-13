@@ -1,0 +1,5 @@
+args: decisions show reg
+file: reg=D1 | owner | 2026-12-12 | speed <= 5 | First\nD2 | owner | 2026-12-12 | speed = 3 | Second\n
+exit: 2
+stdout:
+stderr: z3: reg:2: duplicate name\n

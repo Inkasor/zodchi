@@ -1,0 +1,5 @@
+args: resume 0
+file: @fault=busy
+exit: 2
+stdout:
+stderr: z3: resume: invalid run\n

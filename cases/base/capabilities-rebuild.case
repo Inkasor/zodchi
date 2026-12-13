@@ -1,0 +1,4 @@
+args: capabilities rebuild
+exit: 0
+stdout: cargo build --locked --offline --bins --manifest-path engine/Cargo.toml --target-dir target\n
+stderr:

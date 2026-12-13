@@ -1,0 +1,20 @@
+{
+  "name": "zodchi-local",
+  "interface": {
+    "displayName": "Zodchi"
+  },
+  "plugins": [
+    {
+      "name": "zodchi",
+      "source": {
+        "source": "local",
+        "path": "./plugins/zodchi"
+      },
+      "category": "Productivity",
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      }
+    }
+  ]
+}

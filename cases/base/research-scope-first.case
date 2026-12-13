@@ -1,0 +1,4 @@
+args: research Web 9writer Bad missing
+exit: 2
+stdout:
+stderr: z3: research: invalid scope (use project, web or both)\n

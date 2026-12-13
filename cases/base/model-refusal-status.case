@@ -1,0 +1,10 @@
+args: research project person working q
+file: q=Where is entry defined?\n
+file: @project=other
+file: @request=z3:other:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nWhere is entry defined?
+file: @model=-unavailable: x=y\ntry\\later
+file: @then=2:status
+file: @expect=OWRWWMWO:Z1 1 B 0 24:3890340298832501969:project person working q:10374165389397582578:24\nZ1 1 Q 10374165389397582578 25:6912454153875001928:+Where is entry defined?\n:1940106210204826004:25\nZ1 1 I 1940106210204826004 468:16617473833155554376:z3:other:1:gather\nPurpose of the product: Zodchi helps a person get software written by AI models that is fast, small and correct. The person cannot judge code, so Zodchi keeps the rules, measures every step and tells the model the cost of what it wrote - time of checks and builds, size, work done - and refuses what breaks the frames.\n\nTask: Gather facts to answer the research question.\nScope: project\nCaller: person\nLevel: working\nQuestion:\nWhere is entry defined?:433177988235371770:468\nZ1 1 A 433177988235371770 27:13686844118361472062:-unavailable: x=y\ntry\\later:17840125709028400001:27\n
+exit: 0
+stdout: run 1: refused; next: ask-model; reason: "unavailable: x=y\\ntry\\\\later"\n
+stderr: z3: gather-project: unavailable: x=y\ntry\\later\n

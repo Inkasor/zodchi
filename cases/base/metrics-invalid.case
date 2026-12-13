@@ -1,0 +1,6 @@
+args: metrics-diff old new
+file: old=tris = 1\n
+file: new=bytes = bad\n
+exit: 2
+stdout:
+stderr: z3: invalid metrics\n
