@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -60,16 +60,11 @@ jobs:
           cargo build --manifest-path engine/Cargo.toml --locked --release --bins
           cargo build --manifest-path gateway/Cargo.toml --locked --release
           cargo test --manifest-path gateway/Cargo.toml --locked
-          mkdir -p native/bin
-          cp engine/target/release/zodchi gateway/target/release/zodchi-gateway native/bin/
-          cp -R roles plugins docs LICENSE native/
-          native/bin/zodchi capabilities workflows
-          native/bin/zodchi-gateway --version
-          tar -czf "zodchi-$RUNNER_OS-$RUNNER_ARCH.tar.gz" -C native .
+          bash scripts/package-unix.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: zodchi-${{ runner.os }}-${{ runner.arch }}
-          path: zodchi-*.tar.gz
+          path: dist/*
           if-no-files-found: error
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -80,7 +75,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: zodchi-windows-x64
+          pattern: zodchi-*
+          merge-multiple: true
           path: dist
       - name: Verify and publish release
         working-directory: dist
@@ -92,8 +88,10 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           file="zodchi-$version-windows-x64.zip"
           trial="zodchi-$version-onboard.zip"
-          sha256sum --check "$file.sha256"
-          sha256sum --check "$trial.sha256"
+          for asset in "$file" "$trial" "zodchi-$version-linux-x64.tar.gz" "zodchi-$version-macos-arm64.pkg" "zodchi-$version-macos-x64.pkg"; do
+            test -s "$asset"
+            sha256sum --check "$asset.sha256"
+          done
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Зодчий $version" \
-            --notes "Windows x64 · [Установка для Codex и Claude Code](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/docs/install.md)" \
-            "$file" "$file.sha256" "$trial" "$trial.sha256"
+            --notes "Windows x64 · macOS Apple Silicon и Intel (PKG без подписи Apple) · Linux x64 · [Установка](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/docs/install.md)" \
+            zodchi-*

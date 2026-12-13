@@ -1,4 +1,18 @@
-# Установка Зодчего 1.0.12 на Windows x64
+# Установка Зодчего 1.0.12
+
+## macOS
+
+На [странице версии](https://github.com/Inkasor/zodchi/releases/tag/v1.0.12) выберите `zodchi-1.0.12-macos-arm64.pkg` для Apple Silicon или `zodchi-1.0.12-macos-x64.pkg` для Intel. Тип процессора указан в меню Apple → «Об этом Mac». Скачайте также одноимённый файл с окончанием `.sha256`. Из папки загрузки выполните `shasum -a 256 -c zodchi-1.0.12-macos-arm64.pkg.sha256` (на Intel замените arm64 на x64).
+
+Откройте PKG через Finder и пройдите шаги установщика. Пакет не подписан Developer ID и не прошёл нотариализацию Apple. Если macOS блокирует запуск, не отключайте защиту. Программа устанавливается в `/usr/local/lib/zodchi`, команда — в `/usr/local/bin/zodchi`. Нужны права администратора. Проверка после установки — `zodchi --version`, затем `zodchi demo` с Git и Node.js 24 или новее. Из каталога своего проекта выполните `zodchi onboard`.
+
+## Linux x64
+
+Скачайте `zodchi-1.0.12-linux-x64.tar.gz` и соответствующий файл суммы из того же выпуска. Проверьте `sha256sum -c zodchi-1.0.12-linux-x64.tar.gz.sha256`. Распакуйте архив в пустой каталог и выполните из него `./bin/zodchi --version` и `./bin/zodchi demo` (Git и Node.js 24+).
+
+На macOS и Linux для подключения агента можно указать локальный marketplace из каталога `lib/zodchi` внутри установки. Плагин и обновления устанавливаются отдельно. Следующие команды PowerShell относятся к Windows.
+
+## Windows x64
 
 Репозиторий находится по адресу https://github.com/Inkasor/zodchi. Инструкция подходит пользователю и ИИ-агенту. Права администратора не нужны, запускай обычный PowerShell.
 

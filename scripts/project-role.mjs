@@ -7,7 +7,8 @@ const EFFORTS = {
   codex: ['low', 'medium', 'high', 'xhigh'],
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
 };
-const BINARIES = ['../bin/zodchi.exe', '../target/release/zodchi.exe'];
+const EXECUTABLE = process.platform === 'win32' ? 'zodchi.exe' : 'zodchi';
+const BINARIES = [`../bin/${EXECUTABLE}`, `../target/release/${EXECUTABLE}`];
 const DIRECT = ['Z3_PROVIDER', 'Z3_MODEL', 'Z3_EFFORT'];
 const FLAGS = /^--provider (codex|claude) --model (\S+) --effort (\S+)\r?\n?$/;
 
@@ -31,7 +32,7 @@ function binary() {
     const file = fileURLToPath(new URL(relative, import.meta.url));
     if (isFile(file)) return file;
   }
-  return fail('zodchi.exe is not available');
+  return fail(`${EXECUTABLE} is not available`);
 }
 
 export function writer(env = process.env) {
