@@ -1,5 +1,13 @@
 #!/bin/bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
+mode=release
+if [[ $# -eq 1 && "$1" == --local ]]; then
+  mode=local
+elif [[ $# -ne 0 ]]; then
+  echo 'Usage: bash scripts/package-unix.sh [--local]' >&2
+  exit 2
+fi
 version=$(node -p 'require("./plugins/zodchi/plugin.json").version')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 os=$(uname -s)
@@ -8,12 +16,18 @@ case "$(uname -m)" in
   arm64) arch=arm64 ;;
   *) exit 1 ;;
 esac
-tmp=$(mktemp -d)
-root="$tmp/staging"
+if [[ $mode == local ]]; then
+  mkdir -p .agent-tmp
+  root=$(mktemp -d "$PWD/.agent-tmp/zodchi-$version-$arch.XXXXXXXX")
+else
+  tmp=$(mktemp -d)
+  root="$tmp/staging"
+  mkdir -p dist
+fi
 lib="$root/lib/zodchi"
-mkdir -p "$lib/bin" "$lib/scripts" "$root/bin" dist
+mkdir -p "$lib/bin" "$lib/scripts" "$root/bin"
 cp engine/target/release/zodchi gateway/target/release/zodchi-gateway "$lib/bin/"
-cp -R roles plugins docs LICENSE README.md .agents .claude-plugin "$lib/"
+cp -R roles plugins docs LICENSE README.md CONTRIBUTING.md .agents .claude-plugin "$lib/"
 cp scripts/{content*,marketing*,youtube-*,tools,tool-*,cycle,project-*}.mjs scripts/project-defaults.json "$lib/scripts/"
 cp scripts/zodchi.sh "$root/bin/zodchi"
 chmod 755 "$root/bin/zodchi"
@@ -24,9 +38,16 @@ if find "$root" -name project-preset.json | grep -q .; then
   echo 'Personal project-preset.json in package' >&2
   exit 1
 fi
-for f in project-work.mjs project-history.mjs project-guide.mjs project-skills.mjs project-skill-client.mjs project-defaults.json; do
+for f in project-work.mjs project-history.mjs project-report.mjs project-guide.mjs project-skills.mjs project-skill-client.mjs project-defaults.json; do
   test -f "$lib/scripts/$f" || { echo "Missing scripts/$f" >&2; exit 1; }
 done
+if [[ $mode == local ]]; then
+  "$root/bin/zodchi" --version >&2
+  "$lib/bin/zodchi-gateway" --version >&2
+  "$root/bin/zodchi" --help >/dev/null
+  printf '%s\n' "$root/bin/zodchi"
+  exit 0
+fi
 case "$os" in
   Darwin)
     name="zodchi-$version-macos-$arch.pkg"
@@ -44,11 +65,5 @@ case "$os" in
   *) exit 1 ;;
 esac
 (cd dist && shasum -a 256 "$name" > "$name.sha256")
-"$root/bin/zodchi" --version | grep -Fx "zodchi $version"
-"$root/bin/zodchi" capabilities workflows
-"$root/lib/zodchi/bin/zodchi-gateway" --version
-"$root/bin/zodchi" demo
-"$root/bin/zodchi" marketing build "$root/lib/zodchi/docs/presentation.json" "$tmp/deck"
-test -s "$tmp/deck/index.html"
-node scripts/verify-preset.mjs "$root/bin/zodchi" || { echo 'Extracted project preset failed' >&2; exit 1; }
-"$root/bin/zodchi" project guide config/project-tools.json | node -e 'const j=JSON.parse(require("fs").readFileSync(0,"utf8"));if(j.version!==process.argv[1]||j.readOnly!==true||j.onboard?.status!=="selected"||j.onboard?.profilePath!=="config/project-tools.json")process.exit(1)' "$version" || { echo 'Project guide check failed' >&2; exit 1; }
+ZODCHI_E2E_PACKAGE="$root/lib/zodchi" ZODCHI_E2E_PREFIX="$root" \
+  cargo run --manifest-path cases/acceptance/Cargo.toml --locked --offline --quiet -- --extracted

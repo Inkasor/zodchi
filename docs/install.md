@@ -2,9 +2,29 @@
 
 ## macOS
 
+**Пакет PKG для обеих архитектур не подписан Developer ID и не проходил нотариальное заверение Apple.** При открытии [macOS может заблокировать установку](https://support.apple.com/en-us/102445). Не отключайте защиту. Сверка SHA-256 проверяет совпадение с файлом выпуска, подпись Apple она не заменяет.
+
+### Локальная сборка из исходников
+
+На Apple Silicon и Intel нужны Xcode Command Line Tools, Git, Rust с Cargo и Node.js 24 или новее. Для первой сборки нужен доступ к GitHub и к зависимостям Cargo. Из каталога, в котором можно создать новую папку проекта, выполните
+
+```sh
+git clone --branch v1.0.15 --depth 1 https://github.com/Inkasor/zodchi.git zodchi-1.0.15
+cd zodchi-1.0.15
+git rev-parse HEAD
+ZODCHI="$(bash scripts/build-local.sh)"
+"$ZODCHI" --version
+"$ZODCHI" project guide config/project-tools.json
+"$ZODCHI" demo
+```
+
+Сверьте коммит с тегом [v1.0.15](https://github.com/Inkasor/zodchi/tree/v1.0.15). Сценарий собирает Зодчего и шлюз с зафиксированными зависимостями в режиме release. Готовый комплект остаётся в новой папке внутри `.agent-tmp` этой копии. Права администратора для сборки не нужны. Команда `printf '%s\n' "$ZODCHI"` покажет полный путь к запуску. Его можно указать агенту. Чтобы запускать `zodchi` в текущем терминале из любой папки, выполните `export PATH="$(dirname "$ZODCHI"):$PATH"`. Плагины и системные настройки остаются прежними.
+
+### Пакет для системной установки
+
 На [странице версии](https://github.com/Inkasor/zodchi/releases/tag/v1.0.15) выберите `zodchi-1.0.15-macos-arm64.pkg` для Apple Silicon или `zodchi-1.0.15-macos-x64.pkg` для Intel. Тип процессора указан в меню Apple → «Об этом Mac». Скачайте также одноимённый файл с окончанием `.sha256`. Из папки загрузки выполните `shasum -a 256 -c zodchi-1.0.15-macos-arm64.pkg.sha256` (на Intel замените arm64 на x64).
 
-Откройте PKG через Finder и пройдите шаги установщика. Пакет не подписан Developer ID и не прошёл нотариализацию Apple. Если macOS блокирует запуск, не отключайте защиту. Программа устанавливается в `/usr/local/lib/zodchi`, команда — в `/usr/local/bin/zodchi`. Нужны права администратора. Проверка после установки — `zodchi --version`, затем `zodchi demo` с Git и Node.js 24 или новее. Из каталога своего проекта выполните `zodchi project guide`.
+Откройте PKG через Finder и пройдите шаги установщика. Если macOS заблокирует пакет, воспользуйтесь локальной сборкой. Программа устанавливается в `/usr/local/lib/zodchi`, команда — в `/usr/local/bin/zodchi`. Нужны права администратора. Проверка после установки — `zodchi --version`, затем `zodchi demo` с Git и Node.js 24 или новее. Из каталога своего проекта выполните `zodchi project guide`.
 
 ## Linux x64
 

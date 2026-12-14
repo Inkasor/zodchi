@@ -5,8 +5,7 @@
     "scripts/marketing-plan.mjs"
   ],
   "tools": {
-    "analysis": "node",
-    "test": "node"
+    "analysis": "node"
   },
   "checks": [
     {
@@ -21,13 +20,8 @@
     },
     {
       "name": "script",
-      "slot": "test",
-      "argv": [
-        "node",
-        "--test",
-        "scripts/test-marketing.mjs"
-      ],
-      "timeoutMs": 30000
+      "argv": ["cargo", "run", "--manifest-path", "cases/acceptance/Cargo.toml", "--locked", "--offline", "--", "presentation"],
+      "timeoutMs": 300000
     }
   ]
 }

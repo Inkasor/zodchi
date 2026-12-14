@@ -13,7 +13,7 @@ jobs:
   windows:
     name: test (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -44,7 +44,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -52,18 +52,37 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24
-      - name: Verify sources and build native programs
+      - name: Install Rust tools
+        run: rustup component add rustfmt clippy
+      - name: Check source policy and prepare locked dependencies
         run: |
           set -euo pipefail
           node scripts/check.mjs
-          node --test scripts/test-youtube.mjs
-          node --test scripts/test-work-policy.mjs scripts/test-work-plan.mjs scripts/test-project-scope.mjs
-          node --test scripts/test-guide.mjs scripts/test-skills.mjs
-          cargo test --manifest-path engine/Cargo.toml --locked --lib
-          cargo build --manifest-path engine/Cargo.toml --locked --release --bins
-          cargo build --manifest-path gateway/Cargo.toml --locked --release
-          cargo test --manifest-path gateway/Cargo.toml --locked
-          bash scripts/package-unix.sh
+          node scripts/gate.mjs --policy
+          for project in engine gateway cases/acceptance; do
+            cargo fetch --manifest-path "$project/Cargo.toml" --locked
+            cargo fmt --manifest-path "$project/Cargo.toml" --all -- --check
+            cargo clippy --manifest-path "$project/Cargo.toml" --locked --offline --all-targets -- -D warnings
+          done
+      - name: Build natively without installation and exercise the local distribution
+        run: |
+          set -euo pipefail
+          cmd="$(CARGO_NET_OFFLINE=true bash scripts/build-local.sh)"
+          prefix="$(dirname "$(dirname "$cmd")")"
+          ZODCHI_E2E_PREFIX="$prefix" ZODCHI_E2E_PACKAGE="$prefix/lib/zodchi" \
+            cargo run --manifest-path cases/acceptance/Cargo.toml --locked --offline --quiet -- --extracted
+      - name: Exercise engine, gateway, and project scenarios
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path engine/Cargo.toml --locked --offline --bin z3-cases
+          engine/target/debug/z3-cases cases engine/target/release/zodchi --process
+          cargo build --manifest-path gateway/Cargo.toml --locked --offline --bins --example offline-worker
+          cargo test --manifest-path gateway/Cargo.toml --locked --offline --tests
+          export ZODCHI_E2E_ENGINE="$PWD/engine/target/release/zodchi"
+          export ZODCHI_E2E_GATEWAY="$PWD/gateway/target/release/zodchi-gateway"
+          cargo run --manifest-path cases/acceptance/Cargo.toml --locked --offline --quiet -- --source
+      - name: Exercise the release package
+        run: bash scripts/package-unix.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: zodchi-${{ runner.os }}-${{ runner.arch }}

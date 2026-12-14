@@ -15,6 +15,15 @@ const SECTIONS: [&str; 5] = [
 
 #[test]
 fn manifests_name_no_legacy_core() {
+    let version = Command::new(env!("CARGO_BIN_EXE_zodchi-gateway"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        format!("zodchi-gateway {}", env!("CARGO_PKG_VERSION"))
+    );
     let mut section = "";
     for line in include_str!("../Cargo.toml").lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {

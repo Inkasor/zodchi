@@ -50,7 +50,7 @@ function suggestedProfile(data){
 // A recorded commit means the result has already been transferred.
 const committed=item=>typeof item?.commit==='string'&&/^[0-9a-f]{7,64}$/.test(item.commit);
 
-function version(){
+export function version(){
  try{
   const {version}=JSON.parse(fs.readFileSync(new URL('../plugins/zodchi/plugin.json',import.meta.url),'utf8'));
   return typeof version==='string'&&/^\d+\.\d+\.\d+$/.test(version)?version:null;
@@ -135,12 +135,13 @@ export function guide(args){
    proof:'Для --prove выбранная проверка должна сначала упасть и затем пройти. При зелёной исходной версии используйте --regression с обязательным ревью.',
    review:'При риске ревью включается автоматически. Флаг --review запрашивает его явно.',
    resume:'Сохраните исходные аргументы. Для продолжения добавьте --resume UUID вместо --stop-after. Для продолжения возьмите полный номер из history[i].key.',
-   transfer:'Только по отдельной команде ведущего добавьте --commit к продолжению уже проверенного пакета. Зодчий повторит проверки без вызова моделей. Используйте полный UUID из history[i].key. Короткий номер shortId подходит только для project history.'
+   transfer:'Только по отдельной команде ведущего добавьте --commit к продолжению уже проверенного пакета. Зодчий повторит проверки без вызова моделей. Используйте полный UUID из history[i].key. Короткий номер shortId подходит для project history и project report.'
   },
   commands:{
    preset:['project','preset'],
    onboard:profilePath?['onboard',profilePath]:['onboard'],
    history:['project','history'],
+   report:target?['project','report',ref(target)]:null,
    detail:target?['project','history',ref(target)]:null,
    inspect:pending?.transfer?['project','history',ref(pending),'--patch']:null,
    work:runnable?data.work.templates:null,

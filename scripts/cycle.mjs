@@ -46,6 +46,12 @@ if(process.argv[2]==='project'){
     }
     await staged(args,project,work);
    }else await staged(process.argv.slice(4),project);
+  }else if(process.argv[3]==='report'){
+   const {reportInput}=await import('./project-history.mjs');
+   const {summary}=await import('./project-report.mjs');
+   const {version}=await import('./project-guide.mjs');
+   const data=reportInput(process.argv.slice(4));
+   fs.writeSync(1,JSON.stringify({reportVersion:1,readerVersion:version(),os:process.platform,arch:process.arch,node:process.versions.node,...summary(data)})+'\n');
   }else if(process.argv[3]==='history'){
    const {history}=await import('./project-history.mjs');
    await history(process.argv.slice(4));

@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "zodchi-e2e"
+version = "1.0.15"
+edition = "2021"
+publish = false
+autotests = false
+autobenches = false
+
+[[bin]]
+name = "zodchi-e2e"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+
+[profile.dev]
+debug = false
+incremental = false

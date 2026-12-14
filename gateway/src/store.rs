@@ -8,7 +8,6 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -251,7 +250,10 @@ fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    retry(|| fs::rename(tmp, path), thread::sleep)
+    retry(
+        || crate::platform::replace(tmp, path),
+        crate::platform::backoff,
+    )
 }
 
 /// Repeats a transiently failing rename until the total requested sleep reaches the budget.
@@ -420,59 +422,4 @@ fn dead(pid: u32) -> bool {
 #[cfg(not(any(unix, windows)))]
 fn dead(_: u32) -> bool {
     false
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use std::io::Error;
-
-    fn run(code: i32, failures: usize) -> (std::io::Result<()>, usize, Vec<Duration>) {
-        let mut calls = 0;
-        let mut slept = Vec::new();
-        let result = retry(
-            || {
-                calls += 1;
-                if calls <= failures {
-                    Err(Error::from_raw_os_error(code))
-                } else {
-                    Ok(())
-                }
-            },
-            |wait| slept.push(wait),
-        );
-        (result, calls, slept)
-    }
-
-    #[test]
-    fn transient_errors_recover_after_more_than_ten_failures() {
-        for code in [5, 32, 33] {
-            let (result, calls, slept) = run(code, 11);
-            assert!(result.is_ok());
-            assert_eq!(calls, 12);
-            let expected = [10, 20, 40, 80, 160, 250, 250, 250, 250, 250, 250];
-            assert_eq!(slept, expected.map(Duration::from_millis));
-        }
-    }
-
-    #[test]
-    fn persistent_transient_error_stops_at_the_budget() {
-        for code in [5, 32, 33] {
-            let (result, calls, slept) = run(code, usize::MAX);
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
-            assert_eq!(calls, slept.len() + 1);
-            assert_eq!(slept.iter().sum::<Duration>(), RETRY_BUDGET);
-            assert!(slept.iter().all(|wait| *wait <= RETRY_CAP));
-        }
-    }
-
-    #[test]
-    fn hard_error_is_returned_at_once() {
-        for code in [2, 3, 17, 112] {
-            let (result, calls, slept) = run(code, usize::MAX);
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
-            assert_eq!(calls, 1);
-            assert!(slept.is_empty());
-        }
-    }
 }

@@ -134,7 +134,7 @@ cargo build --manifest-path engine/Cargo.toml --target-dir target --locked --off
 .\scripts\verify.ps1
 ```
 
-[Как проверять изменения](docs/verify.md) · [Сборка и выпуск](docs/release.md) · [Лицензия MIT](LICENSE)
+[Как проверять изменения](docs/verify.md) · [Правила для разработчиков](CONTRIBUTING.md#правила-разработки) · [Сборка и выпуск](docs/release.md) · [Лицензия MIT](LICENSE)
 
 ## Упоминание проекта
 
@@ -145,5 +145,7 @@ cargo build --manifest-path engine/Cargo.toml --target-dir target --locked --off
 ```
 
 ## Конфиденциальность
+
+[Как сообщить о сбое или необычном расходе токенов](docs/report.md). Команда `project report` показывает локальную сводку по ролям и ничего не отправляет.
 
 [Что уходит с компьютера, что остаётся на нём и где проходят границы](docs/privacy.md)

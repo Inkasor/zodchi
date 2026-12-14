@@ -100,7 +100,7 @@ const WEB_INSTRUCTIONS: &str = "You answer one request of the lead agent of a pr
 const IMAGE_INSTRUCTIONS: &str = "Make the requested image once with the image generation tool, following the request as written. Attached images are references. After the image is made, reply with an empty message.";
 
 #[derive(Debug, PartialEq)]
-enum Frame {
+pub(crate) enum Frame {
     Response {
         id: u64,
         reply: Result<Value, Value>,
@@ -116,7 +116,7 @@ enum Frame {
 }
 
 #[derive(Debug, PartialEq)]
-enum Event {
+pub(crate) enum Event {
     Frame(Frame),
     End(&'static str),
 }
@@ -435,7 +435,12 @@ fn write_lines(mut stdin: ChildStdin, lines: Receiver<Vec<u8>>, events: Sender<E
     }
 }
 
-fn read_frames(source: impl Read, events: Sender<Event>, line_limit: usize, total_limit: usize) {
+pub(crate) fn read_frames(
+    source: impl Read,
+    events: Sender<Event>,
+    line_limit: usize,
+    total_limit: usize,
+) {
     let mut reader = BufReader::new(source);
     let mut total = 0usize;
     loop {
@@ -460,7 +465,10 @@ fn read_frames(source: impl Read, events: Sender<Event>, line_limit: usize, tota
     }
 }
 
-fn line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Option<Vec<u8>>, &'static str> {
+pub(crate) fn line<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, &'static str> {
     let mut buf = Vec::new();
     let read = Read::take(&mut *reader, limit as u64 + 1)
         .read_until(b'\n', &mut buf)
@@ -550,7 +558,7 @@ fn rejected(method: &str, error: &Value) -> String {
 }
 
 /// `timeoutMin` is in minutes and may be fractional. The default applies only when it is absent.
-fn timeout(role: &Value) -> crate::Res<Duration> {
+pub(crate) fn timeout(role: &Value) -> crate::Res<Duration> {
     let Some(value) = role.get("timeoutMin") else {
         return Ok(DEFAULT_TIMEOUT);
     };
@@ -599,7 +607,7 @@ fn binary() -> crate::Res<PathBuf> {
     )
 }
 
-fn locate(
+pub(crate) fn locate(
     explicit: Option<std::ffi::OsString>,
     path: &std::ffi::OsStr,
     windows: bool,
@@ -882,383 +890,4 @@ fn save_images<'a>(dir: &Path, items: impl Iterator<Item = &'a Value>) -> crate:
         return Err("codex: no image".into());
     }
     Ok(json!({ "images": saved }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn frames_are_typed() {
-        assert_eq!(
-            frame(br#"{"id":3,"result":{"ok":true}}"#),
-            Ok(Frame::Response {
-                id: 3,
-                reply: Ok(json!({ "ok": true }))
-            })
-        );
-        assert_eq!(
-            frame(br#"{"id":4,"result":null,"error":{"code":-32600}}"#),
-            Ok(Frame::Response {
-                id: 4,
-                reply: Err(json!({ "code": -32600 }))
-            })
-        );
-        assert_eq!(
-            frame(br#"{"id":"s1","method":"item/tool/call","params":{}}"#),
-            Ok(Frame::Request {
-                id: json!("s1"),
-                method: "item/tool/call".into()
-            })
-        );
-        assert_eq!(
-            frame(br#"{"id":null,"method":"turn/completed","params":{"turn":{"id":"t"}}}"#),
-            Ok(Frame::Notice {
-                method: "turn/completed".into(),
-                params: json!({ "turn": { "id": "t" } })
-            })
-        );
-        let bad: [&[u8]; 6] = [
-            b"[]",
-            b"{",
-            br#"{"id":"x","result":1}"#,
-            br#"{"id":1}"#,
-            br#"{"jsonrpc":"2.0"}"#,
-            br#"{"method":5}"#,
-        ];
-        for bytes in bad {
-            assert_eq!(frame(bytes), Err(INVALID.to_string()));
-        }
-    }
-
-    #[test]
-    fn lines_are_bounded() {
-        let mut reader = Cursor::new(b"ab\ncd".to_vec());
-        assert_eq!(line(&mut reader, 4), Ok(Some(b"ab".to_vec())));
-        assert_eq!(line(&mut reader, 4), Ok(Some(b"cd".to_vec())));
-        assert_eq!(line(&mut reader, 4), Ok(None));
-        let mut reader = Cursor::new(b"abcd\n".to_vec());
-        assert_eq!(line(&mut reader, 4), Ok(Some(b"abcd".to_vec())));
-        let mut reader = Cursor::new(b"abcdef\n".to_vec());
-        assert_eq!(line(&mut reader, 4), Err("codex: output limit"));
-    }
-
-    #[test]
-    fn reader_delivers_frames_then_ends() {
-        let text = [
-            r#"{"method":"a","params":{}}"#,
-            "\r",
-            r#"{"id":1,"result":{}}"#,
-            "",
-        ]
-        .join("\n");
-        let (tx, rx) = channel();
-        read_frames(Cursor::new(text.into_bytes()), tx, 64, 1024);
-        let got: Vec<Event> = rx.iter().collect();
-        assert_eq!(
-            got,
-            vec![
-                Event::Frame(Frame::Notice {
-                    method: "a".into(),
-                    params: json!({})
-                }),
-                Event::Frame(Frame::Response {
-                    id: 1,
-                    reply: Ok(json!({}))
-                }),
-                Event::End("codex: process exited"),
-            ]
-        );
-        let (tx, rx) = channel();
-        read_frames(Cursor::new(b"garbage\n".to_vec()), tx, 64, 1024);
-        assert_eq!(rx.iter().last(), Some(Event::End(INVALID)));
-        let text = [r#"{"method":"a"}"#, r#"{"method":"b"}"#, ""].join("\n");
-        let (tx, rx) = channel();
-        read_frames(Cursor::new(text.into_bytes()), tx, 64, 20);
-        assert_eq!(rx.iter().last(), Some(Event::End("codex: output limit")));
-    }
-
-    #[test]
-    fn requests_of_codex_are_refused() {
-        assert_eq!(
-            answer(json!(7), "item/commandExecution/requestApproval"),
-            json!({ "id": 7, "result": { "decision": "decline" } })
-        );
-        assert_eq!(
-            answer(json!("x"), "item/tool/call"),
-            json!({ "id": "x", "result": { "contentItems": [], "success": false } })
-        );
-        assert_eq!(answer(json!(8), "anything/else")["error"]["code"], -32601);
-    }
-
-    #[test]
-    fn errors_carry_no_raw_text() {
-        let limited = json!({ "message": "x", "codexErrorInfo": "usageLimitExceeded" });
-        assert_eq!(classify(&limited), Some("limited"));
-        let auth = json!({ "codexErrorInfo": { "unauthorized": null } });
-        assert_eq!(classify(&auth), Some("auth_required"));
-        let flagged = json!({ "message": format!(" {SAFETY} more") });
-        assert_eq!(classify(&flagged), Some("safety_blocked"));
-        assert_eq!(classify(&json!({ "message": "boom" })), None);
-        let secret = json!({ "code": -32600, "message": "secret prompt" });
-        assert_eq!(
-            rejected("turn/start", &secret),
-            "codex: turn/start rejected (-32600)"
-        );
-    }
-
-    #[test]
-    fn settings_close_tools() {
-        let has = |all: &[String], wanted: &str| all.iter().any(|s| s == wanted);
-        let text = settings(&json!({ "kind": "text" }));
-        assert!(has(&text, r#"web_search="disabled""#));
-        assert!(has(&text, r#"approval_policy="never""#));
-        assert!(has(&text, "features.shell_tool=false"));
-        assert!(has(&text, "features.image_generation=false"));
-        let image = settings(&json!({ "kind": "image", "webSearch": true }));
-        assert!(has(&image, r#"web_search="live""#));
-        assert!(has(&image, "features.image_generation=true"));
-        assert!(!has(&image, "features.image_generation=false"));
-    }
-
-    #[test]
-    fn timeout_is_in_minutes() {
-        let valid = [
-            (json!({}), DEFAULT_TIMEOUT),
-            (json!({ "timeoutMs": 5 }), DEFAULT_TIMEOUT),
-            (json!({ "timeoutMin": 0 }), Duration::ZERO),
-            (
-                json!({ "timeoutMin": 0.0078125 }),
-                Duration::from_micros(468_750),
-            ),
-            (json!({ "timeoutMin": 1.5 }), Duration::from_secs(90)),
-            (json!({ "timeoutMin": 1440 }), Duration::from_secs(86_400)),
-        ];
-        for (role, want) in valid {
-            assert_eq!(timeout(&role), Ok(want));
-        }
-        let invalid = [
-            json!(null),
-            json!("5"),
-            json!(true),
-            json!(-0.001),
-            json!(1440.001),
-        ];
-        for value in invalid {
-            assert_eq!(
-                timeout(&json!({ "timeoutMin": value })),
-                Err("codex: invalid timeout".to_string())
-            );
-        }
-    }
-
-    #[test]
-    fn only_image_kind_enables_generation() {
-        let enabled = |role: &Value| -> Vec<String> {
-            settings(role)
-                .into_iter()
-                .filter(|s| s.ends_with("=true"))
-                .collect()
-        };
-        let others = [
-            json!({}),
-            json!({ "kind": null }),
-            json!({ "kind": "text", "webSearch": true }),
-            json!({ "kind": "Image" }),
-            json!({ "kind": ["image"] }),
-        ];
-        for role in others {
-            assert!(enabled(&role).is_empty());
-            assert!(settings(&role)
-                .iter()
-                .any(|s| s == "features.image_generation=false"));
-        }
-        assert_eq!(
-            enabled(&json!({ "kind": "image" })),
-            [
-                "features.image_generation=true",
-                "features.code_mode_host=true"
-            ]
-        );
-    }
-
-    #[test]
-    fn outcome_keeps_only_this_turn() {
-        let done = Done {
-            thread: "th".into(),
-            turn: "tu".into(),
-            model: "m1".into(),
-            elapsed_ms: None,
-        };
-        let note = |method: &str, params: Value| (method.to_string(), params);
-        let notes = vec![
-            note(
-                "item/completed",
-                json!({ "threadId": "th", "turnId": "tu", "item": { "type": "agentMessage", "text": "yes" } }),
-            ),
-            note(
-                "item/completed",
-                json!({ "threadId": "th", "turnId": "other", "item": { "type": "agentMessage", "text": "no" } }),
-            ),
-            note(
-                "item/completed",
-                json!({ "threadId": "th", "turnId": "tu", "item": { "type": "agentMessage", "phase": "commentary", "text": "draft" } }),
-            ),
-            note(
-                "thread/tokenUsage/updated",
-                json!({ "threadId": "th", "turnId": "tu", "tokenUsage": { "total": { "inputTokens": 10, "cachedInputTokens": 4, "outputTokens": 3 } } }),
-            ),
-            note(
-                "model/rerouted",
-                json!({ "threadId": "th", "turnId": "tu", "toModel": "m2" }),
-            ),
-        ];
-        let (text, tokens, models) = outcome(&notes, &done);
-        assert_eq!(text, "yes");
-        assert_eq!(
-            tokens,
-            json!({
-                "inputTokens": 10,
-                "outputTokens": 3,
-                "cachedInputTokens": 4,
-                "cacheWriteInputTokens": null,
-                "reasoningOutputTokens": null,
-                "totalTokens": null,
-                "cacheCreationInputTokens": null
-            })
-        );
-        assert_eq!(models, ["m1", "m2"]);
-        let turn = receipt(&notes, &done);
-        assert_eq!(turn["turnId"], "tu");
-        assert_eq!(turn["model"], "m2");
-        assert_eq!(turn["requestCount"], 1);
-        assert_eq!(turn["inputUnits"], 10);
-        assert_eq!(turn["reasoningUnits"], Value::Null);
-    }
-
-    #[test]
-    fn attachments_are_checked() {
-        let dir = Path::new(".");
-        assert_eq!(
-            turn_input(dir, "p", &Value::Null).map(|input| input.len()),
-            Ok(1)
-        );
-        let exe = json!([{ "index": 0, "ext": "exe" }]);
-        assert_eq!(
-            turn_input(dir, "p", &exe),
-            Err("codex: invalid image type".to_string())
-        );
-        assert_eq!(
-            turn_input(dir, "p", &json!({})),
-            Err("codex: invalid images".to_string())
-        );
-        let mut png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-        png.resize(16, 0);
-        assert_eq!(image_type(&png), Some("png"));
-        assert_eq!(image_type(&png[..8]), None);
-    }
-
-    const X64: (&str, &str) = ("codex-win32-x64", "x86_64-pc-windows-msvc");
-    const ARM64: (&str, &str) = ("codex-win32-arm64", "aarch64-pc-windows-msvc");
-
-    fn fixture(tag: &str) -> PathBuf {
-        let name = format!("zodchi-codex-{}-{tag}", std::process::id());
-        std::path::absolute(std::env::temp_dir().join(name)).unwrap()
-    }
-
-    fn put(file: &Path, bytes: &[u8]) {
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, bytes).unwrap();
-    }
-
-    fn npm(dir: &Path, (package, triple): (&str, &str), sub: &str) -> PathBuf {
-        put(&dir.join("codex.cmd"), b"not parsed");
-        let file = dir
-            .join("node_modules/@openai/codex/node_modules/@openai")
-            .join(package)
-            .join("vendor")
-            .join(triple)
-            .join(sub)
-            .join("codex.exe");
-        put(&file, b"MZ fixture");
-        file
-    }
-
-    #[test]
-    fn npm_layouts_are_found() {
-        let root = fixture("found");
-        for (tag, sub) in [("bin", "bin"), ("sub", "codex")] {
-            let dir = root.join(tag);
-            let want = npm(&dir, X64, sub);
-            assert_eq!(npm_client(&dir, false), Some(want.clone()));
-            assert_eq!(npm_client(&dir, true), Some(want));
-        }
-        for (tag, sub) in [("arm-bin", "bin"), ("arm-sub", "codex")] {
-            let dir = root.join(tag);
-            let arm = npm(&dir, ARM64, sub);
-            assert_eq!(npm_client(&dir, true), Some(arm.clone()));
-            assert_eq!(npm_client(&dir, false), None);
-            let x64 = npm(&dir, X64, sub);
-            assert_eq!(npm_client(&dir, true), Some(arm));
-            assert_eq!(npm_client(&dir, false), Some(x64));
-        }
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn npm_layouts_are_strict() {
-        let root = fixture("strict");
-        let bare = root.join("bare");
-        npm(&bare, X64, "bin");
-        fs::remove_file(bare.join("codex.cmd")).unwrap();
-        assert_eq!(npm_client(&bare, false), None);
-        fs::create_dir(bare.join("codex.cmd")).unwrap();
-        assert_eq!(npm_client(&bare, false), None);
-        let script = root.join("script");
-        let file = npm(&script, X64, "bin");
-        put(&file, b"#!x");
-        assert_eq!(npm_client(&script, false), None);
-        fs::remove_file(&file).unwrap();
-        fs::create_dir(&file).unwrap();
-        assert_eq!(npm_client(&script, false), None);
-        let unknown = root.join("unknown");
-        npm(&unknown, X64, "");
-        assert_eq!(npm_client(&unknown, false), None);
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn locate_order_and_overrides() {
-        let root = fixture("locate");
-        let install = root.join("install");
-        let nested = npm(&install, X64, "bin");
-        let direct = root.join("direct").join("codex.exe");
-        put(&direct, b"MZ fixture");
-        let path = std::env::join_paths([&install]).unwrap();
-        let dirs = [install.clone(), root.join("direct")];
-        let both = std::env::join_paths(dirs).unwrap();
-        assert_eq!(locate(None, &path, true, false), Ok(nested));
-        assert_eq!(locate(None, &both, true, false), Ok(direct.clone()));
-        let none = Err("codex: no native client on PATH".to_string());
-        assert_eq!(locate(None, &path, false, false), none.clone());
-        let invalid =
-            Err("codex: ZODCHI_CODEX_BIN is not an absolute native executable".to_string());
-        for bad in [PathBuf::from("codex.exe"), root.join("missing.exe")] {
-            let got = locate(Some(bad.into_os_string()), &path, true, false);
-            assert_eq!(got, invalid.clone());
-        }
-        assert_eq!(
-            locate(Some(direct.clone().into_os_string()), &path, true, false),
-            Ok(direct)
-        );
-        let relative =
-            Path::new("target").join(format!("zodchi-codex-{}-relative", std::process::id()));
-        npm(&relative, X64, "bin");
-        let path = std::env::join_paths([&relative]).unwrap();
-        assert_eq!(npm_client(&relative, false), None);
-        assert_eq!(locate(None, &path, true, false), none);
-        fs::remove_dir_all(&relative).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-    }
 }

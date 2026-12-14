@@ -12,7 +12,7 @@ New-Item -ItemType Directory -Force -Path "$dir/bin","$dir/roles","$dir/docs",$d
  Copy-Item -LiteralPath target/release/zodchi.exe -Destination "$dir/bin"
  Copy-Item -LiteralPath $gateway -Destination "$dir/bin/zodchi-gateway.exe"
  Copy-Item -LiteralPath LICENSE,README.md,CONTRIBUTING.md -Destination $dir
- Copy-Item -LiteralPath docs/marketing.md,docs/onboard.md,docs/presentation.json,docs/lod.md,docs/for-agents.md,docs/verify.md,docs/release.md,docs/try.md,docs/install.md,docs/layout.md,docs/privacy.md -Destination "$dir/docs"
+ Copy-Item -LiteralPath docs/report.md,docs/marketing.md,docs/onboard.md,docs/presentation.json,docs/lod.md,docs/for-agents.md,docs/verify.md,docs/release.md,docs/try.md,docs/install.md,docs/layout.md,docs/privacy.md -Destination "$dir/docs"
  New-Item -ItemType Directory -Path "$dir/scripts"|Out-Null
  Copy-Item -LiteralPath scripts/install.ps1,scripts/schedule.ps1,scripts/sync-skills.ps1,scripts/update.ps1,scripts/zodchi.ps1,scripts/project-defaults.json -Destination "$dir/scripts"
  $modules=@(Get-ChildItem -LiteralPath scripts -File -Filter *.mjs|Where-Object{$_.Name -cmatch '^(content|content-asset|content-motion|content-encode|marketing|marketing-[a-z]+|youtube-(auth|upload)|tools|cycle|tool-.+|project-.+)\.mjs$' -and $_.Name -notmatch '[.-](test|spec)\.mjs$'})
@@ -44,17 +44,10 @@ New-Item -ItemType Directory -Force -Path "$dir/bin","$dir/roles","$dir/docs",$d
   $files[$name]=(Get-FileHash -Algorithm SHA256 -LiteralPath "$dir/roles/$name").Hash.ToLowerInvariant()
  }
  @{version=$version;cli='bin/zodchi-gateway.exe';files=$files}|ConvertTo-Json|Set-Content "$dir/release.json" -Encoding utf8NoBOM
- if((& "$dir/bin/zodchi.exe" version) -ne "zodchi $version" -or (& "$dir/bin/zodchi-gateway.exe" --version) -ne "zodchi-gateway $version"){throw 'Version mismatch'}
  Add-Type -AssemblyName System.IO.Compression.FileSystem
  $trialZip=Join-Path (Get-Location).Path "$dist/$trial"
  [IO.Compression.ZipFile]::CreateFromDirectory($stage,"$stage.zip")
  [IO.Compression.ZipFile]::ExtractToDirectory("$stage.zip","$stage-check")
- foreach($source in "$stage-check/scripts",$embedded){
-  $result=node "$source/tool-onboard.mjs" config/project-tools.json
-  if($LASTEXITCODE){throw "Onboarding probe failed at $source"}
-  $data=($result -join "`n")|ConvertFrom-Json
-  if($data.status -ne 'selected' -or !$data.task.title -or !$data.kit.tools){throw 'Incomplete onboarding result'}
- }
  [IO.File]::Move("$stage.zip",$trialZip,$true)
  $trialHash=(Get-FileHash -LiteralPath $trialZip -Algorithm SHA256).Hash.ToLowerInvariant()
  "$trialHash  $trial"|Set-Content "$trialZip.sha256" -Encoding ascii
@@ -74,24 +67,25 @@ New-Item -ItemType Directory -Force -Path "$dir/bin","$dir/roles","$dir/docs",$d
    if(!(Test-Path -LiteralPath (Join-Path $module.DirectoryName $target) -PathType Leaf)){throw "Missing import $target in $($module.Name)"}
   }
  }
- node "$extract/scripts/project-demo.mjs"
- if($LASTEXITCODE){throw 'Extracted project demo failed'}
- foreach($example in 'lod-ok','lod-error'){
-  $rows=& "$extract/bin/zodchi.exe" asset-lod "$extract/examples/$example.txt"
-  $expected=if($example -eq 'lod-ok'){0}else{1}
-  $tower=if($expected){'tower fail'}else{'tower ok'}
-  if($LASTEXITCODE -ne $expected -or ($rows -join ',') -ne "castle ok,$tower"){throw "Unexpected $example result"}
- }
  if(!(Test-Path "$extract/.agents/plugins/marketplace.json") -or !(Test-Path "$extract/.claude-plugin/marketplace.json")){throw 'Missing marketplace'}
  if(@(Get-ChildItem -LiteralPath $extract,"$stage-check" -Recurse -Force -File -Filter project-preset.json).Count){throw 'Personal project-preset.json in package'}
  foreach($name in 'project-work.mjs','project-history.mjs','project-defaults.json','sync-skills.ps1','project-skills.mjs','project-skill-client.mjs','project-guide.mjs'){
   if(!(Test-Path -LiteralPath "$extract/scripts/$name" -PathType Leaf)){throw "Missing scripts/$name"}
  }
- node scripts/verify-preset.mjs "$extract/scripts/cycle.mjs"
- if($LASTEXITCODE){throw 'Extracted project preset failed'}
- node scripts/verify-output.mjs "$extract/bin"
- if($LASTEXITCODE){throw 'Extracted CLI failed'}
- if((& "$extract/bin/zodchi-gateway.exe" --version) -ne "zodchi-gateway $version"){throw 'Extracted gateway failed'}
+ $packageBefore=$env:ZODCHI_E2E_PACKAGE
+ $trialBefore=$env:ZODCHI_E2E_TRIAL
+ $prefixBefore=$env:ZODCHI_E2E_PREFIX
+ try {
+  $env:ZODCHI_E2E_PACKAGE=$extract
+  $env:ZODCHI_E2E_TRIAL="$stage-check"
+  $env:ZODCHI_E2E_PREFIX=$null
+  & cargo run --manifest-path cases/acceptance/Cargo.toml --locked --offline --quiet -- --extracted
+  if($LASTEXITCODE){throw 'Extracted package scenarios failed'}
+ } finally {
+  $env:ZODCHI_E2E_PACKAGE=$packageBefore
+  $env:ZODCHI_E2E_TRIAL=$trialBefore
+  $env:ZODCHI_E2E_PREFIX=$prefixBefore
+ }
  $release=Get-Content -LiteralPath "$extract/release.json" -Raw|ConvertFrom-Json -AsHashtable
  if($release.version -cne $version -or $release.cli -cne 'bin/zodchi-gateway.exe' -or $release.files.Count -ne 3){throw 'Invalid release.json'}
  foreach($name in 'text.json','text.md','decisions.json'){

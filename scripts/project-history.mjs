@@ -213,11 +213,16 @@ function list(store,project=brief,withShort=false){
 
 // Receipts in .git/zodchi-project carry mode (check|run|apply), phase, key, usage and checks; older ones used
 // kind/command. Only allowlisted keys of a matching type are read, mode/kind/command map to kind.
-function receipt(value){
+function singleKey(key){
+ return typeof key==='string'&&/^[a-z0-9]{1,20}-/.test(key)&&UUID.test(key.slice(key.indexOf('-')+1));
+}
+function receipt(value,file){
  const kind=['check','run','apply'].find(item=>item===value.mode)??
   [value.kind,value.command].find(item=>item==='run'||item==='apply')??null;
  const phases=Array.isArray(value.phases)?value.phases.slice(0,LIMIT.checks).map(item=>label(item?.name??item)):null;
- return {kind,phase:label(value.phase),phases,checks:checks(value.checks),totals:numbers(value.totals),usage:numbers(value.usage)};
+ const id=singleKey(value.key)&&path.basename(file)===value.key+'.json'&&['check','run','apply'].includes(value.mode)
+  ?{key:value.key}:{};
+ return {...id,kind,phase:label(value.phase),phases,checks:checks(value.checks),totals:numbers(value.totals),usage:numbers(value.usage)};
 }
 function receipts(root){
  const dotGit=path.join(root,'.git');
@@ -235,17 +240,21 @@ function receipts(root){
   try{
    const value=JSON.parse(fs.readFileSync(file,'utf8'));
    need(plain(value),'corrupt receipt');
-   result.items.push(receipt(value));
+   result.items.push(receipt(value,file));
   }catch{result.corrupt++;}
  }
  return result;
 }
 
-function collect(args,project=brief,{withShort=false}={}){
- need(Array.isArray(args)&&args.length<=2&&(!args.length||UUID.test(args[0])||SHORT.test(args[0]))&&(args.length<2||args[1]==='--patch'),usage);
+function projectRoot(){
  for(const name of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR','GIT_OBJECT_DIRECTORY','GIT_NAMESPACE'])need(!process.env[name],'unset '+name);
  const root=fs.realpathSync.native('.');
  need(same(fs.realpathSync.native(git(root,'rev-parse','--show-toplevel').trim()),root),'cwd must be the repository root');
+ return root;
+}
+function collect(args,project=brief,{withShort=false}={}){
+ need(Array.isArray(args)&&args.length<=2&&(!args.length||UUID.test(args[0])||SHORT.test(args[0]))&&(args.length<2||args[1]==='--patch'),usage);
+ const root=projectRoot();
  const store=locate(root);
  const rejected=store.found==='link';
  let [key,option]=args;
@@ -280,4 +289,42 @@ export function history(args){
   // Other errors may carry paths or secrets.
   throw new Error('history: '+(error instanceof Refusal?error.message:'read failed'));
  }
+}
+
+// Only one selected session or direct receipt. Never collect neighbouring jobs.
+export function reportInput(args){
+ const [ref]=args;
+ const bad='usage project report SESSION_OR_RECEIPT';
+ if(args.length!==1||typeof ref!=='string')throw new Error(bad);
+ const single=singleKey(ref);
+ if(!single&&!SHORT.test(ref)&&!UUID.test(ref))throw new Error(bad);
+ try{
+  const root=projectRoot();
+  if(single){
+   const gitDir=path.join(root,'.git'),dir=path.join(gitDir,'zodchi-project');
+   need(directory(gitDir)==='ok'&&directory(dir)==='ok','receipt unavailable');
+   const file=path.join(dir,ref+'.json');
+   const stat=fs.lstatSync(file);
+   need(stat.isFile()&&stat.nlink===1&&stat.size<=LIMIT.bytes,'receipt unavailable');
+   const saved=JSON.parse(fs.readFileSync(file,'utf8'));
+   need(saved?.key===ref&&['check','run','apply'].includes(saved.mode),'receipt unavailable');
+   const [provider,model,effort]=typeof saved.model==='string'?saved.model.split('|'):[];
+   return {mode:saved.mode,stage:saved.ok===true?'done':'failed',checks:saved.checks,
+    review:'none',roles:{write:{provider,model,effort}},usage:saved.mode==='run'?{write:saved.usage??null}:{}};
+  }
+  const store=locate(root);
+  need(store.found==='ok','session unavailable');
+  const id=SHORT.test(ref)?resolveShort(store.dir,ref):ref;
+  const saved=load(store.dir,id);
+  need(!saved.status,'session unavailable');
+  const {data,identity}=saved;
+  const result=describe(id,identity,data,lockState(saved.root));
+  const usage={};
+  if(data.planJob||data.plan)usage.plan=data.planJob?.usage??null;
+  if(data.write||data.writeFailure)usage.write=data.write?.receipt?.usage??null;
+  if(!data.skippedReview&&(data.reviewJob||data.review))usage.review=data.reviewJob?.usage??null;
+  const review=data.skippedReview?'skipped':result.review?.approved===true?'approved':result.review?.approved===false?'rejected':'pending';
+  return {mode:result.mode,stage:result.cancelled?'cancelled':result.failure?'failed':result.stage,
+   checks:result.applyChecks??result.write?.checks??result.failure?.checks,review,roles:identity.roles,usage};
+ }catch{throw new Error('report: no readable record for this choice in the current project');}
 }
