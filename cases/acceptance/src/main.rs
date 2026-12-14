@@ -23,6 +23,7 @@ mod installed;
 mod lab;
 mod limits;
 mod message;
+mod npm;
 mod onboard;
 mod patch;
 mod personal;
@@ -106,6 +107,7 @@ const SUITES: &[Suite] = &[
     ("archive", 603, 605, archive::run),
     ("installed", 606, 607, installed::run),
     ("policy", 608, 611, policy::run),
+    ("npm", 612, 613, npm::run),
 ];
 
 use serde_json::{json, Value};

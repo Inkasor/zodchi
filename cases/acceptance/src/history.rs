@@ -225,7 +225,7 @@ fn snap(dir: &Path) -> Vec<String> {
 fn snapshots(l: &Lab) -> [Vec<String>; 2] {
     [snap(&l.store), snap(&l.repo.join(".git"))]
 }
-fn link_dir(l: &Lab, target: &Path, link: &Path) {
+pub(crate) fn link_dir(l: &Lab, target: &Path, link: &Path) {
     #[cfg(windows)]
     {
         let mut c = l.command("pwsh.exe");

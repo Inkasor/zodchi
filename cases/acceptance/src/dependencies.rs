@@ -8,7 +8,7 @@ fn manifest() -> Value {
     json!({"name":"deps-fixture","version":"1.0.0","private":true,"scripts":{"postinstall":"node tools/hostile.cjs"}})
 }
 
-fn fixture() -> Lab {
+pub(crate) fn fixture() -> Lab {
     let l = Lab::new();
     // Unreachable registry guards against accidental network access.
     put(l.home.join(".npmrc"), "registry=http://127.0.0.1:9/\n");

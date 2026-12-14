@@ -297,7 +297,7 @@ Remove-Item Env:Z3_PROJECT_DEPS
 - в корне ровно один lock-файл, он закоммичен и соответствует менеджеру (`package-lock.json` или `npm-shrinkwrap.json` для npm, `pnpm-lock.yaml` для pnpm)
 - файлов `.npmrc` в проекте нет
 - `node_modules` игнорируется Git и ещё не существует в клоне
-- CLI менеджера лежит рядом с `node.exe`, это `node_modules/npm/bin/npm-cli.js` или `node_modules/pnpm/bin/pnpm.cjs`
+- Менеджер должен входить в доверенную установку Node. В Windows обычные пути рядом с `node.exe` — `node_modules/npm/bin/npm-cli.js` или `node_modules/pnpm/bin/pnpm.cjs`. Для `bin/node` Зодчий также проверяет [каталог `lib/node_modules` той же установки](https://docs.npmjs.com/cli/v11/configuring-npm/folders/). Путь из рабочего проекта для запуска менеджера не используется.
 
 Если npm использует нестандартный каталог кэша, задайте в PowerShell `$env:Z3_NPM_CACHE = (npm config get cache).Trim()` в доверенном окружении. Изолированный запуск не читает пользовательский npmrc. Для проверки нужна заранее заполненная копия кэша.
 

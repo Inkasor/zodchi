@@ -58,6 +58,27 @@ function cached(root){
  return trusted('bin','pnpm.cjs');
 }
 
+// Package directories of the running Node installation, built from its canonical executable.
+function nodeRoots(){
+ const dir=path.dirname(fs.realpathSync.native(process.execPath));
+ const roots=[path.join(dir,'node_modules')];
+ const prefix=path.dirname(dir);
+ if(path.basename(dir)==='bin'&&path.dirname(prefix)!==prefix)roots.push(path.join(prefix,'lib','node_modules'));
+ if(dir==='/usr/bin')roots.push('/usr/share/nodejs');
+ return roots;
+}
+
+// Roots stay unresolved below the canonical prefix, so a redirected root cannot widen the trust.
+function installed(manager,root){
+ const roots=nodeRoots();
+ const candidate=roots.map(base=>path.join(base,...MANAGERS[manager].cli)).find(file=>lstat(file));
+ if(!candidate)return;
+ const real=fs.realpathSync.native(candidate);
+ need(fs.statSync(real).isFile()&&roots.some(base=>inside(base,real))&&!inside(fs.realpathSync.native(root),real),
+  manager+' CLI path is not trusted');
+ return real;
+}
+
 function verify(root,spec){
  const listed=git(root,['ls-files','--stage','-z']);
  need(listed.status===0,'git ls-files failed');
@@ -104,10 +125,9 @@ export function restore(manager,root){
  need(Object.hasOwn(MANAGERS,manager),'Z3_PROJECT_DEPS must be npm or pnpm');
  const spec=MANAGERS[manager];
  verify(root,spec);
- const sibling=path.join(path.dirname(process.execPath),'node_modules',...spec.cli);
- const found=fs.statSync(sibling,{throwIfNoEntry:false})?.isFile()===true;
+ const found=installed(manager,root);
  need(found||manager==='pnpm',manager+' CLI not found next to node');
- const cli=found?sibling:cached(root);
+ const cli=found??cached(root);
  const started=Date.now();
  const child=spawnSync(process.execPath,[cli,...spec.args],
   {cwd:root,env:environment(root),shell:false,windowsHide:true,stdio:'ignore',timeout:TIMEOUT,killSignal:'SIGKILL'});

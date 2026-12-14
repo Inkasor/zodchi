@@ -109,10 +109,16 @@ fn invoke(lab: &Lab, choice: &[&str]) -> Out {
     let mut command = lab.cli_cmd(&args);
     command.env("PATH", lab.minimal_path());
     let out = lab.launch(&mut command, &[]);
-    assert!(
-        snapshot(&lab.repo) == before,
-        "onboard изменил проект или выполнил его код"
-    );
+    let after = snapshot(&lab.repo);
+    if before != after {
+        let changed: std::collections::BTreeSet<_> = before
+            .iter()
+            .filter(|row| !after.contains(row))
+            .chain(after.iter().filter(|row| !before.contains(row)))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        panic!("onboard modified project files: {changed:?}");
+    }
     assert!(!lab.path("executed.txt").exists());
     out
 }

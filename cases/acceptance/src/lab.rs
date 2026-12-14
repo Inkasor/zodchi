@@ -159,9 +159,18 @@ pub struct Lab {
 }
 impl Lab {
     pub fn new() -> Self {
-        let parent = std::env::temp_dir();
-        #[cfg(unix)]
-        let parent = fs::canonicalize(parent).expect("canonical scratch directory");
+        let parent = fs::canonicalize(std::env::temp_dir()).expect("canonical scratch directory");
+        // Windows runners can abbreviate TEMP via 8.3 names. Pass the same long
+        // drive path to native programs and PowerShell, without a verbatim prefix.
+        #[cfg(windows)]
+        let parent = match parent.components().next() {
+            Some(std::path::Component::Prefix(p))
+                if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)) =>
+            {
+                PathBuf::from(&parent.to_str().expect("Unicode test path")[4..])
+            }
+            _ => parent,
+        };
         assert!(parent.is_absolute());
         let dir = parent.join(format!(
             "zodchi case {}-{}",
@@ -243,6 +252,11 @@ impl Lab {
             "commit.gpgsign=false",
             "-c",
             "core.autocrlf=false",
+            // No delayed repository maintenance between the before/after snapshots.
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
         ])
         .args(args);
         execute(&mut c, &[]).ok().text().to_owned()
