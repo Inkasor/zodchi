@@ -239,6 +239,39 @@ impl Session {
         Ok(session)
     }
 
+    // The set of efforts comes from this client and account. Never silently downgrade.
+    fn require_persistent(&mut self, requested: &str) -> crate::Res<()> {
+        let mut params = json!({"limit":100,"includeHidden":true});
+        for _ in 0..8 {
+            let page = self.request("model/list", params.clone())?;
+            let rows = page["data"].as_array().ok_or("codex: invalid model list")?;
+            if let Some(row) = rows.iter().find(|row| row["model"] == requested) {
+                if row["supportedReasoningEfforts"]
+                    .as_array()
+                    .is_some_and(|levels| {
+                        levels
+                            .iter()
+                            .any(|item| item["reasoningEffort"] == "persistent")
+                    })
+                {
+                    return Ok(());
+                }
+                break;
+            }
+            let Some(next) = page["nextCursor"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+            else {
+                break;
+            };
+            if params["cursor"] == next {
+                break;
+            }
+            params["cursor"] = json!(next);
+        }
+        Err("codex: unknown effort persistent for the requested model in this client".into())
+    }
+
     fn converse(
         &mut self,
         role: &Value,
@@ -253,6 +286,10 @@ impl Session {
             return Err("codex: invalid initialize reply".into());
         }
         self.send(&json!({ "method": "initialized", "params": {} }))?;
+        let persistent = role["effort"] == "persistent";
+        if persistent {
+            self.require_persistent(requested)?;
+        }
         let cwd = cwd.display().to_string();
         let read = self.request("config/read", json!({ "cwd": cwd }))?;
         let mut config = Map::new();
@@ -310,6 +347,9 @@ impl Session {
             .as_str()
             .filter(|model| !model.is_empty())
             .map_or_else(|| requested.to_string(), String::from);
+        if persistent && opened["model"].as_str() != Some(requested) {
+            return Err("codex: model changed before persistent turn".into());
+        }
         let mut params = json!({ "threadId": thread, "input": input, "model": requested });
         if let Some(effort) = role["effort"].as_str() {
             params["effort"] = json!(effort);

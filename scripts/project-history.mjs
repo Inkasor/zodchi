@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
+import {LIMIT as AUTHOR_LIMIT} from './project-attempt.mjs';
 
 // args[0] is an optional session UUID, args[1] may only be --patch to show its checked edits.
 const usage='usage project history [UUID [--patch]]';
@@ -100,8 +101,12 @@ function describe(key,identity,data,lock){
 
  let stage='none',nextAction='plan';
  if(plan){stage='plan';nextAction='write';}
+ const test=plain(data.test)&&hex(data.test.sha256)?{sha256:hex(data.test.sha256),approved:data.test.sha256===data.approved}:null;
+ const attempts=Number.isSafeInteger(data.attempts)&&data.attempts>=0?data.attempts:null;
  if(write){stage='write';nextAction=skippedReview?'transfer':'review';}
  else if(failure)nextAction='fix-and-resume';
+ if(test&&!test.approved){stage='approval';nextAction='approve-test';}
+ if(!write&&!identity.work?.manual&&attempts>=AUTHOR_LIMIT)nextAction='attempt-limit';
  if(review?.approved===false){stage='review';nextAction='rejected';}
  else if(review?.approved===true){stage='review';nextAction=work?'transfer':'commit (--commit)';}
  if(commit){stage='commit';nextAction='none';}
@@ -111,7 +116,7 @@ function describe(key,identity,data,lock){
   base:hex(identity.base),profilePath:relativeName(identity.profilePath),profileHash:hex(identity.profileHash),goalHash:hex(identity.goalHash),
   plan,write,review,commit,applyChecks:checks(data.applyChecks),planJob:job(data.planJob),reviewJob:job(data.reviewJob),
   baseline:data.baseline===undefined||data.baseline===null?null:{recorded:true,checks:checks(data.baseline.checks??data.baseline)},
-  failure,skippedReview,cancelled,...lock};
+  failure,skippedReview,cancelled,...(test?{test}:{}),...(attempts!==null?{attempts}:{}),...lock};
  const decided=review?.approved===true||(work&&skippedReview&&!data.review);
  if(write&&!commit&&!cancelled&&decided)result.transfer='checked patch awaiting explicit transfer, not applied';
  return result;
@@ -169,10 +174,11 @@ function patchOf(store,key){
  need(plain(envelope)&&envelope.version===1&&
   hex(identity.base)!==null&&envelope.base===identity.base&&
   hex(identity.profileHash)!==null&&envelope.profileHash===identity.profileHash&&
+  envelope.proofHash===data.test?.sha256&&(!data.test||data.approved===data.test.sha256)&&
   plain(envelope.patch)&&Array.isArray(envelope.patch.edits)&&
   envelope.hash===sha(JSON.stringify(envelope.patch)),'patch unavailable: envelope mismatch');
  const {edits,create}=envelope.patch;
- return {session:describe(key,identity,data,lockState(root)),patch:{edits,...(create===undefined?{}:{create})}};
+ return {session:describe(key,identity,data,lockState(root)),...(data.test?{test:data.test}:{}),patch:{edits,...(create===undefined?{}:{create})}};
 }
 
 function brief({key,status,mode,stage,nextAction,base,profilePath,review,commit,lock,transfer}){
@@ -298,6 +304,18 @@ export function reportInput(args){
  if(args.length!==1||typeof ref!=='string')throw new Error(bad);
  const single=singleKey(ref);
  if(!single&&!SHORT.test(ref)&&!UUID.test(ref))throw new Error(bad);
+ // Internal input of the report only: summary() allowlists every value again.
+ const attempt=value=>{
+  const event=plain(value)?value:{};
+  return {ms:Number.isSafeInteger(event.ms)&&event.ms>=0?event.ms:null,kind:typeof event.kind==='string'?event.kind:null,called:bool(event.called),ok:event.ok===true,
+   timing:numbers(event.timing),usage:numbers(event.usage),failure:typeof event.failure==='string'?event.failure:null};
+ };
+ const directAttempt=saved=>{
+  const run=saved.mode==='run';
+  const called=run?bool(saved.called)??(saved.usage?true:null):false;
+  return {events:[attempt({kind:run?'write':saved.mode,called,ok:saved.ok,ms:saved.timing.elapsedMs,timing:saved.timing,usage:run?saved.usage:null})],
+   accepted:saved.ok===true,transferred:Boolean(saved.commit)};
+ };
  try{
   const root=projectRoot();
   if(single){
@@ -310,7 +328,8 @@ export function reportInput(args){
    need(saved?.key===ref&&['check','run','apply'].includes(saved.mode),'receipt unavailable');
    const [provider,model,effort]=typeof saved.model==='string'?saved.model.split('|'):[];
    return {mode:saved.mode,stage:saved.ok===true?'done':'failed',checks:saved.checks,
-    review:'none',roles:{write:{provider,model,effort}},usage:saved.mode==='run'?{write:saved.usage??null}:{}};
+    review:'none',roles:{write:{provider,model,effort}},usage:saved.mode==='run'?{write:saved.usage??null}:{},
+    ...(plain(saved.timing)?directAttempt(saved):{})};
   }
   const store=locate(root);
   need(store.found==='ok','session unavailable');
@@ -324,7 +343,13 @@ export function reportInput(args){
   if(data.write||data.writeFailure)usage.write=data.write?.receipt?.usage??null;
   if(!data.skippedReview&&(data.reviewJob||data.review))usage.review=data.reviewJob?.usage??null;
   const review=data.skippedReview?'skipped':result.review?.approved===true?'approved':result.review?.approved===false?'rejected':'pending';
+  const written=data.write?.receipt?.checks;
+  const accepted=!result.cancelled&&data.write?.receipt?.ok!==false&&
+   Array.isArray(written)&&written.length>0&&written.every(check=>check?.code===0)&&
+   data.review?.approved!==false&&(data.skippedReview===true||data.review?.approved===true);
+  // Recorded events replace the snapshot usage, so no call is counted twice.
   return {mode:result.mode,stage:result.cancelled?'cancelled':result.failure?'failed':result.stage,
-   checks:result.applyChecks??result.write?.checks??result.failure?.checks,review,roles:identity.roles,usage};
+   checks:result.applyChecks??result.write?.checks??result.failure?.checks,review,roles:identity.roles,usage,
+   ...(Array.isArray(data.events)?{usage:{},events:data.events.map(attempt),accepted,transferred:Boolean(result.commit)}:{})};
  }catch{throw new Error('report: no readable record for this choice in the current project');}
 }

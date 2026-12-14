@@ -30,11 +30,23 @@ function decide(measured, frames, row, baseline) {
   return { verdict: 'refused', failed_step: 'frames', reason, breaches, warnings, next_action: 'replan' };
 }
 
+// The first pass is a warm-up: the budget holds on the slower of passes 2 and 3.
+function hotSummary(runs) {
+  if (!Array.isArray(runs) || runs.length !== 3 || !runs.every(x => Number.isSafeInteger(x) && x >= 0)) return null;
+  const pass = runs[2] > runs[1] ? 3 : 2;
+  const sorted = [...runs].sort((a, b) => a - b);
+  return { hot_check_ms: runs[pass - 1], hot_check_pass: pass, hot_check_best_ms: sorted[0], hot_check_median_ms: sorted[1] };
+}
+
 // Re-evaluate a recorded measurement with the same rules as the live gate.
 if (process.argv.length === 3 && process.argv[2] === '--evaluate') {
   try {
     const {measured,frames,row,baseline}=JSON.parse(fs.readFileSync(0,'utf8'));
-    const result=decide(measured,frames,row,baseline);
+    let result;
+    if (measured && Object.hasOwn(measured, 'hot_check_runs')) {
+      const summary = hotSummary(measured.hot_check_runs);
+      result = summary ? decide({ ...measured, ...summary }, frames, row, baseline) : { verdict: 'failed', breaches: [], next_action: 'fix' };
+    } else result = decide(measured, frames, row, baseline);
     console.log(JSON.stringify(result));
     process.exitCode=result.verdict==='green'?0:result.verdict==='refused'?1:2;
   } catch {
@@ -73,7 +85,9 @@ const receipt = {
   piece: process.argv[2] ?? null, verdict: 'failed', failed_step: null, reason: null,
   detail: null, cases: null, case_failures: null, product_starts: null, scenario_output: null, decisions: null,
   prepare_build_ms: null, target_existed: null, cleaned: null, edit_build_ms: null, edit_was_fresh: null,
-  hot_check_ms: null, hot_check_runs: null, stages: { format_ms: 'not_run', lint_ms: 'not_run', policy_ms: 'not_run', run_ms: 'not_run', decisions_ms: 'not_run', sizes_ms: 'not_run' },
+  hot_check_ms: null, hot_check_runs: null, hot_check_pass: null, hot_check_best_ms: null, hot_check_median_ms: null,
+  finished_at: null, version: null, revision: null, dirty: null,
+  stages: { format_ms: 'not_run', lint_ms: 'not_run', policy_ms: 'not_run', run_ms: 'not_run', decisions_ms: 'not_run', sizes_ms: 'not_run' },
   exe_bytes: null, release_prepare_ms: null, release_build_ms: null, release_was_fresh: null,
   release_exe_bytes: null, target_bytes: null, untouched_bytes: null, baseline_exe_bytes: null, baseline_target_bytes: null, target_growth_allowed: null, step_limits: null,
   frozen_cases: null,
@@ -272,7 +286,7 @@ try {
     if (receipt.edit_was_fresh) fail('no_edit_evidence');
   }, ms => { receipt.edit_build_ms = ms; });
   receipt.hot_check_runs = [];
-  let bestStages;
+  const passStages = [];
   for (let pass = 0; pass < 3; pass++) {
   hot = now();
   const t0 = hot;
@@ -299,15 +313,12 @@ try {
     sizeTree('target');
   }, ms => { receipt.stages.sizes_ms = ms; });
   receipt.hot_check_ms = elapsed(hot);
-  if (!bestStages || receipt.hot_check_ms < Math.min(...receipt.hot_check_runs))
-    bestStages = { ...receipt.stages };
+  passStages.push({ ...receipt.stages });
   receipt.hot_check_runs.push(receipt.hot_check_ms);
   hot = null;
   }
-  receipt.hot_check_median_ms = [...receipt.hot_check_runs].sort((a,b)=>a-b)[1];
-  receipt.hot_check_ms = Math.min(...receipt.hot_check_runs);
-  receipt.stages = bestStages;
-  receipt.hot_check_pass = receipt.hot_check_runs.indexOf(receipt.hot_check_ms) + 1;
+  Object.assign(receipt, hotSummary(receipt.hot_check_runs));
+  receipt.stages = passStages[receipt.hot_check_pass - 1];
   step('release_prepare', () => command('cargo', releaseArgs, environment(true)), ms => { receipt.release_prepare_ms = ms; });
   step('release_build', () => {
     receipt.release_was_fresh = artifact(command('cargo', releaseArgs, environment(false)));
@@ -340,6 +351,31 @@ try {
   receipt.verdict = 'failed';
   receipt.next_action = 'fix';
 }
+// Best-effort receipt metadata: any failure leaves null and never changes the verdict.
+function stampMetadata() {
+  receipt.finished_at = new Date().toISOString();
+  try {
+    const { version } = JSON.parse(fs.readFileSync('plugins/zodchi/plugin.json', 'utf8'));
+    receipt.version = typeof version === 'string' ? version : null;
+  } catch {
+    receipt.version = null;
+  }
+  const git = args => spawnSync('git', args, { encoding: 'utf8', shell: false, windowsHide: true, timeout: 10000, maxBuffer: 32 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  try {
+    const head = git(['rev-parse', 'HEAD']);
+    const revision = head.status === 0 && !head.error ? head.stdout.trim() : '';
+    receipt.revision = /^[0-9a-f]{40}$/.test(revision) ? revision : null;
+  } catch {
+    receipt.revision = null;
+  }
+  try {
+    const status = git(['--no-optional-locks', 'status', '--porcelain']);
+    receipt.dirty = status.status === 0 && !status.error ? status.stdout.trim().length > 0 : null;
+  } catch {
+    receipt.dirty = null;
+  }
+}
+stampMetadata();
 try {
   fs.mkdirSync('target', { recursive: true });
   const line = JSON.stringify(receipt);

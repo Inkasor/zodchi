@@ -22,7 +22,11 @@ fn send(message: Value) {
 }
 pub fn run(args: &[String]) -> ! {
     let dir = Path::new("..");
-    let dialogue = json_file(dir.join("dialogue.json"));
+    let dialogue = if dir.join("dialogue.json").is_file() {
+        json_file(dir.join("dialogue.json"))
+    } else {
+        json!({})
+    };
     put(dir.join("client.json"), json!(args).to_string());
     let mut lines = io::stdin().lock().lines();
     while let Some(line) = lines.next() {
@@ -39,7 +43,21 @@ pub fn run(args: &[String]) -> ! {
             }
             "initialized" => continue,
             "config/read" => json!({"config":{}}),
-            "thread/start" => json!({"thread":{"id":"th"},"model":"m1"}),
+            "model/list" => {
+                put(dir.join("listed.json"), msg["params"].to_string());
+                if dialogue["noPersistent"] == true {
+                    json!({"data":[{"model":"gpt-6.3-astra","supportedReasoningEfforts":[{"reasoningEffort":"max"}]},
+                          {"model":"different","supportedReasoningEfforts":[{"reasoningEffort":"persistent"}]}]})
+                } else if dialogue["paged"] == true && msg["params"]["cursor"].is_null() {
+                    json!({"data":[],"nextCursor":"next"})
+                } else {
+                    json!({"data":[{"model":"gpt-6.3-astra","supportedReasoningEfforts":[{"reasoningEffort":"persistent"}]}]})
+                }
+            }
+            "thread/start" => {
+                put(dir.join("opened.json"), msg["params"].to_string());
+                json!({"thread":{"id":"th"},"model":dialogue["reroute"].as_str().unwrap_or(msg["params"]["model"].as_str().unwrap_or("m1"))})
+            }
             "turn/start" => {
                 put(dir.join("turn.json"), msg["params"].to_string());
                 if let Some(requests) = dialogue["requests"].as_array() {

@@ -1,18 +1,26 @@
 //! Runs product commands on disposable projects. No external service is needed.
 
+mod adaptive;
 mod approval;
 mod archive;
+mod batchapply;
+mod budget;
 mod campaign;
+mod choose;
 mod claude;
 mod client_paths;
+mod continuous;
 mod creation;
 mod decisions;
 mod demo;
 mod dependencies;
+mod digest;
 mod distribution;
 mod encode;
 mod engine;
 mod evidence;
+mod frozen;
+mod frozen_cases;
 mod game;
 mod gate;
 mod geometry;
@@ -22,16 +30,23 @@ mod homes;
 mod installed;
 mod lab;
 mod limits;
+mod looping;
 mod message;
+mod meter;
 mod npm;
 mod onboard;
 mod patch;
+mod persist_wire;
+mod persistent;
 mod personal;
 mod pipes;
 mod policy;
 mod presentation;
 mod profiles;
+mod proof_args;
+mod proposal;
 mod provider;
+mod rates;
 mod recommend;
 mod renames;
 mod report;
@@ -43,12 +58,14 @@ mod selection;
 mod skills;
 mod slots;
 mod staged;
+mod timing;
 mod tools;
 mod transition;
 mod turns;
 mod unicode;
 mod update;
 mod verdict;
+mod warm;
 mod wire;
 mod work;
 mod wrapper;
@@ -108,6 +125,23 @@ const SUITES: &[Suite] = &[
     ("installed", 606, 607, installed::run),
     ("policy", 608, 611, policy::run),
     ("npm", 612, 613, npm::run),
+    ("budget", 614, 614, budget::run),
+    ("timing", 615, 616, timing::run),
+    ("proposal", 617, 617, proposal::run),
+    ("proof_args", 618, 619, proof_args::run),
+    ("meter", 620, 621, meter::run),
+    ("looping", 622, 624, looping::run),
+    ("frozen", 625, 628, frozen::run),
+    ("rates", 629, 630, rates::run),
+    ("batchapply", 631, 632, batchapply::run),
+    ("adaptive", 633, 636, adaptive::run),
+    ("continuous", 637, 637, continuous::run),
+    ("persistent", 638, 638, persistent::run),
+    ("persist_wire", 639, 640, persist_wire::run),
+    ("choose", 641, 642, choose::run),
+    ("digest", 643, 645, digest::run),
+    ("frozen_cases", 646, 646, frozen_cases::run),
+    ("warm", 647, 647, warm::run),
 ];
 
 use serde_json::{json, Value};

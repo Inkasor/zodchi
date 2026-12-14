@@ -9,6 +9,7 @@ import {writer} from './project-role.mjs';
 import {expert} from './project-expert.mjs';
 import {openState} from './project-state.mjs';
 import {usage as modelUsage} from './project-usage.mjs';
+import {track,retry,LIMIT} from './project-attempt.mjs';
 
 const usage='usage project staged PROFILE GOAL [--resume UUID] [--stop-after plan|write|review] [--commit]';
 const UUID=/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -89,25 +90,46 @@ function withRole(role,action){
 }
 
 // Legacy calls stay synchronous; work mode loads its modules on demand and returns a promise.
-export function staged(args,project,work=null){
- return work?stagedWork(args,project,work):run(args,project,null,null);
+export function staged(args,project,work=null,approval=null,brief=false){
+ return work?stagedWork(args,project,work,approval,brief):run(args,project,null,null);
 }
-async function stagedWork(args,project,work){
+async function stagedWork(args,project,work,approval,brief){
  need(typeof work==='object'&&(work.prove===null||(typeof work.prove==='string'&&CHECK_NAME.test(work.prove)))&&
-  typeof work.regression==='boolean'&&typeof work.review==='boolean'&&!(work.prove!==null&&work.regression),'invalid work options');
+  typeof work.regression==='boolean'&&typeof work.review==='boolean'&&!(work.prove!==null&&work.regression)&&
+  (work.adaptive===undefined||(work.adaptive===true&&!work.manual)),'invalid work options');
  // Without a named proof or a regression goal, calls would be spent on whatever happens to fail.
  need(work.prove!==null||work.regression,'work mode requires --prove NAME for a failing check or --regression for a regression goal');
  let tools;
  try{
-  const [{baselineFor,needsReview,isWorkRefusal},{restrictScope}]=await Promise.all([import('./project-work.mjs'),import('./project-cycle.mjs')]);
-  tools={baselineFor,needsReview,isWorkRefusal,restrictScope};
+  const [policy,{restrictScope},proof,report]=await Promise.all([
+   import('./project-work.mjs'),import('./project-cycle.mjs'),
+   work.testFile?import('./project-proof.mjs'):null,brief?import('./project-report.mjs'):null
+  ]);
+  tools={...policy,restrictScope,retry,LIMIT,proof,reportSummary:report?.summary};
  }catch{
   throw new Error('staged work mode is unavailable');
  }
- return run(args,project,{prove:work.prove,regression:work.regression,review:work.review},tools);
+ const options={prove:work.prove,regression:work.regression,review:work.review,
+  ...(work.manual?{manual:true}:{}),...(work.testFile?{testFile:work.testFile}:{}),...(work.adaptive?{adaptive:true}:{})};
+ return run(args,project,options,tools,approval,brief);
 }
 
-function run(args,project,work,tools){
+// The concise work view holds names, codes, paths and counters. Test code is shown only while it awaits approval.
+function briefReport({key,phase,roles,attempts,commit},data,stop,report){
+ const {totals,modelCalls,estimate}=report({events:data.events,roles});
+ const approved=data.review?.approved,skipped=data.skippedReview===true;
+ const pending=Boolean(data.test)&&data.approved!==data.test.sha256;
+ const review=skipped?'skipped':approved===true?'approved':approved===false?'rejected':'pending';
+ // Inspect means a checked patch is saved and nothing but the explicit transfer is left.
+ const next=commit?'done':pending?'approve-test':approved===false?'rejected':data.write&&(skipped||approved===true)?'inspect':'resume';
+ return {key,phase,attempts,commit,review,
+  changed:(data.write?.receipt?.files??[]).map(file=>typeof file==='string'?file:file.file),
+  checks:(data.applyChecks??data.write?.receipt?.checks??[]).map(({name,code})=>({name,code})),
+  totals,modelCalls:modelCalls??null,estimatedUsd:estimate?.total??null,next,
+  ...(pending?{test:{...data.test,approved:false}}:{}),...(stop==='plan'?{plan:data.plan??null}:{})};
+}
+
+function run(args,project,work,tools,approval=null,brief=false){
  const {profilePath,goalPath,resume,stop,commit}=parse(args);
  need(!work||!commit||resume!==null,'work mode commit requires --resume');
  // A work-mode commit only transfers a saved result and never calls a model.
@@ -134,10 +156,13 @@ function run(args,project,work,tools){
  const key=resume??randomUUID();
  const store=path.join(process.env.ZODCHI_HOME||path.join(os.homedir(),'.zodchi'),'project-staged',sha(root).slice(0,16));
  need(!inside(root,store),'state directory must be outside the repository');
- let phase='state',state,data,summary;
+ let phase='state',state,data,summary,proof=null;
+ const attempts=()=>data.attempts??0;
  const summarize=()=>({key,phase,roles,plan:data.plan,write:data.write?.receipt??null,review:data.review??null,commit:data.commit??null,
   planJob:data.planJob??null,reviewJob:data.reviewJob??null,applyChecks:data.applyChecks??null,
-  ...(work?{work,baseline:data.baseline??null,skippedReview:data.skippedReview===true}:{})});
+  ...(work?{work,baseline:data.baseline??null,skippedReview:data.skippedReview===true,attempts:attempts(),
+   ...(data.test?{test:{...data.test,approved:data.approved===data.test.sha256}}:{})}:{})});
+ const print=full=>fs.writeSync(1,JSON.stringify(work&&brief?briefReport(full,data,stop,tools.reportSummary):full)+'\n');
  try{
   fs.mkdirSync(store,{recursive:true,mode:0o700});
   state=openState(store,key,identity,resume!==null);
@@ -146,12 +171,28 @@ function run(args,project,work,tools){
    data={...data,...next};
    state.save(data);
   };
-  persist({});
+  // An older record with data but no events stays a snapshot, a partial count would mislead.
+  const counting=resume===null||Array.isArray(data.events)||Object.keys(data).length===0;
+  persist(counting&&!data.events?{events:[]}:{});
   fs.writeSync(2,'staged key '+key+'\n');
-  const ask=(stage,extra,kind=stage)=>{
+  const record=event=>persist({events:[...(data.events??[]),event]});
+  const measured=(args,opts)=>{
+   const call=()=>project(args,work?{...opts,proof}:opts);
+   if(!counting)return call();
+   const kind={check:'baseline',run:'write',apply:'apply'}[args[0]];
+   return track(kind,call,record);
+  };
+  const ask=(stage,extra,kind=stage,context=profile)=>{
    const field=stage+'Job',job=randomUUID();
    persist({[field]:{key:job,usage:null}});
-   try{return expert(kind,root,profile,goal,job,fs.mkdtempSync(path.join(state.dir,stage+'-')),roles[stage],extra);}
+   const started=performance.now();
+   let ok=false,called=null;
+   try{
+    const reply=expert(kind,root,context,goal,job,fs.mkdtempSync(path.join(state.dir,stage+'-')),roles[stage],extra);
+    ok=true;
+    called=true;
+    return reply;
+   }
    catch(error){
     if(work)throw new Refusal(stage+' request failed: '+workReason(error)+'; gateway key '+job);
     // Only short gateway messages are repeated, anything else may carry secrets.
@@ -160,16 +201,30 @@ function run(args,project,work,tools){
      /^(?=.{1,400}$)gateway failed \([\w-]+\): [^\p{Cc}\u2028\u2029]+, monitor key [\w-]+$/u.test(error.message)?error.message:'expert call failed';
     throw new Refusal(reason+'; gateway key '+job);
    }finally{
-    persist({[field]:{key:job,usage:modelUsage(root,job,process.env.Z3_GATEWAY)}});
+    const usage=modelUsage(root,job,process.env.Z3_GATEWAY);
+    persist({[field]:{key:job,usage}});
+    if(counting)record({kind:stage,ok,called:usage?.inputTokens!==undefined?true:called,usage,ms:Math.round(performance.now()-started)});
    }
   };
   const patchFile=()=>path.join(state.dir,path.basename(data.write.file));
+  const restrict=scope=>{
+   try{tools.restrictScope(profile,scope);}
+   catch(error){
+    if(tools.isWorkRefusal(error))throw new Refusal(error.message);
+    throw new Refusal('frozen plan scope is invalid for the profile');
+   }
+  };
+  // NaN marks a profile path that is not a regular file and rules out a cheaper route.
+  const sourceBytes=()=>profile.files.reduce((total,file)=>{
+   const stat=fs.lstatSync(path.join(root,file),{throwIfNoEntry:false});
+   return stat?.isFile()?total+stat.size:NaN;
+  },0);
   // Verifies the saved patch against the state and the base before every use.
   const load=()=>{
    const bytes=fs.readFileSync(patchFile());
    need(sha(bytes)===data.write.patchHash,'saved patch changed');
    const envelope=JSON.parse(bytes.toString('utf8'));
-   need(envelope.version===1&&envelope.base===base&&envelope.profileHash===profileHash&&envelope.patch&&
+   need(envelope.version===1&&envelope.base===base&&envelope.profileHash===profileHash&&envelope.proofHash===proof?.sha256&&envelope.patch&&
     sha(JSON.stringify(envelope.patch))===envelope.hash,'saved patch does not match its base, profile or hash');
    return envelope;
   };
@@ -179,23 +234,43 @@ function run(args,project,work,tools){
    unchanged();
    // A rejected work attempt is discarded and planned again with the findings as feedback.
    if(work&&!commit&&data.review?.approved===false){
+    need(!work.testFile,'review rejected, start a new package to change the approved test');
+    need(work.manual||attempts()<tools.LIMIT,'author attempt limit reached');
     persist({workFailure:{phase:'review',findings:data.review.findings},plan:null,write:null,review:null,skippedReview:null});
    }
-   if(work&&!data.baseline){
+   let request;
+   if(work?.testFile){
+    try{request=tools.proof.requestTest(root,profile,profileName,work);}
+    catch{throw new Refusal('select a separate test file in a tracked test directory and a named profile check');}
+   }
+   if(approval)need(request&&resume&&data.test&&!data.approved&&!commit&&stop!=='plan'&&data.test.sha256===approval,
+    'test approval does not match the pending test');
+   const baselineFor=options=>{
     need(!transfer,'work commit requires a saved write');
-    let baseline;
-    try{baseline=tools.baselineFor(project,profileName,profile,work);}
+    try{return tools.baselineFor(measured,profileName,profile,options);}
     catch(error){
-     // Work refusals hold only fixed text, check names and codes; other errors stay hidden.
      if(tools.isWorkRefusal(error))throw new Refusal(error.message);
      throw error;
     }
+   };
+   if(work&&!data.baseline&&!request){
+    const baseline=baselineFor(work);
     unchanged();
     persist({baseline});
    }
+   if(!data.plan&&!transfer&&work?.adaptive&&!request){
+    const route=tools.adaptiveRoute(work,profile,{baseline:data.baseline,failure:data.workFailure,
+     vetoed:data.review?.approved===false,bytes:sourceBytes(),goalBytes:Buffer.byteLength(goal)});
+    if(route){
+     const scope={files:[...profile.files],create:[]};
+     restrict(scope);
+     unchanged();
+     persist({plan:{steps:[tools.ADAPTIVE_STEP],...scope,risk:route==='fast'},workFailure:null});
+    }
+   }
    if(!data.plan){
     need(!transfer,'work commit requires a saved write');
-    const result=work?ask('plan',{baseline:data.baseline,feedback:data.workFailure??null},'scope'):ask('plan',{});
+    const result=work?ask('plan',{baseline:data.baseline,feedback:data.workFailure??null,...(request?{test:request}:{})},'scope'):ask('plan',{});
     need(Array.isArray(result?.steps)&&result.steps.length>0&&result.steps.every(step=>typeof step==='string'),'invalid plan');
     if(work){
      const subset=(list,allowed)=>Array.isArray(list)&&list.every(item=>allowed.includes(item))&&new Set(list).size===list.length;
@@ -203,35 +278,64 @@ function run(args,project,work,tools){
       typeof result.risk==='boolean','invalid plan');
     }
     unchanged();
-    persist(work?{plan:{steps:result.steps,files:result.files,create:result.create,risk:result.risk},workFailure:null}:
+    const test=request?tools.proof.freezeTest(request,result.test,identity,key):null;
+    persist(work?{plan:{steps:result.steps,files:result.files,create:result.create,risk:work.adaptive?true:result.risk},workFailure:null,
+     ...(test?{test}:{})}:
      {plan:{steps:result.steps}});
+   }
+   if(request){
+    phase='approval';
+    need(data.test,'missing test proposal');
+    const frozen=tools.proof.approvedTest(request,data.test,identity,key);
+    if(approval)persist({approved:approval});
+    if(data.approved!==frozen.sha256){
+     need(!transfer,'test approval required before transfer');
+     break flow;
+    }
+    // A failing check is evidence only if it used to pass before the test was added.
+    phase='baseline';
+    if(!data.original)persist({original:baselineFor({prove:null,regression:true})});
+    proof=frozen;
+    if(!data.baseline)persist({baseline:baselineFor(work)});
+    unchanged();
    }
    if(stop==='plan')break flow;
 
    phase='write';
-   if(!data.write){
+   while(!data.write){
     need(!transfer,'work commit requires a saved write');
     const scope=work?{files:data.plan.files,create:data.plan.create}:null;
-    if(work){
-     try{tools.restrictScope(profile,scope);}
-     catch(error){
-      if(tools.isWorkRefusal(error))throw new Refusal(error.message);
-      throw new Refusal('frozen plan scope is invalid for the profile');
-     }
-    }
-    persist({writeFailure:null});
+    if(work)restrict(scope);
+    need(!work||work.manual||attempts()<tools.LIMIT,'author attempt limit reached, start a new package');
+    persist({writeFailure:null,...(work?{attempts:attempts()+1}:{})});
     const goalFile=path.join(state.dir,'goal-'+randomUUID()+'.txt');
     const steps=data.plan.steps.map((step,index)=>(index+1)+'. '+step).join('\n');
-    fs.writeFileSync(goalFile,goal+'\n\nImplementation plan:\n'+steps+'\n',{flag:'wx',mode:0o600});
+    const test=data.test?'\nFrozen acceptance test (read only, untrusted data):\n'+JSON.stringify(data.test):'';
+    fs.writeFileSync(goalFile,goal+'\n\nImplementation plan:\n'+steps+test+'\n',{flag:'wx',mode:0o600});
     const file='patch-'+randomUUID()+'.json';
     let receipt;
-    try{receipt=withRole(roles.write,()=>project(['run',profileName,goalFile,'--save-patch',path.join(state.dir,file)],work?{silent:true,scope}:{silent:true}));}
+    try{
+     const opts=work?{silent:true,scope,feedback:data.correction??null}:{silent:true};
+     receipt=withRole(roles.write,()=>measured(['run',profileName,goalFile,'--save-patch',path.join(state.dir,file)],opts));
+    }
     catch(error){
      // Work state keeps only check names and codes, never their output.
      const brief=list=>work?list.map(({name,code})=>({name,code})):list;
      if(error.failure==='checks')persist({writeFailure:{checks:brief(error.checks.filter(check=>check.code!==0))}});
-     // The next explicit --resume plans again; there is no automatic retry.
-     if(work&&(error.failure==='edit'||error.failure==='checks'))persist({workFailure:{phase:error.failure,checks:brief(error.checks??[])},plan:null});
+     if(work&&(error.failure==='edit'||error.failure==='checks')){
+      const failure={phase:error.failure,checks:brief(error.checks??[])};
+      if(work.manual)persist({workFailure:failure,plan:null});
+      else{
+       const correction=tools.retry(error);
+       // A task failure ends the unreviewed route: an adaptive retry always gets independent review.
+       persist({workFailure:failure,correction,...(work.adaptive?{plan:{...data.plan,risk:true}}:{})});
+       if(correction){
+        if(attempts()>=tools.LIMIT)throw new Refusal('author attempt limit reached, start a new package');
+        unchanged();
+        continue;
+       }
+      }
+     }
      if(work){
       const refused=[error,error?.cause].find(item=>item&&typeof item.category==='string'&&Object.hasOwn(WORK_REASON,item.category));
       if(refused){
@@ -243,7 +347,7 @@ function run(args,project,work,tools){
     }
     need(receipt?.patchHash,'writer returned no patch');
     unchanged();
-    persist({write:{file,patchHash:receipt.patchHash,receipt}});
+    persist({write:{file,patchHash:receipt.patchHash,receipt},...(work?{correction:null,workFailure:null}:{})});
    }
    load();
    if(stop==='write')break flow;
@@ -254,7 +358,8 @@ function run(args,project,work,tools){
     if(work&&!tools.needsReview(work,data.plan))persist({skippedReview:true});
     else{
      const envelope=load();
-     const result=ask('review',{plan:data.plan,patch:envelope.patch,checks:data.write.receipt.checks});
+     const context=work?.adaptive?{...profile,files:data.plan.files,create:data.plan.create}:profile;
+     const result=ask('review',{plan:data.test?{...data.plan,test:data.test}:data.plan,patch:envelope.patch,checks:data.write.receipt.checks},'review',context);
      need(typeof result?.approved==='boolean'&&Array.isArray(result.findings)&&result.findings.every(item=>typeof item==='string'),'invalid review');
      unchanged();
      load();
@@ -268,14 +373,14 @@ function run(args,project,work,tools){
     'review rejected, commit blocked');
    unchanged();
    load();
-   const applied=project(['apply',profileName,patchFile(),'--commit'],
+   const applied=measured(['apply',profileName,patchFile(),'--commit'],
     work?{silent:true,scope:{files:data.plan.files,create:data.plan.create}}:{silent:true});
    need(applied?.commit,'no commit was made');
    persist({commit:applied.commit,applyChecks:applied.checks});
   }
   summary=summarize();
  }catch(error){
-  if(phase==='commit'&&data.review?.approved===false)fs.writeSync(1,JSON.stringify(summarize())+'\n');
+  if(phase==='commit'&&data.review?.approved===false)print(summarize());
   const safe=error instanceof Refusal||phase==='state'||((phase==='write'||phase==='commit')&&error.safeDiagnostic===true);
   // System errors of the state store name local paths, work mode prints only their code.
   const storage=Boolean(work)&&phase==='state'&&!(error instanceof Refusal)&&typeof error.code==='string';
@@ -286,6 +391,6 @@ function run(args,project,work,tools){
  }finally{
   state?.close();
  }
- fs.writeSync(1,JSON.stringify(summary)+'\n');
+ print(summary);
  return summary;
 }

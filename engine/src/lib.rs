@@ -287,8 +287,11 @@ fn alias_target(alias: &str) -> Option<(&'static str, &str)> {
 }
 
 fn resolve_pair<'a>(alias: &'a str, effort: &'a str) -> Option<[&'a str; 6]> {
+    // The legacy preset accepts aliases only. Keep its old limits except for Astra.
     let (provider, model) = alias_target(alias)?;
-    if !matches!(effort, "low" | "medium" | "high") {
+    if !matches!(effort, "low" | "medium" | "high")
+        && !(alias == "astra" && matches!(effort, "max" | "persistent"))
+    {
         return None;
     }
     Some(["--provider", provider, "--model", model, "--effort", effort])
@@ -311,6 +314,7 @@ fn workflow_pair<'a>(model: &'a str, effort: &'a str) -> Option<[&'a str; 6]> {
     let known = match effort {
         "low" | "medium" | "high" | "xhigh" | "max" => true,
         "none" | "ultra" => provider == "codex",
+        "persistent" => provider == "codex" && model == "gpt-6.3-astra",
         _ => false,
     };
     known.then_some(["--provider", provider, "--model", model, "--effort", effort])

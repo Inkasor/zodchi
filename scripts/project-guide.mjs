@@ -75,6 +75,8 @@ function advice({pending,status,runnable,gaps,profilePath,valid,warning,suggeste
  if(warning)return warning;
  if(!valid)return 'Проверьте настройки ролей командой project preset.';
  const prefix=done&&status==='choose'&&!pending?'Предыдущая задача завершена локально, по ней действий не требуется. ':'';
+ if(pending?.nextAction==='approve-test')return 'Повторите исходную команду с --resume '+pending.key+' без --approve-test. Прочитайте код теста, путь и SHA256. Проверьте команду в профиле. Для запуска одобренной проверки добавьте --approve-test SHA256.';
+ if(pending?.nextAction==='attempt-limit')return 'Попытки исчерпаны. Изучите причину сбоя через project history '+pending.key+'. Затем с одобрения владельца создайте новый пакет.';
  if(pending){
   const action=pending.transfer?'Запросите проверенную правку через project history '+ref(pending)+' --patch. Перенос решает ведущий отдельно.':'Уточните последний шаг через project history '+ref(pending)+'.';
   return prefix+'Есть незавершённый пакет. '+action+' Для --resume нужен полный номер '+pending.key+'.';
@@ -111,7 +113,8 @@ export function guide(args){
  }catch{
   warning='Нельзя прочитать историю. Проверьте корень проекта и прежние пакеты через project history.';
  }
- const pending=history.find(item=>item.status==='ok'&&!committed(item)&&(item.transfer||!['none','rejected'].includes(item.nextAction)));
+ const pending=history.find((item,index)=>item.status==='ok'&&!committed(item)&&
+  (item.transfer||(!['none','rejected'].includes(item.nextAction)&&(item.nextAction!=='attempt-limit'||index===0))));
  const target=pending??history[0];
  const gaps=missing.length>0||data.kit?.ready===false;
  const runnable=status==='selected'&&!warning&&!gaps&&!roles.error&&tracked(profilePath);
@@ -135,7 +138,13 @@ export function guide(args){
    proof:'Для --prove выбранная проверка должна сначала упасть и затем пройти. При зелёной исходной версии используйте --regression с обязательным ревью.',
    review:'При риске ревью включается автоматически. Флаг --review запрашивает его явно.',
    resume:'Сохраните исходные аргументы. Для продолжения добавьте --resume UUID вместо --stop-after. Для продолжения возьмите полный номер из history[i].key.',
-   transfer:'Только по отдельной команде ведущего добавьте --commit к продолжению уже проверенного пакета. Зодчий повторит проверки без вызова моделей. Используйте полный UUID из history[i].key. Короткий номер shortId подходит для project history и project report.'
+   transfer:'Только по отдельной команде ведущего добавьте --commit к продолжению уже проверенного пакета. Зодчий повторит проверки без вызова моделей. Используйте полный UUID из history[i].key. Короткий номер shortId подходит для project history и project report.',
+   apply:'Готовую правку проводите через project apply, без моделей. Для 2–8 готовых правок разных файлов используйте --with.',
+   adaptive:'При уже падающей проверке --prove флаг --adaptive выбирает исполнителей. Для одного небольшого файла достаточно автора. Для двух или трёх добавляется ревью. Для крупной или рискованной правки нужны план, автор и ревью.',
+   testFile:'--test-file PATH с --prove CHECK запрашивает новый тест. Для просмотра повторите исходную команду с --resume UUID без --approve-test. Проверьте путь, код, SHA256 и команду в файле профиля. После одобрения добавьте --approve-test SHA256.',
+   brief:'--brief сокращает вывод.',
+   attempts:'При исправимой ошибке доступно до 3 попыток автора. --manual отключает автоматические повторы.',
+   astra:'Для GPT-6.3 Astra в личном пресете доступны max и persistent. Поддержку persistent шлюз сверяет с установленным Codex.'
   },
   commands:{
    preset:['project','preset'],

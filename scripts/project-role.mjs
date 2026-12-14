@@ -5,7 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const EFFORTS = {
-  codex: ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  codex: ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
 };
 const EXECUTABLE = process.platform === 'win32' ? 'zodchi.exe' : 'zodchi';

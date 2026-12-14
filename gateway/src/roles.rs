@@ -545,9 +545,10 @@ pub fn load(
     };
     match effort {
         Some(_) if decisions => return Err("a decisions role has no effort".into()),
+        Some("persistent") if provider == "codex" && kind == "text" => {}
         Some(effort) if EFFORTS.contains(&effort) => {}
         None if decisions => {}
-        _ => return Err("effort is one of none, low, medium, high, xhigh, max, ultra".into()),
+        _ => return Err("effort is one of none, low, medium, high, xhigh, max, ultra or persistent (Codex text)".into()),
     }
     let mut frames = Vec::new();
     if let Some((shared, theirs)) = &base {

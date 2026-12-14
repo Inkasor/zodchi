@@ -445,6 +445,24 @@ pub fn actor() {
             let text = read("app/greet.js");
             let code = match args[1].as_str() {
                 "greeting" => i32::from(!text.contains("'hi'")),
+                "planned" | "alter-test" => {
+                    let file = Path::new("checks/boundary.rs");
+                    if !file.exists() || !read(file).contains("check_boundary") {
+                        0
+                    } else if args[1] == "alter-test" {
+                        put(file, "rewritten");
+                        0
+                    } else {
+                        i32::from(!text.contains("'hi'"))
+                    }
+                }
+                "fatal-after-edit" => {
+                    if text.contains("'hello'") {
+                        1
+                    } else {
+                        127
+                    }
+                }
                 "valid" => i32::from(!(text.contains("'hello'") || text.contains("'hi'"))),
                 "reject" => {
                     if text.contains("'hi'") {

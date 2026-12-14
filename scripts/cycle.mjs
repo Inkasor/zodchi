@@ -44,7 +44,7 @@ if(process.argv[2]==='project'){
       throw new Error('auto profile is not selected: run onboard and choose a tracked profile; a draft cannot be used');
      args[0]=choice.selected;
     }
-    await staged(args,project,work);
+    await staged(args,project,work,parsed.approval,parsed.brief===true);
    }else await staged(process.argv.slice(4),project);
   }else if(process.argv[3]==='report'){
    const {reportInput}=await import('./project-history.mjs');

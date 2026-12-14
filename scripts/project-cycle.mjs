@@ -17,11 +17,13 @@ import {symbols} from './tool-lsp.mjs';
 // Loaded only on request, so copies of the scripts without this module keep working.
 const deps=process.env.Z3_PROJECT_DEPS===undefined?null:await import('./project-deps.mjs');
 
-const usage='usage project check PROFILE | apply PROFILE PATCH [--commit] | run PROFILE GOAL [--retry KEY] [--commit | --save-patch OUT]';
+const usage='usage project check PROFILE | apply PROFILE PATCH [--with PATCH]... [--commit] | run PROFILE GOAL [--retry KEY] [--commit | --save-patch OUT]';
 const need=(ok,message)=>{if(!ok)throw new Error(message);};
 // Same keys as WORK_REASON in project-staged.mjs: only these author categories reach a silent caller.
 const WORK_CATEGORIES=new Set(['auth','limits','timeout','configuration','provider','unavailable','running','oversized-prompt','schema','sources','missing-gateway','missing-roles','invalid-role']);
 const sha=data=>createHash('sha256').update(data).digest('hex');
+// Whole milliseconds on the monotonic clock, rounded down.
+const since=start=>Math.max(0,Number((process.hrtime.bigint()-start)/1000000n));
 const textHash=file=>sha(fs.readFileSync(file,'utf8').replace(/\r\n/g,'\n'));
 const same=(a,b)=>path.relative(a,b)==='';
 const inside=(root,target)=>{
@@ -97,7 +99,32 @@ function locked(store,action){
 // Canonical spelling for comparison only: never stored in a profile or a result.
 const plain=value=>path.posix.normalize(String(value).replace(/\\/g,'/').normalize('NFC')).toLowerCase().normalize('NFC');
 // Both take a canonical key.
-const testFile=key=>/(^|\/)(test|tests|checks|__tests__|specs)\//.test(key)||/(^|\/)(test-[^/]*|test_[^/]*\.py|[^/]*_test\.go|[^/]*\.(spec|test)\.[^/]*)$/.test(key);
+const testFile=key=>/(^|\/)(test|tests|checks|cases|__tests__|specs)\//.test(key)||/(^|\/)(test-[^/]*|test_[^/]*\.py|[^/]*_test\.go|[^/]*\.(spec|test)\.[^/]*)$/.test(key);
+
+// Joins ready patches in argument order. Edits themselves are validated by edit().
+function joinParts(texts,base,profileHash){
+ const exact=(value,keys)=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join()===keys;
+ const edits=[],taken=new Set();
+ for(const [index,text] of texts.entries()){
+  const label='batch part '+(index+1);
+  let part;
+  try{part=JSON.parse(text);}
+  catch{throw new Error(label+' is not valid JSON');}
+  if(part?.version===1){
+   // The exact key list also rejects proof-bound approvals.
+   need(exact(part,'base,hash,patch,profileHash,version'),label+' is not an accepted saved patch');
+   need(part.base===base&&part.profileHash===profileHash,label+' has a changed base or profile');
+   need(part.patch&&sha(JSON.stringify(part.patch))===part.hash,label+' has a hash mismatch');
+   part=part.patch;
+  }
+  need(exact(part,'edits')&&Array.isArray(part.edits)&&part.edits.length>0,label+' expects only a nonempty edits array');
+  const files=new Set(part.edits.map(item=>plain(item?.file)));
+  need([...files].every(file=>!taken.has(file)),'batch parts share a file');
+  for(const file of files)taken.add(file);
+  for(const item of part.edits)edits.push(item);
+ }
+ return {edits};
+}
 
 // Narrows the editable files of a profile. Checks and tools stay as they are.
 export function restrictScope(profile,scope){
@@ -122,7 +149,7 @@ export function restrictScope(profile,scope){
  return create.length>0?{...rest,files:[...files],create:[...create]}:{...rest,files:[...files]};
 }
 
-export function project(args,{silent=false,scope=null}={}){
+export function project(args,{silent=false,scope=null,proof=null,feedback=null}={}){
  let retry;
  if(args[0]==='run'&&args[3]==='--retry'){
   retry=args[4];
@@ -130,10 +157,19 @@ export function project(args,{silent=false,scope=null}={}){
   args=[...args.slice(0,3),...args.slice(5)];
  }
  const [mode,profilePath,inputPath,flag,outPath]=args;
- const commit=flag==='--commit';
+ let commit=flag==='--commit';
  const savePatch=mode==='run'&&flag==='--save-patch';
- need(mode==='check'?args.length===2:(mode==='apply'||mode==='run')&&(args.length===3||(args.length===4&&commit)||(args.length===5&&savePatch)),usage);
+ let inputPaths=[inputPath];
+ if(mode==='apply'){
+  commit=args.length>3&&args.at(-1)==='--commit';
+  const rest=args.slice(2,commit?-1:undefined);
+  inputPaths=rest.filter((_,index)=>index%2===0);
+  need(rest.length%2===1&&rest.every((value,index)=>index%2===0?value&&!value.startsWith('-'):value==='--with'),usage);
+  need(inputPaths.length<=8&&new Set(inputPaths).size===inputPaths.length,usage);
+ }else need(mode==='check'?args.length===2:mode==='run'&&(args.length===3||(args.length===4&&commit)||(args.length===5&&savePatch)),usage);
+ const batch=mode==='apply'&&inputPaths.length>1;
  need(args.slice(1,3).every(value=>value&&!value.startsWith('-')),usage);
+ need(!batch||(proof===null&&scope===null),'batch apply does not accept a proof or scope');
  need(scope===null||(typeof scope==='object'&&!Array.isArray(scope)),'scope must be an object');
  for(const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR','GIT_OBJECT_DIRECTORY','GIT_NAMESPACE'])need(!process.env[key],'unset '+key);
 
@@ -158,7 +194,9 @@ export function project(args,{silent=false,scope=null}={}){
  fs.mkdirSync(store,{recursive:true,mode:0o700});
  need(fs.lstatSync(store).isDirectory(),'receipt store must be a directory');
  const key=Date.now().toString(36)+'-'+randomUUID();
- const receipt={version:1,key,mode,commitRequested:commit,phase:'start',profile:profile.name,profileHash:textHash(profileFile),base,model:null,checks:[],slots:{},tools:[],files:[],commit:null,failure:null};
+ const receipt={version:1,key,mode,commitRequested:commit,phase:'start',profile:profile.name,profileHash:textHash(profileFile),base,model:null,called:false,checks:[],slots:{},tools:[],files:[],commit:null,failure:null,timing:{prepareMs:null,checksMs:null,cleanupMs:null,dependenciesMs:null,elapsedMs:null}};
+ const runStart=process.hrtime.bigint();
+ if(mode==='apply')receipt.parts=inputPaths.length;
  const receiptFile=path.join(store,key+'.json');
  const save=()=>{
   fs.writeFileSync(receiptFile+'.tmp',JSON.stringify(receipt)+'\n',{mode:0o600});
@@ -166,10 +204,28 @@ export function project(args,{silent=false,scope=null}={}){
  };
  const log=phase=>{receipt.phase=phase;save();};
 
- let holder,owner,failed,patchData,selection;
+ let holder,owner,failed,patchData,selection,pending=null,previous=null;
+ const begin=name=>{pending={name,start:process.hrtime.bigint()};};
+ const end=()=>{
+  if(pending)receipt.timing[pending.name]=since(pending.start);
+  pending=null;
+ };
  try{
   log('input');
-  let input=mode==='check'?null:readText(inputPath);
+  let input=mode==='check'||batch?null:readText(inputPath);
+  let texts;
+  if(batch){
+   let total=0;
+   texts=inputPaths.map((file,index)=>{
+    let text;
+    // A file system error would carry the raw path.
+    try{text=readText(file);}
+    catch{throw new Error('batch part '+(index+1)+' must be a readable UTF-8 file up to 1 MiB');}
+    total+=Buffer.byteLength(text,'utf8');
+    need(total<=1<<20,'batch inputs exceed 1 MiB');
+    return text;
+   });
+  }
   if(mode==='run'){
    need(input.trim(),'goal is empty');
    const unset=name=>process.env[name]===undefined;
@@ -187,6 +243,7 @@ export function project(args,{silent=false,scope=null}={}){
   }
 
   log('prepare');
+  begin('prepareMs');
   const temp=fs.realpathSync.native(os.tmpdir());
   need(!inside(root,temp),'temporary directory must be outside the repository');
   holder=fs.mkdtempSync(path.join(temp,'zodchi-project-'));
@@ -201,10 +258,11 @@ export function project(args,{silent=false,scope=null}={}){
   receipt.slots={...profile.tools};
   const create=profile.create??[];
   // Every file the profile may create stays guarded, also outside the scope.
-  const guarded=full.create??[];
+  const guarded=[...(full.create??[]),...(proof?.create?[proof.path]:[])];
   absent(root,guarded);
   absent(clone,guarded);
   save();
+  end();
 
   log('preflight');
   const chosen=selection?.provider??process.env.Z3_PROVIDER;
@@ -216,6 +274,7 @@ export function project(args,{silent=false,scope=null}={}){
   const manager=process.env.Z3_PROJECT_DEPS;
   if(manager!==undefined){
    log('dependencies');
+   begin('dependenciesMs');
    need(deps,'dependency module was not loaded');
    const before=snapshot(clone,guarded);
    receipt.dependencies=deps.restore(manager,clone);
@@ -223,6 +282,7 @@ export function project(args,{silent=false,scope=null}={}){
    need(receipt.dependencies.code===0,'dependency restore failed');
    need(snapshot(clone,guarded)===before,'dependency restore altered candidate source');
    unchanged(root,base);
+   end();
   }
 
   let names;
@@ -245,36 +305,64 @@ export function project(args,{silent=false,scope=null}={}){
     log('propose');
     const author=path.join(holder,'author');
     fs.mkdirSync(author,{mode:0o700});
-    patch=propose(clone,profile,input,key,author,root,names,selection);
-    receipt.usage=modelUsage(root,key,process.env.Z3_GATEWAY);
+    receipt.called=null;
+    try{
+     patch=propose(clone,profile,input,key,author,root,names,selection,feedback);
+     receipt.called=true;
+    }finally{
+     receipt.usage=modelUsage(root,key,process.env.Z3_GATEWAY);
+     if(receipt.usage?.inputTokens!==undefined)receipt.called=true;
+    }
     unchanged(clone,base);
     unchanged(root,base);
     if(savePatch){
-     patchData=Buffer.from(JSON.stringify({version:1,base,profileHash:receipt.profileHash,patch,hash:sha(JSON.stringify(patch))})+'\n');
+     patchData=Buffer.from(JSON.stringify({version:1,base,profileHash:receipt.profileHash,...(proof?{proofHash:proof.sha256}:{}),patch,hash:sha(JSON.stringify(patch))})+'\n');
      need(patchData.length<=1<<20,'patch exceeds 1 MiB');
     }
+   }else if(batch){
+    log('patch');
+    patch=joinParts(texts,base,receipt.profileHash);
    }else{
     log('patch');
     patch=JSON.parse(input);
     if(patch?.version===1){
      need(patch.base===base&&patch.profileHash===receipt.profileHash,'saved patch base or profile changed');
+     need(patch.proofHash===proof?.sha256,'saved patch requires the same approved test');
      need(patch.patch&&sha(JSON.stringify(patch.patch))===patch.hash,'saved patch hash mismatch');
      patch=patch.patch;
-    }
+    }else need(!proof,'test requires saved patch');
    }
+   if(mode==='run'&&scope&&Buffer.byteLength(JSON.stringify(patch))<=8192)previous=patch;
    log('edit');
    changed=edit(clone,profile,patch);
    need(Array.isArray(changed)&&changed.length>0&&changed.every(file=>(profile.files.includes(file)||create.includes(file))&&file!==profileName),'patch changed no files or a forbidden file');
+  }
+  if(proof){
+   log('proof');
+   proof.install(clone);
+   receipt.proofHash=proof.sha256;
+   if(mode!=='check')changed.push(proof.path);
+  }
+  if(mode!=='check'){
    receipt.files=changed.map(file=>({file,before:hash(path.join(root,file)),after:hash(path.join(clone,file))}));
   }
 
   log('checks');
+  begin('checksMs');
   const candidate=snapshot(clone,guarded);
-  runChecks(clone,profile,row=>{
-   receipt.checks.push(row);
-   save();
-  });
-  need(snapshot(clone,guarded)===candidate,'checks altered candidate source');
+  try{
+   runChecks(clone,profile,row=>{
+    receipt.checks.push(row);
+    save();
+   });
+  }finally{
+   // Even a failing command must leave the approved source and test untouched.
+   if(snapshot(clone,guarded)!==candidate){
+    if(receipt.checks.some(row=>row.code!==0))receipt.phase='integrity';
+    throw new Error('checks altered candidate source');
+   }
+  }
+  end();
   log('verify');
   unchanged(root,base);
 
@@ -282,7 +370,7 @@ export function project(args,{silent=false,scope=null}={}){
    log('land');
    locked(store,()=>{
     unchanged(root,base);
-    receipt.commit=land(root,clone,base,changed,commit,create);
+    receipt.commit=land(root,clone,base,changed,commit,proof?.create?[...create,proof.path]:create);
     if(commit){
      need(receipt.commit!==base&&receipt.commit===head(root)&&status(root)==='','landing result mismatch');
     }else{
@@ -292,6 +380,7 @@ export function project(args,{silent=false,scope=null}={}){
    });
   }
  }catch(error){
+  end();
   failed=error;
   receipt.failure=receipt.phase;
   // One bounded line, so the author model can see why the edit did not apply.
@@ -302,6 +391,7 @@ export function project(args,{silent=false,scope=null}={}){
  }
 
  if(holder){
+  begin('cleanupMs');
   try{
    cleanup(holder,owner);
    receipt.cleanup=true;
@@ -310,6 +400,7 @@ export function project(args,{silent=false,scope=null}={}){
    receipt.failure??='cleanup';
    failed??=new Error('temporary directory cleanup failed');
   }
+  end();
  }
  if(savePatch&&!failed){
   try{
@@ -324,6 +415,7 @@ export function project(args,{silent=false,scope=null}={}){
  }
  receipt.ok=!failed;
  if(!failed)receipt.phase='done';
+ receipt.timing.elapsedMs=since(runStart);
  try{save();}
  catch(error){
   failed??=error;
@@ -349,7 +441,7 @@ export function project(args,{silent=false,scope=null}={}){
   const forwarded=receipt.failure==='propose'&&typeof category==='string'&&WORK_CATEGORIES.has(category)?{category,gatewayKey:key}:{};
   const checks=receipt.checks.map(({name,code})=>({name,code}));
   const failedChecks=receipt.checks.filter(({code})=>code!==0).map(({name,code})=>({name:String(name).replace(/[\p{Cc}\u2028\u2029]+/gu,' ').slice(0,100),code:Number.isInteger(code)?code:null}));
-  throw Object.assign(new Error(`project failed in ${receipt.failure} phase${reason}${gateway}, receipt key ${key}${hint}`),{safeDiagnostic:true,failure:receipt.failure,checks,failedChecks,receiptKey:key,...forwarded});
+  throw Object.assign(new Error(`project failed in ${receipt.failure} phase${reason}${gateway}, receipt key ${key}${hint}`),{safeDiagnostic:true,failure:receipt.failure,checks,failedChecks,receiptKey:key,...forwarded,attempt:{timing:{...receipt.timing},usage:receipt.usage??null,cleanup:receipt.cleanup===true,mode,key,model:receipt.model??null,called:receipt.called,previous}});
  }
  return receipt;
 }

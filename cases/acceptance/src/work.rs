@@ -261,7 +261,7 @@ pub fn run() {
     );
 
     scenario(
-        "work resume after failed check replans pristine files",
+        "manual work resume after failed check replans pristine files",
         &[269],
         || {
             let lab = fixture();
@@ -273,12 +273,12 @@ pub fn run() {
                 ],
             );
             let before = snap(&lab);
-            let failed = fails(&lab, &["--prove", "greeting"]);
+            let failed = fails(&lab, &["--manual", "--prove", "greeting"]);
             let key = find_uuid(&failed.stderr).expect("resume key").to_owned();
             assert_eq!(lab.calls(), PLANNED);
             assert!(lab.checks() >= 1);
 
-            let resumed = ok(&lab, &["--resume", &key]);
+            let resumed = ok(&lab, &["--manual", "--resume", &key]);
             let twice = [PLANNED, PLANNED].concat();
             assert_eq!(lab.calls(), twice);
             let first = mask(&lab.prompt("scope", 0));
@@ -292,7 +292,7 @@ pub fn run() {
             assert!(!author.contains(&GREET.trim().replace("'hello'", "'hey'")));
             assert_eq!(snap(&lab), before);
 
-            ok(&lab, &["--resume", &resumed, "--commit"]);
+            ok(&lab, &["--manual", "--resume", &resumed, "--commit"]);
             assert_eq!(lab.calls(), twice);
             committed(&lab, &before.0);
         },

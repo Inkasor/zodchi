@@ -129,7 +129,7 @@ function readIndex(root){
  }
  return {files,spellings};
 }
-function verifyTracked(root,paths){
+export function verifyTracked(root,paths){
  const {files,spellings}=readIndex(root);
  for(const file of paths){
   need(files.get(file)===true,'not a tracked regular file '+file);
