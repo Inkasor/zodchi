@@ -8,6 +8,7 @@ import {spawnSync} from 'node:child_process';
 // args[0] is an optional session UUID, args[1] may only be --patch to show its checked edits.
 const usage='usage project history [UUID [--patch]]';
 const UUID=/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const SHORT=/^[0-9a-f]{8}$/i;
 const STATE=/^state-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 const HEX=/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const NAME=/^\w[\w .:()+-]{0,79}$/;
@@ -184,15 +185,30 @@ function guide({key,status,mode,stage,nextAction,transfer,profilePath,commit,rev
   profilePath:profilePath??null,commit:commit??null,reviewApproved:review?.approved??null,
   skippedReview:skippedReview===true,checks:tally(commit?applyChecks:write?.checks)};
 }
-function list(store,project=brief){
+// Every state name counts, whatever its saved content or the list limit.
+const stateKeys=store=>fs.readdirSync(store).filter(name=>STATE.test(name)).map(name=>STATE.exec(name)[1]);
+const shortOf=key=>key.slice(0,8).toLowerCase();
+function resolveShort(store,ref){
+ const found=stateKeys(store).filter(key=>shortOf(key)===ref.toLowerCase());
+ need(found.length>0,'session not found: short id matches no session');
+ need(found.length===1,'session ambiguous: short id matches several sessions');
+ return found[0];
+}
+function list(store,project=brief,withShort=false){
  const time=name=>{
   const root=path.join(store,name);
   const own=fs.lstatSync(root).mtimeMs;
   if(directory(root)!=='ok')return own;
   return fs.lstatSync(path.join(root,'state.json'),{throwIfNoEntry:false})?.mtimeMs??own;
  };
- return fs.readdirSync(store).filter(name=>STATE.test(name)).map(name=>({key:STATE.exec(name)[1],time:time(name)}))
-  .sort((a,b)=>b.time-a.time).slice(0,LIMIT.sessions).map(({key})=>project(session(store,key)));
+ const states=fs.readdirSync(store).filter(name=>STATE.test(name)).map(name=>({key:STATE.exec(name)[1],time:time(name)}));
+ const counts=new Map();
+ if(withShort)for(const {key} of states)counts.set(shortOf(key),(counts.get(shortOf(key))??0)+1);
+ const item=key=>{
+  const result=project(session(store,key));
+  return withShort?{...result,shortId:counts.get(shortOf(key))===1?key.slice(0,8):null}:result;
+ };
+ return states.sort((a,b)=>b.time-a.time).slice(0,LIMIT.sessions).map(({key})=>item(key));
 }
 
 // Receipts in .git/zodchi-project carry mode (check|run|apply), phase, key, usage and checks; older ones used
@@ -225,25 +241,29 @@ function receipts(root){
  return result;
 }
 
-function collect(args,project=brief){
- need(Array.isArray(args)&&args.length<=2&&(!args.length||UUID.test(args[0]))&&(args.length<2||args[1]==='--patch'),usage);
+function collect(args,project=brief,{withShort=false}={}){
+ need(Array.isArray(args)&&args.length<=2&&(!args.length||UUID.test(args[0])||SHORT.test(args[0]))&&(args.length<2||args[1]==='--patch'),usage);
  for(const name of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR','GIT_OBJECT_DIRECTORY','GIT_NAMESPACE'])need(!process.env[name],'unset '+name);
  const root=fs.realpathSync.native('.');
  need(same(fs.realpathSync.native(git(root,'rev-parse','--show-toplevel').trim()),root),'cwd must be the repository root');
  const store=locate(root);
  const rejected=store.found==='link';
- const [key,option]=args;
+ let [key,option]=args;
+ if(key&&SHORT.test(key)){
+  need(store.dir,'session not found: short id matches no session');
+  key=resolveShort(store.dir,key);
+ }
  if(option)return patchOf(store.dir,key);
  let result;
  if(key)result={session:store.dir?session(store.dir,key):{key,status:rejected?'rejected-link':'missing'}};
- else result={sessions:store.dir?list(store.dir,project):[],...(rejected?{store:'rejected-link'}:{})};
+ else result={sessions:store.dir?list(store.dir,project,withShort):[],...(rejected?{store:'rejected-link'}:{})};
  return {...result,receipts:receipts(root)};
 }
 
 // Safe projection for the project guide. It takes no UUID, so it can never return a patch or saved content.
-export function recentSessions(limit=5){
+export function recentSessions(limit=5,withShort=false){
  try{
-  const result=collect([],guide);
+  const result=collect([],guide,{withShort});
   need(!result.store,'store rejected-link');
   return result.sessions.slice(0,limit);
  }catch(error){

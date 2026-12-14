@@ -96,12 +96,12 @@ const CAPS: &[Cap] = &[
     Cap {
         via: "wrapper",
         args: &["project", "history", "[UUID]"],
-        about: "inspect a saved session or recent runs without model calls",
+        about: "inspect a session or recent runs offline; a unique eight-digit hex prefix also works for history",
     },
     Cap {
         via: "wrapper",
         args: &["project", "history", "UUID", "--patch"],
-        about: "read the checked edits locally before transfer (contains source code)",
+        about: "read checked edits locally by UUID or its unique eight-digit hex prefix (contains code)",
     },
     Cap {
         via: "wrapper",

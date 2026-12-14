@@ -423,3 +423,54 @@ test('history list keeps its fields next to the guide projection',t=>{
  assert.deepEqual(Object.keys(found).sort(),['base','commit','key','lock','mode','nextAction','profilePath','review','stage','status','transfer']);
  assert.equal(found.nextAction,'commit (--commit)');
 });
+
+function getGuide(f){
+  const script=fileURLToPath(new URL('./cycle.mjs',import.meta.url));
+  const env={...f.env,HOME:f.home,USERPROFILE:f.home,XDG_CONFIG_HOME:f.home};
+  delete env.GIT_CONFIG_GLOBAL;
+  delete env.GIT_CONFIG_NOSYSTEM;
+  const child=spawnSync(process.execPath,[script,'project','guide'],{cwd:f.repo,env,encoding:'utf8',windowsHide:true});
+  assert.equal(child.status,0,child.stderr);
+  assert.doesNotMatch(child.stdout,/MARKER/);
+  return JSON.parse(child.stdout);
+}
+
+test('unique short history references resolve locally for reading only',t=>{
+ const f=fixture(t),{key}=patchSession(f,{identity:{work:{prove:'unit',review:false,regression:false}},change:skip});
+ const short=key.slice(0,8);
+ const before=snapshot(f.home);
+ assert.deepEqual(f.read(short.toUpperCase()),f.read(key));
+ const patch=f.read(key,'--patch');
+ assert.deepEqual(f.read(short,'--patch'),patch);
+ const guide=getGuide(f);
+ assert.equal(guide.history[0].key,key);
+ assert.equal(guide.history[0].shortId,short);
+ assert.deepEqual(guide.commands.detail,['project','history',short]);
+ assert.deepEqual(guide.commands.inspect,['project','history',short,'--patch']);
+ assert.ok(guide.next.includes(short));
+ assert.deepEqual(snapshot(f.home),before);
+ const other=short+randomUUID().slice(8);
+ fs.mkdirSync(path.join(f.store,'state-'+other));
+ for(const ref of [short,short.toUpperCase(),short.slice(0,7),short+'0','../../..',short==='ffffffff'?'00000000':'ffffffff']){
+  for(const extra of [[],['--patch']]){
+   const result=f.run(ref,...extra);
+   assert.equal(result.status,1);
+   assert.equal(result.stdout,'');
+   assert.doesNotMatch(result.stderr,/MARKER/);
+  }
+ }
+ assert.deepEqual(f.read(key,'--patch'),patch);
+ const ambiguous=getGuide(f);
+ assert.ok(!ambiguous.history.find(item=>item.key===key).shortId);
+ assert.deepEqual(ambiguous.commands.inspect,['project','history',key,'--patch']);
+});
+
+test('completed work only offers its history, with no new patch action',t=>{
+ const f=fixture(t);
+ const key=session(f.store,{plan,write,review:approved,commit:'d'.repeat(40)});
+ const info=getGuide(f);
+ assert.equal(info.history[0].nextAction,'none');
+ assert.deepEqual(info.commands.detail,['project','history',key.slice(0,8)]);
+ assert.equal(info.commands.inspect,null);
+ assert.doesNotMatch(info.next,/--patch|--commit/);
+});

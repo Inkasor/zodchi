@@ -43,6 +43,8 @@ test('parseWork rejects invalid arguments',()=>{
   ['P','G','--resume',ID,'--commit','--stop-after','plan'],
   ['P','G','--review','--review'],
   ['P','G','--resume','nope'],
+  ['P','G','--resume',ID.slice(0,8)],
+  ['P','G','--resume',ID.slice(0,8),'--commit'],
   ['P','G','--stop-after','commit'],
   ['P','G','--prove','Bad Name'],
   ['P','G','--unknown'],

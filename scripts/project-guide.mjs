@@ -68,13 +68,16 @@ function preset(){
  }
 }
 
+// A short number is for project history only; an ambiguous one falls back to the full key.
+const ref=item=>item.shortId??item.key;
+
 function advice({pending,status,runnable,gaps,profilePath,valid,warning,suggested,done}) {
  if(warning)return warning;
  if(!valid)return 'Проверьте настройки ролей командой project preset.';
  const prefix=done&&status==='choose'&&!pending?'Предыдущая задача завершена локально, по ней действий не требуется. ':'';
  if(pending){
-  const action=pending.nextAction==='transfer'?'Запросите проверенную правку через project history '+pending.key+' --patch. Перенос решает ведущий отдельно.':'Уточните последний шаг через project history '+pending.key+'.';
-  return prefix+'Есть незавершённый пакет. '+action;
+  const action=pending.transfer?'Запросите проверенную правку через project history '+ref(pending)+' --patch. Перенос решает ведущий отдельно.':'Уточните последний шаг через project history '+ref(pending)+'.';
+  return prefix+'Есть незавершённый пакет. '+action+' Для --resume нужен полный номер '+pending.key+'.';
  }
  if(status==='choose')return prefix+'Для новой работы выберите профиль из onboard.options и повторите project guide PROFILE.';
  if(status==='draft'&&suggested)return 'Профиль уже подготовлен в onboard.suggestedProfile. Покажите владельцу файлы и проверки, уточните зависимости. С его согласия сохраните профиль по пути из onboard.saveAs и добавьте в Git отдельным коммитом. Код проекта не запускался.';
@@ -104,11 +107,12 @@ export function guide(args){
  const inGit=fs.lstatSync('.git',{throwIfNoEntry:false})!==undefined;
  let history=[],warning=inGit?'':'Перейдите в корень Git-проекта, чтобы увидеть историю и подготовить запуск.';
  if(inGit)try{
-  history=recentSessions(5);
+  history=recentSessions(5,true);
  }catch{
   warning='Нельзя прочитать историю. Проверьте корень проекта и прежние пакеты через project history.';
  }
  const pending=history.find(item=>item.status==='ok'&&!committed(item)&&(item.transfer||!['none','rejected'].includes(item.nextAction)));
+ const target=pending??history[0];
  const gaps=missing.length>0||data.kit?.ready===false;
  const runnable=status==='selected'&&!warning&&!gaps&&!roles.error&&tracked(profilePath);
  const task=data.task&&safe(data.task.title)?{title:safe(data.task.title),why:safe(data.task.why),checks:list(data.task.checks)}:null;
@@ -130,14 +134,15 @@ export function guide(args){
    trust:'Добавляйте --trust-here только для проекта, которому владелец уже доверяет.',
    proof:'Для --prove выбранная проверка должна сначала упасть и затем пройти. При зелёной исходной версии используйте --regression с обязательным ревью.',
    review:'При риске ревью включается автоматически. Флаг --review запрашивает его явно.',
-   resume:'Сохраните исходные аргументы. Для продолжения добавьте --resume UUID вместо --stop-after.',
-   transfer:'Только по отдельной команде ведущего добавьте --commit к продолжению уже проверенного пакета. Зодчий повторит проверки без вызова моделей.'
+   resume:'Сохраните исходные аргументы. Для продолжения добавьте --resume UUID вместо --stop-after. Для продолжения возьмите полный номер из history[i].key.',
+   transfer:'Только по отдельной команде ведущего добавьте --commit к продолжению уже проверенного пакета. Зодчий повторит проверки без вызова моделей. Используйте полный UUID из history[i].key. Короткий номер shortId подходит только для project history.'
   },
   commands:{
    preset:['project','preset'],
    onboard:profilePath?['onboard',profilePath]:['onboard'],
    history:['project','history'],
-   inspect:['project','history','UUID','--patch'],
+   detail:target?['project','history',ref(target)]:null,
+   inspect:pending?.transfer?['project','history',ref(pending),'--patch']:null,
    work:runnable?data.work.templates:null,
    retry:['project','work','ORIGINAL_ARGS','--resume','UUID'],
   },
