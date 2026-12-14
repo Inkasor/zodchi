@@ -19,6 +19,8 @@ const deps=process.env.Z3_PROJECT_DEPS===undefined?null:await import('./project-
 
 const usage='usage project check PROFILE | apply PROFILE PATCH [--commit] | run PROFILE GOAL [--retry KEY] [--commit | --save-patch OUT]';
 const need=(ok,message)=>{if(!ok)throw new Error(message);};
+// Same keys as WORK_REASON in project-staged.mjs: only these author categories reach a silent caller.
+const WORK_CATEGORIES=new Set(['auth','limits','timeout','configuration','provider','unavailable','running','oversized-prompt','schema','sources','missing-gateway','missing-roles','invalid-role']);
 const sha=data=>createHash('sha256').update(data).digest('hex');
 const textHash=file=>sha(fs.readFileSync(file,'utf8').replace(/\r\n/g,'\n'));
 const same=(a,b)=>path.relative(a,b)==='';
@@ -92,7 +94,35 @@ function locked(store,action){
  finally{fs.closeSync(handle);fs.unlinkSync(lock);}
 }
 
-export function project(args,{silent=false}={}){
+// Canonical spelling for comparison only: never stored in a profile or a result.
+const plain=value=>path.posix.normalize(String(value).replace(/\\/g,'/').normalize('NFC')).toLowerCase().normalize('NFC');
+// Both take a canonical key.
+const testFile=key=>/(^|\/)(test|tests|checks|__tests__|specs)\//.test(key)||/(^|\/)(test-[^/]*|test_[^/]*\.py|[^/]*_test\.go|[^/]*\.(spec|test)\.[^/]*)$/.test(key);
+
+// Narrows the editable files of a profile. Checks and tools stay as they are.
+export function restrictScope(profile,scope){
+ need(scope&&typeof scope==='object'&&!Array.isArray(scope),'scope must be an object');
+ need(Object.keys(scope).every(name=>name==='files'||name==='create'),'scope has unknown keys');
+ const {files,create=[]}=scope;
+ need(Array.isArray(files)&&files.length>0,'scope files must be a nonempty list');
+ need(Array.isArray(create),'scope create must be a list');
+ // Only literal arguments and --flag=value paths: dependencies of a script are not inferred.
+ const frozen=new Set((profile.checks??[]).flatMap(check=>check.argv??[]).flatMap(arg=>{
+  const flag=/^-{1,2}[^=\s]+=(.+)$/s.exec(String(arg));
+  return flag?[plain(arg),plain(flag[1])]:[plain(arg)];
+ }));
+ for(const [list,allowed] of [[files,profile.files??[]],[create,profile.create??[]]]){
+  need(new Set(list).size===list.length,'scope has duplicates');
+  for(const file of list){
+   need(typeof file==='string'&&file&&allowed.includes(file),'scope expands profile');
+   need(!frozen.has(plain(file))&&!testFile(plain(file)),'scope file is frozen');
+  }
+ }
+ const {create:_create,...rest}=profile;
+ return create.length>0?{...rest,files:[...files],create:[...create]}:{...rest,files:[...files]};
+}
+
+export function project(args,{silent=false,scope=null}={}){
  let retry;
  if(args[0]==='run'&&args[3]==='--retry'){
   retry=args[4];
@@ -104,6 +134,7 @@ export function project(args,{silent=false}={}){
  const savePatch=mode==='run'&&flag==='--save-patch';
  need(mode==='check'?args.length===2:(mode==='apply'||mode==='run')&&(args.length===3||(args.length===4&&commit)||(args.length===5&&savePatch)),usage);
  need(args.slice(1,3).every(value=>value&&!value.startsWith('-')),usage);
+ need(scope===null||(typeof scope==='object'&&!Array.isArray(scope)),'scope must be an object');
  for(const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR','GIT_OBJECT_DIRECTORY','GIT_NAMESPACE'])need(!process.env[key],'unset '+key);
 
  const root=fs.realpathSync.native('.');
@@ -120,6 +151,8 @@ export function project(args,{silent=false}={}){
  const profileName=path.relative(root,profileFile).split(path.sep).join('/');
  need(git(root,'ls-files','-z','--',':(literal)'+profileName)===profileName+'\0','profile must be tracked');
  let profile=readProfile(root,profileName);
+ if(scope!==null)profile=restrictScope(profile,scope);
+ const rootScope=JSON.stringify([profile.files,profile.create]);
 
  const store=path.join(git(root,'rev-parse','--absolute-git-dir').trim(),'zodchi-project');
  fs.mkdirSync(store,{recursive:true,mode:0o700});
@@ -161,12 +194,16 @@ export function project(args,{silent=false}={}){
   const clone=path.join(holder,'clone');
   need(prepare(root,clone)===base,'HEAD changed during prepare');
   need(textHash(path.join(clone,profileName))===receipt.profileHash,'profile differs from HEAD');
-  profile=readProfile(clone,profileName);
+  const full=readProfile(clone,profileName);
+  profile=scope===null?full:restrictScope(full,scope);
+  need(scope===null||JSON.stringify([profile.files,profile.create])===rootScope,'scope differs between root and clone');
   receipt.profile=profile.name;
   receipt.slots={...profile.tools};
   const create=profile.create??[];
-  absent(root,create);
-  absent(clone,create);
+  // Every file the profile may create stays guarded, also outside the scope.
+  const guarded=full.create??[];
+  absent(root,guarded);
+  absent(clone,guarded);
   save();
 
   log('preflight');
@@ -180,22 +217,22 @@ export function project(args,{silent=false}={}){
   if(manager!==undefined){
    log('dependencies');
    need(deps,'dependency module was not loaded');
-   const before=snapshot(clone,create);
+   const before=snapshot(clone,guarded);
    receipt.dependencies=deps.restore(manager,clone);
    save();
    need(receipt.dependencies.code===0,'dependency restore failed');
-   need(snapshot(clone,create)===before,'dependency restore altered candidate source');
+   need(snapshot(clone,guarded)===before,'dependency restore altered candidate source');
    unchanged(root,base);
   }
 
   let names;
   if(profile.tools?.lsp){
    log('navigation');
-   const before=snapshot(clone,create);
+   const before=snapshot(clone,guarded);
    const started=Date.now();
    const found=symbols(clone,profile);
    const ms=Date.now()-started;
-   need(snapshot(clone,create)===before,'navigation altered candidate source');
+   need(snapshot(clone,guarded)===before,'navigation altered candidate source');
    receipt.navigation={tool:found.tool,file:found.file,count:found.count,ms};
    save();
    names=found.names.slice(0,40).map(name=>String(name).slice(0,200));
@@ -232,12 +269,12 @@ export function project(args,{silent=false}={}){
   }
 
   log('checks');
-  const candidate=snapshot(clone,create);
+  const candidate=snapshot(clone,guarded);
   runChecks(clone,profile,row=>{
    receipt.checks.push(row);
    save();
   });
-  need(snapshot(clone,create)===candidate,'checks altered candidate source');
+  need(snapshot(clone,guarded)===candidate,'checks altered candidate source');
   log('verify');
   unchanged(root,base);
 
@@ -257,6 +294,8 @@ export function project(args,{silent=false}={}){
  }catch(error){
   failed=error;
   receipt.failure=receipt.phase;
+  // One bounded line, so the author model can see why the edit did not apply.
+  if(receipt.failure==='edit')receipt.editReason=Array.from(String(error?.message).replace(/[\s\p{Cc}\u2028\u2029]+/gu,' ').trim()).slice(0,300).join('').trim();
   if(commit){
    try{receipt.headMoved=head(root)!==base;}catch{receipt.headMoved=null;}
   }
@@ -294,9 +333,23 @@ export function project(args,{silent=false}={}){
  if(!silent)fs.writeSync(1,JSON.stringify(receipt)+'\n');
  if(failed){
   if(!silent)throw failed;
-  // A silent caller gets no receipt, so report only values produced by this module.
+  // A silent caller gets no receipt: report values of this module and the edit reason.
+  const reason=receipt.failure==='edit'?`: ${receipt.editReason}`:'';
+  // A gateway failure adds only a bounded status and a known category, never its raw message.
+  let gateway='';
+  const code=failed?.gatewayStatus;
+  if(receipt.failure==='propose'&&typeof code==='string'&&/^[\w-]{1,32}$/.test(code)){
+   const category=failed.gatewayCategory;
+   const known=typeof category==='string'&&/^(?:(?:codex|claude): no native client on PATH|gateway job is still running)$/.test(category);
+   gateway=`: gateway failed (${code})${known?`: ${category}`:''}, monitor key ${key}`;
+  }
   const hint=receipt.failure==='dependencies'?'; check the offline dependency cache (Z3_NPM_CACHE for npm)':'';
-  throw Object.assign(new Error(`project failed in ${receipt.failure} phase, receipt key ${key}${hint}`),{safeDiagnostic:true});
+  // Only the allowlisted category and the receipt key, which is also the gateway key.
+  const category=failed?.category;
+  const forwarded=receipt.failure==='propose'&&typeof category==='string'&&WORK_CATEGORIES.has(category)?{category,gatewayKey:key}:{};
+  const checks=receipt.checks.map(({name,code})=>({name,code}));
+  const failedChecks=receipt.checks.filter(({code})=>code!==0).map(({name,code})=>({name:String(name).replace(/[\p{Cc}\u2028\u2029]+/gu,' ').slice(0,100),code:Number.isInteger(code)?code:null}));
+  throw Object.assign(new Error(`project failed in ${receipt.failure} phase${reason}${gateway}, receipt key ${key}${hint}`),{safeDiagnostic:true,failure:receipt.failure,checks,failedChecks,receiptKey:key,...forwarded});
  }
  return receipt;
 }

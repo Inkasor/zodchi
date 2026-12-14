@@ -18,6 +18,7 @@ const MAX_QUESTION_BYTES: usize = 1 << 20;
 const MAX_ROLE_TEXT_BYTES: usize = 64 << 10;
 const EFFORTS: [&str; 7] = ["none", "low", "medium", "high", "xhigh", "max", "ultra"];
 const CLAUDE: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+const CLAUDE_IDS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"];
 const REPO_ROLES: [&[&str]; 2] = [&[".zodchi", "roles"], &[".codex", "gateway"]];
 const REPO_FACTS: [&[&str]; 2] = [&[".zodchi"], &[".codex", "gateway"]];
 const KEYS: [&str; 15] = [
@@ -421,6 +422,33 @@ fn check_choice(choices: Option<&Value>, expect: &Value) -> Res<()> {
     Ok(())
 }
 
+/// A Claude alias, full model ID or versioned haiku ID.
+fn claude_model(model: &str) -> bool {
+    CLAUDE.contains(&model)
+        || CLAUDE_IDS.contains(&model)
+        || model.strip_prefix("claude-haiku-").is_some_and(|version| {
+            version
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Claude models serve only the text role of their provider. Codex takes no Claude name.
+fn model_fits(model: &str, provider: &str, kind: &str) -> bool {
+    let claude = claude_model(model);
+    match provider {
+        "claude" => claude && kind == "text",
+        "codex" => {
+            let named_claude = model
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|start| start.eq_ignore_ascii_case(b"claude"));
+            !claude && !named_claude
+        }
+        _ => false,
+    }
+}
+
 /// Load, validate and normalize a role. Explicit CLI values override the role file.
 pub fn load(
     context: &Path,
@@ -495,12 +523,7 @@ pub fn load(
         (None, Some(model)) => model.as_str().ok_or(BAD_MODEL)?,
         (None, None) => return Err(BAD_MODEL.into()),
     };
-    let claude = CLAUDE.contains(&model);
-    let fits = match provider {
-        "claude" => claude && kind == "text",
-        "codex" => !claude,
-        _ => false,
-    };
+    let fits = model_fits(model, provider, kind);
     let valid = model.len() <= 64
         && model
             .bytes()
@@ -636,5 +659,71 @@ mod tests {
         for name in ["", ".", "../a.md", "a/../../b", "/a.md", drive.as_str()] {
             assert!(!relative(name), "{name}");
         }
+    }
+
+    #[test]
+    fn accepts_claude_aliases_and_full_ids() {
+        for model in [
+            "opus",
+            "sonnet",
+            "haiku",
+            "fable",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            // A sample of the numeric form only.
+            "claude-haiku-5-1",
+        ] {
+            assert!(model_fits(model, "claude", "text"), "{model}");
+        }
+    }
+
+    #[test]
+    fn rejects_unrecognised_claude_ids() {
+        for model in [
+            "claude-opus-9-9",
+            "claude-opus",
+            "claude-haiku-",
+            "claude-haiku-5-",
+            "claude-haiku-x-1",
+            "claude-haiku-5--1",
+            "Claude-opus-5-5",
+        ] {
+            assert!(!model_fits(model, "claude", "text"), "{model}");
+            assert!(!model_fits(model, "codex", "text"), "{model}");
+        }
+        for model in ["gpt-5", ""] {
+            assert!(!model_fits(model, "claude", "text"), "{model}");
+        }
+    }
+
+    #[test]
+    fn keeps_provider_separation() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            "claude-haiku-5-1",
+            "opus",
+            "haiku",
+        ] {
+            assert!(!model_fits(model, "codex", "text"), "{model}");
+        }
+        assert!(model_fits("gpt-5", "codex", "text"));
+        for kind in ["image", "decisions"] {
+            assert!(!model_fits("claude-opus-5-5", "claude", kind), "{kind}");
+        }
+        assert!(!model_fits("claude-opus-5-5", "other", "text"));
+    }
+
+    #[test]
+    fn load_refuses_a_wrong_claude_id() {
+        let role = concat!(env!("CARGO_MANIFEST_DIR"), "/../roles/text.json");
+        let context = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let error = |model, provider| {
+            load(context, role, Some(model), None, None, provider, false).unwrap_err()
+        };
+        assert_eq!(error("claude-opus-5-5", "codex"), BAD_MODEL);
+        assert_eq!(error("claude-opus-9-9", "claude"), BAD_MODEL);
     }
 }

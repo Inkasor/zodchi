@@ -42,6 +42,122 @@ const VERIFY: &str = r#"{"local":["node","scripts/gate.mjs","verify"],"release":
 
 const PRIVACY: &str = r#"{"gateway":{"storesPrompts":true,"storesAttachments":true,"externalModelCalls":true,"retentionGuaranteed":false}}"#;
 
+struct Cap {
+    via: &'static str,
+    args: &'static [&'static str],
+    about: &'static str,
+}
+
+const CAPS: &[Cap] = &[
+    Cap {
+        via: "wrapper",
+        args: &["project", "guide", "[PROFILE]"],
+        about: "start here for version, roles, checks, recent work and next action. No project checks or model calls.",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["project", "skills", "sync", "codex|claude"],
+        about: "refresh an enabled local Zodchi skill for this user and verify the installed files",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["onboard"],
+        about: "inspect a project and suggest a first task without executing project code",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["recommend"],
+        about: "find tracked profiles or propose drafts",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["doctor", "draft", "NAME"],
+        about: "check tools for the named draft without running project checks",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["project", "preset"],
+        about: "show the source, model and effort for each role",
+    },
+    Cap {
+        via: "wrapper",
+        args: &[
+            "project",
+            "work",
+            "PROFILE|auto",
+            "GOAL",
+            "--prove",
+            "CHECK",
+            "[--review]",
+            "--trust-here",
+        ],
+        about: "GOAL is a file. Use a tracked profile in a trusted project. A green baseline requires --regression instead of --prove CHECK.",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["project", "history", "[UUID]"],
+        about: "inspect a saved session or recent runs without model calls",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["project", "history", "UUID", "--patch"],
+        about: "read the checked edits locally before transfer (contains source code)",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["SAME_ARGS", "--resume", "UUID"],
+        about: "exact resume of run UUID; repeat the original project work arguments",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["SAME_ARGS", "--resume", "UUID", "--commit"],
+        about: "explicit transfer of run UUID; approved saved checks only",
+    },
+    Cap {
+        via: "native",
+        args: &["capabilities", "[json]"],
+        about: "lists commands; json gives the machine-readable form",
+    },
+    // These compatible modes have different acceptance rules from project work.
+    Cap {
+        via: "wrapper",
+        args: &["project", "check", "PROFILE"],
+        about: "run trusted checks in a separate clone without a model",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["project", "apply", "PROFILE", "PATCH"],
+        about: "check a supplied patch in a clone without a model",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["project", "run", "PROFILE", "GOAL", "--save-patch", "OUT"],
+        about: "ask a single author and save a verified patch",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["project", "staged", "PROFILE", "GOAL"],
+        about: "legacy workflow with independent review on every task",
+    },
+    Cap {
+        via: "wrapper",
+        args: &["marketing", "build", "PLAN.json", "NEW_FOLDER"],
+        about: "build slides, speaker notes and YouTube chapters",
+    },
+    Cap {
+        via: "native",
+        args: &["asset-match", "CHOSEN", "AVAILABLE"],
+        about: "compares hashes of two manifest files; prints ok, fail or skip per chosen id",
+    },
+    Cap {
+        via: "native",
+        args: &["research", "SCOPE", "CALLER", "LEVEL", "QUESTION_FILE"],
+        about: "run an engine research task through the gateway",
+    },
+];
+
+const INTERNAL: &[&str] = &["start working", "status", "resume last"];
+
 pub struct ProcessOutput {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
@@ -159,44 +275,84 @@ pub fn gateway_inputs(
     Ok((gateway_key, prompt, role))
 }
 
-fn resolve_pair<'a>(alias: &'a str, effort: &'a str) -> Option<[&'a str; 6]> {
-    let (provider, model) = match alias {
+fn alias_target(alias: &str) -> Option<(&'static str, &str)> {
+    Some(match alias {
         "opus" | "sonnet" | "haiku" | "fable" => ("claude", alias),
         "sol" => ("codex", "gpt-6.2-sol"),
         "astra" => ("codex", "gpt-6.3-astra"),
         "terra" => ("codex", "gpt-6.1-terra"),
         "luna" => ("codex", "gpt-6-luna"),
         _ => return None,
-    };
+    })
+}
+
+fn resolve_pair<'a>(alias: &'a str, effort: &'a str) -> Option<[&'a str; 6]> {
+    let (provider, model) = alias_target(alias)?;
     if !matches!(effort, "low" | "medium" | "high") {
         return None;
     }
     Some(["--provider", provider, "--model", model, "--effort", effort])
 }
 
-fn workflow_flags(table: &str, preset: &str, process: &str, role: &str) -> Option<String> {
+fn model_id(s: &str, prefix: &str) -> bool {
+    s.len() <= 64
+        && s.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn workflow_pair<'a>(model: &'a str, effort: &'a str) -> Option<[&'a str; 6]> {
+    let (provider, model) = match alias_target(model) {
+        Some(target) => target,
+        None if model_id(model, "gpt-") => ("codex", model),
+        None if model_id(model, "claude-") => ("claude", model),
+        None => return None,
+    };
+    let known = match effort {
+        "low" | "medium" | "high" | "xhigh" | "max" => true,
+        "none" | "ultra" => provider == "codex",
+        _ => false,
+    };
+    known.then_some(["--provider", provider, "--model", model, "--effort", effort])
+}
+
+fn workflow_flags(
+    table: &str,
+    preset: &str,
+    process: &str,
+    role: &str,
+) -> Result<Option<String>, usize> {
     if ![preset, process, role].into_iter().all(name) {
-        return None;
+        return Ok(None);
     }
     let mut rows = BTreeMap::new();
-    for line in table.lines() {
+    for (index, line) in table.lines().enumerate() {
         match line.split_whitespace().collect::<Vec<_>>()[..] {
             [] => {}
-            [preset, scope, role, alias, effort]
+            [preset, scope, role, model, effort]
                 if [preset, scope, role].into_iter().all(name)
                     && (scope == "shared" || !matches!(role, "web" | "project" | "dispatch")) =>
             {
-                let flags = resolve_pair(alias, effort)?;
+                let flags = workflow_pair(model, effort).ok_or(index + 1)?;
                 if rows.insert((preset, scope, role), flags).is_some() {
-                    return None;
+                    return Err(index + 1);
                 }
             }
-            _ => return None,
+            _ => return Err(index + 1),
         }
     }
-    rows.get(&(preset, process, role))
+    Ok(rows
+        .get(&(preset, process, role))
         .or_else(|| rows.get(&(preset, "shared", role)))
-        .map(|flags| flags.join(" "))
+        .map(|flags| flags.join(" ")))
+}
+
+fn workflow_result(table: &str, preset: &str, process: &str, role: &str) -> Result<String, String> {
+    match workflow_flags(table, preset, process, role) {
+        Ok(Some(flags)) => Ok(flags),
+        Ok(None) => Err("invalid workflow".to_owned()),
+        Err(line) => Err(format!("invalid workflow: line {line}")),
+    }
 }
 
 fn resolve_preset(level: &str, role: &str) -> Option<Vec<String>> {
@@ -579,16 +735,56 @@ pub fn timing_wait(cpu: u8, frames: &[&str]) -> bool {
             .all(|frame| matches!(*frame, "hot_check_ms" | "edit_build_ms"))
 }
 
+fn capabilities_text(out: &mut dyn Write) {
+    let _ = writeln!(out, "zodchi {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        out,
+        "wrapper: installed zodchi.ps1 (Windows) or zodchi (Unix)"
+    );
+    for cap in CAPS {
+        let args = cap.args.join(" ");
+        let _ = writeln!(out, "{}: {args} - {}", cap.via, cap.about);
+    }
+    let internal = INTERNAL.join(", ");
+    let _ = writeln!(
+        out,
+        "internal (engine/source only, not general project): {internal}"
+    );
+}
+
+fn json_list(items: &[&str]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
+    format!("[{}]", quoted.join(","))
+}
+
+fn capabilities_json(out: &mut dyn Write) {
+    let commands: Vec<String> = CAPS
+        .iter()
+        .map(|cap| {
+            format!(
+                "{{\"via\":\"{}\",\"args\":{},\"about\":\"{}\"}}",
+                cap.via,
+                json_list(cap.args),
+                cap.about
+            )
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "{{\"version\":\"{}\",\"start\":[\"start\",\"working\",\"<goal-file>\"],\"status\":[\"status\"],\"resume\":[\"resume\",\"last\"],\"requires\":[\"trusted-root\",\"clean-git\",\"gateway\"],\"localCommit\":true,\"wrapper\":{{\"windows\":\"zodchi.ps1\",\"unix\":\"zodchi\"}},\"commands\":[{}],\"internal\":{},\"internalKeys\":{}}}",
+        env!("CARGO_PKG_VERSION"),
+        commands.join(","),
+        json_list(INTERNAL),
+        json_list(&["start", "status", "resume"])
+    );
+}
+
 fn dispatch(args: &[String], files: &dyn Files, out: &mut dyn Write) -> Result<u8, String> {
     let (path, claim_path) = match args {
         [cmd, rest @ ..] if cmd == "capabilities" => {
             match rest {
-                [] => {
-                    let _ = out.write_all(b"zodchi 1.0.14\nstart working <goal-file> [attachments...] - trusted clean Git project, checks and local commit\nstatus - list runs and next actions\nresume last - continue interrupted work\n");
-                }
-                [format] if format == "json" => {
-                    let _ = out.write_all(b"{\"version\":\"1.0.14\",\"start\":[\"start\",\"working\",\"<goal-file>\"],\"status\":[\"status\"],\"resume\":[\"resume\",\"last\"],\"requires\":[\"trusted-root\",\"clean-git\",\"gateway\"],\"localCommit\":true}\n");
-                }
+                [] => capabilities_text(out),
+                [format] if format == "json" => capabilities_json(out),
                 [format] if format == "rebuild" => {
                     let _ = writeln!(out, "cargo {}", PROOF_BUILD.join(" "));
                 }
@@ -605,7 +801,7 @@ fn dispatch(args: &[String], files: &dyn Files, out: &mut dyn Write) -> Result<u
                     let _ = out.write_all(b"{\"goalFirstLine\":\"Require args: <command>\",\"match\":\"at least one exact args line\",\"before\":\"writer\"}\n");
                 }
                 [format] if format == "index" => {
-                    let _ = out.write_all(b"{\"version\":\"1.0.14\",\"topics\":[\"json\",\"monitor\",\"events\",\"planner\",\"rebuild\"],\"preflight\":[\"preflight\",\"EXPECTED\"],\"trust\":\"explicit\",\"writes\":\"start/resume/retry\"}\n");
+                    let _ = out.write_all(b"{\"version\":\"1.0.15\",\"topics\":[\"json\",\"monitor\",\"events\",\"planner\",\"rebuild\"],\"preflight\":[\"preflight\",\"EXPECTED\"],\"trust\":\"explicit\",\"writes\":\"start/resume/retry\"}\n");
                 }
                 _ => return Err("expected capabilities [json]".to_owned()),
             }
@@ -876,7 +1072,7 @@ fn dispatch(args: &[String], files: &dyn Files, out: &mut dyn Write) -> Result<u
         }
         [cmd, path, preset, process, role] if cmd == "workflow" => {
             let table = files.read(path)?;
-            let flags = workflow_flags(&table, preset, process, role).ok_or("invalid workflow")?;
+            let flags = workflow_result(&table, preset, process, role)?;
             let _ = writeln!(out, "{flags}");
             return Ok(0);
         }
@@ -1034,7 +1230,7 @@ fn dispatch(args: &[String], files: &dyn Files, out: &mut dyn Write) -> Result<u
         [cmd] if cmd == "handoff" => {
             let mut rows: Vec<u8> = Vec::new();
             let code = dispatch(&["latest".to_owned()], files, &mut rows)?;
-            let _ = out.write_all(b"zodchi 1.0.14\ncapabilities index\n");
+            let _ = out.write_all(b"zodchi 1.0.15\ncapabilities index\n");
             let _ = out.write_all(&rows);
             return Ok(code);
         }
@@ -1120,11 +1316,11 @@ pub fn entry(args: &[String], files: &dyn Files, out: &mut dyn Write, err: &mut 
         args if args.is_empty()
             || matches!(args, [arg] if arg == "version" || arg == "--version") =>
         {
-            let _ = out.write_all(b"zodchi 1.0.14\n");
+            let _ = out.write_all(b"zodchi 1.0.15\n");
             0
         }
         [arg] if arg == "--help" => {
-            let _ = out.write_all(b"usage: zodchi [--help]\n       zodchi decisions show <register>\n       zodchi decisions check <register> <claims>\n");
+            let _ = out.write_all(b"usage: zodchi [--help]\n       zodchi capabilities [json]\n       zodchi decisions show <register>\n       zodchi decisions check <register> <claims>\n");
             0
         }
         [cmd, topic] if cmd == "capabilities" && topic == "verify" => {
@@ -1536,4 +1732,192 @@ pub fn checked_receipt(checked: &ProcessOutput) -> Result<String, String> {
         return Err(GATE_MISMATCH.to_owned());
     }
     Ok(format!("{header}\n{line}"))
+}
+
+#[cfg(test)]
+mod capabilities_tests {
+    use super::*;
+
+    #[test]
+    fn json_keeps_old_keys_and_adds_the_registry() {
+        let mut out = Vec::new();
+        capabilities_json(&mut out);
+        let text = String::from_utf8(out).unwrap();
+        let fields = receipt_fields(text.trim_end()).unwrap();
+        for key in [
+            "version",
+            "start",
+            "status",
+            "resume",
+            "requires",
+            "localCommit",
+            "wrapper",
+            "commands",
+            "internal",
+        ] {
+            assert!(fields.contains_key(key), "{key}");
+        }
+        let version = decoded(fields["version"]);
+        assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn text_lists_every_command_and_internal_tool() {
+        let mut out = Vec::new();
+        capabilities_text(&mut out);
+        let text = String::from_utf8(out).unwrap();
+        let head = format!("zodchi {}\n", env!("CARGO_PKG_VERSION"));
+        assert!(text.starts_with(&head));
+        for cap in CAPS {
+            let line = format!("{}: {} - {}\n", cap.via, cap.args.join(" "), cap.about);
+            assert!(text.contains(&line), "{line}");
+        }
+        assert!(text.contains(&INTERNAL.join(", ")));
+    }
+
+    #[test]
+    fn separates_shipped_commands_from_internal_ones() {
+        assert_eq!(INTERNAL, ["start working", "status", "resume last"]);
+        for (name, via) in [
+            ("project check", "wrapper"),
+            ("project apply", "wrapper"),
+            ("project run", "wrapper"),
+            ("project staged", "wrapper"),
+            ("marketing", "wrapper"),
+            ("asset-match", "native"),
+            ("research", "native"),
+        ] {
+            let words: Vec<&str> = name.split(' ').collect();
+            let shipped = CAPS
+                .iter()
+                .any(|cap| cap.via == via && cap.args.starts_with(&words));
+            assert!(shipped, "{name}");
+            assert!(!INTERNAL.contains(&name), "{name}");
+        }
+        assert!(CAPS
+            .iter()
+            .any(|cap| cap.args == ["asset-match", "CHOSEN", "AVAILABLE"]));
+        let transfer = ["SAME_ARGS", "--resume", "UUID", "--commit"];
+        assert!(CAPS.iter().any(|cap| cap.args == transfer));
+        for cap in CAPS {
+            assert_ne!(cap.about, cap.args.join(" "));
+            if cap.args.contains(&"--commit") {
+                assert!(cap.args.windows(2).any(|pair| pair == ["--resume", "UUID"]));
+            }
+        }
+    }
+
+    #[test]
+    fn json_marks_legacy_keys_as_internal() {
+        let mut out = Vec::new();
+        capabilities_json(&mut out);
+        let text = String::from_utf8(out).unwrap();
+        let fields = receipt_fields(text.trim_end()).unwrap();
+        assert_eq!(fields["internalKeys"], r#"["start","status","resume"]"#);
+        for key in ["start", "status", "resume"] {
+            assert!(fields[key].starts_with('['), "{key}");
+        }
+    }
+
+    #[test]
+    fn registry_needs_no_json_escaping() {
+        let words = CAPS
+            .iter()
+            .flat_map(|cap| cap.args.iter().chain([&cap.about, &cap.via]));
+        for word in words.chain(INTERNAL) {
+            assert!(!word.contains(['"', '\\']), "{word}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::*;
+
+    fn resolve(table: &str) -> Result<String, String> {
+        workflow_result(table, "default", "build", "plan")
+    }
+
+    fn row(model: &str, effort: &str) -> String {
+        format!("default build plan {model} {effort}\n")
+    }
+
+    fn flags(provider: &str, model: &str, effort: &str) -> Result<String, String> {
+        let text = format!("--provider {provider} --model {model} --effort {effort}");
+        Ok(text)
+    }
+
+    #[test]
+    fn resolves_full_ids_and_aliases() {
+        for (model, effort, provider, target) in [
+            ("gpt-7.1-codex", "max", "codex", "gpt-7.1-codex"),
+            ("gpt-7.1-codex", "none", "codex", "gpt-7.1-codex"),
+            ("gpt-7.1-codex", "ultra", "codex", "gpt-7.1-codex"),
+            ("claude-opus-5-5", "xhigh", "claude", "claude-opus-5-5"),
+            ("claude-sonnet-5-5", "max", "claude", "claude-sonnet-5-5"),
+            ("sol", "high", "codex", "gpt-6.2-sol"),
+            ("opus", "max", "claude", "opus"),
+        ] {
+            let expected = flags(provider, target, effort);
+            assert_eq!(resolve(&row(model, effort)), expected);
+        }
+        let longest = format!("gpt-{}", "a".repeat(60));
+        let expected = flags("codex", &longest, "low");
+        assert_eq!(resolve(&row(&longest, "low")), expected);
+    }
+
+    #[test]
+    fn prefers_the_process_row_over_shared() {
+        let shared = "default shared plan sol low\n";
+        assert_eq!(resolve(shared), flags("codex", "gpt-6.2-sol", "low"));
+        let both = format!("{shared}{}", row("opus", "high"));
+        assert_eq!(resolve(&both), flags("claude", "opus", "high"));
+    }
+
+    #[test]
+    fn keeps_the_error_for_missing_preset_or_role() {
+        let table = row("sol", "high");
+        let missing = Err("invalid workflow".to_owned());
+        for (preset, role) in [("other", "plan"), ("default", "write")] {
+            let result = workflow_result(&table, preset, "build", role);
+            assert_eq!(result, missing);
+        }
+    }
+
+    #[test]
+    fn reports_only_the_line_of_an_invalid_row() {
+        let long = format!("gpt-{}", "a".repeat(61));
+        for (model, effort) in [
+            ("sol", "persistent"),
+            ("claude-opus-5-5", "none"),
+            ("claude-opus-5-5", "ultra"),
+            (long.as_str(), "low"),
+            ("gpt-a/b", "low"),
+            ("gpt-\u{e9}", "low"),
+            ("gpt-", "low"),
+            ("claude-", "low"),
+            ("gemini-x", "low"),
+            ("sol extra", "low"),
+        ] {
+            let table = format!("\n{}", row(model, effort));
+            let expected = Err("invalid workflow: line 2".to_owned());
+            assert_eq!(resolve(&table), expected);
+        }
+        let web = "default build web sol low\n";
+        assert_eq!(resolve(web), Err("invalid workflow: line 1".to_owned()));
+        let twice = row("sol", "high").repeat(2);
+        assert_eq!(resolve(&twice), Err("invalid workflow: line 2".to_owned()));
+    }
+
+    #[test]
+    fn keeps_legacy_presets_frozen() {
+        let level = select_profile(DEFAULT_PROFILES, "working").unwrap();
+        let frozen = resolve_preset(&level, "plan").map(|flags| flags.join(" "));
+        let expected = "--provider codex --model gpt-6.2-sol --effort high";
+        assert_eq!(frozen.as_deref(), Some(expected));
+        for plan in ["sol_max", "gpt-7.1-codex_high"] {
+            let level = format!("p1_{plan}_sol_high_sol_high_sol_high");
+            assert_eq!(resolve_preset(&level, "plan"), None);
+        }
+    }
 }

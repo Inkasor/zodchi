@@ -1,4 +1,5 @@
 // Draft profiles built from tracked file names only. No IO and no process execution.
+import {isSafePath,pathKey} from './project-profile.mjs';
 import {validateSlots} from './tool-slots.mjs';
 
 const MAX_FILES=8;
@@ -7,8 +8,8 @@ const SKIP_DIRS=new Set(['node_modules','bower_components','vendor','third_party
  'target','obj','dist','build','out','coverage','generated','gen','.next','temp',
  'test','tests','__tests__','spec','specs','fixtures','testdata']);
 const SKIP_NAME=/\.(test|tests|spec)\.|_test\.|^test_|^tests?\.|\.min\.|\.g(\.i)?\.cs$|\.generated\.|\.designer\.(cs|vb)$|\.d\.[cm]?ts$/i;
-const TEST_CLASS=/[a-z0-9]Tests?\.(cs|fs|vb)$/;
-const TEST_DIR=/([._-][Tt]ests?|[a-z0-9]Tests)$/;
+const TEST_CLASS=/[\p{L}\p{N}]Tests?\.(cs|fs|vb)$/u;
+const TEST_DIR=/([._-][Tt]ests?|[\p{L}\p{N}]Tests)$/u;
 const SECRET=/secret|credential|passw|api[_-]?key|private[_-]?key|(^|\/)\.env/i;
 const COMMON=['Это черновик, проверьте команды и список файлов перед добавлением в Git',
  'Инструменты должны быть уже установлены, черновик ничего не устанавливает'];
@@ -22,11 +23,6 @@ const under=(dir,file)=>dir===''||file.startsWith(`${dir}/`);
 const arg=file=>file.startsWith('-')?`./${file}`:file;
 const check=(name,slot,argv,timeoutMs=600000)=>({name,slot,argv,timeoutMs});
 
-function isSafe(file){
- return file.length<=240&&/^[\w.-]+(\/[\w.-]+)*$/.test(file)&&
-  file.split('/').every(part=>!part.endsWith('.')&&!/^(\.git|con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part));
-}
-
 function isSource(file){
  const parts=file.split('/');
  const name=parts.pop();
@@ -39,11 +35,11 @@ function withoutCollisions(files){
  const prefixes=file=>file.split('/').map((_,index,parts)=>parts.slice(0,index+1).join('/'));
  for(const file of files){
   for(const prefix of prefixes(file)){
-   const key=prefix.toLowerCase();
+   const key=pathKey(prefix);
    spellings.set(key,(spellings.get(key)??new Set()).add(prefix));
   }
  }
- return files.filter(file=>prefixes(file).every(prefix=>spellings.get(prefix.toLowerCase()).size===1));
+ return files.filter(file=>prefixes(file).every(prefix=>spellings.get(pathKey(prefix)).size===1));
 }
 
 function pick(files){
@@ -65,7 +61,7 @@ const dirsOf=(files,name)=>new Set(files.filter(file=>baseName(file)===name).map
 
 export function drafts(input){
  const tracked=Array.isArray(input)?input.filter(file=>typeof file==='string'):[];
- const files=[...new Set(withoutCollisions(tracked).filter(file=>isSafe(file)&&isSource(file)))].sort(compare);
+ const files=[...new Set(withoutCollisions(tracked).filter(file=>isSafePath(file)&&isSource(file)))].sort(compare);
  const present=new Set(files);
  const result=[];
  const names=new Set();
@@ -160,7 +156,7 @@ export function drafts(input){
   add('bsl','',pick(bsl),[check('analyze','analysis',['bsl-analyzer','analyze'])],
    {analysis:'bsl-analyzer',lsp:'bsl-analyzer'},[
     'Анализ запускается из корня репозитория без дополнительных аргументов',
-    'Файлы с недопустимыми для профиля путями, в том числе с кириллицей, в список не включены',
+    'Файлы с недопустимыми для профиля путями в список не включены',
    ]);
  }
 

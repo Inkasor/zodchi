@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force -Path "$dir/bin","$dir/roles","$dir/docs",$d
  Copy-Item -LiteralPath LICENSE,README.md,CONTRIBUTING.md -Destination $dir
  Copy-Item -LiteralPath docs/marketing.md,docs/onboard.md,docs/presentation.json,docs/lod.md,docs/for-agents.md,docs/verify.md,docs/release.md,docs/try.md,docs/install.md,docs/layout.md,docs/privacy.md -Destination "$dir/docs"
  New-Item -ItemType Directory -Path "$dir/scripts"|Out-Null
- Copy-Item -LiteralPath scripts/install.ps1,scripts/schedule.ps1,scripts/update.ps1,scripts/zodchi.ps1,scripts/project-defaults.json -Destination "$dir/scripts"
+ Copy-Item -LiteralPath scripts/install.ps1,scripts/schedule.ps1,scripts/sync-skills.ps1,scripts/update.ps1,scripts/zodchi.ps1,scripts/project-defaults.json -Destination "$dir/scripts"
  $modules=@(Get-ChildItem -LiteralPath scripts -File -Filter *.mjs|Where-Object{$_.Name -cmatch '^(content|content-asset|content-motion|content-encode|marketing|marketing-[a-z]+|youtube-(auth|upload)|tools|cycle|tool-.+|project-.+)\.mjs$' -and $_.Name -notmatch '[.-](test|spec)\.mjs$'})
  Copy-Item -LiteralPath $modules.FullName -Destination "$dir/scripts"
  New-Item -ItemType Directory -Path "$dir/examples"|Out-Null
@@ -83,6 +83,12 @@ New-Item -ItemType Directory -Force -Path "$dir/bin","$dir/roles","$dir/docs",$d
   if($LASTEXITCODE -ne $expected -or ($rows -join ',') -ne "castle ok,$tower"){throw "Unexpected $example result"}
  }
  if(!(Test-Path "$extract/.agents/plugins/marketplace.json") -or !(Test-Path "$extract/.claude-plugin/marketplace.json")){throw 'Missing marketplace'}
+ if(@(Get-ChildItem -LiteralPath $extract,"$stage-check" -Recurse -Force -File -Filter project-preset.json).Count){throw 'Personal project-preset.json in package'}
+ foreach($name in 'project-work.mjs','project-history.mjs','project-defaults.json','sync-skills.ps1','project-skills.mjs','project-skill-client.mjs','project-guide.mjs'){
+  if(!(Test-Path -LiteralPath "$extract/scripts/$name" -PathType Leaf)){throw "Missing scripts/$name"}
+ }
+ node scripts/verify-preset.mjs "$extract/scripts/cycle.mjs"
+ if($LASTEXITCODE){throw 'Extracted project preset failed'}
  node scripts/verify-output.mjs "$extract/bin"
  if($LASTEXITCODE){throw 'Extracted CLI failed'}
  if((& "$extract/bin/zodchi-gateway.exe" --version) -ne "zodchi-gateway $version"){throw 'Extracted gateway failed'}

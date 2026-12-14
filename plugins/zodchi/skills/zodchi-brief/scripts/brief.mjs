@@ -18,7 +18,16 @@ function findInstallation(){
   const i=installed.findIndex((n,i)=>n!==required[i])
   if(i>=0&&installed[i]<required[i])return
   const cli=path.join(home,version,'bin','zodchi.exe')
-  if(fs.statSync(cli).isFile())return {version,cli}
+  if(!fs.statSync(cli).isFile())return
+  const found={version,cli}
+  const guideSince=[1n,0n,15n]
+  const j=installed.findIndex((n,i)=>n!==guideSince[i])
+  if(j>=0&&installed[j]<guideSince[j])return found
+  try{
+   const wrapper=path.join(home,'zodchi.ps1')
+   if(fs.statSync(wrapper).isFile())return {...found,wrapper,guide:['powershell','-NoProfile','-File',wrapper,'project','guide']}
+  }catch{}
+  return found
  }catch{}
 }
 
@@ -27,5 +36,8 @@ if(fs.existsSync(local))await import(pathToFileURL(local).href)
 else {
  const root=fs.realpathSync(process.argv[2]||'.')
  const markers=['.git','Cargo.toml','package.json','ProjectSettings','Assets','src','README.md'].filter(n=>fs.existsSync(path.join(root,n)))
- console.log(JSON.stringify({root,mode:'read-only',status:'local adapter unavailable',actions:[],onboarding:{command:'onboard',status:'not-run',mode:'read-only',offer:'Для оценки пользы предложи диагностику onboard в проекте. Она подбирает задачу, инструменты и профиль без установки. Запускай с согласия владельца.'},markers,projectCodeExecuted:false,installation:findInstallation()}))
+ const installation=findInstallation()
+ const command=installation?.guide?'project guide':'onboard'
+ const offer=installation?.guide?'Посмотри задачу, проверки и историю проекта одной командой project guide.':'Запроси профиль проекта командой onboard.'
+ console.log(JSON.stringify({root,mode:'read-only',status:'local adapter unavailable',actions:[],onboarding:{command,status:'not-run',mode:'read-only',offer},markers,projectCodeExecuted:false,installation}))
 }

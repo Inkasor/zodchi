@@ -19,6 +19,8 @@ const OVERRIDES={claude:'ZODCHI_CLAUDE_BIN',codex:'ZODCHI_CODEX_BIN'};
 const SCRIPT_OVERRIDES={eslint:'ZODCHI_TOOL_ESLINT','bsl-language-server':'ZODCHI_TOOL_BSL_LANGUAGE_SERVER'};
 const NEVER_SPAWN=new Set(['bsl-analyzer']);
 const WINDOWS=process.platform==='win32';
+// Platform package and target triple of the native binary shipped by the npm package of Codex.
+const CODEX_NPM={x64:['codex-win32-x64','x86_64-pc-windows-msvc'],arm64:['codex-win32-arm64','aarch64-pc-windows-msvc']};
 
 const bare=name=>String(name).toLowerCase().replace(/\.exe$/,'');
 const entryOf=id=>Object.hasOwn(catalog,id)?catalog[id]:null;
@@ -48,9 +50,29 @@ function isFile(file,executable){
   return true;
  }catch{return false;}
 }
+function isNative(file){
+ let handle=null;
+ try{
+  handle=fs.openSync(file,'r');
+  const head=Buffer.alloc(2);
+  return fs.readSync(handle,head,0,2,0)===2&&head.toString('latin1')==='MZ';
+ }catch{return false;}
+ finally{if(handle!==null)fs.closeSync(handle);}
+}
+// The native binary of an npm installation next to codex.cmd. The wrapper is neither read nor run.
+function npmCodex(dir){
+ if(!WINDOWS||!Object.hasOwn(CODEX_NPM,process.arch))return null;
+ const [platform,triple]=CODEX_NPM[process.arch];
+ const base=path.join(dir,'node_modules','@openai','codex','node_modules','@openai',platform,'vendor',triple);
+ for(const folder of ['bin','codex']){
+  const file=path.join(base,folder,'codex.exe');
+  if(isFile(file,true)&&within(real(dir),real(file))&&!inProject(path.dirname(real(file)))&&isNative(file))return {file,native:true};
+ }
+ return null;
+}
 
 // Native executables win over .cmd wrappers across the whole PATH.
-function resolveTool(id,name){
+export function resolveTool(id,name){
  const key=Object.hasOwn(OVERRIDES,id)?OVERRIDES[id]:null;
  const explicit=key?process.env[key]:undefined;
  if(explicit){
@@ -68,7 +90,10 @@ function resolveTool(id,name){
  for(const extension of extensions){
   for(const dir of dirs){
    const file=path.join(dir,name+extension);
-   if(isFile(file,true)&&!inProject(path.dirname(real(file))))return {file,native:!/\.(cmd|bat)$/i.test(file)};
+   if(isFile(file,true)&&!inProject(path.dirname(real(file)))){
+    const vendored=id==='codex'&&/\.cmd$/i.test(file)?npmCodex(dir):null;
+    return vendored??{file,native:!/\.(cmd|bat)$/i.test(file)};
+   }
   }
  }
  return null;

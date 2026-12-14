@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "zodchi"
-version = "1.0.14"
+version = "1.0.15"

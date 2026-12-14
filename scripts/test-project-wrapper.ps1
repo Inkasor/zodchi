@@ -105,6 +105,10 @@ console.log(JSON.stringify(selected).replace(/[\u007f-\uffff]/g, ascii));
     Assert-Defaults 'project run: переопределён только Z3_GATEWAY' (Invoke-Wrapper 'project', 'run' @{ Z3_GATEWAY = $overrideGateway }) $overrideGateway $roles
     Assert-Defaults 'project run: переопределён только ZODCHI_ROLES' (Invoke-Wrapper 'project', 'run' @{ ZODCHI_ROLES = $overrideRoles }) $gateway $overrideRoles
     Assert-Defaults 'project check: окружение передано без изменений' (Invoke-Wrapper 'project', 'check' $both) $overrideGateway $overrideRoles
+    Assert-Defaults 'project work: defaults' (Invoke-Wrapper 'project', 'work') $gateway $roles
+    Assert-Defaults 'project work: overrides kept' (Invoke-Wrapper 'project', 'work' $both) $overrideGateway $overrideRoles
+    Assert-Defaults 'project preset: no defaults' (Invoke-Wrapper 'project', 'preset') $null $null
+    Assert-Defaults 'project history: no defaults' (Invoke-Wrapper 'project', 'history') $null $null
 } finally {
     if ($created -and (Split-Path $root -Leaf) -ceq $fixtureName -and (Test-Path -LiteralPath $root)) {
         Remove-Item -LiteralPath $root -Recurse -Force

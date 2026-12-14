@@ -57,6 +57,9 @@ jobs:
           set -euo pipefail
           node scripts/check.mjs
           node --test scripts/test-youtube.mjs
+          node --test scripts/test-work-policy.mjs scripts/test-work-plan.mjs scripts/test-project-scope.mjs
+          node --test scripts/test-guide.mjs scripts/test-skills.mjs
+          cargo test --manifest-path engine/Cargo.toml --locked --lib
           cargo build --manifest-path engine/Cargo.toml --locked --release --bins
           cargo build --manifest-path gateway/Cargo.toml --locked --release
           cargo test --manifest-path gateway/Cargo.toml --locked
