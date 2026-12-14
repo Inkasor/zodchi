@@ -7,7 +7,9 @@ function Invoke-Checked([string]$Program,[string[]]$Arguments) {
 Invoke-Checked node @('scripts/check.mjs')
 Invoke-Checked node @('--test','scripts/test-youtube.mjs')
 Invoke-Checked node @('--test','scripts/test-marketing.mjs','scripts/test-marketing-flow.mjs','scripts/test-marketing-review.mjs','scripts/test-marketing-message.mjs','scripts/test-content-asset.mjs','scripts/test-content-encode.mjs')
+Invoke-Checked node @('--test','scripts/test-work.mjs','scripts/test-work-policy.mjs','scripts/test-work-plan.mjs','scripts/test-personal.mjs','scripts/test-project-scope.mjs','scripts/test-project-history.mjs','scripts/test-unicode-profile.mjs')
 Invoke-Checked node @('scripts/test-project.mjs')
+Invoke-Checked node @('--test','scripts/test-guide.mjs','scripts/test-skills.mjs')
 Invoke-Checked node @('scripts/test-staged.mjs')
 Invoke-Checked pwsh @('-NoProfile','-File','scripts/test-project-wrapper.ps1')
 Invoke-Checked node @('scripts/test-tools.mjs')
@@ -18,6 +20,7 @@ Invoke-Checked node @('scripts/test-deps.mjs')
 Invoke-Checked node @('scripts/gate.mjs','--self-test')
 Invoke-Checked cargo @('fmt','--manifest-path','engine/Cargo.toml','--all','--','--check')
 Invoke-Checked cargo @('clippy','--manifest-path','engine/Cargo.toml','--target-dir','target','--offline','--locked','--bins','--lib','--','-D','warnings')
+Invoke-Checked cargo @('test','--manifest-path','engine/Cargo.toml','--target-dir','target','--locked','--offline','--lib')
 Invoke-Checked cargo @('build','--manifest-path','engine/Cargo.toml','--target-dir','target','--locked','--offline','--bins')
 Invoke-Checked target/debug/z3-cases.exe @('cases','target/debug/zodchi.exe')
 Invoke-Checked cargo @('build','--manifest-path','engine/Cargo.toml','--target-dir','target','--locked','--offline','--release','--bin','zodchi')
@@ -41,5 +44,6 @@ $testRoot=Join-Path $PWD ".agent-tmp/packaging/install test $([guid]::NewGuid())
 
 Invoke-Checked pwsh @('-NoProfile','-File',"$testRoot/zodchi.ps1",'marketing','build',"$testRoot/$version/docs/presentation.json","$testRoot/preview")
 foreach($file in 'index.html','notes.md','youtube.json'){if(!(Test-Path -LiteralPath "$testRoot/preview/$file")){throw "Missing presentation file $file"}}
+& "$PSScriptRoot/test-install-transition.ps1" -Archive $archive
 & "$PSScriptRoot/test-update.ps1" -Archive $archive
 & "$PSScriptRoot/test-schedule.ps1" -Archive $archive

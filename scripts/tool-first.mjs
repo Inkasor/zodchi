@@ -9,6 +9,9 @@ const tool=check=>String(check.argv?.[0]??'').toLowerCase().replace(/\.exe$/,'')
 const stem=file=>file.slice(file.lastIndexOf('/')+1).split('.')[0].replace(/(_test|Tests?)$/,'').toLowerCase();
 const isSyntax=check=>tool(check)==='node'&&check.argv.includes('--check');
 const covers=(check,file)=>check.argv.includes(file)||check.argv.includes(`./${file}`);
+const SCRIPT_FILE=/(^|\/)(checks?|tests?)\/.+\.([cm]?[jt]s|[jt]sx)$/u;
+const isScript=check=>tool(check)==='node'&&!check.argv.includes('--test')&&!check.argv.includes('--check')&&
+ check.argv.slice(1).some(arg=>!String(arg).startsWith('-')&&SCRIPT_FILE.test(arg));
 
 function isTest(check){
  const exe=tool(check);
@@ -30,6 +33,7 @@ function limits(kind,checks,target){
  if(!checks.length)return `Для ${target} в профиле нет проверки: результат подтверждается только вручную.`;
  if(checks.some(isTest))return 'В профиле есть запуск тестов, но их покрытие этого файла не проверялось.';
  if(checks.every(isSyntax))return 'node --check проверяет только синтаксис, не поведение. Тестов в профиле нет.';
+ if(checks.some(isScript))return 'Профиль запускает проверочные скрипты Node, но покрыт ли ими этот файл, не подтверждено.';
  if(kind==='unity')return 'Отдельно проверьте сборку и поведение в Unity.';
  if(checks.some(check=>tool(check)==='tsc'))return 'tsc проверяет типы, а не поведение. Тестов в профиле нет.';
  if(kind==='bsl')return 'Статический анализ не проверяет поведение. Тестов в профиле нет.';

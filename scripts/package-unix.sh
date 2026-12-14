@@ -20,6 +20,13 @@ chmod 755 "$root/bin/zodchi"
 embedded="$lib/plugins/zodchi/skills/zodchi-brief/scripts/onboard"
 mkdir -p "$embedded"
 cp scripts/tool-*.mjs scripts/project-profile.mjs "$embedded/"
+if find "$root" -name project-preset.json | grep -q .; then
+  echo 'Personal project-preset.json in package' >&2
+  exit 1
+fi
+for f in project-work.mjs project-history.mjs project-guide.mjs project-skills.mjs project-skill-client.mjs project-defaults.json; do
+  test -f "$lib/scripts/$f" || { echo "Missing scripts/$f" >&2; exit 1; }
+done
 case "$os" in
   Darwin)
     name="zodchi-$version-macos-$arch.pkg"
@@ -43,3 +50,5 @@ esac
 "$root/bin/zodchi" demo
 "$root/bin/zodchi" marketing build "$root/lib/zodchi/docs/presentation.json" "$tmp/deck"
 test -s "$tmp/deck/index.html"
+node scripts/verify-preset.mjs "$root/bin/zodchi" || { echo 'Extracted project preset failed' >&2; exit 1; }
+"$root/bin/zodchi" project guide config/project-tools.json | node -e 'const j=JSON.parse(require("fs").readFileSync(0,"utf8"));if(j.version!==process.argv[1]||j.readOnly!==true||j.onboard?.status!=="selected"||j.onboard?.profilePath!=="config/project-tools.json")process.exit(1)' "$version" || { echo 'Project guide check failed' >&2; exit 1; }

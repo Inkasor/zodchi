@@ -14,7 +14,7 @@ if(process.argv[2]==='project'){
    for(const name of names)delete process.env[name];
   }
   const {project}=await import('./project-cycle.mjs');
-  if(process.argv[3]==='staged'){
+  if(process.argv[3]==='staged'||process.argv[3]==='work'){
    // Older installed launchers set these defaults only for run.
    const module=fileURLToPath(import.meta.url),scripts=path.dirname(module),root=path.dirname(scripts);
    if(process.platform==='win32'&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(path.basename(root)))try{
@@ -28,7 +28,38 @@ if(process.argv[2]==='project'){
     }
    }catch{ /* Incomplete or unreadable packages get no defaults. */ }
    const {staged}=await import('./project-staged.mjs');
-   await staged(process.argv.slice(4),project);
+   if(process.argv[3]==='work'){
+    const {parseWork}=await import('./project-work.mjs');
+    const raw=process.argv.slice(4);
+    // Only a single flag after PROFILE GOAL is taken; anything else is left for parseWork to refuse.
+    const flags=raw.flatMap((value,i)=>i>=2&&value==='--trust-here'?[i]:[]),trustHere=flags.length===1;
+    const parsed=parseWork(trustHere?raw.filter((value,i)=>i!==flags[0]):raw);
+    const args=[...parsed.args],{work}=parsed;
+    // Trust lasts for this process only; an existing trusted root is never replaced.
+    if(trustHere&&!process.env.Z3_TRUSTED_ROOT)process.env.Z3_TRUSTED_ROOT=fs.realpathSync.native('.');
+    if(args[0]==='auto'){
+     const {recommend}=await import('./tool-recommend.mjs');
+     const choice=await recommend(process.cwd());
+     if(choice?.status!=='selected'||typeof choice.selected!=='string'||!choice.selected)
+      throw new Error('auto profile is not selected: run onboard and choose a tracked profile; a draft cannot be used');
+     args[0]=choice.selected;
+    }
+    await staged(args,project,work);
+   }else await staged(process.argv.slice(4),project);
+  }else if(process.argv[3]==='history'){
+   const {history}=await import('./project-history.mjs');
+   await history(process.argv.slice(4));
+  }else if(process.argv[3]==='preset'&&process.argv.length===4){
+   const {selectionInfo}=await import('./project-role.mjs');
+   process.stdout.write(JSON.stringify(await selectionInfo())+'\n');
+  }else if(process.argv[3]==='skills'){
+   if(process.argv.length!==6||process.argv[4]!=='sync'||!['codex','claude'].includes(process.argv[5]))
+    throw new Error('usage project skills sync codex|claude');
+   const {syncInstalled}=await import('./project-skills.mjs');
+   await syncInstalled([process.argv[5]]);
+  }else if(process.argv[3]==='guide'){
+   const {guide}=await import('./project-guide.mjs');
+   fs.writeSync(1,JSON.stringify(guide(process.argv.slice(4)))+'\n');
   }else project(process.argv.slice(3));
  }catch(error){
   console.error(error instanceof Error?error.message:String(error));

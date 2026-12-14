@@ -52,7 +52,7 @@ fn with(key: &str, value: Value) -> Vec<u8> {
 fn version() {
     let out = command().arg("--version").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(out.stdout, b"zodchi-gateway 1.0.14\n");
+    assert_eq!(out.stdout, b"zodchi-gateway 1.0.15\n");
     assert!(out.stderr.is_empty());
 }
 

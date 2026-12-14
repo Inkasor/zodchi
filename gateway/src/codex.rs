@@ -582,8 +582,30 @@ fn settings(role: &Value) -> Vec<String> {
     all
 }
 
+/// Platform packages of the OpenAI npm install. The arm64 one comes first, x64 also runs there.
+const NPM_PACKAGES: [(&str, &str); 2] = [
+    ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+    ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+];
+const NPM_SUBDIRS: [&str; 2] = ["bin", "codex"];
+
 fn binary() -> crate::Res<PathBuf> {
-    if let Some(bin) = std::env::var_os("ZODCHI_CODEX_BIN") {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    locate(
+        std::env::var_os("ZODCHI_CODEX_BIN"),
+        &path,
+        cfg!(windows),
+        cfg!(target_arch = "aarch64"),
+    )
+}
+
+fn locate(
+    explicit: Option<std::ffi::OsString>,
+    path: &std::ffi::OsStr,
+    windows: bool,
+    arm64: bool,
+) -> crate::Res<PathBuf> {
+    if let Some(bin) = explicit {
         let bin = PathBuf::from(bin);
         return if bin.is_absolute() && native(&bin) {
             Ok(bin)
@@ -591,13 +613,37 @@ fn binary() -> crate::Res<PathBuf> {
             Err("codex: ZODCHI_CODEX_BIN is not an absolute native executable".into())
         };
     }
-    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
+    let name = if windows { "codex.exe" } else { "codex" };
+    let dirs = || std::env::split_paths(path).filter(|dir| dir.is_absolute());
+    dirs()
         .map(|dir| dir.join(name))
         .find(|file| native(file))
+        .or_else(|| {
+            dirs()
+                .filter(|_| windows)
+                .find_map(|dir| npm_client(&dir, arm64))
+        })
         .ok_or_else(|| "codex: no native client on PATH".into())
+}
+
+/// The native client of an npm install, found by its fixed layout. The `codex.cmd` wrapper is never opened.
+fn npm_client(dir: &Path, arm64: bool) -> Option<PathBuf> {
+    if !dir.is_absolute() || !dir.join("codex.cmd").is_file() {
+        return None;
+    }
+    let packages = dir
+        .join("node_modules")
+        .join("@openai")
+        .join("codex")
+        .join("node_modules")
+        .join("@openai");
+    NPM_PACKAGES[usize::from(!arm64)..]
+        .iter()
+        .flat_map(|(package, triple)| {
+            let vendor = packages.join(package).join("vendor").join(triple);
+            NPM_SUBDIRS.map(|sub| vendor.join(sub).join("codex.exe"))
+        })
+        .find(|file| native(file))
 }
 
 fn native(path: &Path) -> bool {
@@ -1111,5 +1157,108 @@ mod tests {
         png.resize(16, 0);
         assert_eq!(image_type(&png), Some("png"));
         assert_eq!(image_type(&png[..8]), None);
+    }
+
+    const X64: (&str, &str) = ("codex-win32-x64", "x86_64-pc-windows-msvc");
+    const ARM64: (&str, &str) = ("codex-win32-arm64", "aarch64-pc-windows-msvc");
+
+    fn fixture(tag: &str) -> PathBuf {
+        let name = format!("zodchi-codex-{}-{tag}", std::process::id());
+        std::path::absolute(std::env::temp_dir().join(name)).unwrap()
+    }
+
+    fn put(file: &Path, bytes: &[u8]) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
+
+    fn npm(dir: &Path, (package, triple): (&str, &str), sub: &str) -> PathBuf {
+        put(&dir.join("codex.cmd"), b"not parsed");
+        let file = dir
+            .join("node_modules/@openai/codex/node_modules/@openai")
+            .join(package)
+            .join("vendor")
+            .join(triple)
+            .join(sub)
+            .join("codex.exe");
+        put(&file, b"MZ fixture");
+        file
+    }
+
+    #[test]
+    fn npm_layouts_are_found() {
+        let root = fixture("found");
+        for (tag, sub) in [("bin", "bin"), ("sub", "codex")] {
+            let dir = root.join(tag);
+            let want = npm(&dir, X64, sub);
+            assert_eq!(npm_client(&dir, false), Some(want.clone()));
+            assert_eq!(npm_client(&dir, true), Some(want));
+        }
+        for (tag, sub) in [("arm-bin", "bin"), ("arm-sub", "codex")] {
+            let dir = root.join(tag);
+            let arm = npm(&dir, ARM64, sub);
+            assert_eq!(npm_client(&dir, true), Some(arm.clone()));
+            assert_eq!(npm_client(&dir, false), None);
+            let x64 = npm(&dir, X64, sub);
+            assert_eq!(npm_client(&dir, true), Some(arm));
+            assert_eq!(npm_client(&dir, false), Some(x64));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn npm_layouts_are_strict() {
+        let root = fixture("strict");
+        let bare = root.join("bare");
+        npm(&bare, X64, "bin");
+        fs::remove_file(bare.join("codex.cmd")).unwrap();
+        assert_eq!(npm_client(&bare, false), None);
+        fs::create_dir(bare.join("codex.cmd")).unwrap();
+        assert_eq!(npm_client(&bare, false), None);
+        let script = root.join("script");
+        let file = npm(&script, X64, "bin");
+        put(&file, b"#!x");
+        assert_eq!(npm_client(&script, false), None);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert_eq!(npm_client(&script, false), None);
+        let unknown = root.join("unknown");
+        npm(&unknown, X64, "");
+        assert_eq!(npm_client(&unknown, false), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn locate_order_and_overrides() {
+        let root = fixture("locate");
+        let install = root.join("install");
+        let nested = npm(&install, X64, "bin");
+        let direct = root.join("direct").join("codex.exe");
+        put(&direct, b"MZ fixture");
+        let path = std::env::join_paths([&install]).unwrap();
+        let dirs = [install.clone(), root.join("direct")];
+        let both = std::env::join_paths(dirs).unwrap();
+        assert_eq!(locate(None, &path, true, false), Ok(nested));
+        assert_eq!(locate(None, &both, true, false), Ok(direct.clone()));
+        let none = Err("codex: no native client on PATH".to_string());
+        assert_eq!(locate(None, &path, false, false), none.clone());
+        let invalid =
+            Err("codex: ZODCHI_CODEX_BIN is not an absolute native executable".to_string());
+        for bad in [PathBuf::from("codex.exe"), root.join("missing.exe")] {
+            let got = locate(Some(bad.into_os_string()), &path, true, false);
+            assert_eq!(got, invalid.clone());
+        }
+        assert_eq!(
+            locate(Some(direct.clone().into_os_string()), &path, true, false),
+            Ok(direct)
+        );
+        let relative =
+            Path::new("target").join(format!("zodchi-codex-{}-relative", std::process::id()));
+        npm(&relative, X64, "bin");
+        let path = std::env::join_paths([&relative]).unwrap();
+        assert_eq!(npm_client(&relative, false), None);
+        assert_eq!(locate(None, &path, true, false), none);
+        fs::remove_dir_all(&relative).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 }

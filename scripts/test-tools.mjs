@@ -8,7 +8,7 @@ import childProcess,{spawnSync} from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import {catalog} from './tool-catalog.mjs';
-import {inspect,required,preflight} from './tool-doctor.mjs';
+import {inspect,required,preflight,classify} from './tool-doctor.mjs';
 import {install} from './tool-install.mjs';
 import {validateSlots,slotIds} from './tool-slots.mjs';
 import {main,findDraft} from './tools.mjs';
@@ -145,6 +145,53 @@ test('dry plan for rustfmt with an empty PATH runs no command',t=>{
  assert.equal(result.id,'rustfmt');
  assert.equal(result.state,'planned');
  assert.deepEqual(result.command,catalog.rustfmt.install);
+ assert.deepEqual(calls,[]);
+});
+
+test('Windows codex from npm resolves the vendored native binary',{skip:process.platform!=='win32'||!['x64','arm64'].includes(process.arch)},t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'zodchi-codex-'));
+ const savedPath=process.env.PATH,savedBin=process.env.ZODCHI_CODEX_BIN;
+ const calls=[];
+ const mocks=['spawn','spawnSync','exec','execSync','execFile','execFileSync','fork'].map(name=>t.mock.method(childProcess,name,(...args)=>{
+  calls.push([name,args[0]]);
+  throw new Error('unexpected command');
+ }));
+ t.after(()=>{
+  for(const mocked of mocks)mocked.mock.restore();
+  syncBuiltinESMExports();
+  process.env.PATH=savedPath;
+  if(savedBin===undefined)delete process.env.ZODCHI_CODEX_BIN;
+  else process.env.ZODCHI_CODEX_BIN=savedBin;
+  fs.rmSync(dir,{recursive:true,force:true,maxRetries:5});
+ });
+ syncBuiltinESMExports();
+ delete process.env.ZODCHI_CODEX_BIN;
+ const wrapped=path.join(dir,'npm'),direct=path.join(dir,'native');
+ fs.mkdirSync(wrapped);
+ fs.mkdirSync(direct);
+ fs.writeFileSync(path.join(wrapped,'codex.cmd'),'@exit /b 1\r\n');
+ process.env.PATH=wrapped;
+ const targets={x64:['codex-win32-x64','x86_64-pc-windows-msvc'],arm64:['codex-win32-arm64','aarch64-pc-windows-msvc']};
+ const vendor=arch=>path.join(wrapped,'node_modules','@openai','codex','node_modules','@openai',targets[arch][0],'vendor',targets[arch][1]);
+ const place=(arch,folder,content)=>{
+  fs.rmSync(path.join(wrapped,'node_modules'),{recursive:true,force:true,maxRetries:5});
+  fs.mkdirSync(path.join(vendor(arch),folder),{recursive:true});
+  fs.writeFileSync(path.join(vendor(arch),folder,'codex.exe'),content);
+ };
+ const row={id:'codex',state:'present',version:null,hint:null,install:null};
+ const classified=()=>classify({checks:[]},'codex',[row])[0];
+ assert.equal(classified().state,'broken');
+ for(const folder of ['bin','codex']){
+  place(process.arch,folder,'MZ fixture');
+  assert.deepEqual(classified(),row,folder);
+ }
+ place(process.arch,'bin','not a program');
+ assert.equal(classified().state,'broken');
+ place(process.arch==='x64'?'arm64':'x64','bin','MZ fixture');
+ assert.equal(classified().state,'broken');
+ fs.writeFileSync(path.join(direct,'codex.exe'),'MZ fixture');
+ process.env.PATH=direct+path.delimiter+wrapped;
+ assert.deepEqual(classified(),row);
  assert.deepEqual(calls,[]);
 });
 

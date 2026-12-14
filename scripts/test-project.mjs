@@ -84,7 +84,10 @@ function fixture(t){
   const before=snapshot(),result=cli(args,overrides);
   assert.notEqual(result.status,0,args.join(' ')+'\n'+result.stdout);
   assert.deepEqual(snapshot(),before);
-  if(phase)assert.equal(JSON.parse(result.stdout.split('\n')[0]).failure,phase,result.stderr+result.stdout);
+  if(!phase)return;
+  const receipt=JSON.parse(result.stdout.split('\n')[0]);
+  assert.equal(receipt.failure,phase,result.stderr+result.stdout);
+  return receipt;
  };
 
  fs.mkdirSync(path.join(root,'scripts'));
@@ -164,7 +167,10 @@ test('unsafe, ambiguous and disallowed patches are rejected',t=>{
   {edits:[{...edit,old:'absent'}]},
   {edits:[{...edit,old:'export const'}]}
  ];
- bad.forEach((value,index)=>f.fails(['apply','profiles/ok.json',f.patch('bad-'+index,value),'--commit'],undefined,index===0?'patch':'edit'));
+ bad.forEach((value,index)=>{
+  const receipt=f.fails(['apply','profiles/ok.json',f.patch('bad-'+index,value),'--commit'],undefined,index===0?'patch':'edit');
+  if(value.edits?.[0].old==='absent')assert.match(receipt.editReason,/app\/greet\.js/);
+ });
  assert.equal(fs.readFileSync(outside,'utf8'),SOURCE);
  assert(!fs.existsSync(path.join(f.root,'app/new.js')));
 });
@@ -285,6 +291,24 @@ test('profile reader enforces tool slot bindings',async t=>{
  const {readProfile}=await import(pathToFileURL(path.join(scripts,'project-profile.mjs')));
  assert.equal(readProfile(f.root,'profiles/slot-good.json').tools.test,'node');
  assert.throws(()=>readProfile(f.root,'profiles/slot-bad.json'),Error);
+});
+
+test('profile reader accepts a one-line purpose and refuses anything else',async t=>{
+ const f=fixture(t),purpose='Fixture product: greets people.';
+ const bad=['',' ',' padded','padded ',7,null,['text'],'two\nlines','two\rlines','a\tb','a\u0000b','a\u007fb','a\u0085b','a\u2028b','a\u2029b'];
+ f.write('profiles/purpose.json',JSON.stringify({...profile('ok'),purpose}));
+ bad.forEach((value,index)=>f.write('profiles/purpose-'+index+'.json',JSON.stringify({...profile('ok'),purpose:value})));
+ f.commit();
+ const saved=Object.keys(f.isolated).map(key=>[key,process.env[key]]);
+ t.after(()=>{
+  for(const [key,value] of saved)
+   if(value===undefined)delete process.env[key];
+   else process.env[key]=value;
+ });
+ Object.assign(process.env,f.isolated);
+ const {readProfile}=await import(pathToFileURL(path.join(scripts,'project-profile.mjs')));
+ assert.equal(readProfile(f.root,'profiles/purpose.json').purpose,purpose);
+ bad.forEach((value,index)=>assert.throws(()=>readProfile(f.root,'profiles/purpose-'+index+'.json'),{message:'invalid purpose'},JSON.stringify(value)));
 });
 
 test('profile exports are synchronous and throw Error',async t=>{
@@ -465,4 +489,51 @@ test('run retries the same rejected goal explicitly, exports only verified work 
  f.write('new.txt','different base');
  f.commit();
  f.fails(['apply',run[1],out,'--commit'],{},'patch');
+});
+
+const MODULE='CommonModules/ОбменЭДО/Ext/Module.bsl';
+const REPORT='Документы и отчёты/Реализация Товаров.bsl';
+
+test('path rule accepts Unicode names and rejects unsafe ones',async()=>{
+ const {isSafePath}=await import(pathToFileURL(path.join(scripts,'project-profile.mjs')));
+ const good=[MODULE,REPORT,'И\u0306/файл ².txt','.zodchi/profile.json','a'.repeat(240)];
+ for(const value of good)assert.equal(isSafePath(value),true,JSON.stringify(value));
+ const bad=['a/../b','a\\b','con.txt','com1.txt','-x','a/ b','a /b','a:b','a/./b','COM¹.txt','LPT².bsl','a/com³',
+  'con .txt','a/-b','a//b','/a','a/','a.','a\tb','a\nb','a\0b','.git/config','a'.repeat(241),undefined];
+ for(const value of bad)assert.equal(isSafePath(value),false,JSON.stringify(value));
+});
+
+test('rejected profile path is named in the error',t=>{
+ const f=fixture(t);
+ f.write('profiles/unsafe.json',JSON.stringify({...profile('ok'),files:['a:b']}));
+ f.commit();
+ const result=f.cli(['check','profiles/unsafe.json']);
+ assert.notEqual(result.status,0,result.stdout);
+ assert((result.stderr+result.stdout).includes('unsafe path a:b'),result.stderr+result.stdout);
+});
+
+test('Unicode paths with spaces pass from profile check to commit',t=>{
+ const f=fixture(t),source='Процедура Обмен()\n Версия = 1;\nКонецПроцедуры\n',report='// Реализация\n';
+ const patched=source.replace('1;','2;');
+ f.write(MODULE,source);
+ f.write(REPORT,report);
+ f.write('tools/check-bsl.mjs',`import fs from 'node:fs';\nconst [code,other]=${JSON.stringify([MODULE,REPORT])}.map(file=>fs.readFileSync(file,'utf8'));\nif(!/Версия = [12];/.test(code)||!other.includes('Реализация'))process.exit(1);\n`);
+ const value={...profile('ok'),files:[MODULE,REPORT]};
+ value.checks[0].argv=['node','tools/check-bsl.mjs'];
+ f.write('profiles/unicode.json',JSON.stringify(value));
+ const edits={edits:[{file:MODULE,old:'Версия = 1;',new:'Версия = 2;'}]};
+ f.write('scripts/project-author.mjs',`export function propose(){return ${JSON.stringify(edits)};}\n`);
+ f.commit();
+ const before=f.snapshot();
+ f.ok(['check','profiles/unicode.json']);
+ assert.deepEqual(f.snapshot(),before);
+ const goal=f.patch('goal','change version');
+ const receipt=f.ok(['run','profiles/unicode.json',goal,'--commit'],{Z3_PROVIDER:'fixture',Z3_MODEL:'test',Z3_EFFORT:'low'});
+ assert.deepEqual(receipt.files.map(item=>item.file),[MODULE]);
+ assert.equal(f.git('rev-parse','HEAD^'),before.head);
+ assert.equal(f.git('diff','--name-only','-z','HEAD^','HEAD'),MODULE+'\0');
+ assert.equal(f.git('show','HEAD:'+MODULE),patched.trim());
+ assert.equal(lf(f.read(MODULE)),patched);
+ assert.equal(f.read(REPORT),report);
+ assert.equal(f.git('status','--porcelain','--untracked-files=all'),'');
 });

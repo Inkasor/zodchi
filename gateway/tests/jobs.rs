@@ -205,7 +205,7 @@ fn compatibility_version_matches_shipping_product() {
     let fixture = Fixture::new();
     let output = fixture.invoke(&args(&["--version"]));
     assert!(output.success, "{}", output.stderr);
-    assert_eq!(output.stdout, "zodchi-gateway 1.0.14\n");
+    assert_eq!(output.stdout, "zodchi-gateway 1.0.15\n");
 }
 
 #[test]

@@ -2,6 +2,8 @@ param([string]$InstallRoot=(Join-Path $env:LOCALAPPDATA 'Zodchi'))
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $lock=$null; $stage=$null; $tmp=$null
+$syncMin=[version]'1.0.15'
+$activated=$false; $retrying=$false
 function Test-Exe([string]$Exe,[string]$Line,[string]$Expected){
  $info=New-Object Diagnostics.ProcessStartInfo
  $info.FileName=$Exe
@@ -20,6 +22,38 @@ function Test-Exe([string]$Exe,[string]$Line,[string]$Expected){
   if($p.ExitCode -ne 0 -or $text -cne $Expected){throw "Check failed: $Exe $Line"}
  }finally{$p.Dispose()}
 }
+function Assert-Version([string]$V){
+ $parsed=$null
+ if($V -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or ![version]::TryParse($V,[ref]$parsed)){throw 'Invalid version'}
+}
+function Assert-NoReparse([string]$Root,[string]$Path){
+ $base=[IO.Path]::GetFullPath($Root).TrimEnd('\')+'\'
+ $part=[IO.Path]::GetFullPath($Path)
+ if(!$part.StartsWith($base,[StringComparison]::OrdinalIgnoreCase)){throw 'Unsafe release path'}
+ while($part.Length -gt $base.Length){
+  if((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse point in release path'}
+  $part=[IO.Path]::GetDirectoryName($part)
+ }
+}
+function Get-SkillRegistration{
+ $path=Join-Path $InstallRoot 'skill-clients.json'
+ if(!(Test-Path -LiteralPath $path)){return $false}
+ $item=Get-Item -LiteralPath $path -Force
+ if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid skill registration'}
+ return $true
+}
+function Invoke-SkillSync([string]$V){
+ Assert-Version $V
+ $sync=Join-Path $InstallRoot "$V\scripts\sync-skills.ps1"
+ if(!(Test-Path -LiteralPath $sync -PathType Leaf)){
+  if([version]$V -ge $syncMin){throw 'Missing sync-skills script'}
+  return
+ }
+ Assert-NoReparse $InstallRoot $sync
+ $global:LASTEXITCODE=0
+ & $sync -InstallRoot $InstallRoot
+ if($LASTEXITCODE -ne 0){throw 'Skill sync returned a nonzero exit code'}
+}
 try{
  $InstallRoot=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallRoot)
  $lock=[IO.File]::Open((Join-Path $InstallRoot 'update.lock'),'OpenOrCreate','ReadWrite','None')
@@ -33,7 +67,13 @@ try{
  $tag=[string]$release.tag_name
  if($tag -cnotmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'){return}
  $version=$tag.Substring(1)
- if([version]$version -le [version]$current){return}
+ if([version]$version -lt [version]$current){return}
+ if([version]$version -eq [version]$current){
+  # Same version: retry the skill refresh without downloading anything.
+  $retrying=$true
+  if(Get-SkillRegistration){Invoke-SkillSync $current}
+  return
+ }
  $name="zodchi-$version-windows-x64.zip"
  $assets=@{}
  foreach($wanted in $name,"$name.sha256"){
@@ -65,6 +105,12 @@ try{
  [IO.Compression.ZipFile]::ExtractToDirectory($zipPath,$unpacked)
  if(!(Test-Path -LiteralPath "$unpacked\plugins\zodchi\skills\zodchi-brief\scripts\brief.mjs" -PathType Leaf)){throw 'Missing brief script'}
  if(!(Test-Path -LiteralPath "$unpacked\plugins\zodchi\skills\zodchi-brief\SKILL.md" -PathType Leaf)){throw 'Missing brief skill'}
+ Assert-Version $version
+ if([version]$version -ge $syncMin){
+  $packed=Join-Path $unpacked 'scripts\sync-skills.ps1'
+  if(!(Test-Path -LiteralPath $packed -PathType Leaf)){throw 'Missing sync-skills script'}
+  Assert-NoReparse $unpacked $packed
+ }
  Test-Exe "$unpacked\bin\zodchi.exe" 'version' "zodchi $version"
  Test-Exe "$unpacked\bin\zodchi-gateway.exe" '--version' "zodchi-gateway $version"
  Test-Exe "$unpacked\bin\zodchi.exe" "asset-lod `"$unpacked\examples\lod-ok.txt`"" 'castle ok,tower ok'
@@ -78,11 +124,20 @@ try{
    if((Get-FileHash -LiteralPath $other).Hash -cne (Get-FileHash -LiteralPath $file.FullName).Hash){throw "Different installation at $dest"}
   }
  }else{[IO.Directory]::Move($unpacked,$dest)}
+ if([version]$version -ge $syncMin){Assert-NoReparse $InstallRoot (Join-Path $dest 'scripts\sync-skills.ps1')}
  $id=[guid]::NewGuid().ToString('N')
  $tmp=Join-Path $InstallRoot "current-$id.tmp"
  [IO.File]::WriteAllText($tmp,(@{version=$version} | ConvertTo-Json -Compress),(New-Object Text.UTF8Encoding $false))
  [IO.File]::Replace($tmp,$currentPath,(Join-Path $InstallRoot "current-$id.bak"))
+ $activated=$true
+ if(Get-SkillRegistration){Invoke-SkillSync $version}
 }catch{
+ if($activated -or $retrying){
+  $state=if($activated){"Update activated: CLI switched to $version"}else{"CLI already at $version"}
+  $message="$state, but skill sync failed. Skills were not refreshed. The next normal update retries the same version."
+  [Console]::Error.WriteLine($message)
+  throw $message
+ }
  [Console]::Error.WriteLine("Update failed: $($_.Exception.Message)")
  throw
 }finally{

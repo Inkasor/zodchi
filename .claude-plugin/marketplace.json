@@ -1,7 +1,7 @@
 {
   "name": "zodchi-local",
   "metadata": {
-    "description": "Zodchi — проверки, очередь и состояние проекта для Claude Code."
+    "description": "Зодчий — навык zodchi-brief для Codex и Claude Code. При установленном CLI и доверенном проекте главный шаг — один вызов project guide. Плагин не устанавливает CLI."
   },
   "owner": {
     "name": "Zodchi"

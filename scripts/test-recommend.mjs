@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
+import { readProfile } from './project-profile.mjs';
 import { drafts } from './tool-drafts.mjs';
 import { recommend } from './tool-recommend.mjs';
 import { validateSlots } from './tool-slots.mjs';
@@ -160,6 +161,63 @@ test('nested files and directories named as markers give no tentative kind', () 
   ]);
   assert.deepEqual(result.tentativeKinds, []);
   assert.equal(result.notes.length, 1);
+});
+
+test('BSL draft keeps Cyrillic paths with spaces and is a readable profile', () => {
+  const paths = ['CommonModules/ОбменЭДО/Ext/Module.bsl', 'Документы и отчёты/Реализация Товаров.bsl'];
+  const root = project(paths);
+  init(root);
+  commit(root);
+  const result = inspect(root);
+  assert.equal(result.status, 'draft');
+  const found = result.drafts.find((item) => item.kind === 'bsl');
+  assert.ok(found, 'missing bsl draft');
+  assert.deepEqual([...found.profile.files].sort(), [...paths].sort());
+  addProfile(root, '.zodchi/profile.json', found.profile);
+  commit(root);
+  assert.deepEqual(readProfile(root, '.zodchi/profile.json').files, found.profile.files);
+});
+
+test('.NET draft leaves out test sources with Cyrillic and capitalised names', () => {
+  const found = drafts([
+    'App.csproj',
+    'Заказ.cs',
+    'ЗаказTests.cs',
+    'ЭДОTests.cs',
+    'HTTPTests.cs',
+    'ЗаказTests/Помощник.cs',
+    'ЭДОTests/Помощник.cs',
+  ]).find((item) => item.kind === 'dotnet');
+  assert.ok(found, 'missing dotnet draft');
+  assert.deepEqual(found.profile.files, ['Заказ.cs']);
+});
+
+// Returns the test hint of the root JavaScript draft for a committed fixture.
+function testHint(script, files) {
+  const root = project([]);
+  write(root, 'package.json', `${JSON.stringify({ scripts: { test: script } })}\n`);
+  for (const [path, body] of Object.entries(files)) write(root, path, body);
+  init(root);
+  commit(root);
+  return inspect(root).drafts.find((item) => item.profile.name === 'javascript-root')?.testHint;
+}
+
+test('test hint finds a test script and a source with Cyrillic names', () => {
+  const hint = testHint('node tests/Заказ.js', {
+    'src/Заказ.js': 'export const total = 1;\n',
+    'tests/Заказ.js': "import assert from 'node:assert';\nimport { total } from '../src/Заказ.js';\n",
+  });
+  assert.equal(hint?.file, 'src/Заказ.js');
+});
+
+test('test hint ranks a Cyrillic source by its imported names', () => {
+  const hint = testHint('node tests/Заказ.js && node tests/other.js', {
+    'src/Заказ.js': 'export const total = 1;\nexport const count = 2;\n',
+    'src/other.js': 'export const other = 1;\n',
+    'tests/Заказ.js': "import assert from 'node:assert';\nimport { total, count } from '../src/Заказ.js';\n",
+    'tests/other.js': "import assert from 'node:assert';\nimport { other } from '../src/other.js';\n",
+  });
+  assert.equal(hint?.file, 'src/Заказ.js');
 });
 
 test('single tracked profile is selected and an untracked one is ignored', () => {

@@ -5,25 +5,56 @@ import {spawnSync} from 'node:child_process';
 const MAX_PROMPT = 1 << 20;
 const WAIT_SEC = 3600;
 const EFFORTS = {
-  codex: ['low', 'medium', 'high', 'xhigh'],
+  codex: ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
 };
 const SCHEMA = '{"edits":[{"file":"allowed/path","old":"exact unique text","new":"replacement text"}]}';
+// First line of every model request, only when the profile names a purpose.
+export const purposeLines = (profile) => Object.hasOwn(profile, 'purpose') ? ['Purpose of the product: ' + profile.purpose] : [];
 
-function fail(message) {
-  throw new Error(message);
+function fail(message, category) {
+  throw Object.assign(new Error(message), {category});
+}
+
+// Only the gateway error field or its last stderr line, never the request or the answer.
+function gatewayReason(child) {
+  const last = (text) => String(text ?? '').split(/[\r\n]+/).filter((line) => line.trim()).pop() ?? '';
+  const clean = (text) => Array.from(text.replace(/[\s\p{Cc}\u2028\u2029]+/gu, ' ').trim()).slice(0, 300).join('').trim();
+  let error;
+  try {
+    error = JSON.parse(last(child.stdout))?.error;
+  } catch {
+    // Not JSON: stderr is used instead.
+  }
+  return (typeof error === 'string' && clean(error)) || clean(last(child.stderr));
+}
+
+// Known gateway messages without paths or secrets. Only these may become a category.
+const SAFE_REASON = /^(codex|claude): no native client on PATH$/;
+const safeReason = (reason) => (SAFE_REASON.test(reason) ? reason : '');
+
+// Fixed category of a gateway refusal. The reason text itself is never returned.
+export function gatewayKind(reason, status) {
+  const text = String(reason ?? '');
+  if (status === '3') return 'running';
+  if (status === 'ETIMEDOUT' || /timed? ?out|deadline/i.test(text)) return 'timeout';
+  if (/unauthori[sz]ed|authenticat|forbidden|credential|api[ _-]?key|login|\b40[13]\b/i.test(text)) return 'auth';
+  if (/rate.?limit|quota|usage limit|too many requests|\b429\b/i.test(text)) return 'limits';
+  if (safeReason(text) || /no native client|unknown (model|provider|effort)/i.test(text)) return 'configuration';
+  if (status === 'ENOENT' || status === 'EACCES') return 'unavailable';
+  return 'provider';
 }
 
 function settings(selection) {
   const {Z3_GATEWAY: gateway, ZODCHI_ROLES: roles} = process.env;
   const {provider,model,effort}=selection??{provider:process.env.Z3_PROVIDER,model:process.env.Z3_MODEL,effort:process.env.Z3_EFFORT};
   if (!gateway || !path.isAbsolute(gateway) || !fs.statSync(gateway, {throwIfNoEntry: false})?.isFile()) {
-    fail('Z3_GATEWAY must name an existing absolute file');
+    fail('Z3_GATEWAY must name an existing absolute file', 'missing-gateway');
   }
-  if (!roles) fail('ZODCHI_ROLES is required');
-  if (!Object.hasOwn(EFFORTS, provider ?? '')) fail('Z3_PROVIDER must be codex or claude');
-  if (!model || model.startsWith('--')) fail('Z3_MODEL is required');
-  if (!EFFORTS[provider].includes(effort)) fail('Z3_EFFORT must be a standard effort of the provider');
+  if (!roles) fail('ZODCHI_ROLES is required', 'missing-roles');
+  if (!Object.hasOwn(EFFORTS, provider ?? '')) fail('Z3_PROVIDER must be codex or claude', 'invalid-role');
+  if (!model || model.startsWith('--')) fail('Z3_MODEL is required', 'invalid-role');
+  if (!EFFORTS[provider].includes(effort)) fail('Z3_EFFORT must be a standard effort of the provider', 'invalid-role');
   return {gateway, provider, model, effort};
 }
 
@@ -47,19 +78,19 @@ function parsePatch(output, files, create) {
   try {
     patch = JSON.parse(output);
   } catch {
-    fail('gateway answer is not strict JSON');
+    fail('gateway answer is not strict JSON', 'schema');
   }
   if (!hasKeys(patch, 'edits') || !Array.isArray(patch.edits) || !patch.edits.length) {
-    fail('gateway answer does not match the patch schema');
+    fail('gateway answer does not match the patch schema', 'schema');
   }
   const added = new Set();
   for (const item of patch.edits) {
     if (!hasKeys(item, 'file,new,old') || typeof item.old !== 'string' || typeof item.new !== 'string') {
-      fail('gateway answer contains an invalid edit');
+      fail('gateway answer contains an invalid edit', 'schema');
     }
     const addition = create.includes(item.file);
     if (addition ? item.old || !item.new || added.has(item.file) : !files.includes(item.file) || !item.old) {
-      fail('gateway answer contains an invalid edit');
+      fail('gateway answer contains an invalid edit', 'schema');
     }
     if (addition) added.add(item.file);
   }
@@ -77,6 +108,7 @@ export function propose(root, profile, goal, key, dir, contextRoot = root, symbo
   const create = profile.create ?? [];
   const sources = profile.files.map((file) => source(inputRoot, file));
   const prompt = [
+    ...purposeLines(profile),
     'Propose a source patch that achieves the goal.',
     'Answer with one strict JSON object only, without code fences or any other text.',
     'The object must match this schema',
@@ -102,7 +134,7 @@ export function propose(root, profile, goal, key, dir, contextRoot = root, symbo
     ] : []),
     '',
   ].join('\n');
-  if (Buffer.byteLength(prompt) > MAX_PROMPT) fail('prompt exceeds 1 MiB');
+  if (Buffer.byteLength(prompt) > MAX_PROMPT) fail('prompt exceeds 1 MiB', 'oversized-prompt');
 
   const file = path.resolve(dir, 'author-prompt.txt');
   fs.writeFileSync(file, prompt, {flag: 'wx', mode: 0o600});
@@ -120,11 +152,21 @@ export function propose(root, profile, goal, key, dir, contextRoot = root, symbo
       timeout: (WAIT_SEC + 60) * 1000,
       maxBuffer: 8 << 20,
     });
-    if (!child.error && child.status === 3) fail(`gateway job is still running, monitor key ${key}`);
-    if (child.error || child.status !== 0) {
-      fail(`gateway failed (${child.error?.code ?? child.status ?? child.signal}), monitor key ${key}`);
+    if (!child.error && child.status === 3) {
+      throw Object.assign(new Error(`gateway job is still running, monitor key ${key}`),
+        {gatewayStatus: '3', gatewayCategory: 'gateway job is still running', category: gatewayKind('', '3'), gatewayKey: key});
     }
-    return parsePatch(child.stdout, profile.files, create);
+    if (child.error || child.status !== 0) {
+      const reason = child.error ? '' : gatewayReason(child);
+      const gatewayStatus = String(child.error?.code ?? child.status ?? child.signal);
+      throw Object.assign(new Error(`gateway failed (${gatewayStatus})${reason ? `: ${reason}` : ''}, monitor key ${key}`),
+        {gatewayStatus, gatewayCategory: safeReason(reason), category: gatewayKind(reason, gatewayStatus), gatewayKey: key});
+    }
+    try {
+      return parsePatch(child.stdout, profile.files, create);
+    } catch (error) {
+      throw Object.assign(error, {gatewayKey: key});
+    }
   } finally {
     fs.rmSync(file, {force: true});
   }

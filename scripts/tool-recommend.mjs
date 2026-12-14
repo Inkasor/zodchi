@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
-import {readProfile} from './project-profile.mjs';
+import {isSafePath,pathKey,readProfile} from './project-profile.mjs';
 import {drafts as draftProfiles} from './tool-drafts.mjs';
 
 const INHERITED=['PATH','PATHEXT','SystemRoot','SystemDrive','windir','ComSpec','TEMP','TMP','TMPDIR',
@@ -39,10 +39,6 @@ function output(exe,cwd,args){
  if(run.error||run.status!==0)throw new Error('git '+args[0]+' failed');
  return run.stdout.split('\0').filter(Boolean);
 }
-function safe(file){
- return file.length<=240&&/^[\w.-]+(\/[\w.-]+)*$/.test(file)&&
-  file.split('/').every(part=>!part.endsWith('.')&&!/^(\.git|con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part));
-}
 function regular(base,file){
  const parts=file.split('/');
  let current=base;
@@ -61,7 +57,7 @@ function trackedFiles(exe,base){
   const tab=row.indexOf('\t'),file=row.slice(tab+1),[mode,oid,stage]=row.slice(0,tab).split(' ');
   const parts=file.split('/');
   parts.forEach((_,index)=>{
-   const prefix=parts.slice(0,index+1).join('/'),key=prefix.toLowerCase();
+   const prefix=parts.slice(0,index+1).join('/'),key=pathKey(prefix);
    spellings.set(key,(spellings.get(key)??new Set()).add(prefix));
   });
   if(stage==='0'&&(mode==='100644'||mode==='100755'))entries.set(file,oid);
@@ -70,8 +66,8 @@ function trackedFiles(exe,base){
  let skipped=0;
  for(const file of [...entries.keys()]){
   const parts=file.split('/');
-  const keep=!ignored.has(file)&&!SECRET.test(file)&&safe(file)&&
-   parts.every((_,index)=>spellings.get(parts.slice(0,index+1).join('/').toLowerCase()).size===1)&&
+  const keep=!ignored.has(file)&&!SECRET.test(file)&&isSafePath(file)&&
+   parts.every((_,index)=>spellings.get(pathKey(parts.slice(0,index+1).join('/'))).size===1)&&
    regular(base,file);
   if(!keep){entries.delete(file);skipped++;}
  }
@@ -195,12 +191,12 @@ function directTests(base,entries){
  try{
   const test=JSON.parse(read('package.json')).scripts?.test;
   if(typeof test!=='string')return;
-  const tests=new Set(test.split('&&').map(s=>s.trim().match(/^node ((?:checks|tests?)\/[\w-]+\.[cm]?js)$/)?.[1]).filter(Boolean));
+  const tests=new Set(test.split('&&').map(s=>s.trim().match(/^node ((?:checks|tests?)\/[\p{L}\p{N}_-]+\.[cm]?js)$/u)?.[1]).filter(Boolean));
   const hits=new Map(),bindings=new Map();
   for(const file of [...tests].slice(0,24)){
    const body=read(file);
    if(!/from\s+['"]node:(?:assert|test)\b/.test(body))continue;
-   for(const [,names,src] of body.matchAll(/^[ \t]*import[ \t]+([^;'"/\n]+?)[ \t]+from[ \t]+['"]\.\.\/(src\/[\w-]+\.[cm]?js)['"]/gm)){
+   for(const [,names,src] of body.matchAll(/^[ \t]*import[ \t]+([^;'"/\n]+?)[ \t]+from[ \t]+['"]\.\.\/(src\/[\p{L}\p{N}_-]+\.[cm]?js)['"]/gmu)){
     if(!entries.has(src))continue;
     if(!hits.has(src))hits.set(src,new Set());
     if(!hits.get(src).has(file))bindings.set(src,(bindings.get(src)||0)+names.split(',').length);

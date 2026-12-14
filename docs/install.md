@@ -1,16 +1,16 @@
-# Установка Зодчего 1.0.14
+# Установка Зодчего 1.0.15
 
 ## macOS
 
-На [странице версии](https://github.com/Inkasor/zodchi/releases/tag/v1.0.14) выберите `zodchi-1.0.14-macos-arm64.pkg` для Apple Silicon или `zodchi-1.0.14-macos-x64.pkg` для Intel. Тип процессора указан в меню Apple → «Об этом Mac». Скачайте также одноимённый файл с окончанием `.sha256`. Из папки загрузки выполните `shasum -a 256 -c zodchi-1.0.14-macos-arm64.pkg.sha256` (на Intel замените arm64 на x64).
+На [странице версии](https://github.com/Inkasor/zodchi/releases/tag/v1.0.15) выберите `zodchi-1.0.15-macos-arm64.pkg` для Apple Silicon или `zodchi-1.0.15-macos-x64.pkg` для Intel. Тип процессора указан в меню Apple → «Об этом Mac». Скачайте также одноимённый файл с окончанием `.sha256`. Из папки загрузки выполните `shasum -a 256 -c zodchi-1.0.15-macos-arm64.pkg.sha256` (на Intel замените arm64 на x64).
 
-Откройте PKG через Finder и пройдите шаги установщика. Пакет не подписан Developer ID и не прошёл нотариализацию Apple. Если macOS блокирует запуск, не отключайте защиту. Программа устанавливается в `/usr/local/lib/zodchi`, команда — в `/usr/local/bin/zodchi`. Нужны права администратора. Проверка после установки — `zodchi --version`, затем `zodchi demo` с Git и Node.js 24 или новее. Из каталога своего проекта выполните `zodchi onboard`.
+Откройте PKG через Finder и пройдите шаги установщика. Пакет не подписан Developer ID и не прошёл нотариализацию Apple. Если macOS блокирует запуск, не отключайте защиту. Программа устанавливается в `/usr/local/lib/zodchi`, команда — в `/usr/local/bin/zodchi`. Нужны права администратора. Проверка после установки — `zodchi --version`, затем `zodchi demo` с Git и Node.js 24 или новее. Из каталога своего проекта выполните `zodchi project guide`.
 
 ## Linux x64
 
-Скачайте `zodchi-1.0.14-linux-x64.tar.gz` и соответствующий файл суммы из того же выпуска. Проверьте `sha256sum -c zodchi-1.0.14-linux-x64.tar.gz.sha256`. Распакуйте архив в пустой каталог и выполните из него `./bin/zodchi --version` и `./bin/zodchi demo` (Git и Node.js 24+).
+Скачайте `zodchi-1.0.15-linux-x64.tar.gz` и соответствующий файл суммы из того же выпуска. Проверьте `sha256sum -c zodchi-1.0.15-linux-x64.tar.gz.sha256`. Распакуйте архив в пустой каталог и выполните из него `./bin/zodchi --version` и `./bin/zodchi demo` (Git и Node.js 24+).
 
-На macOS и Linux для подключения агента можно указать локальный marketplace из каталога `lib/zodchi` внутри установки. Плагин и обновления устанавливаются отдельно. Следующие команды PowerShell относятся к Windows.
+На macOS и Linux для подключения агента можно указать локальный marketplace из каталога `lib/zodchi` внутри установки. Плагин и обновления устанавливаются отдельно. После каждого обновления выполняйте от обычного пользователя `zodchi project skills sync codex` или `zodchi project skills sync claude` для каждого используемого клиента. Планового обновления навыков на macOS и Linux нет. Следующие команды PowerShell относятся к Windows.
 
 ## Windows x64
 
@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 $dir = Join-Path $env:TEMP "zodchi-$([guid]::NewGuid())"
 New-Item -ItemType Directory -Path $dir | Out-Null
 $script = Join-Path $dir 'install.ps1'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Inkasor/zodchi/v1.0.14/scripts/install.ps1' -OutFile $script
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Inkasor/zodchi/v1.0.15/scripts/install.ps1' -OutFile $script
 Get-Content -LiteralPath $script -Raw -Encoding UTF8
 ```
 
@@ -46,10 +46,10 @@ Get-Content -LiteralPath $script -Raw -Encoding UTF8
 
 ## Из скачанных файлов
 
-Скачай в одну папку [ZIP](https://github.com/Inkasor/zodchi/releases/download/v1.0.14/zodchi-1.0.14-windows-x64.zip) и [SHA-256](https://github.com/Inkasor/zodchi/releases/download/v1.0.14/zodchi-1.0.14-windows-x64.zip.sha256), сохранив их имена. Скрипт получи и прочитай, как описано выше. Замени путь и клиент на свои.
+Скачай в одну папку [ZIP](https://github.com/Inkasor/zodchi/releases/download/v1.0.15/zodchi-1.0.15-windows-x64.zip) и [SHA-256](https://github.com/Inkasor/zodchi/releases/download/v1.0.15/zodchi-1.0.15-windows-x64.zip.sha256), сохранив их имена. Скрипт получи и прочитай, как описано выше. Замени путь и клиент на свои.
 
 ```powershell
-& $script -Client cli -Archive '.\zodchi-1.0.14-windows-x64.zip'
+& $script -Client cli -Archive '.\zodchi-1.0.15-windows-x64.zip'
 ```
 
 ## Проверить
@@ -62,7 +62,7 @@ Get-Content -LiteralPath $script -Raw -Encoding UTF8
 
 ## Проверка и установка инструментов
 
-Команды этого раздела требуют обёртку `zodchi.ps1` с поддержкой инструментов. Их наличие в релизе 1.0.14 эта инструкция не подтверждает. Команда `doctor` из установленной обёртки требует Node.js 24, он нужен и для режима `project`.
+Команды этого раздела требуют обёртку `zodchi.ps1` с поддержкой инструментов. Команда `doctor` из установленной обёртки требует Node.js 24, он нужен и для режима `project`.
 
 Примеры выполняют из корня доверенной чистой копии репозитория Зодчего.
 
@@ -143,9 +143,40 @@ $env:ZODCHI_TOOL_BSL_LANGUAGE_SERVER = Read-Host 'Абсолютный путь 
 
 Установщик PowerShell предназначен для Windows x64. SHA-256 проверяет соответствие архива файлу суммы, но не подтверждает авторство. Для project run команда zodchi.ps1 находит установленный шлюз автоматически. Доступ к выбранному провайдеру настраивается отдельно. Перед внедрением выполните [проверку gateway](verify.md#проверка-gateway-перед-внедрением).
 
+## Переход с 1.0.14 на 1.0.15
+
+В Windows начните с обновления установщика и навыка для каждого клиента по инструкции ниже. После обновления из корня проекта выполните `zodchi.ps1 project guide` в Windows или `zodchi project guide` в macOS и Linux. Сверьте версию, роли, профиль и последние задачи в одном ответе. Команда работает без вызовов модели и не запускает код проекта.
+
+**Личный пресет.** Файл `project-preset.json` лежит вне проекта, в домашнем каталоге Зодчего: в `ZODCHI_HOME`, а если переменная не задана, то в `USERPROFILE/.zodchi` в Windows или `HOME/.zodchi` в macOS и Linux. Не коммитьте его в репозиторий. Модели выбираются в таком порядке приоритета:
+
+1. Явная тройка `Z3_PROVIDER`, `Z3_MODEL`, `Z3_EFFORT` или пара `ZODCHI_WORKFLOW`, `ZODCHI_PRESET`. Эти два способа не смешивайте.
+2. Личный `project-preset.json`.
+3. Публичная база OpenAI из `scripts/project-defaults.json`.
+
+Полный пример файла приведён [в инструкции по проверке](verify.md#личный-пресет-и-project-work-1015).
+
+**Диагностика.** Выбранный пресет показывает команда `project preset`: `zodchi.ps1 project preset` в Windows или `zodchi project preset` в macOS и Linux.
+
+- Существующие профили не меняются, миграция не нужна.
+- Необязательное поле профиля `purpose` не поддерживается клиентами 1.0.14. Добавляйте его только после перехода.
+
+**Windows.** Старый `zodchi.exe`, найденный через `PATH`, может оставаться прежней версией. Запускайте стабильную обёртку `& "$env:LOCALAPPDATA\Zodchi\zodchi.ps1"`, она выбирает активную версию. Обновление переключает CLI и шлюз через `current.json`. У плагина своя версия. Откройте новую сессию клиента после обновления.
+
+**Пользователи официальных 1.0.12–1.0.14 в Windows.** Старый `update.ps1` сам не регистрирует клиента и не обновляет плагин. Скачайте и прочитайте новый установщик, как описано в разделе «Скачать и прочитать». Затем запустите его один раз для каждого явно выбранного клиента. Для Claude Code замените codex на claude.
+
+```powershell
+& $script -Client codex -NoAutoUpdate
+```
+
+Это работает и тогда, когда старое плановое обновление уже переключило `current.json` на 1.0.15. Известный официальный `update.ps1` заменяется атомарно, а прежний файл сохраняется резервной копией. Стабильные обёртки остаются на месте. Изменённые вручную сценарии защищены, установщик не перезаписывает их и останавливается. После установки откройте новую сессию клиента.
+
 ## Автоматическое обновление
 
-Обновление включено по умолчанию. Задача планировщика Windows запускается при входе в систему и ежедневно в 12:00. Если на GitHub вышел новый стабильный релиз, `update.ps1` скачивает его, проверяет SHA-256 и работу программ, затем переключает версию CLI и шлюза через `current.json`. Старые версии остаются. Открытые процессы продолжают работу на прежней версии. Новый запуск через zodchi.ps1 выбирает активную версию. Сам навык и сценарий обновления остаются от исходной установки. Для изменений в плагине может понадобиться отдельная установка и новая сессия клиента. Регистрацию плагина в Codex и Claude обновление не меняет.
+Обновление включено по умолчанию. Задача планировщика Windows запускается при входе в систему и ежедневно в 12:00. Если на GitHub вышел новый стабильный релиз, `update.ps1` скачивает его, проверяет SHA-256 и работу программ, затем переключает версию CLI и шлюза через `current.json`. Старые версии остаются. Открытые процессы продолжают работу на прежней версии. Новый запуск через zodchi.ps1 выбирает активную версию. Новое обновление также освежает плагин у зарегистрированных клиентов через штатную команду плагинов клиента и сверяет файлы навыка в кэше. Отключённые, удалённые и посторонние плагины, а также личный пресет оно не трогает. Список клиентов хранится в файле `skill-clients.json` с полем `version`, равным 1, в папке установки `InstallRoot`. Запуск установщика только с `-Client cli` клиента в список не добавляет. После обновления открывайте новую сессию клиента.
+
+Если обновление навыков не удалось, новая версия CLI остаётся активной. Следующий запуск `update.ps1` с той же версией повторит обновление навыков.
+
+Вручную плагин обновляет команда `zodchi.ps1 project skills sync codex` или `zodchi.ps1 project skills sync claude`. Она обновляет только включённый локальный плагин этого клиента для текущего пользователя и не добавляет клиента в список. Для диагностики выполните `zodchi.ps1 project guide` в Windows или `zodchi project guide` в macOS и Linux.
 
 Параметр `-NoAutoUpdate` пропускает создание задачи при установке. Уже существующую задачу он не отключает. Если установщик предупредил об ошибке планирования, проверьте задачу.
 
@@ -164,13 +195,13 @@ Get-ScheduledTaskInfo -TaskName "Zodchi Update $id"
 Отключение
 
 ```powershell
-& "$root\1.0.14\scripts\schedule.ps1" -InstallRoot $root -Disable
+& "$root\1.0.15\scripts\schedule.ps1" -InstallRoot $root -Disable
 ```
 
 Включение
 
 ```powershell
-& "$root\1.0.14\scripts\schedule.ps1" -InstallRoot $root
+& "$root\1.0.15\scripts\schedule.ps1" -InstallRoot $root
 ```
 
 Если выбрана другая папка установки, укажите её в `$root`.

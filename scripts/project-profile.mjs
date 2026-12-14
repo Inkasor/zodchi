@@ -43,10 +43,17 @@ function repository(root){
  return fs.realpathSync(root);
 }
 
+// Parts hold Unicode letters, numbers, marks, "_", ".", "-" and inner spaces.
+// Windows also reserves device names with superscript digits or spaces before the extension.
+export function isSafePath(value){
+ return typeof value==='string'&&value.length<=240&&value.split('/').every(part=>
+  /^[\p{L}\p{N}\p{M}_. -]+$/u.test(part)&&!/^[ -]|[ .]$/.test(part)&&
+  !/^(\.git|(con|prn|aux|nul|com[\d¹²³]|lpt[\d¹²³]) *)(\.|$)/i.test(part));
+}
+// Comparison only: never use the key as a real Git or file system name. Normalize after lowercasing.
+export function pathKey(value){return value.toLowerCase().normalize('NFC');}
 function safePath(value){
- need(typeof value==='string'&&value.length<=240&&/^[\w.-]+(\/[\w.-]+)*$/.test(value)&&
-  value.split('/').every(part=>!part.endsWith('.')&&!/^(\.git|con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part)),
-  'unsafe path '+String(value).slice(0,240));
+ need(isSafePath(value),'unsafe path '+String(value).slice(0,240));
 }
 function exact(value,keys,what){
  need(value!==null&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&
@@ -62,12 +69,15 @@ function unique(values,what){need(new Set(values).size===values.length,'duplicat
 const optional=(value,key)=>value!==null&&typeof value==='object'&&Object.hasOwn(value,key)?[key]:[];
 
 function validate(profile){
- exact(profile,['version','name','files','checks',...optional(profile,'tools'),...optional(profile,'create')],'profile');
+ exact(profile,['version','name','files','checks',...optional(profile,'tools'),...optional(profile,'create'),...optional(profile,'purpose')],'profile');
+ // The purpose becomes one line of every model request, so it is never repaired here.
+ if(Object.hasOwn(profile,'purpose'))need(typeof profile.purpose==='string'&&profile.purpose.length>0&&
+  profile.purpose===profile.purpose.trim()&&!/[\p{Cc}\u2028\u2029]/u.test(profile.purpose),'invalid purpose');
  need(profile.version===1,'unsupported profile version');
  label(profile.name,'profile');
  list(profile.files,64,'files').forEach(safePath);
  if(Object.hasOwn(profile,'create'))list(profile.create,64,'create').forEach(safePath);
- unique([...profile.files,...(profile.create??[])].map(file=>file.toLowerCase()),'file');
+ unique([...profile.files,...(profile.create??[])].map(pathKey),'file');
  if(Object.hasOwn(profile,'tools'))need(profile.tools!==null&&typeof profile.tools==='object'&&!Array.isArray(profile.tools)&&
   Object.entries(profile.tools).every(([slot,id])=>SLOTS.includes(slot)&&typeof id==='string'&&id.length>0),'invalid tools');
  for(const check of list(profile.checks,16,'checks')){
@@ -113,7 +123,7 @@ function readIndex(root){
   files.set(file,stage==='0'&&(mode==='100644'||mode==='100755'));
   const parts=file.split('/');
   parts.forEach((_,index)=>{
-   const prefix=parts.slice(0,index+1).join('/'),key=prefix.toLowerCase();
+   const prefix=parts.slice(0,index+1).join('/'),key=pathKey(prefix);
    spellings.set(key,(spellings.get(key)??new Set()).add(prefix));
   });
  }
@@ -126,7 +136,7 @@ function verifyTracked(root,paths){
   const parts=file.split('/');
   let current=root;
   parts.forEach((part,index)=>{
-   need(spellings.get(parts.slice(0,index+1).join('/').toLowerCase()).size===1,'case collision '+file);
+   need(spellings.get(pathKey(parts.slice(0,index+1).join('/'))).size===1,'case collision '+file);
    current=path.join(current,part);
    const stat=fs.lstatSync(current);
    need(!stat.isSymbolicLink()&&(index<parts.length-1?stat.isDirectory():stat.isFile()),'symlink or wrong file type '+file);
@@ -143,15 +153,16 @@ export function verifyAbsent(root,paths){
   let current=root;
   parts.forEach((part,index)=>{
    const last=index===parts.length-1,prefix=parts.slice(0,index+1).join('/');
-   const known=[...spellings.get(prefix.toLowerCase())??[]];
+   const known=[...spellings.get(pathKey(prefix))??[]];
    need(last?!known.length:known.length===1&&!files.has(prefix)&&known[0]===prefix,'missing tracked parent or index collision '+file);
-   const same=fs.readdirSync(current).filter(name=>name.toLowerCase()===part.toLowerCase());
+   const same=fs.readdirSync(current).filter(name=>pathKey(name)===pathKey(part));
    need(last?!same.length:same.length===1&&same[0]===part,'existing file or missing or aliased parent '+file);
    current=path.join(current,part);
    if(last)return;
    const stat=fs.lstatSync(current);
    need(!stat.isSymbolicLink()&&stat.isDirectory()&&!fs.existsSync(path.join(current,'.git')),'unsafe parent '+file);
   });
+  // safePath above excludes pathspec magic and globs, so git takes the name literally.
   const ignored=spawnSync(locate('git'),['-c','core.fsmonitor=false','check-ignore','-q','--',file],
    {cwd:root,env:cleanEnv(),shell:false,windowsHide:true,timeout:60000});
   need(!ignored.error&&ignored.status===1,'ignored or unverifiable new file '+file);
@@ -166,7 +177,7 @@ export function readProfile(root,relativePath){
  need(fs.statSync(file).size<=65536,'profile too large');
  const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(fs.readFileSync(file));
  const profile=validate(parseStrict(text));
- need(![...profile.files,...(profile.create??[])].some(item=>item.toLowerCase()===relativePath.toLowerCase()),'profile cannot be editable');
+ need(![...profile.files,...(profile.create??[])].some(item=>pathKey(item)===pathKey(relativePath)),'profile cannot be editable');
  verifyTracked(base,profile.files);
  if(profile.create){
   const {files}=readIndex(base);
