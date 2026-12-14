@@ -1,3 +1,4 @@
+import {acceptance, frozenAcceptance, inventory, sourcePolicy} from './quality.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
@@ -29,44 +30,34 @@ function decide(measured, frames, row, baseline) {
   return { verdict: 'refused', failed_step: 'frames', reason, breaches, warnings, next_action: 'replan' };
 }
 
-if (process.argv.length === 3 && process.argv[2] === '--self-test') {
-  const f = { edit_build_ms: 10, hot_check_ms: 1000, release_exe_bytes: 2000, target_bytes: 200 };
-  const m = { edit_build_ms: 10, hot_check_ms: 100, release_build_ms: 10, release_exe_bytes: 1000, target_bytes: 100, exe_bytes: 1000 };
-  const row = { exe_growth_bytes: 0, target_growth_bytes: 10 };
-  const base = { hot_check_ms: 100, exe_bytes: 1000, release_exe_bytes: 1000, target_bytes: 100 };
-  const cases = [
-    ['equal', m, f, row, base, 'green', null],
-    ['release_time', { ...m, release_build_ms: 19893 }, f, row, base, 'green', null],
-    ['release_missing', { ...m, release_build_ms: null }, f, row, base, 'failed', null],
-    ['working_time', { ...m, edit_build_ms: 15001 }, { ...f, edit_build_ms: 15000 }, row, base, 'refused', 'edit_build_ms'],
-    ['release_size', { ...m, release_exe_bytes: 2001 }, f, row, base, 'refused', 'release_exe_bytes'],
-    ['hot_over', { ...m, hot_check_ms: 101 }, { ...f, hot_check_ms: 100 }, row, base, 'refused', 'hot_check_ms'],
-    ['hot_step', { ...m, hot_check_ms: 111 }, f, row, base, 'green', null, true],
-    ['hot_ceiling', { ...m, hot_check_ms: 1000 }, f, row, base, 'green', null, true],
-    ['hot_refusal', { ...m, hot_check_ms: 1001 }, f, row, base, 'refused', 'hot_check_ms', true],
-    ['hot_and_size', { ...m, hot_check_ms: 111, exe_bytes: 1101 }, f, row, base, 'refused', 'exe_step', true],
-    ['hot_step_edge', { ...m, hot_check_ms: 110 }, f, row, base, 'green', null],
-    ['two_limits', { ...m, hot_check_ms: 1001, exe_bytes: 1101 }, f, row, base, 'refused', 'hot_check_ms', true],
-    ['exe_step', { ...m, exe_bytes: 1101 }, f, row, base, 'refused', 'exe_step'],
-    ['release_step', { ...m, release_exe_bytes: 1101 }, f, row, base, 'refused', 'release_exe_step'],
-    ['no_trade', { ...m, target_bytes: 106 }, f, row, base, 'refused', 'target_growth_bytes'],
-    ['row_without_growth', m, f, {}, base, 'green', null],
-    ['missing', { ...m, edit_build_ms: null }, f, row, base, 'failed', null],
-    ['no_baseline', m, f, row, null, 'failed', null],
-    ['baseline_row', m, f, { baseline: true }, null, 'green', null]
-  ];
-  let ok = true;
-  for (const [name, measured, frames, r, b, verdict, breach, warn = false] of cases) {
-    const result = decide(measured, frames, r, b);
-    const pass = result.verdict === verdict && (result.breaches[0]?.frame ?? null) === breach &&
-      (result.warnings?.[0]?.frame === 'hot_check_step') === warn &&
-      (verdict !== 'refused' || (result.failed_step === 'frames' && result.reason.startsWith(breach + ' '))) &&
-      (name !== 'two_limits' || result.reason === 'hot_check_ms 1001 > 1000, exe_step 1101 > 1100') &&
-      result.next_action === ({ green: 'land', refused: 'replan', failed: 'fix' })[verdict];
-    console.log(`${name} ${pass ? 'ok' : 'failed'}`);
-    ok &&= pass;
+// The first pass is a warm-up: the budget holds on the slower of passes 2 and 3.
+function hotSummary(runs) {
+  if (!Array.isArray(runs) || runs.length !== 3 || !runs.every(x => Number.isSafeInteger(x) && x >= 0)) return null;
+  const pass = runs[2] > runs[1] ? 3 : 2;
+  const sorted = [...runs].sort((a, b) => a - b);
+  return { hot_check_ms: runs[pass - 1], hot_check_pass: pass, hot_check_best_ms: sorted[0], hot_check_median_ms: sorted[1] };
+}
+
+// Re-evaluate a recorded measurement with the same rules as the live gate.
+if (process.argv.length === 3 && process.argv[2] === '--evaluate') {
+  try {
+    const {measured,frames,row,baseline}=JSON.parse(fs.readFileSync(0,'utf8'));
+    let result;
+    if (measured && Object.hasOwn(measured, 'hot_check_runs')) {
+      const summary = hotSummary(measured.hot_check_runs);
+      result = summary ? decide({ ...measured, ...summary }, frames, row, baseline) : { verdict: 'failed', breaches: [], next_action: 'fix' };
+    } else result = decide(measured, frames, row, baseline);
+    console.log(JSON.stringify(result));
+    process.exitCode=result.verdict==='green'?0:result.verdict==='refused'?1:2;
+  } catch {
+    console.error('Expected a JSON measurement, limits, row and baseline on stdin');
+    process.exitCode=2;
   }
-  process.exit(ok ? 0 : 1);
+  process.exit(process.exitCode);
+}
+if (process.argv.length===3 && process.argv[2]==='--freeze-acceptance') {
+  console.log(JSON.stringify(acceptance('.',inventory('.')),null,2));
+  process.exit(0);
 }
 
 function fingerprint(file) {
@@ -77,7 +68,7 @@ function caseFiles(dir = 'cases') {
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
     const p = `${dir}/${entry.name}`;
-    if (entry.isDirectory()) return caseFiles(p);
+    if (entry.isDirectory()) return entry.name==='target'?[]:caseFiles(p);
     return entry.isFile() && entry.name.endsWith('.case') ? [p] : [];
   });
 }
@@ -94,7 +85,9 @@ const receipt = {
   piece: process.argv[2] ?? null, verdict: 'failed', failed_step: null, reason: null,
   detail: null, cases: null, case_failures: null, product_starts: null, scenario_output: null, decisions: null,
   prepare_build_ms: null, target_existed: null, cleaned: null, edit_build_ms: null, edit_was_fresh: null,
-  hot_check_ms: null, hot_check_runs: null, stages: { format_ms: 'not_run', lint_ms: 'not_run', policy_ms: 'not_run', run_ms: 'not_run', decisions_ms: 'not_run', sizes_ms: 'not_run' },
+  hot_check_ms: null, hot_check_runs: null, hot_check_pass: null, hot_check_best_ms: null, hot_check_median_ms: null,
+  finished_at: null, version: null, revision: null, dirty: null,
+  stages: { format_ms: 'not_run', lint_ms: 'not_run', policy_ms: 'not_run', run_ms: 'not_run', decisions_ms: 'not_run', sizes_ms: 'not_run' },
   exe_bytes: null, release_prepare_ms: null, release_build_ms: null, release_was_fresh: null,
   release_exe_bytes: null, target_bytes: null, untouched_bytes: null, baseline_exe_bytes: null, baseline_target_bytes: null, target_growth_allowed: null, step_limits: null,
   frozen_cases: null,
@@ -225,15 +218,9 @@ function policy() {
     } else if (dependencies && line) fail('dependencies');
   }
   if (fs.existsSync('engine/build.rs')) fail('build_rs');
-  function scan(dir) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) scan(p);
-      else if (entry.isFile() && /#\[\s*(?:test|cfg\s*\(\s*test\s*\))\s*\]/.test(fs.readFileSync(p, 'utf8'))) fail('rust_tests');
-    }
-  }
-  scan('engine/src');
-  scan('engine/scenario');
+  const sources=inventory('.');
+  sourcePolicy('.',sources);
+  receipt.frozen_acceptance=frozenAcceptance('.',sources);
   const config = JSON.parse(fs.readFileSync('config/frames.json', 'utf8'));
   if (!config.frozen || typeof config.frozen !== 'object' || Array.isArray(config.frozen)) fail('frozen_list_missing');
   if (trial) Object.assign(config.frozen, receipt.trial.cases);
@@ -245,6 +232,16 @@ function policy() {
     if (config.frozen[p] !== fingerprint(p)) fail(`frozen_case_changed: ${p}`);
   }
   receipt.frozen_cases = files.size;
+}
+if (process.argv.length===3 && process.argv[2]==='--policy') {
+  try {
+    policy();
+    console.log(JSON.stringify({cases:receipt.frozen_cases, sources:receipt.frozen_acceptance}));
+    process.exit(0);
+  } catch (error) {
+    console.error(error.message);
+    process.exit(2);
+  }
 }
 const cargoPaths = ['--manifest-path', 'engine/Cargo.toml', '--target-dir', 'target'];
 const workArgs = ['build', ...cargoPaths, '--locked', '--offline', '--bins', '--message-format=json'];
@@ -289,7 +286,7 @@ try {
     if (receipt.edit_was_fresh) fail('no_edit_evidence');
   }, ms => { receipt.edit_build_ms = ms; });
   receipt.hot_check_runs = [];
-  let bestStages;
+  const passStages = [];
   for (let pass = 0; pass < 3; pass++) {
   hot = now();
   const t0 = hot;
@@ -316,14 +313,12 @@ try {
     sizeTree('target');
   }, ms => { receipt.stages.sizes_ms = ms; });
   receipt.hot_check_ms = elapsed(hot);
-  if (!bestStages || receipt.hot_check_ms < Math.min(...receipt.hot_check_runs))
-    bestStages = { ...receipt.stages };
+  passStages.push({ ...receipt.stages });
   receipt.hot_check_runs.push(receipt.hot_check_ms);
   hot = null;
   }
-  receipt.hot_check_ms = Math.min(...receipt.hot_check_runs);
-  receipt.stages = bestStages;
-  receipt.hot_check_pass = receipt.hot_check_runs.indexOf(receipt.hot_check_ms) + 1;
+  Object.assign(receipt, hotSummary(receipt.hot_check_runs));
+  receipt.stages = passStages[receipt.hot_check_pass - 1];
   step('release_prepare', () => command('cargo', releaseArgs, environment(true)), ms => { receipt.release_prepare_ms = ms; });
   step('release_build', () => {
     receipt.release_was_fresh = artifact(command('cargo', releaseArgs, environment(false)));
@@ -356,6 +351,31 @@ try {
   receipt.verdict = 'failed';
   receipt.next_action = 'fix';
 }
+// Best-effort receipt metadata: any failure leaves null and never changes the verdict.
+function stampMetadata() {
+  receipt.finished_at = new Date().toISOString();
+  try {
+    const { version } = JSON.parse(fs.readFileSync('plugins/zodchi/plugin.json', 'utf8'));
+    receipt.version = typeof version === 'string' ? version : null;
+  } catch {
+    receipt.version = null;
+  }
+  const git = args => spawnSync('git', args, { encoding: 'utf8', shell: false, windowsHide: true, timeout: 10000, maxBuffer: 32 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  try {
+    const head = git(['rev-parse', 'HEAD']);
+    const revision = head.status === 0 && !head.error ? head.stdout.trim() : '';
+    receipt.revision = /^[0-9a-f]{40}$/.test(revision) ? revision : null;
+  } catch {
+    receipt.revision = null;
+  }
+  try {
+    const status = git(['--no-optional-locks', 'status', '--porcelain']);
+    receipt.dirty = status.status === 0 && !status.error ? status.stdout.trim().length > 0 : null;
+  } catch {
+    receipt.dirty = null;
+  }
+}
+stampMetadata();
 try {
   fs.mkdirSync('target', { recursive: true });
   const line = JSON.stringify(receipt);

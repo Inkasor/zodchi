@@ -118,7 +118,10 @@ impl z3::Files for RealFiles {
     }
 
     fn read(&self, path: &str) -> Result<String, String> {
-        std::fs::read_to_string(disk_path(path)).map_err(|e| format!("{path}: {e}"))
+        std::fs::read_to_string(disk_path(path)).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => format!("{path}: not found"),
+            _ => format!("{path}: {e}"),
+        })
     }
 
     fn read_writer(&self, path: &str) -> Result<String, String> {

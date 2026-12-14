@@ -545,9 +545,10 @@ pub fn load(
     };
     match effort {
         Some(_) if decisions => return Err("a decisions role has no effort".into()),
+        Some("persistent") if provider == "codex" && kind == "text" => {}
         Some(effort) if EFFORTS.contains(&effort) => {}
         None if decisions => {}
-        _ => return Err("effort is one of none, low, medium, high, xhigh, max, ultra".into()),
+        _ => return Err("effort is one of none, low, medium, high, xhigh, max, ultra or persistent (Codex text)".into()),
     }
     let mut frames = Vec::new();
     if let Some((shared, theirs)) = &base {
@@ -638,92 +639,4 @@ pub fn load(
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_paid_for_a_text_role() {
-        let role = concat!(env!("CARGO_MANIFEST_DIR"), "/../roles/text.json");
-        let context = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let error = load(context, role, None, None, None, "codex", true).unwrap_err();
-        assert_eq!(error, "--paid is only for decisions roles");
-    }
-
-    #[test]
-    fn confines_ancillary_names() {
-        assert!(relative("frames/nested/a.md"));
-        let drive = format!("{}:{}a.md", 'C', '\\');
-        for name in ["", ".", "../a.md", "a/../../b", "/a.md", drive.as_str()] {
-            assert!(!relative(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn accepts_claude_aliases_and_full_ids() {
-        for model in [
-            "opus",
-            "sonnet",
-            "haiku",
-            "fable",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "claude-fable-5-2",
-            // A sample of the numeric form only.
-            "claude-haiku-5-1",
-        ] {
-            assert!(model_fits(model, "claude", "text"), "{model}");
-        }
-    }
-
-    #[test]
-    fn rejects_unrecognised_claude_ids() {
-        for model in [
-            "claude-opus-9-9",
-            "claude-opus",
-            "claude-haiku-",
-            "claude-haiku-5-",
-            "claude-haiku-x-1",
-            "claude-haiku-5--1",
-            "Claude-opus-5-5",
-        ] {
-            assert!(!model_fits(model, "claude", "text"), "{model}");
-            assert!(!model_fits(model, "codex", "text"), "{model}");
-        }
-        for model in ["gpt-5", ""] {
-            assert!(!model_fits(model, "claude", "text"), "{model}");
-        }
-    }
-
-    #[test]
-    fn keeps_provider_separation() {
-        for model in [
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "claude-fable-5-2",
-            "claude-haiku-5-1",
-            "opus",
-            "haiku",
-        ] {
-            assert!(!model_fits(model, "codex", "text"), "{model}");
-        }
-        assert!(model_fits("gpt-5", "codex", "text"));
-        for kind in ["image", "decisions"] {
-            assert!(!model_fits("claude-opus-5-5", "claude", kind), "{kind}");
-        }
-        assert!(!model_fits("claude-opus-5-5", "other", "text"));
-    }
-
-    #[test]
-    fn load_refuses_a_wrong_claude_id() {
-        let role = concat!(env!("CARGO_MANIFEST_DIR"), "/../roles/text.json");
-        let context = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let error = |model, provider| {
-            load(context, role, Some(model), None, None, provider, false).unwrap_err()
-        };
-        assert_eq!(error("claude-opus-5-5", "codex"), BAD_MODEL);
-        assert_eq!(error("claude-opus-9-9", "claude"), BAD_MODEL);
-    }
 }

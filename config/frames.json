@@ -1,7 +1,7 @@
 {
   "frames": {
     "hot_check_ms": 1000,
-    "edit_build_ms": 15000,
+    "edit_build_ms": 5000,
     "release_exe_bytes": 1572864,
     "target_bytes": 209715200
   },

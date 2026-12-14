@@ -287,8 +287,11 @@ fn alias_target(alias: &str) -> Option<(&'static str, &str)> {
 }
 
 fn resolve_pair<'a>(alias: &'a str, effort: &'a str) -> Option<[&'a str; 6]> {
+    // The legacy preset accepts aliases only. Keep its old limits except for Astra.
     let (provider, model) = alias_target(alias)?;
-    if !matches!(effort, "low" | "medium" | "high") {
+    if !matches!(effort, "low" | "medium" | "high")
+        && !(alias == "astra" && matches!(effort, "max" | "persistent"))
+    {
         return None;
     }
     Some(["--provider", provider, "--model", model, "--effort", effort])
@@ -311,6 +314,7 @@ fn workflow_pair<'a>(model: &'a str, effort: &'a str) -> Option<[&'a str; 6]> {
     let known = match effort {
         "low" | "medium" | "high" | "xhigh" | "max" => true,
         "none" | "ultra" => provider == "codex",
+        "persistent" => provider == "codex" && model == "gpt-6.3-astra",
         _ => false,
     };
     known.then_some(["--provider", provider, "--model", model, "--effort", effort])
@@ -1732,192 +1736,4 @@ pub fn checked_receipt(checked: &ProcessOutput) -> Result<String, String> {
         return Err(GATE_MISMATCH.to_owned());
     }
     Ok(format!("{header}\n{line}"))
-}
-
-#[cfg(test)]
-mod capabilities_tests {
-    use super::*;
-
-    #[test]
-    fn json_keeps_old_keys_and_adds_the_registry() {
-        let mut out = Vec::new();
-        capabilities_json(&mut out);
-        let text = String::from_utf8(out).unwrap();
-        let fields = receipt_fields(text.trim_end()).unwrap();
-        for key in [
-            "version",
-            "start",
-            "status",
-            "resume",
-            "requires",
-            "localCommit",
-            "wrapper",
-            "commands",
-            "internal",
-        ] {
-            assert!(fields.contains_key(key), "{key}");
-        }
-        let version = decoded(fields["version"]);
-        assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
-    }
-
-    #[test]
-    fn text_lists_every_command_and_internal_tool() {
-        let mut out = Vec::new();
-        capabilities_text(&mut out);
-        let text = String::from_utf8(out).unwrap();
-        let head = format!("zodchi {}\n", env!("CARGO_PKG_VERSION"));
-        assert!(text.starts_with(&head));
-        for cap in CAPS {
-            let line = format!("{}: {} - {}\n", cap.via, cap.args.join(" "), cap.about);
-            assert!(text.contains(&line), "{line}");
-        }
-        assert!(text.contains(&INTERNAL.join(", ")));
-    }
-
-    #[test]
-    fn separates_shipped_commands_from_internal_ones() {
-        assert_eq!(INTERNAL, ["start working", "status", "resume last"]);
-        for (name, via) in [
-            ("project check", "wrapper"),
-            ("project apply", "wrapper"),
-            ("project run", "wrapper"),
-            ("project staged", "wrapper"),
-            ("marketing", "wrapper"),
-            ("asset-match", "native"),
-            ("research", "native"),
-        ] {
-            let words: Vec<&str> = name.split(' ').collect();
-            let shipped = CAPS
-                .iter()
-                .any(|cap| cap.via == via && cap.args.starts_with(&words));
-            assert!(shipped, "{name}");
-            assert!(!INTERNAL.contains(&name), "{name}");
-        }
-        assert!(CAPS
-            .iter()
-            .any(|cap| cap.args == ["asset-match", "CHOSEN", "AVAILABLE"]));
-        let transfer = ["SAME_ARGS", "--resume", "UUID", "--commit"];
-        assert!(CAPS.iter().any(|cap| cap.args == transfer));
-        for cap in CAPS {
-            assert_ne!(cap.about, cap.args.join(" "));
-            if cap.args.contains(&"--commit") {
-                assert!(cap.args.windows(2).any(|pair| pair == ["--resume", "UUID"]));
-            }
-        }
-    }
-
-    #[test]
-    fn json_marks_legacy_keys_as_internal() {
-        let mut out = Vec::new();
-        capabilities_json(&mut out);
-        let text = String::from_utf8(out).unwrap();
-        let fields = receipt_fields(text.trim_end()).unwrap();
-        assert_eq!(fields["internalKeys"], r#"["start","status","resume"]"#);
-        for key in ["start", "status", "resume"] {
-            assert!(fields[key].starts_with('['), "{key}");
-        }
-    }
-
-    #[test]
-    fn registry_needs_no_json_escaping() {
-        let words = CAPS
-            .iter()
-            .flat_map(|cap| cap.args.iter().chain([&cap.about, &cap.via]));
-        for word in words.chain(INTERNAL) {
-            assert!(!word.contains(['"', '\\']), "{word}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod workflow_tests {
-    use super::*;
-
-    fn resolve(table: &str) -> Result<String, String> {
-        workflow_result(table, "default", "build", "plan")
-    }
-
-    fn row(model: &str, effort: &str) -> String {
-        format!("default build plan {model} {effort}\n")
-    }
-
-    fn flags(provider: &str, model: &str, effort: &str) -> Result<String, String> {
-        let text = format!("--provider {provider} --model {model} --effort {effort}");
-        Ok(text)
-    }
-
-    #[test]
-    fn resolves_full_ids_and_aliases() {
-        for (model, effort, provider, target) in [
-            ("gpt-7.1-codex", "max", "codex", "gpt-7.1-codex"),
-            ("gpt-7.1-codex", "none", "codex", "gpt-7.1-codex"),
-            ("gpt-7.1-codex", "ultra", "codex", "gpt-7.1-codex"),
-            ("claude-opus-5-5", "xhigh", "claude", "claude-opus-5-5"),
-            ("claude-sonnet-5-5", "max", "claude", "claude-sonnet-5-5"),
-            ("sol", "high", "codex", "gpt-6.2-sol"),
-            ("opus", "max", "claude", "opus"),
-        ] {
-            let expected = flags(provider, target, effort);
-            assert_eq!(resolve(&row(model, effort)), expected);
-        }
-        let longest = format!("gpt-{}", "a".repeat(60));
-        let expected = flags("codex", &longest, "low");
-        assert_eq!(resolve(&row(&longest, "low")), expected);
-    }
-
-    #[test]
-    fn prefers_the_process_row_over_shared() {
-        let shared = "default shared plan sol low\n";
-        assert_eq!(resolve(shared), flags("codex", "gpt-6.2-sol", "low"));
-        let both = format!("{shared}{}", row("opus", "high"));
-        assert_eq!(resolve(&both), flags("claude", "opus", "high"));
-    }
-
-    #[test]
-    fn keeps_the_error_for_missing_preset_or_role() {
-        let table = row("sol", "high");
-        let missing = Err("invalid workflow".to_owned());
-        for (preset, role) in [("other", "plan"), ("default", "write")] {
-            let result = workflow_result(&table, preset, "build", role);
-            assert_eq!(result, missing);
-        }
-    }
-
-    #[test]
-    fn reports_only_the_line_of_an_invalid_row() {
-        let long = format!("gpt-{}", "a".repeat(61));
-        for (model, effort) in [
-            ("sol", "persistent"),
-            ("claude-opus-5-5", "none"),
-            ("claude-opus-5-5", "ultra"),
-            (long.as_str(), "low"),
-            ("gpt-a/b", "low"),
-            ("gpt-\u{e9}", "low"),
-            ("gpt-", "low"),
-            ("claude-", "low"),
-            ("gemini-x", "low"),
-            ("sol extra", "low"),
-        ] {
-            let table = format!("\n{}", row(model, effort));
-            let expected = Err("invalid workflow: line 2".to_owned());
-            assert_eq!(resolve(&table), expected);
-        }
-        let web = "default build web sol low\n";
-        assert_eq!(resolve(web), Err("invalid workflow: line 1".to_owned()));
-        let twice = row("sol", "high").repeat(2);
-        assert_eq!(resolve(&twice), Err("invalid workflow: line 2".to_owned()));
-    }
-
-    #[test]
-    fn keeps_legacy_presets_frozen() {
-        let level = select_profile(DEFAULT_PROFILES, "working").unwrap();
-        let frozen = resolve_preset(&level, "plan").map(|flags| flags.join(" "));
-        let expected = "--provider codex --model gpt-6.2-sol --effort high";
-        assert_eq!(frozen.as_deref(), Some(expected));
-        for plan in ["sol_max", "gpt-7.1-codex_high"] {
-            let level = format!("p1_{plan}_sol_high_sol_high_sol_high");
-            assert_eq!(resolve_preset(&level, "plan"), None);
-        }
-    }
 }

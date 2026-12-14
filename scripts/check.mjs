@@ -1,3 +1,4 @@
+import {sourcePolicy} from './quality.mjs';
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -58,5 +59,7 @@ for (const f of tracked) {
 if (!deny.length) console.log("note: no private deny-list words to check; only generic patterns were checked");
 if (allowed.length) console.log(`note: ${allowed.length} word(s) allowed by .zodchi/allowed-words.txt in this fork`);
 
+try { sourcePolicy(ROOT,tracked.map(p=>path.relative(ROOT,p).replaceAll(path.sep,"/"))); }
+catch(error){ problems.push(error.message) }
 failIfProblems();
 console.log(`ok: ${tracked.length} files checked`);

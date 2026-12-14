@@ -1,6 +1,7 @@
 //! Entry point of the `z3-cases` binary. Runs the `.case` files from `<cases-dir>/base`
 //! against the `z3` library using fixture-driven fakes, then starts the built product
-//! for `--help` and for the cases marked `@real`.
+//! for `--help` and for the cases marked `@real`. With `--process`, also run
+//! each ordinary file scenario in its own project through the executable.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -1308,11 +1309,54 @@ fn port_child(shadow: bool) -> io::Result<u8> {
     Ok(1)
 }
 
+fn process_case(case: &Case, product: &Path, home: &Path) -> io::Result<Option<String>> {
+    let project = home.join("project space");
+    fs::create_dir(home)?;
+    fs::create_dir(&project)?;
+    for (name, text) in &case.files {
+        if name.is_empty()
+            || !Path::new(name)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let path = match name.as_str() {
+            "z3-cases.txt" => "config/cases.txt",
+            "z3-write.txt" => "config/write.txt",
+            "z3-gate.txt" => "config/gate.txt",
+            other => other,
+        };
+        let target = project.join(path);
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(target, text)?;
+    }
+    let mut command = Command::new(product);
+    command
+        .env_clear()
+        .current_dir(&project)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("Z3_GATEWAY", home.join("missing"))
+        .env("PATH", "");
+    if let Some(system) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system);
+    }
+    let output = command.args(&case.args).output()?;
+    Ok(case.compare(output.status.code(), &output.stdout, &output.stderr))
+}
+
 fn run() -> Result<u8, String> {
     let begin = Instant::now();
     let mut args = std::env::args_os().skip(1);
-    let (Some(dir), Some(product), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: z3-cases <cases-dir> <product-file>".to_owned());
+    let usage = "usage: z3-cases <cases-dir> <product-file> [--process]";
+    let (Some(dir), Some(product)) = (args.next(), args.next()) else {
+        return Err(usage.into());
+    };
+    let full = match (args.next(), args.next()) {
+        (None, None) => false,
+        (Some(flag), None) if flag == "--process" => true,
+        _ => return Err(usage.into()),
     };
     let product = std::path::absolute(&product).map_err(|e| e.to_string())?;
     let base = Path::new(&dir).join("base");
@@ -1365,6 +1409,23 @@ fn run() -> Result<u8, String> {
         let difference = real(case, &product, &root).unwrap_or_else(|e| Some(e.to_string()));
         let micros = began.elapsed().as_micros();
         failed += report("start", &case.id, micros, &difference);
+    }
+    if full {
+        for (i, case) in cases
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.id != "help" && c.files.iter().all(|(p, _)| !p.starts_with('@')))
+        {
+            let began = Instant::now();
+            let difference = match process_case(case, &product, &root.join(format!("cli-{i}"))) {
+                Ok(result) => {
+                    starts += 1;
+                    result
+                }
+                Err(e) => Some(e.to_string()),
+            };
+            failed += report("start", &case.id, began.elapsed().as_micros(), &difference);
+        }
     }
     fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
     println!(

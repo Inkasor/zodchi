@@ -4,9 +4,9 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 #[path = "codex.rs"]
-mod codex;
+pub(crate) mod codex;
 #[path = "decisions.rs"]
-mod decisions;
+pub(crate) mod decisions;
 #[path = "schema.rs"]
 mod schema;
 
@@ -32,7 +32,7 @@ fn claude(dir: &Path, request: &Value) -> crate::Res<Value> {
     envelope(&answer, &role["outputSchema"])
 }
 
-fn role_timeout(role: &Value) -> crate::Res<Duration> {
+pub(crate) fn role_timeout(role: &Value) -> crate::Res<Duration> {
     let minutes = match role.get("timeoutMin") {
         None => 30.0,
         Some(value) => value.as_f64().ok_or("role timeoutMin is not a number")?,
@@ -65,59 +65,4 @@ fn envelope(answer: &Value, schema: &Value) -> crate::Res<Value> {
         },
         "actualModels": [model]
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_claude_answer_to_common_envelope() {
-        let answer = json!({
-            "text": "OK",
-            "model": "sonnet",
-            "usage": { "input": 1, "output": 2, "cache_read": 3, "cache_write": null }
-        });
-        assert_eq!(
-            envelope(&answer, &Value::Null).unwrap(),
-            json!({
-                "result": { "text": "OK", "data": null },
-                "tokens": {
-                    "inputTokens": 1,
-                    "outputTokens": 2,
-                    "cachedInputTokens": 3,
-                    "cacheCreationInputTokens": null
-                },
-                "actualModels": ["sonnet"]
-            })
-        );
-    }
-
-    #[test]
-    fn converts_role_timeout_minutes_to_duration() {
-        let timeout = |minutes: Value| role_timeout(&json!({ "timeoutMin": minutes }));
-        assert_eq!(role_timeout(&json!({})).unwrap(), Duration::from_secs(1800));
-        assert_eq!(timeout(json!(0.5)).unwrap(), Duration::from_secs(30));
-        assert_eq!(timeout(json!(1.5)).unwrap(), Duration::from_secs(90));
-        assert_eq!(timeout(json!(1440)).unwrap(), Duration::from_secs(86400));
-        assert!(timeout(json!(1e-300)).unwrap() > Duration::ZERO);
-        for invalid in [
-            json!(0),
-            json!(-1),
-            json!(1440.5),
-            json!(1e300),
-            json!("5"),
-            Value::Null,
-        ] {
-            assert!(timeout(invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn claude_needs_an_explicit_true_flag() {
-        assert!(claude_enabled(&json!({ "claudeExperts": true })));
-        assert!(claude_enabled(&json!({ "claude": true })));
-        assert!(!claude_enabled(&json!({ "claude": "true" })));
-        assert!(!claude_enabled(&json!({})));
-    }
 }

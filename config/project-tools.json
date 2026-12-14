@@ -6,8 +6,7 @@
   "scripts/tool-slots.mjs"
  ],
  "tools": {
-  "analysis": "node",
-  "test": "node"
+  "analysis": "node"
  },
  "checks": [
   {
@@ -24,8 +23,7 @@
   },
   {
    "name": "test",
-   "slot": "test",
-   "argv": ["node", "--test", "scripts/test-tools.mjs"],
+   "argv": ["cargo", "run", "--manifest-path", "cases/acceptance/Cargo.toml", "--locked", "--offline", "--", "tools"],
    "timeoutMs": 300000
   }
  ]
