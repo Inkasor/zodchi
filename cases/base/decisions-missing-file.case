@@ -1,4 +1,0 @@
-args: decisions show absent
-exit: 2
-stdout:
-stderr: z3: absent: not found\n

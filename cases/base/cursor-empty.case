@@ -1,5 +1,0 @@
-args: cursor
-file: @expect=O
-exit: 0
-stdout: 0\n
-stderr:

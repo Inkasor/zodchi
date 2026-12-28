@@ -1,5 +1,0 @@
-args: plan working g 	
-file: @expect=
-exit: 2
-stdout:
-stderr: z3: plan: invalid path\n

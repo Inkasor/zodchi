@@ -1,0 +1,20 @@
+[package]
+name = "zodchi-provider-codex"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23"
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+zodchi-contract = { path = "../contract" }
+zodchi-disk = { path = "../disk" }
+zodchi-json = { path = "../json" }
+zodchi-proc = { path = "../proc" }

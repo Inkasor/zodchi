@@ -1,5 +1,0 @@
-args: latest
-file: @expect=O
-exit: 0
-stdout: No runs.\n
-stderr:

@@ -1,0 +1,16 @@
+[package]
+name = "zodchi-patch"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2 = "0.11"
+unicode-normalization = "0.1"

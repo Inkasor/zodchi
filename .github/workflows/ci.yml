@@ -2,118 +2,38 @@ name: Checks
 on:
   pull_request:
   push:
-    branches: [main, 'codex/**']
+    branches: [main]
     tags: ['v*.*.*']
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  windows:
-    name: test (windows-latest)
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 24
-      - name: Match release tag to package version
-        if: github.ref_type == 'tag'
-        shell: pwsh
-        run: |
-          $version = (Get-Content plugins/zodchi/plugin.json -Raw | ConvertFrom-Json).version
-          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$version") { throw 'Unexpected release tag' }
-      - name: Install Rust tools
-        run: rustup component add rustfmt clippy
-      - name: Verify and package
-        shell: pwsh
-        run: ./scripts/verify.ps1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: zodchi-windows-x64
-          path: dist/*
-          if-no-files-found: error
-  native:
+  test:
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, macos-15-intel]
+        os: [windows-latest, macos-latest, ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 24
-      - name: Install Rust tools
-        run: rustup component add rustfmt clippy
-      - name: Check source policy and prepare locked dependencies
+      - name: Install stable Rust with formatting and linting tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Verify tag against Community version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" community/Cargo.toml
+      - run: cargo +stable fetch --locked
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --offline --workspace --all-targets
+      - run: cargo +stable build --locked --offline --workspace --release
+      - name: Run standalone scenarios and offline demo
+        shell: bash
         run: |
-          set -euo pipefail
-          node scripts/check.mjs
-          node scripts/gate.mjs --policy
-          for project in engine gateway cases/acceptance; do
-            cargo fetch --manifest-path "$project/Cargo.toml" --locked
-            cargo fmt --manifest-path "$project/Cargo.toml" --all -- --check
-            cargo clippy --manifest-path "$project/Cargo.toml" --locked --offline --all-targets -- -D warnings
-          done
-      - name: Build natively without installation and exercise the local distribution
-        run: |
-          set -euo pipefail
-          cmd="$(CARGO_NET_OFFLINE=true bash scripts/build-local.sh)"
-          prefix="$(dirname "$(dirname "$cmd")")"
-          ZODCHI_E2E_PREFIX="$prefix" ZODCHI_E2E_PACKAGE="$prefix/lib/zodchi" \
-            cargo run --manifest-path cases/acceptance/Cargo.toml --locked --offline --quiet -- --extracted
-      - name: Exercise engine, gateway, and project scenarios
-        run: |
-          set -euo pipefail
-          cargo build --manifest-path engine/Cargo.toml --locked --offline --bin z3-cases
-          engine/target/debug/z3-cases cases engine/target/release/zodchi --process
-          cargo build --manifest-path gateway/Cargo.toml --locked --offline --bins --example offline-worker
-          cargo test --manifest-path gateway/Cargo.toml --locked --offline --tests
-          export ZODCHI_E2E_ENGINE="$PWD/engine/target/release/zodchi"
-          export ZODCHI_E2E_GATEWAY="$PWD/gateway/target/release/zodchi-gateway"
-          cargo run --manifest-path cases/acceptance/Cargo.toml --locked --offline --quiet -- --source
-      - name: Exercise the release package
-        run: bash scripts/package-unix.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: zodchi-${{ runner.os }}-${{ runner.arch }}
-          path: dist/*
-          if-no-files-found: error
-  publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [windows, native]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: zodchi-*
-          merge-multiple: true
-          path: dist
-      - name: Verify and publish release
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          file="zodchi-$version-windows-x64.zip"
-          trial="zodchi-$version-onboard.zip"
-          for asset in "$file" "$trial" "zodchi-$version-linux-x64.tar.gz" "zodchi-$version-macos-arm64.pkg" "zodchi-$version-macos-x64.pkg"; do
-            test -s "$asset"
-            sha256sum --check "$asset.sha256"
-          done
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Зодчий $version" \
-            --notes "Windows x64 · macOS Apple Silicon и Intel (PKG без подписи Apple) · Linux x64 · [Установка](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/docs/install.md)" \
-            zodchi-*
+          set -eu
+          ./target/release/zodchi-e2e-community
+          ./target/release/zodchi-community demo
+          ./target/release/zodchi-community models

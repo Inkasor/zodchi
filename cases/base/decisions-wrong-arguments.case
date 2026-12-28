@@ -1,4 +1,0 @@
-args: decisions show
-exit: 2
-stdout:
-stderr: z3: unknown argument\n

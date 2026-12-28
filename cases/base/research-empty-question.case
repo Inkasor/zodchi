@@ -1,5 +1,0 @@
-args: research web person working blank
-file: blank=
-exit: 2
-stdout:
-stderr: z3: blank: empty question\n

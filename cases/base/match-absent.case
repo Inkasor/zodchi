@@ -1,6 +1,0 @@
-args: asset-match chosen available
-file: chosen=inn aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n
-file: available=mill aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n
-exit: 1
-stdout: inn skip\n
-stderr:

@@ -1,4 +1,0 @@
-args: --version
-exit: 0
-stdout: zodchi 1.0.15\n
-stderr:
