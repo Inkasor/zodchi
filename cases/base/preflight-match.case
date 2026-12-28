@@ -1,5 +1,0 @@
-args: preflight abc
-file: @revision=abc
-exit: 0
-stdout: abc\n
-stderr:

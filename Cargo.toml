@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["community", "contract", "disk", "e2e-community", "json", "patch", "proc", "profile", "provider-claude", "provider-codex", "request-env"]
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+arithmetic_side_effects = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+debug = false
+opt-level = 1

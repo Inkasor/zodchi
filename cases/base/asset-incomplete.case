@@ -1,6 +1,0 @@
-args: asset-required list assets
-file: list=mill\ninn\n
-file: assets=inn aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n
-exit: 1
-stdout: inn ok\nmill skip\n
-stderr:

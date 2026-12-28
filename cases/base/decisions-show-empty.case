@@ -1,5 +1,0 @@
-args: decisions show reg
-file: reg=
-exit: 0
-stdout: No approved decisions.\n
-stderr:

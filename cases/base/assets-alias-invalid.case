@@ -1,5 +1,0 @@
-args: asset-duplicates assets
-file: assets=inn bad\n
-exit: 2
-stdout:
-stderr: z3: invalid manifest\n

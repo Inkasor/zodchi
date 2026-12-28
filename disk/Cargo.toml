@@ -1,0 +1,27 @@
+[package]
+name = "zodchi-disk"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# The workspace table forbids unsafe; only the sys modules of this crate may use it.
+[lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+arithmetic_side_effects = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+string_slice = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"

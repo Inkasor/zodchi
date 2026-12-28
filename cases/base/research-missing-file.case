@@ -1,4 +1,0 @@
-args: research both person working gone.txt
-exit: 2
-stdout:
-stderr: z3: gone.txt: not found\n

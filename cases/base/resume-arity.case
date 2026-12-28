@@ -1,4 +1,0 @@
-args: resume
-exit: 2
-stdout:
-stderr: z3: resume: expected <run>\n

@@ -1,3 +1,0 @@
-format-stdin	rustfmt	--emit	stdout	--edition	2021
-check	node	scripts/gate.mjs	trial
-writes

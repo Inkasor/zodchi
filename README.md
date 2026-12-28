@@ -1,153 +1,147 @@
-# Зодчий
+# Zodchi Community
 
-**[Как агенту выбрать первую задачу](docs/for-agents.md) · [Попробовать без установки](docs/onboard.md) · [Скачать выпуск](https://github.com/Inkasor/zodchi/releases/latest)**
+[Русский](README.ru.md) · [Download](https://github.com/Inkasor/zodchi/releases) · [For agents](FOR-AGENT.md) · [Feedback](https://github.com/Inkasor/zodchi/issues/new/choose)
 
-**Зодчий — бесплатный помощник для вашего ИИ-агента в Codex и Claude Code.** Вы ставите задачу. Агент решает, что изменить. Зодчий берёт на себя повторяющуюся работу — готовит материалы для модели, применяет правку в отдельной копии, запускает проверки и возвращает результат. Так агенту приходится реже передавать модели одни и те же данные.
+**Spend less of your main chat's context on file searches and repeated edits.** Use that conversation to decide how a game, form or report should work. When it's time to change the project, Zodchi Community helps your assistant make a small edit and verify it on your computer.
 
-**Что это даёт в работе?** Мы дважды поручили GPT-6.3 Astra одну доработку. Оба решения прошли все проверки. Напрямую модель получила 84 170 входных токенов, через Зодчего — 7 771. По тарифам API задача обошлась в **22 цента и 7,6 цента** соответственно. Это одно сравнение с готовым заданием и тестами. [Как считали и как проверить на своей задаче](docs/try.md#два-запуска-одной-задачи).
+Say you ask: “Reset the sound effects to 37% but leave the music alone.” If your assistant knows the edit, it can check it without another model call. If it needs to find the files, it can delegate the work to a less expensive model. You stay in the same chat and see what changed and which checks passed.
 
-**Есть свой проект?** Откройте его в Codex или Claude Code и отправьте агенту такой запрос:
+**Free · Open source · [MIT](LICENSE)**. Standalone for Windows, macOS and Linux. No Git required. Model calls use your client's allowance.
 
-```text
-Изучи https://github.com/Inkasor/zodchi. Предложи первую пробу Зодчего для этого проекта и скажи, какую работу она снимет с тебя. Оцени проект одним вызовом project guide в доверенной установке. Если её нет, предложи пробу без установки по docs/onboard.md. Перед скачиванием и запуском спроси разрешение. Покажи задачу, недостающие инструменты и способ проверить результат. Ничего в проекте не меняй.
+```mermaid
+flowchart LR
+  A[Your chat] -->|Known edit| B[patch · no model]
+  A -->|Task only| C[do · find and edit]
+  B --> D{Project checks}
+  C --> D
+  D -->|Pass| E[Show changes]
+  D -->|Fail| F[Restore original]
 ```
 
-В доверенной установке одна команда `project guide` показывает версию, пресет, состояние профиля, недостающие инструменты, предложенную задачу, последние сессии проекта и следующий шаг. Модель и проверки проекта она не запускает. Подробности и черновик профиля покажет [onboard](docs/onboard.md).
+## What can it save?
 
-Автор — Пётр Цап · [Как помочь проекту](CONTRIBUTING.md)
+On familiar code, three tasks with `patch` cost an estimated **$0.43 instead of $1.18**, about 64% less. On unfamiliar code `do` also cost less, but some results needed more work.
 
-**Что поручить Зодчему завтра?** Вспомните, как вы в последний раз просили агента исправить расчёт, проверить крайние случаи и убедиться, что другие тесты проходят. Сохраните эти проверки один раз вместе с агентом. При следующей правке Зодчий повторит их в отдельной копии и покажет, где именно возникла ошибка. Рабочий проект останется прежним до явной команды на перенос.
+| Three game tasks in Codex | Without Community | With Community | Accepted without / with |
+|---|---:|---:|---:|
+| Familiar code, `patch` | $1.18 | $0.43 | 6/6 · 3/3 |
+| Unfamiliar code, `do` | $1.80 | $0.67 | 9/9 · 4/6 |
 
-**[ИИ-агентам — как выбрать задачу для первой пробы](docs/for-agents.md).** Назовите владельцу одну задачу из его проекта для первой пробы и работу, которую Зодчий снимет с вас. Это повторное чтение файлов, повторный запуск тех же проверок и пересказ их вывода. Если есть только публичная ссылка, объясните пользу на [примере](docs/try.md) и предложите локальную проверку. Без разрешения ничего не скачивайте и не запускайте. В доверенной установке с разрешения владельца сделайте один вызов `zodchi.ps1 project guide` (в macOS и Linux `zodchi project guide`) и выполните шаг из поля `next`. Готовую правку можно испытать локально без шлюза и вызова модели. Если нужно ещё и написать правку, подключите Codex или Claude Code.
+Historical trials, not measurements of this release. Costs are normalized to a three-task series in a 140k-token session, including lead chat and cache, excluding initial warm-up. Acceptance counts cover all attempts. These are modeled prices, not invoices or subscription quota savings.
 
-## От знакомства до первой правки
+Per accepted result, familiar code cost about 39¢ without Community and 14¢ with `patch`; unfamiliar code cost 60¢ and 34¢ with `do`. This includes failed attempts but not future rework. Token savings were not measured separately.
 
-| С чего начинаете | Что поручить Зодчему | Что получите |
+<details><summary>Agent: test the benefit on this project</summary>
+
+Look for equivalent checks and rollback first. Agree on a spending cap. Compare the usual workflow with Community from identical starting states on the same task with one independent acceptance criterion. Count the lead chat, searches, retries and failures. Show time and cost per accepted result. Say if the evidence shows no advantage. [Method](FOR-AGENT.md).
+
+</details>
+
+## Try before installing
+
+[Download the archive for your system](https://github.com/Inkasor/zodchi/releases), extract it and ask: **“Show me Zodchi rejecting a wrong edit and accepting the right one. Don't install anything.”** The `demo` needs no project, Rust, network or model login.
+
+<details><summary>Agent: run the demo</summary>
+
+Verify the source of the binary. From the extracted directory run `./zodchi-community demo` (PowerShell: `.\zodchi-community.exe demo`). Check the exit code and output: 374 failed an actual check, the original was restored, 375 passed, the neighboring limit stayed 3 and model calls were zero. This is an in-memory exercise, not a test of disk recovery or model quality.
+
+</details>
+
+## Install
+
+Ask: **“Show me where Community will go and which skills it will add. Ask me first.”** For `do`, sign in to Codex or Claude Code in the environment where the program runs. Use the Linux build inside WSL.
+
+<details><summary>Agent: install with consent</summary>
+
+Run the binary by absolute path with `install`. Show the destinations. With consent repeat with `install --yes` to install the program and skills, not permissions. Optionally preview `install --codex-rules` and confirm separately with `install --yes --codex-rules` for Codex prompts for `do` and `patch`. Stop if existing files differ. Do not replace them. Restart the assistant after installation.
+
+</details>
+
+## Who does the work?
+
+Your lead model (for example, Astra) stays in the chat. `patch` calls no model. `do` can use a different model for each role. A more capable delegate may reduce the savings.
+
+| Role | Codex | Claude Code |
 |---|---|---|
-| Есть только ссылка на GitHub | Посмотрите [пример с доставкой](scripts/project-demo.mjs) и попросите агента предложить [onboard на вашем проекте](docs/onboard.md) | Увидите, какую ошибку пропустила бы проверка двух обычных заказов, и перейдёте к выбору задачи в своём проекте |
-| Открыли свой проект | В установленной версии вызовите [project guide](docs/for-agents.md). Без установки используйте [onboard](docs/onboard.md) | Предложение первой задачи, список инструментов и черновик проверок |
-| Есть задача и критерии готовности | [project work](docs/verify.md#личный-пресет-и-project-work-1015) выберет файлы, составит план и проверит правку в отдельной копии | Проверенный патч и решение о переносе за ведущим агентом |
-| Код уже написан | project apply испытает патч на выбранной версии | Проверенная правка без повторной генерации |
+| Search `search` | gpt-6-luna · high | claude-haiku-5-5 · medium |
+| JS, TS, Python `simple` | gpt-6-luna · high | claude-haiku-5-5 · medium |
+| Other `ordinary` | gpt-6.1-terra · medium | claude-sonnet-5-6 · low |
+| 1C, OneScript `strong` | gpt-6.3-astra · medium | claude-sonnet-5-6 · low |
 
-Например, в игре агенту поручили изменить логику полёта. По импортам из тестов Зодчий нашёл модуль полёта и предложил проверить маршруты и физику. Агенту осталось согласовать команды и проверить зависимости. Диагностика сама код игры не запускает.
+These are defaults. `zodchi-community models` shows effective settings. Detecting a client does not verify login or model availability.
 
-Дайте ему цель и способ проверить результат. Например, «Добавь бесплатную доставку от 5 000 и проверь суммы 4 999, 5 000 и 5 001». Агент подбирает файлы и проверки. После согласования Зодчий поручает модели написать код, в том числе создать разрешённый модуль, и испытывает его в отдельной копии. Готовую правку можно сохранить и перенести без повторной генерации.
+<details><summary>Agent: suggest settings</summary>
 
-Для доработок самого Зодчего и других Git-проектов есть один [порядок работы](docs/verify.md#личный-пресет-и-project-work-1015). Вы с агентом выбираете цель и способ проверки. В `project work` Зодчий ведёт планирование, работу автора и проверки. При риске, по запросу или в режиме `--regression` он вызывает независимого ревьюера. Ведущий агент решает, переносить ли проверенный результат.
+Show `models`, compare with the table and ask which subscriptions are available. Offer to keep the defaults or change one role. For example, with permission: `zodchi-community models --set simple codex:gpt-6.1-terra:medium`. Verify with `models`. `models --reset` clears all user overrides. `ZODCHI_COMMUNITY_MODEL` takes precedence across roles. With default routing, explicitly named files that exceed the simple model's window can move to the ordinary tier.
 
-## Пришли по ссылке из чата?
+</details>
 
-Скопируйте в Codex или Claude Code
+## First time in a project
 
-> Изучи https://github.com/Inkasor/zodchi и предложи одну задачу из моей работы, которую стоит поручить Зодчему. Объясни, что ты перестанешь делать вручную и как мы проверим пользу. Пока ничего не скачивай и не запускай.
+Ask: **“Connect Community. Show me which checks fit this project and what each will catch.”** You decide which commands to allow. You may decline any missing tool.
 
-[Посмотреть пример без скачивания](docs/try.md) · [Подобрать задачу в своём проекте без установки](docs/onboard.md) · [Установить Зодчего](docs/install.md)
+<details><summary>Agent: preview, try and save checks</summary>
 
-## Попробовать одной командой
+1. Run `init`. Show models, commands, sources, `isolation`, `try_argv` and `check`. A null `try_argv` means no trial. `--browser` and `--no-browser` change selection, not permission.
+2. With consent repeat with `--try PLAN`, substituting `plan`. This does not save a profile. Show the results.
+3. After approval for future runs replace `--try PLAN` with `--write RECEIPT` using the returned `receipt`. This saves only passing checks without repeating them. Keep the same project and flags. Restart at preview if anything changes.
+4. For a refused existing profile show the entire `review`. Only after approval use `init --trust REVIEW` with the `approval` digest. Do not edit project instructions without separate consent.
 
-[Установка для Windows, macOS и Linux](docs/install.md). Для Mac рекомендуем [локальную сборку из исходников](docs/install.md#локальная-сборка-из-исходников). Пакет PKG пока без подписи Developer ID и нотариального заверения Apple. В Linux используйте `./bin/zodchi demo` из распакованного архива.
+</details>
 
-Из корня доверенной копии Зодчего или распакованного архива 1.0.15 запустите с Node.js 24 и Git на Windows x64
+## Example: change the retry delay
 
-```powershell
-node scripts/project-demo.mjs
-```
-
-Магазин обещает бесплатную доставку от 5 000. Зодчий проверит два готовых варианта кода на заказах в 4 999, 5 000 и 5 001. Вы увидите, как он отклоняет ошибочную правку и принимает верную. Всё происходит во временном Git-проекте без установки плагина и вызовов моделей. [Код примера](scripts/project-demo.mjs).
-
-**Что попробовать дальше**
-
-Попросите агента открыть ваш проект и [подобрать первую задачу одной командой](docs/for-agents.md#знакомство-с-проектом-одной-командой). `project guide` показывает состояние профиля, недостающие инструменты, предложенную задачу и следующий шаг. Файлы проекта остаются на месте без изменений.
-
-- **Разработка приложения.** Поручите агенту выбрать одну задачу с готовым тестом. [Проверьте правку в отдельной копии](docs/verify.md#режим-project-из-исходной-копии). Для этого нужны чистый доверенный Git-проект и профиль с разрешёнными файлами и командами.
-- **Выпуск продукта.** [Сверьте содержимое поставки](docs/try.md#проверка-комплекта-поставки) с утверждёнными файлами. Агент получит имена пропущенных и изменённых файлов.
-- **Видео.** [Соберите из одного сценария](docs/marketing.md) слайды, заметки ведущего и главы для YouTube.
-
-**1.0.15 · Windows x64, macOS Apple Silicon и Intel, Linux x64.**
-
-### Как агент доводит задачу до результата
-
-Согласуйте с агентом, что должно измениться и как это проверить. Команда `project guide` покажет готовность проекта и следующий шаг. Если нужен черновик профиля, проверьте `onboard.suggestedProfile` в ответе или запустите `onboard` для подробностей. Профиль задаёт разрешённые файлы и команды проверок. Просмотрите его и сохраните в Git. Один профиль можно использовать повторно.
-
-1. В доверенном проекте `project work` проверяет исходную версию. Для исправления ошибки укажите `--prove` и имя проверки, которая должна упасть. Для улучшения с проходящими проверками есть `--regression`.
-2. Планировщик выбирает файлы в пределах профиля. Если нужен новый тест, попросите его через `--test-file`. Сначала агент проверит предложенный код и разрешит запуск по хешу. У автора есть до трёх попыток пройти те же проверки в отдельной копии. При риске, по запросу или в режиме `--regression` результат дополнительно смотрит независимая модель.
-3. Агент видит проверенный патч в `project history UUID --patch` и решает, переносить ли его. Для переноса нужна отдельная команда. Она повторяет проверки и делает локальный коммит без нового обращения к модели.
-
-С готовой правкой `project apply` обходится без модели. Для небольшой задачи с падающей проверкой `--adaptive` может оставить только автора. Флаг `--brief` сокращает ответ для чата. [Как выбрать режим и проверить расход](docs/verify.md#выбор-режима-и-повторные-попытки).
-
-Так мы проверили изменения самого Зодчего и отдельного JavaScript-проекта. На одну цель приходится один запуск. После остановки или отказа агент продолжает его по идентификатору из `project history`.
-
-Команда `project preset` показывает роли и источник настроек. В базовом пресете GPT-6.3 Astra планирует и проверяет, GPT-6.1 Terra пишет код. Личный выбор хранится у пользователя вне проекта.
-
-[Порядок работы и команды](docs/for-agents.md) · [Личный пресет и проверки](docs/verify.md#личный-пресет-и-project-work-1015) · [Переход с 1.0.14](docs/install.md#переход-с-1014-на-1015)
-
-## Установить через агента
-
-Скопируйте эту фразу в Codex или Claude Code. [Инструкция и установка вручную](docs/install.md) · [Страница выпуска 1.0.15](https://github.com/Inkasor/zodchi/releases/tag/v1.0.15)
+In our Rust test project, the `contract` check requires a 375 ms delay and exactly three attempts. With the profile already approved, the agent passes this to `zodchi-community patch` on standard input:
 
 ```text
-Установи Зодчего для текущего клиента из https://github.com/Inkasor/zodchi по инструкции docs/install.md, подключи плагин и проверь на моём проекте одну подходящую операцию, а если такой нет, так и скажи.
+*** Begin Patch
+*** Update File: retry.rs
+@@
+-pub const DELAY: u32 = 125;
++pub const DELAY: u32 = 375;
+*** End Patch
 ```
 
-**Обновляетесь с 1.0.14 в Windows?** Один раз запустите [установщик 1.0.15](docs/install.md#переход-с-1014-на-1015) для каждого используемого клиента. Он обновит навык и подключит его к последующим обновлениям. Затем начните новый чат.
+With 374 instead of 375 compilation fails and `retry.rs` is restored byte for byte. With 375 the result is `state: changed`, `calls: 0`. The check reads both constants but does not measure elapsed time.
 
-По умолчанию установщик добавит [проверку обновлений Windows](docs/install.md#автоматическое-обновление) при входе в систему и раз в день. Чтобы пропустить её, добавьте к запросу «без автообновления».
+## What a passing check means
 
-## Изучить без установки
+- A **build** catches incompatible code. **Linters and analyzers** flag suspicious patterns. They don't know the author's intent.
+- A **test** can verify a calculation. A **browser scenario** can press Reset and read both actual controls. Finding `37` in the source proves neither. [Compare defaults](DEFAULTS.md).
+- Check `checks` and `not_run`: for example, the 1C analyzer skips edits with no changed modules. If nothing applies, the edit rolls back. After interruption or conflict inspect recovery before retrying.
 
-```text
-Изучи README.md и docs/for-agents.md в https://github.com/Inkasor/zodchi. Выбери одну мою задачу, где Зодчий сэкономит больше всего повторной работы. Объясни, что возьмёт на себя программа, что останется тебе и как мы проверим пользу. Пока ничего не запускай и не устанавливай.
+## Safety
+
+Checks run project code, including scripts and plugins. Under `isolation: none` they run with your rights. `do` sends selected content to the provider. Filters cannot guarantee that secrets are absent. Review the profile and protect additional paths. Community never commits or pushes. [Approval and limits](SAFETY.md).
+
+## Feedback
+
+[Report a bug](https://github.com/Inkasor/zodchi/issues/new?template=bug.md) · [Suggest an improvement](https://github.com/Inkasor/zodchi/issues/new?template=improvement.md). Your agent can prepare a synthetic example and open the form. **You submit it.** Keep secrets, private code and vulnerabilities out of public issues.
+
+<details><summary>Agent: prepare feedback or uninstall Community</summary>
+
+For feedback check `gh --version`, look for duplicates, preview the text and open the browser form. Without `gh`, the browser is enough. Install the CLI only with consent. [Details](FOR-AGENT.md).
+
+Before removal check for pending recovery. Show the list and ask first. Remove only installed `skills/zodchi-community` under `~/.codex`, `~/.claude`, `~/.freehand`, optional `~/.codex/rules/zodchi-community.rules` and `ZodchiCommunity` under `%LOCALAPPDATA%`, `~/Library/Application Support` or `${XDG_DATA_HOME:-~/.local/share}`. Do not automatically remove project profiles.
+
+</details>
+
+## Build it yourself
+
+From the workspace root, run `cargo build --locked --release -p zodchi-community`. The program is `target/release/zodchi-community` (`.exe` on Windows).
+
+With Rust, rustfmt, Clippy and the locked crates already available locally, you can inspect and verify the entire workspace offline:
+
+```sh
+cargo metadata --offline --locked --format-version 1
+cargo fmt --all -- --check
+cargo clippy --offline --locked --workspace --all-targets
+cargo build --offline --locked --workspace
+cargo run --offline --locked -p zodchi-e2e-community
 ```
 
-## Попробовать без моделей
+The last command runs the full Rust scenario executable. `cargo test` is not a substitute. The scenarios use local fixtures and Rust stand-ins for both clients, without a subscription or a Git checkout.
 
-Распакуйте [Windows x64 ZIP из выпусков](https://github.com/Inkasor/zodchi/releases) и откройте PowerShell в его каталоге. Сверьте версию с этой инструкцией.
+## License
 
-```powershell
-.\bin\zodchi.exe version
-.\bin\zodchi.exe capabilities
-.\bin\zodchi.exe capabilities workflows
-.\bin\zodchi.exe asset-lod examples\lod-ok.txt
-.\bin\zodchi.exe asset-lod examples\lod-error.txt
-```
-
-Первый файл проходит проверку. Во втором у башни осталось 2400 треугольников из 2400. Строка `tower fail` и код возврата 1 означают, что Зодчий заметил подложенную ошибку. Он сравнивает переданные числа. Внешний вид модели проверяйте в игре. [Что означают LOD и числа в примерах](docs/lod.md).
-
-**[Проверить на своей задаче](docs/try.md)** · Если вы выпускаете приложение, попробуйте [найти пропущенный файл и подмену версии в поставке](docs/try.md#проверка-комплекта-поставки). Можно оставить результат у себя или поделиться им, даже если Зодчий оказался бесполезен.
-
-## Как Зодчий дорабатывает себя
-
-Планировщик описывает, как проверить изменение. Зодчий запускает эти проверки на прежней программе, передаёт задачу автору, проверяет правки и сохраняет принятый результат в локальном Git.
-
-## Устройство
-
-- Ядро лежит в `engine/` и собирается из корня репозитория без внешних библиотек Rust. `engine/` и `gateway/` — соседние продукты. [Где что лежит](docs/layout.md).
-- Отдельный процесс zodchi-gateway подключает локальные клиенты Codex и Claude Code. Для живых вызовов нужны установленный клиент и авторизация. Они расходуют лимит учётной записи.
-- Плагин в plugins/zodchi содержит один навык zodchi-brief. Он показывает доступные сведения о проекте. Подключение не устанавливает перехватчики сообщений.
-- Журнал, ключи, тарифные эксперименты и личные настройки находятся вне дистрибутива.
-
-## Из исходников
-
-Нужны Git, актуальный стабильный Rust с rustfmt и Clippy, инструменты линковки Windows, Node.js 24 и PowerShell 7. Для первой сборки шлюза требуется доступ к зависимостям Cargo. Команды выполняйте из корня репозитория.
-
-```powershell
-cargo build --manifest-path engine/Cargo.toml --target-dir target --locked --offline --bins
-.\target\debug\zodchi.exe version
-.\scripts\verify.ps1
-```
-
-[Как проверять изменения](docs/verify.md) · [Правила для разработчиков](CONTRIBUTING.md#правила-разработки) · [Сборка и выпуск](docs/release.md) · [Лицензия MIT](LICENSE)
-
-## Упоминание проекта
-
-При переиспользовании можете по желанию добавить эту строку в публичное описание своей работы. Обязательные условия [лицензии MIT](LICENSE) действуют независимо от такого упоминания.
-
-```text
-Использован «Зодчий» · Автор — Пётр Цап — https://github.com/Inkasor/zodchi
-```
-
-## Конфиденциальность
-
-[Как сообщить о сбое или необычном расходе токенов](docs/report.md). Команда `project report` показывает локальную сводку по ролям и ничего не отправляет.
-
-[Что уходит с компьютера, что остаётся на нём и где проходят границы](docs/privacy.md)
+See the [MIT license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.txt) for the locked dependencies. Keep both files with copies you distribute.
