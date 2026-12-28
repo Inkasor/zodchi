@@ -91,6 +91,11 @@ unsafe extern "C" {
         to: *const c_char,
         flags: u32,
     ) -> c_int;
+    // On Intel macOS both ends of the directory stream must use the 64-bit inode ABI.
+    #[cfg_attr(
+        all(target_os = "macos", target_arch = "x86_64"),
+        link_name = "fdopendir$INODE64"
+    )]
     fn fdopendir(fd: c_int) -> *mut c_void;
     #[cfg_attr(
         all(target_os = "macos", target_arch = "x86_64"),
