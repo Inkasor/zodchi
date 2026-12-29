@@ -310,7 +310,11 @@ fn send(body: &str) {
     std::io::stdout().flush().unwrap();
 }
 fn main() {
-    if let Some(arg) = std::env::args().nth(1) { trace(&arg); return; }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        for arg in args { trace(&arg); }
+        return;
+    }
     assert!(read("initialize").contains(r#""id":1"#));
     send(r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"diagnosticProvider":{}}}}"#);
     read("initialized");
@@ -420,6 +424,36 @@ fn rust_checks(failures: bool) {
                 assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");
                 assert_eq!(ran, ["before", "rust", "after"]);
                 assert_eq!(trace, "before\nfirst.rs\nsecond file.rs\nafter\n");
+                fs::remove_file(root.join("trace")).unwrap();
+                files.push(changed("src/third.rs", "edited"));
+                files.push(changed("src-other/sibling.rs", "edited"));
+                files.push(changed("second file.rs", &second));
+                let scoped = profile(&[
+                    check("base", &["rust-analyzer", "base"], 60_000, &[]),
+                    r#"{"name":"unrelated","argv":["zodchi-no-such-program"],"timeoutMs":60000,"paths":["docs"]}"#.to_owned(),
+                    r#"{"name":"matched","argv":["rust-analyzer","literal before","{changed}","literal after"],"timeoutMs":60000,"paths":["src","second file.rs","first.rs"],"needs":["base"]}"#.to_owned(),
+                    check("last", &["rust-analyzer", "last"], 60_000, &["matched"]),
+                ]);
+                let edit = Edit {
+                    files: &files,
+                    world: &mut world,
+                };
+                ran.clear();
+                let outcome = edited(
+                    &scoped,
+                    root,
+                    &Isolation::Host,
+                    dirs,
+                    &cancel,
+                    &mut ran,
+                    Some(edit),
+                );
+                assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");
+                assert_eq!(ran, ["base", "matched", "last"]);
+                assert_eq!(
+                    fs::read_to_string(root.join("trace")).unwrap(),
+                    "base\nliteral before\nfirst.rs\nsecond file.rs\nsrc/third.rs\nliteral after\nlast\n"
+                );
             }
             "idle" | "none" => {
                 assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");

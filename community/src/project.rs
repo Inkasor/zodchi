@@ -2,7 +2,7 @@
 
 use crate::ask::{self, Prepared, Refusal};
 use crate::command::SEARCH;
-use crate::definitions::Definitions;
+use crate::definitions::{sensitive, Definitions, Denials};
 use crate::{find, look, sift, split};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use zodchi_disk::{Entry, Fault, Kind, Root};
-use zodchi_patch::{closed, Digest, RelPath};
+use zodchi_patch::{Digest, RelPath};
 use zodchi_profile::Profile;
 
 const PROFILES: &str = ".zodchi/profiles";
@@ -25,6 +25,7 @@ const CREATE: &str = "run init and do what its answer says; when nothing can be 
 /// Names whose paths are never shown, wherever they stand.
 const OWN: [&str; 3] = [".git", ".zodchi", RULES];
 const DROP: &str = "remove this name from --files";
+const RETRY_PATCH: &str = "correct the target or omit it and send the whole patch again";
 /// Why a file that defines the checks is not edited.
 const DEFINES: &str =
     "the file defines the checks, and the lead changes it itself with the consent of the user";
@@ -75,8 +76,8 @@ pub enum Calls {
 pub struct Project {
     root: Root,
     profiles: Vec<Member>,
-    protected: BTreeSet<String>,
-    tests: BTreeSet<String>,
+    protected: Denials,
+    tests: Denials,
     pub(crate) definitions: Definitions,
     walks: AtomicUsize,
     reads: AtomicUsize,
@@ -284,12 +285,17 @@ fn load(root: Root, entries: Vec<Entry>) -> Result<Project, Refusal> {
     }
     profiles.sort_by(|a, b| a.profile.name().cmp(b.profile.name()));
     let mut protected = protected(&root)?;
-    protected.insert(zodchi_profile::POLICY_FILE.to_owned());
+    let policy = RelPath::parse(zodchi_profile::POLICY_FILE)
+        .map_err(|error| Refusal::new(zodchi_profile::POLICY_FILE, &error.reason, &error.next))?;
+    protected.insert(&policy);
     let definitions = Definitions::collect(&root, profiles.iter().map(|member| &member.profile))?;
-    let tests = profiles
+    let mut tests = Denials::default();
+    for test in profiles
         .iter()
-        .flat_map(|member| member.profile.required().iter());
-    let tests = tests.map(|test| test.path.key().to_owned()).collect();
+        .flat_map(|member| member.profile.required().iter())
+    {
+        tests.insert(&test.path);
+    }
     Ok(Project {
         root,
         profiles,
@@ -301,30 +307,38 @@ fn load(root: Root, entries: Vec<Entry>) -> Result<Project, Refusal> {
     })
 }
 
-/// The keys of the paths that the project rules protect.
-fn protected(root: &Root) -> Result<BTreeSet<String>, Refusal> {
+/// The paths that the project rules protect.
+fn protected(root: &Root) -> Result<Denials, Refusal> {
     let broken = |reason: &str| {
         let next = "fix zodchi.rules.json: \"protected\" is a list of relative paths";
         Refusal::new(RULES, reason, next)
     };
     let bytes = match read(root, Path::new(RULES)) {
         Ok(bytes) => bytes,
-        Err(fault) if fault.kind == Kind::Missing => return Ok(BTreeSet::new()),
+        Err(fault) if fault.kind == Kind::Missing => return Ok(Denials::default()),
         Err(fault) => return Err(broken(&fault.reason)),
     };
     let text = String::from_utf8(bytes).map_err(|_| broken("the file is not UTF-8"))?;
     let value = zodchi_json::parse(&text, TEXT).map_err(|error| broken(&error.to_string()))?;
     let node = zodchi_json::Node::root(&value);
     if !node.has("protected") {
-        return Ok(BTreeSet::new());
+        return Ok(Denials::default());
     }
     let paths = node.key("protected").strings(|_| true);
     let paths = paths.map_err(|error| broken(&error.to_string()))?;
-    let key = |raw: &String| match RelPath::parse(raw) {
-        Ok(path) => Ok(path.key().to_owned()),
-        Err(error) => Err(broken(&error.reason)),
-    };
-    paths.iter().map(key).collect()
+    let mut denied = Denials::default();
+    for raw in &paths {
+        let path = RelPath::parse(raw).map_err(|error| broken(&error.reason))?;
+        // Verify existing components by handle, without reading protected content.
+        #[cfg(windows)]
+        match root.stat(Path::new(path.as_str())) {
+            Ok(_) => {}
+            Err(fault) if fault.kind == Kind::Missing => {}
+            Err(fault) => return Err(broken(&fault.reason)),
+        }
+        denied.insert(&path);
+    }
+    Ok(denied)
 }
 
 /// The visible files of one profile with their texts, by the paths as the profile writes them.
@@ -542,7 +556,7 @@ impl Project {
         let mut named: Vec<(&str, String)> = Vec::new();
         for &path in paths {
             if named.iter().all(|(name, _)| *name != path) {
-                named.push((path, self.read_named(path)?));
+                named.push((path, self.read_named(path, Access::Delegate)?));
             }
         }
         let chosen = named.iter().find_map(|&(first, _)| {
@@ -587,9 +601,30 @@ impl Project {
         Ok((&member.profile, prepared))
     }
 
-    /// The text of a file named in `--files`, or why that name is refused.
-    fn read_named(&self, path: &str) -> Result<String, Refusal> {
-        let no = |reason: &str| Refusal::new(path, reason, DROP);
+    /// Only absence permits splitting a possible filename. Leave blocked names and
+    /// disk faults to read_named, without trying the individual words instead.
+    pub(crate) fn legacy_list(&self, value: &str) -> bool {
+        let Ok(path) = RelPath::parse(value) else {
+            // Control whitespace and a leading ./ on a later name are list syntax.
+            return value.contains(['\t', '\n', '\r'])
+                || value
+                    .split_whitespace()
+                    .skip(1)
+                    .any(|s| s.starts_with("./"));
+        };
+        if path.as_str() != value || !self.visible(&path) {
+            return false;
+        }
+        matches!(self.root.pin(Path::new(value)), Err(fault) if fault.kind == Kind::Missing)
+    }
+
+    /// The original text of a named file, or why that name is refused.
+    fn read_named(&self, path: &str, access: Access) -> Result<String, Refusal> {
+        let next = match access {
+            Access::Delegate => DROP,
+            Access::Patch => RETRY_PATCH,
+        };
+        let no = |reason: &str| Refusal::new(path, reason, next);
         let up = path.split(['/', '\\']).any(|part| part == "..");
         if up || path.starts_with(['/', '\\']) || path.get(1..2) == Some(":") {
             return Err(no("the path is outside the project"));
@@ -606,20 +641,39 @@ impl Project {
             return Err(no(&error.reason));
         }
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let bytes = read(&self.root, Path::new(path)).map_err(|fault| unreadable(path, fault))?;
-        let text = String::from_utf8(bytes).ok();
-        let text = text.filter(|text| !text.contains('\0'));
-        text.ok_or_else(|| no("the file is binary: not UTF-8 or with NUL"))
+        let bytes = read(&self.root, Path::new(path)).map_err(|fault| {
+            let refusal = unreadable(path, fault);
+            match access {
+                Access::Delegate => refusal,
+                Access::Patch => no(&refusal.reason),
+            }
+        })?;
+        let binary = "the file is binary: not UTF-8 or with NUL";
+        let text = String::from_utf8(bytes).map_err(|_| match access {
+            Access::Delegate => no(binary),
+            Access::Patch => no("the file is not UTF-8"),
+        })?;
+        if text.contains('\0') {
+            return Err(match access {
+                Access::Delegate => no(binary),
+                Access::Patch => no("the file contains NUL"),
+            });
+        }
+        Ok(text)
     }
 
-    /// The first profile by name that allows all these paths, with the texts of its editable
-    /// files; of a profile with folders only the named ones are read.
+    /// Authorize the whole patch before reading each distinct target.
     pub fn editable<'a>(&'a self, paths: &[&'a str]) -> Result<Editable<'a>, Refusal> {
         let member = self.allowing(paths).map_err(|strange| {
             let checks = |path: &&str| self.seen(path) && self.defines(path);
             if let Some(path) = strange.filter(checks) {
                 let next = "send the whole patch again without this file";
                 return self.blocked_check(path, next);
+            }
+            if let Some(path) = strange {
+                if let Some(reason) = self.long_target(path, paths) {
+                    return Refusal::new(path, &reason, RETRY_PATCH);
+                }
             }
             let (place, reason) = match strange {
                 Some(path) => (path, "the profile does not allow to edit this file"),
@@ -628,19 +682,33 @@ impl Project {
             let next = "edit only files of one profile and send the whole patch again";
             Refusal::new(place, reason, next)
         })?;
-        if member.folders.is_empty() {
-            let mut files = self.files(Access::Patch)?;
-            let own = member.files().iter();
-            let own = own.filter_map(|path| files.remove(path.key())).collect();
-            return Ok((&member.profile, own));
-        }
         let mut own: Vec<(&str, String)> = Vec::new();
         for &path in paths {
-            let new = own.iter().all(|(name, _)| *name != path) && self.seen(path);
-            let text = if new { self.text(path)? } else { None };
-            own.extend(text.map(|text| (path, text)));
+            if own.iter().all(|(name, _)| *name != path) {
+                own.push((path, self.read_named(path, Access::Patch)?));
+            }
         }
         Ok((&member.profile, own))
+    }
+
+    /// A length error can explain a denied folder target, never grant access to it.
+    fn long_target(&self, path: &str, paths: &[&str]) -> Option<String> {
+        let error = RelPath::parse(path).err()?;
+        if path.encode_utf16().take(241).count() <= 240
+            || path.starts_with('-')
+            || path.contains(['\\', ':'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || self.unseen(&path.to_lowercase(), path).is_some()
+        {
+            return None;
+        }
+        let granted = self.profiles.iter().any(|member| {
+            look::through(&member.folders, path)
+                && paths
+                    .iter()
+                    .all(|&other| other == path || self.allows(member, other, Access::Patch))
+        });
+        granted.then_some(error.reason)
     }
 
     /// The first profile by name that allows all these paths, or the path that none allows.
@@ -748,17 +816,18 @@ impl Project {
         if let Some(part) = key.split('/').find(|part| OWN.contains(part)) {
             return Some(format!("{part} is never shown"));
         }
-        let under = |set: &BTreeSet<String>| {
-            set.iter().any(|one| {
-                let rest = key.strip_prefix(one.as_str());
-                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
-        };
-        let reason = if under(&self.protected) {
+        #[cfg(windows)]
+        if let Some(part) = raw.split('/').find(|part| {
+            OWN.iter()
+                .any(|name| crate::definitions::ordinal(part, name))
+        }) {
+            return Some(format!("{part} is never shown"));
+        }
+        let reason = if self.protected.under(key, raw) {
             "the project rules protect this path"
-        } else if under(&self.tests) {
+        } else if self.tests.under(key, raw) {
             "a required test is never shown"
-        } else if closed(raw) {
+        } else if sensitive(raw) {
             "the name is sensitive"
         } else {
             return None;

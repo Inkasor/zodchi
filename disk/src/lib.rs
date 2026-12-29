@@ -6,6 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+pub use windows::ordinal_equal;
+
 pub mod memory;
 #[cfg(unix)]
 #[allow(unsafe_code)]
@@ -844,6 +847,12 @@ impl Root {
         let _guard = self.dir.guard();
         let Pin { path, stamp, file } = over;
         let from = self.checked(&staged.path, staged.stamp)?;
+        // Read the descriptor from the pinned destination, never by reopening its path.
+        #[cfg(windows)]
+        if let (Handle::Disk(old), Handle::Disk(new)) = (&file, &staged.file) {
+            let target = os::security(old).map_err(|e| error(&path, e))?;
+            os::apply_security(new, &target).map_err(|e| error(&path, e))?;
+        }
         // Windows cannot replace a destination held against deletion.
         drop(file);
         let dest = self.beside(&path, &staged.path, &from)?;

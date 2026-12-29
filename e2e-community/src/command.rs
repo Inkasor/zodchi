@@ -570,7 +570,52 @@ fn checks_listed(site: &Site) {
     }
 }
 
+fn requested(site: &Site, files: &[&str]) -> Task {
+    let mut argv = arguments(&["do", "retry"]);
+    if !files.is_empty() {
+        argv.push(OsString::from("--files"));
+        argv.extend(arguments(files));
+    }
+    argv.push(OsString::from("--project"));
+    argv.push(site.task(Mode::Do).project.into_os_string());
+    let Ok(Command::Run(task)) = parse(&argv) else {
+        panic!("expected do: {argv:?}");
+    };
+    task
+}
+
 fn folder_edits() {
+    for root in ["bin", "src/bin"] {
+        let site = Site::new("eof");
+        site.allow("site", &["a.txt"], &format!(r#","folders":["{root}"]"#));
+        if root == "src/bin" {
+            site.folder("project/src");
+        }
+        let dir = format!("project/{root}");
+        site.folder(&dir);
+        let path = format!("{root}/Мой файл.rs");
+        let edit = EDIT.replace("a.txt", &path);
+        for files in [vec![path.as_str()], vec![]] {
+            site.put(&format!("project/{path}"), OLD);
+            let task = requested(&site, &files);
+            let prompts = RefCell::new(Vec::new());
+            let replies = [edit.as_str()];
+            let setup = recorded(&site, &replies, &prompts);
+            let cancel = AtomicBool::new(false);
+            let (answer, code) = execute(&task, &mut "".as_bytes(), &cancel, setup);
+            assert_eq!(code, 0, "{answer}");
+            assert_eq!(prompts.borrow().len(), 1);
+            assert!(prompts.borrow()[0].contains(&format!("=== {path}\n1|retry a\n")));
+            assert_eq!(site.read(&path), NEW);
+            assert_eq!(site.text(), OLD);
+        }
+        site.drop(&format!("project/{path}"));
+        site.temp.remove_folder(&site.inside(&dir)).unwrap();
+        if root == "src/bin" {
+            cleared(&site, &[]);
+        }
+    }
+
     let site = foldered();
     let cancel = AtomicBool::new(false);
     let mut named = site.task(Mode::Do);
@@ -1550,8 +1595,13 @@ fn grammar() {
     };
     assert!(matches!(task.mode, Mode::Do));
     assert_eq!(task.request, "fix it");
-    assert_eq!(task.files, ["a.js", "src/b.js", "c.js"]);
+    assert_eq!(task.files, ["a.js  src/b.js", "c.js"]);
     assert_eq!(task.project, PathBuf::from("dir"));
+    let spaced = ["do", "fix", "--files", "a.rs", ".\\src\\bin\\Мой файл.rs"];
+    let Ok(Command::Run(task)) = read(&spaced) else {
+        panic!("do accepts separate UTF-8 arguments");
+    };
+    assert_eq!(task.files, ["a.rs", "src/bin/Мой файл.rs"]);
     let Ok(Command::Run(task)) = read(&["do", "--", "-q"]) else {
         panic!("do is a command");
     };
@@ -1678,12 +1728,19 @@ fn listed() {
             "dir",
         ],
     ];
-    for list in lists {
+    let groups: &[&[&str]] = &[
+        &["a.js src/b.js c.js"],
+        &["a.js", "src/b.js", "c.js"],
+        &["a.js src/b.js", "c.js"],
+        &["a.js", "src/b.js", "c.js"],
+        &["a.js", "src/b.js c.js"],
+    ];
+    for (list, &expected) in lists.iter().zip(groups) {
         let Ok(Command::Run(task)) = parse(&arguments(list)) else {
             panic!("do is a command: {list:?}");
         };
         assert_eq!(task.request, "fix it", "{list:?}");
-        assert_eq!(task.files, ["a.js", "src/b.js", "c.js"], "{list:?}");
+        assert_eq!(task.files, expected, "{list:?}");
         let project = if list.contains(&"--project") {
             "dir"
         } else {
@@ -1802,6 +1859,61 @@ fn does() {
 
 /// --files limits the request; an answer with files ends it and tells what to send next.
 fn limited() {
+    let site = Site::new("eof");
+    let exact = "a.rs b.rs";
+    site.allow("site", &["a.rs", "b.rs"], r#","folders":["."]"#);
+    site.put("project/a.rs", OLD);
+    site.put("project/b.rs", OLD);
+    let cancel = AtomicBool::new(false);
+    for files in [vec![exact], vec!["a.rs", "b.rs"]] {
+        let task = requested(&site, &files);
+        let prompts = RefCell::new(Vec::new());
+        let edit = EDIT.replace("a.txt", "a.rs");
+        let replies = [edit.as_str()];
+        let setup = recorded(&site, &replies, &prompts);
+        let (answer, code) = execute(&task, &mut "".as_bytes(), &cancel, setup);
+        assert_eq!(code, 0, "{answer}");
+        for name in ["a.rs", "b.rs"] {
+            assert!(prompts.borrow()[0].contains(&format!("=== {name}\n")));
+        }
+        site.put("project/a.rs", OLD);
+    }
+    site.put("project/a.rs b.rs", OLD);
+    let task = requested(&site, &[exact]);
+    let prompts = RefCell::new(Vec::new());
+    let edit = EDIT.replace("a.txt", exact);
+    let replies = [edit.as_str()];
+    let setup = recorded(&site, &replies, &prompts);
+    let (answer, code) = execute(&task, &mut "".as_bytes(), &cancel, setup);
+    assert_eq!(code, 0, "{answer}");
+    assert!(prompts.borrow()[0].contains("=== a.rs b.rs\n"));
+    assert_eq!(site.read(exact), NEW);
+    let held = format!("HIDDEN {}\n", crate::run::token());
+    for (name, text) in [
+        (exact, held.as_str()),
+        (exact, "HIDDEN\n"),
+        ("../a.rs", OLD),
+    ] {
+        site.put("project/a.rs b.rs", text);
+        if text == "HIDDEN\n" {
+            site.put(
+                "project/zodchi.rules.json",
+                r#"{"protected":["a.rs b.rs"]}"#,
+            );
+        }
+        let task = requested(&site, &[name]);
+        let prompts = RefCell::new(Vec::new());
+        let setup = recorded(&site, &[EDIT], &prompts);
+        let (answer, code) = execute(&task, &mut "".as_bytes(), &cancel, setup);
+        assert_ne!(code, 0, "{answer}");
+        assert!(prompts.borrow().is_empty());
+        assert!(!printed(&answer).contains("HIDDEN"));
+        assert_eq!(site.read(exact), text);
+        assert_eq!(site.read("a.rs"), OLD);
+        assert_eq!(site.read("b.rs"), OLD);
+        assert_eq!(site.text(), OLD);
+    }
+
     let site = Site::new("eof");
     site.allow("site", &["a.txt", "b.txt", "c.txt"], "");
     site.put("project/b.txt", "volume\n");

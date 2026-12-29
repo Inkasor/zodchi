@@ -579,9 +579,9 @@ pub fn parse(arguments: &[OsString]) -> Result<Command, Refusal> {
                 } else {
                     // At the first --files: how many arguments stood before the list.
                     before = before.or(Some(values.len()));
-                    files.extend(names(value)?);
+                    files.push(names(value)?);
                     while let Some(value) = rest.next_if(|value| !option(value)) {
-                        files.extend(names(value)?);
+                        files.push(names(value)?);
                     }
                 }
             }
@@ -676,14 +676,18 @@ fn option(value: &OsString) -> bool {
     value.to_str().is_some_and(|text| text.starts_with('-'))
 }
 
-/// The names in one argument of --files; whitespace separates them.
-fn names(value: &OsString) -> Result<Vec<String>, Refusal> {
+/// Keep each argument together until the project root is known.
+fn names(value: &OsString) -> Result<String, Refusal> {
     let value = utf8(value)?;
-    let named: Vec<String> = value.split_whitespace().map(normalized).collect();
-    if named.is_empty() || named.iter().any(String::is_empty) {
+    let value = normalized(value.trim());
+    if value.is_empty()
+        || value
+            .split_whitespace()
+            .any(|part| normalized(part).is_empty())
+    {
         return Err(wrong("--files needs a value"));
     }
-    Ok(named)
+    Ok(value)
 }
 
 /// The one REQUEST of do; with --files it stands before the first of them.
@@ -997,7 +1001,15 @@ fn serve<'a>(
     if matches!(task.mode, Mode::Patch) {
         return patched(project, input, cancel, setup);
     }
-    let paths: Vec<&str> = task.files.iter().map(String::as_str).collect();
+    let mut files = Vec::new();
+    for value in &task.files {
+        if value.contains(char::is_whitespace) && project.legacy_list(value) {
+            files.extend(value.split_whitespace().map(normalized));
+        } else {
+            files.push(value.clone());
+        }
+    }
+    let paths: Vec<&str> = files.iter().map(String::as_str).collect();
     let (profile, selection) = project.select(&task.request, &paths)?;
     let mut reading: Vec<&str> = Vec::new();
     let result = match &selection {
@@ -1785,11 +1797,14 @@ fn patched<'a>(
     let patch = answered(input, "patch", "send the whole patch on standard input")?;
     let paths = patch.lines().filter_map(|line| line.strip_prefix(UPDATE));
     let paths: Vec<&str> = paths.map(str::trim).collect();
-    let (profile, files) = project.editable(&paths)?;
+    let (profile, files) = project
+        .editable(&paths)
+        .map_err(|refusal| update_failure(&patch, &paths, refusal))?;
     // From here on a refusal can name the checks that did not run.
     let direct = || -> Result<Value, Refusal> {
         whole(&patch, &files)?;
-        let changed = hunks::apply(&patch, &files)?;
+        let changed = hunks::apply(&patch, &files)
+            .map_err(|refusal| section_failure(&patch, &files, refusal))?;
         let setup = setup(None)?;
         worked(project.root(), profile, setup, cancel, |ground, _| {
             let none = |_: &str| Err("a direct edit asks no model".to_owned());
@@ -1857,9 +1872,12 @@ fn worked<'a>(
     Ok(told(&report, name.as_deref(), &isolation, profile))
 }
 
-/// Windows PowerShell 5.1 turns every non-ASCII letter of a piped text into `?`: an added
-/// line with a run of three or more that its whole file does not hold is refused.
+/// An ASCII-only pipe may have replaced letters with question marks. A genuine
+/// non-ASCII character rules out that conversion of the whole patch.
 fn whole(patch: &str, files: &[(&str, String)]) -> Result<(), Refusal> {
+    if !patch.is_ascii() {
+        return Ok(());
+    }
     let mut text = None;
     let lost = patch.lines().any(|line| {
         if let Some(path) = line.strip_prefix(UPDATE) {
@@ -1873,7 +1891,11 @@ fn whole(patch: &str, files: &[(&str, String)]) -> Result<(), Refusal> {
     if !lost {
         return Ok(());
     }
-    Err(encoding("??? is not in the file"))
+    Err(Refusal::new(
+        "input",
+        &format!("??? is not in the file. {LOSS}"),
+        UTF8_PIPE,
+    ))
 }
 
 /// A run of three or more question marks that is not known from the original.
@@ -1882,10 +1904,162 @@ fn garbled(line: &str, known: impl Fn(&str) -> bool) -> bool {
         .any(|run| run.len() >= 3 && !known(run))
 }
 
-fn encoding(missing: &str) -> Refusal {
-    let reason = format!("the text lost its letters on the way: {missing}");
-    let next = "set $OutputEncoding to UTF-8 ($OutputEncoding = [Text.Encoding]::UTF8) in the same PowerShell command";
-    Refusal::new("input", &reason, next)
+const LOSS: &str = "The text may have lost its letters on the way: Windows PowerShell 5.1 can replace non-ASCII characters with ? when piping input.";
+const UTF8_PIPE: &str = "set $OutputEncoding to UTF-8 ($OutputEncoding = [Text.Encoding]::UTF8) in the same PowerShell command";
+
+fn retry_original(mut refusal: Refusal) -> Refusal {
+    refusal.reason.push_str(". ");
+    refusal.reason.push_str(LOSS);
+    refusal.next.push_str("; retry from the original input: ");
+    refusal.next.push_str(UTF8_PIPE);
+    refusal
+}
+
+fn update_failure(patch: &str, paths: &[&str], refusal: Refusal) -> Refusal {
+    if patch.is_ascii()
+        && refusal.reason == "the profile does not allow to edit this file"
+        && paths.contains(&refusal.place.as_str())
+        && garbled(&refusal.place, |_| false)
+    {
+        return retry_original(refusal);
+    }
+    refusal
+}
+
+/// Inspect only the section named by the placement failure. Like hunks::parse,
+/// count an implicit first section only if a line precedes the first @@.
+fn section_failure(patch: &str, files: &[(&str, String)], refusal: Refusal) -> Refusal {
+    if refusal.reason != "the place is not found" || !patch.is_ascii() {
+        return refusal;
+    }
+    let target = files.iter().find_map(|(path, text)| {
+        let suffix = refusal
+            .place
+            .strip_prefix(*path)?
+            .strip_prefix(" section ")?;
+        let (number, _) = suffix.split_once(" (")?;
+        Some((*path, text, number.parse::<usize>().ok()?))
+    });
+    let Some((path, text, wanted)) = target else {
+        return refusal;
+    };
+    let mut lines = patch.lines();
+    let header = |line: &str| {
+        line.strip_prefix(UPDATE)
+            .is_some_and(|name| name.trim() == path)
+    };
+    if !lines.any(header) {
+        return refusal;
+    }
+    let mut section = 0_usize;
+    for line in lines {
+        if line.starts_with("*** ") {
+            break;
+        }
+        if line.starts_with("@@") {
+            section = section.saturating_add(1);
+            continue;
+        }
+        section = section.max(1);
+        if section == wanted {
+            if let Some(old) = line.strip_prefix(['-', ' ']) {
+                if garbled(old, |run| text.contains(run)) {
+                    return retry_original(refusal);
+                }
+            }
+        }
+    }
+    refusal
+}
+
+#[test]
+fn utf8_patch_preserves_questions() -> Result<(), Refusal> {
+    let input = "\u{feff}*** Update File: файл.txt\n-старое\n+Привет ???\n";
+    let patch = answered(&mut input.as_bytes(), "patch", "retry")?;
+    let files = [("файл.txt", "старое\n".to_owned())];
+    whole(&patch, &files)?;
+    let changed = hunks::apply(&patch, &files)?;
+    assert_eq!(
+        changed.first().map(|file| file.new.as_str()),
+        Some("Привет ???\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn ascii_patch_guard() -> Result<(), Refusal> {
+    let files = [
+        ("a", "old\nwhy ???\n".to_owned()),
+        ("b", "old\n".to_owned()),
+    ];
+    whole(
+        "*** Update File: a\n-old\n+???\n*** Update File: b\n-old\n+? ??\n",
+        &files,
+    )?;
+    let patch = "*** Update File: a\n-old\n+???\n*** Update File: b\n-old\n+???\n";
+    let Err(refusal) = whole(patch, &files) else {
+        return Err(Refusal::new(
+            "b",
+            "a run known only in a must not pass in b",
+            "check per-file matching",
+        ));
+    };
+    assert_eq!(refusal.place, "input");
+    assert!(refusal.reason.contains("lost its letters"));
+    assert!(refusal.reason.contains("Windows PowerShell 5.1"));
+    assert_eq!(refusal.next, "set $OutputEncoding to UTF-8 ($OutputEncoding = [Text.Encoding]::UTF8) in the same PowerShell command");
+    Ok(())
+}
+
+#[test]
+fn damaged_update_path() {
+    let patch = "*** Update File: ???.txt\n-old\n+new\n";
+    let paths = ["???.txt"];
+    let reason = "the profile does not allow to edit this file";
+    let original = Refusal::new("???.txt", reason, "edit only files of one profile");
+    let failure = update_failure(patch, &paths, original.clone());
+    assert_eq!(failure.place, original.place);
+    assert!(failure.reason.starts_with(reason));
+    assert!(failure.reason.contains("Windows PowerShell 5.1"));
+    assert!(failure.next.starts_with(&original.next));
+    assert!(failure.next.contains("original input"));
+    assert!(failure.next.contains(UTF8_PIPE));
+    let other = Refusal::new("other.txt", reason, "retry");
+    assert_eq!(update_failure(patch, &paths, other.clone()), other);
+    let binary = Refusal::new("???.txt", "the file is not UTF-8", "retry");
+    assert_eq!(update_failure(patch, &paths, binary.clone()), binary);
+}
+
+#[test]
+fn damaged_old_text() -> Result<(), &'static str> {
+    let files = [("a", "first\nПривет\nlast\n".to_owned())];
+    for patch in [
+        "*** Update File: a\n-first\n+one\n@@\n-??????\n+two\n",
+        "*** Update File: a\n@@\n ??????\n-last\n+two\n",
+    ] {
+        let Err(original) = hunks::apply(patch, &files) else {
+            return Err("damaged text must not match");
+        };
+        let failure = section_failure(patch, &files, original.clone());
+        assert_eq!(failure.place, original.place);
+        assert!(failure.reason.starts_with(&original.reason));
+        assert!(failure.reason.contains("Windows PowerShell 5.1"));
+        assert!(failure.next.starts_with(&original.next));
+        assert!(failure.next.contains("original input"));
+        assert!(failure.next.contains(UTF8_PIPE));
+    }
+    for patch in [
+        "*** Update File: a\n-missing\n+one\n@@\n-??????\n+two\n",
+        "*** Update File: a\n@@ missing\n-??????\n+two\n",
+        "*** Update File: a\n-missing\n+???\n",
+        "*** Update File: a\n-??\n+two\n",
+    ] {
+        let Err(original) = hunks::apply(patch, &files) else {
+            return Err("unmatched patch must still fail");
+        };
+        assert_eq!(section_failure(patch, &files, original.clone()), original);
+    }
+    Ok(())
 }
 
 /// The patch of the lead: UTF-8 with an optional BOM, within the limit.

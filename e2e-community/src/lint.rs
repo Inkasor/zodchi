@@ -196,7 +196,10 @@ fn configured<'a, 'b>(given: &'a [&'b str]) -> Result<&'a [&'b str], String> {
         return Err(format!("two configurations in {given:?}"));
     }
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
-    let expected = program.with_file_name(LOCKS).join(CONFIG);
+    let expected = std::fs::read_to_string(program.with_file_name("edt-config"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| program.with_file_name(LOCKS))
+        .join(CONFIG);
     let real = |path: &Path| std::fs::canonicalize(path).ok();
     let path = Path::new(file);
     if !path.is_absolute() || real(path) != real(&expected) {
@@ -285,6 +288,7 @@ fn marked(listed: Option<&str>, root: &str) -> Result<Answer, String> {
             .filter_map(|(line, text)| {
                 let marks = [
                     ("!parse", "ParseError"),
+                    ("!missing", "UnresolvedBareCall"),
                     ("!twice", "DuplicateMethodDeclaration"),
                 ];
                 let (_, code) = marks.into_iter().find(|(mark, _)| text.contains(mark))?;
@@ -607,7 +611,7 @@ fn verdict() {
     // Paths as Windows names them, on every platform.
     let file = r#"{"type":"file","path":"\\\\?\\E:\\dir\\src\\a.bsl","diagnostics":[{"code":"ParseError","message":"broken","start_line":0}]}"#;
     let report = [START, file, &done(1, 0)].join("\n");
-    let found = faults(true, report.as_bytes(), r"E:\Dir").unwrap();
+    let found = faults(true, report.as_bytes(), r"E:\Dir", &[]).unwrap();
     assert_eq!((found[0].path.as_str(), found[0].line), ("src/a.bsl", 1));
     pull_verdict(&analyzer, &project);
 }

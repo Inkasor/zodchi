@@ -140,6 +140,11 @@ impl World for Real<'_> {
         let (profile, root, isolation) = (self.profile, self.root, self.isolation);
         let (folders, cancel) = (self.folders, self.cancel);
         let before = self.before;
+        for file in &self.written {
+            if let Err(reason) = pinned(self.root, &file.path, &file.new) {
+                return Outcome::Unstarted(reason);
+            }
+        }
         let accepted = self.written.clone();
         let edit = host::Edit {
             files: &accepted,

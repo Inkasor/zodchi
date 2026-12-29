@@ -13,6 +13,7 @@ use zodchi_community::command::{start, Process};
 pub const CASES: &[Case] = &[
     ("community-recovery-timeout", timeout),
     ("community-recovery-init", init),
+    ("community-edt-unicode", edt_unicode),
     ("community-recovery-nested-init", nested_init),
     ("community-recovery-overlapping", overlapping),
     ("community-recovery-expired", expired),
@@ -1213,5 +1214,65 @@ fn build_output() {
         fs::write(&source, "// source\n").unwrap();
         fs::write(&manifest, scripts.replace("app.js", "other.js")).unwrap();
         assert!(site.run(&["patch"], 1).contains("consent"));
+    }
+}
+
+fn edt_unicode() {
+    let site = Site::new();
+    for name in [PROFILE, "project/a.rs", "project/b.rs"] {
+        fs::remove_file(site.path(name)).unwrap();
+    }
+    let module = "src/Общие модули/Модуль API/Module.bsl";
+    let other = "src/Документы/Заказ 1/ObjectModule.bsl";
+    let old = "\u{feff}А = 1;\r\n// конец\n";
+    let files = [
+        (module, old),
+        (other, "\u{feff}// другой модуль\nБ = 2;\n"),
+        (".hidden/Тест.bsl", "// hidden"),
+        (".zodchi/Служебный.bsl", "// protected"),
+    ];
+    let path = |name: &str| site.path("project").join(name);
+    for (name, text) in files {
+        fs::create_dir_all(path(name).parent().unwrap()).unwrap();
+        fs::write(path(name), text).unwrap();
+    }
+    assert!(Command::new(std::env::current_exe().unwrap())
+        .args(["--child", "stage-analyzer"])
+        .current_dir(site.path("bin"))
+        .status()
+        .unwrap()
+        .success());
+    fs::write(site.path("bin/edt-config"), site.store().to_str().unwrap()).unwrap();
+    let before = site.run(&["init"], 0);
+    assert!(
+        before.contains(r#""editable_files":2,"#) && before.contains(module),
+        "{before}"
+    );
+    let tried = site.run(&["init", "--try", field(&before, "plan")], 0);
+    assert!(tried.contains(r#""trial":"passed""#), "{tried}");
+    let written = site.run(&["init", "--write", field(&tried, "receipt")], 0);
+    assert!(written.contains(r#""authorized":true"#), "{written}");
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {module}\n@@\n-А = 1;\n+А = 3;\n*** End Patch\n"
+    );
+    let mut input = io::Cursor::new(patch.as_bytes());
+    let (answer, code) = start(
+        &crate::command::arguments(&["patch", "--project", path("").to_str().unwrap()]),
+        &process(&site.0.path),
+        &mut input,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(code, 0, "{answer}");
+    assert!(
+        answer.contains(r#""checks":["#) && !answer.contains(r#""checks":[]"#),
+        "{answer}"
+    );
+    for (name, text) in files {
+        let expected = if name == module {
+            "\u{feff}А = 3;\r\n// конец\n"
+        } else {
+            text
+        };
+        assert_eq!(fs::read(path(name)).unwrap(), expected.as_bytes());
     }
 }

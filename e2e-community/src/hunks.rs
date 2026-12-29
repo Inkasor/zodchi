@@ -85,7 +85,65 @@ fn many() {
     assert_eq!(changed[1].changes, [change(2, 2, &["b2"], &[])]);
 }
 
+const MODULE: &str = "Module.bsl";
+const MODULE_HEAD: &str = "*** Update File: Module.bsl\n";
+const MODULE_EDITS: &[(&str, &str, &str)] = &[
+    (
+        "\u{feff}А = 1;\nБ = 2;\r\n",
+        "-А = 1;\n+А = 3;\n",
+        "\u{feff}А = 3;\nБ = 2;\r\n",
+    ),
+    (
+        "\u{feff}А = 1;\r\nБ = 2;\n",
+        "-А = 1;\n+\u{feff}\u{feff}А = 3;\n",
+        "\u{feff}А = 3;\r\nБ = 2;\n",
+    ),
+    (
+        "А = 1;\nБ = 2;\r\n",
+        "-А = 1;\n+\u{feff}// А\u{feff}Б\n",
+        "// А\u{feff}Б\nБ = 2;\r\n",
+    ),
+    (
+        "\u{feff}А = 1;\nБ = 2;\r\n",
+        "+\u{feff}// начало\n А = 1;\n",
+        "\u{feff}// начало\nА = 1;\nБ = 2;\r\n",
+    ),
+    (
+        "А = 1;\r\nБ = 2;",
+        "+\u{feff}// начало\n А = 1;\n",
+        "// начало\r\nА = 1;\r\nБ = 2;",
+    ),
+    (
+        "// а\r\n// б\n// в\r\n// г\n// д\r\n",
+        "-// а\n-// б\n-// в\n-// г\n+// а\n+// 2\n+// 3\n+// ещё\n+// г\n",
+        "// а\r\n// 2\n// 3\r\n// ещё\r\n// г\n// д\r\n",
+    ),
+    (
+        "// а\n// б\r\n// в\n",
+        " // а\n+// 1\n // б\n+// 2\n // в\n",
+        "// а\n// 1\n// б\r\n// 2\r\n// в\n",
+    ),
+    (
+        "\u{feff}// а\r\n// б\n// в",
+        " // в\n+// г\n+// д\n",
+        "\u{feff}// а\r\n// б\n// в\n// г\n// д",
+    ),
+    ("// а", " // а\n+// б\n", "// а\n// б"),
+];
+
 fn endings() {
+    for &(old, body, expected) in MODULE_EDITS {
+        let patch = format!("{MODULE_HEAD}{body}");
+        let files = placed(&patch, &[(MODULE, old)]).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].old.as_bytes(), old.as_bytes());
+        assert_eq!(files[0].new.as_bytes(), expected.as_bytes(), "{body}");
+    }
+    for old in ["\u{feff}// а\n", "// а\n"] {
+        let patch = format!("{MODULE_HEAD}-// а\n+\u{feff}// а\n");
+        let refusal = placed(&patch, &[(MODULE, old)]).unwrap_err();
+        assert_eq!(refusal.reason, "the patch changes nothing");
+    }
     let cases = [
         (
             "one\r\ntwo\r\nthree\r\n",
@@ -178,7 +236,7 @@ fn forms() {
         (
             "*** Update File: c.txt\n-one\n+1\n",
             "c.txt",
-            "does not allow",
+            "original file text is unavailable",
         ),
         (
             "*** Update File: a.txt\n-one\n+1\n*** Update File: a.txt\n-two\n+2\n",
@@ -284,6 +342,65 @@ fn command() {
     let answer = refused(strange, "c.txt", "does not allow");
     let next = "edit only files of one profile and send the whole patch again";
     assert!(answer["next"] == next, "{answer}");
+    let root = zodchi_disk::open_fleeting(&site.task(Mode::Patch).project).unwrap();
+    let profile = "project/.zodchi/profiles/site.json";
+    let original = site.read(".zodchi/profiles/site.json");
+    let patch = |path: &str| format!("{FIX}*** Update File: {path}\n-old\n+new\n");
+    let unavailable = |path: &str, reason: &str| {
+        let answer = refused(patch(path).as_bytes(), path, reason);
+        let next = answer["next"].as_str().unwrap();
+        assert!(next.contains("send the whole patch again"), "{answer}");
+        assert!(!next.contains("--files"), "{answer}");
+    };
+    site.folder("project/src");
+    site.put(
+        "project/zodchi.rules.json",
+        r#"{"protected":["src/locked.txt"]}"#,
+    );
+    let large = vec![b'x'; 1_048_577];
+    for grant in [
+        r#""files":["a.txt","src/target.txt","src/locked.txt"]"#,
+        r#""files":["a.txt"],"folders":["src"]"#,
+    ] {
+        let scoped = original.replace(r#""files":["a.txt"]"#, grant);
+        site.put(profile, &scoped);
+        let target = "src/target.txt";
+        unavailable(target, "does not exist");
+        assert!(!site.has(target));
+        for (bytes, reason) in [
+            (large.as_slice(), "larger than 1 MiB"),
+            (&b"old\n\xff"[..], "not UTF-8"),
+            (&b"old\n\0"[..], "NUL"),
+        ] {
+            let path = std::path::Path::new(target);
+            drop(root.stage(path, bytes, 0o644).unwrap());
+            unavailable(target, reason);
+            let mut after = Vec::new();
+            root.read(path, 1_048_577, &mut after).unwrap();
+            assert_eq!(after, bytes);
+            site.drop("project/src/target.txt");
+        }
+        for name in ["src/locked.txt", "outside.txt"] {
+            let input = patch(name);
+            let absent = refused(input.as_bytes(), name, "does not allow");
+            assert!(!site.has(name));
+            let file = format!("project/{name}");
+            site.put(&file, "old\n");
+            let present = refused(input.as_bytes(), name, "does not allow");
+            for key in ["place", "reason", "next"] {
+                assert_eq!(present[key], absent[key], "{name}: {key}");
+            }
+            assert!(present["next"] == next, "{present}");
+            assert_eq!(site.read(name), "old\n");
+            site.drop(&file);
+        }
+    }
+    let long = format!("src/{}.txt", "x".repeat(233));
+    unavailable(&long, "exceeds 240 UTF-16 units");
+    assert!(!site.has(&long));
+    root.remove_folder(std::path::Path::new("src")).unwrap();
+    site.drop("project/zodchi.rules.json");
+    site.put(profile, &original);
     let lost = b"*** Update File: a.txt\n-retry a\n+fixed ???\n";
     let answer = refused(lost, "input", "lost its letters");
     let next = answer["next"].as_str().unwrap();
@@ -383,6 +500,13 @@ fn edited(old: &str, new: &str, changes: Vec<Change>) -> Changed {
 }
 
 fn drafting() {
+    for &(old, body, expected) in MODULE_EDITS {
+        let files = [(MODULE, old)];
+        let text = redone(&format!("{MODULE_HEAD}{body}"), &files);
+        let replay = placed(&text, &files).unwrap();
+        assert_eq!(replay[0].new.as_bytes(), expected.as_bytes(), "{text}");
+        assert!(!text.contains("\n+\u{feff}"), "{text}");
+    }
     let two = redone(
         "*** Update File: b.txt\n-b2\n*** Update File: a.txt\n-a1\n+z\n",
         &[("b.txt", "b1\nb2\n"), ("a.txt", "a1\n")],

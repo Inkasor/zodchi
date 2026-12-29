@@ -608,7 +608,7 @@ fn routine_edit() {
     lines.push("// конец\r\n".to_owned());
     lines.insert(13, "// перед хвостом\r\n".to_owned());
     lines.insert(5, "// после\r\n".to_owned());
-    lines[3] = "    Х = 2;\r\n".to_owned();
+    lines[3] = "    Х = 2;\n".to_owned();
     lines[0] = "\u{feff}// Новое\r\n// Шапка\r\n".to_owned();
     let expected = lines.concat();
     for (start, end, new, reason) in [

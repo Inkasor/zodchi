@@ -191,6 +191,9 @@ fn finds() {
 }
 
 fn hides() {
+    #[cfg(windows)]
+    windows_names();
+
     let mut folder = Folder::new();
     let hidden = [
         "src/locked.rs",
@@ -329,6 +332,119 @@ fn patched(start: &Path, paths: &[&str]) -> Vec<String> {
     files.into_iter().map(|file| file.0.to_owned()).collect()
 }
 
+#[cfg(windows)]
+fn windows_names() {
+    let mut folder = Folder::new();
+    let safe = "ДанныеПлюс/Открыто.rs";
+    let hidden = ["Секрет.rs", "Данные/Внутри.rs", "Данные/Еще/Файл.rs"];
+    folder.profile("", "work", &[safe, hidden[0], hidden[1], hidden[2]], "");
+    folder.write(
+        "zodchi.rules.json",
+        r#"{"protected":["СЕКРЕТ.RS","дАнНыЕ","Будущее/Файл.rs"]}"#.as_bytes(),
+    );
+    folder.write(safe, b"parcel\n");
+    for path in hidden {
+        folder.write(path, STRONG);
+    }
+    let root = folder.path("");
+    let (_, paths, text) = ask(&root, &[]);
+    assert_eq!(paths, [safe]);
+    assert!(!text.contains("HIDDEN"));
+    assert_eq!(patched(&root, &[safe]), [safe]);
+    for path in hidden {
+        bad(&root, safe, path, "protect");
+        barred(&root, path);
+        let found = project::open(&root).unwrap();
+        assert!(found.prepare("parcel", &[path]).is_err());
+        assert_eq!(found.touched(), (0, 0));
+    }
+
+    let mixed = folder.inside("дАННЫЕпЛЮС/оТКРЫТО.RS");
+    let mut bytes = Vec::new();
+    folder.root.stat(&mixed).unwrap();
+    folder.root.read(&mixed, 1024, &mut bytes).unwrap();
+    assert_eq!(bytes, b"parcel\n");
+    drop(folder.root.pin(&mixed).unwrap());
+    let fresh = folder.inside("дАННЫЕпЛЮС/Новый.rs");
+    drop(folder.root.stage(&fresh, b"fresh", 0o644).unwrap());
+    folder.made.push((fresh, false));
+    bytes.clear();
+    folder
+        .root
+        .read(&folder.inside("ДанныеПлюс/Новый.rs"), 1024, &mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"fresh");
+
+    windows_aliases("LongProtectedFile.rs", "LONGPR~1.RS", false);
+    windows_aliases("LongPrivateFolder", "LONGPR~1", true);
+}
+
+#[cfg(windows)]
+fn windows_aliases(long: &str, short: &str, parent: bool) {
+    let mut folder = Folder::new();
+    folder.scoped(r#""folders":["."]"#);
+    folder.write("safe.rs", b"parcel\n");
+    let original = if parent {
+        format!("{long}/inside.rs")
+    } else {
+        long.to_owned()
+    };
+    folder.write(&original, STRONG);
+    // Only exercise a real alternate spelling of the object we just created.
+    // Volumes without short names, or with a different generated name, skip it.
+    let Ok(alias) = std::fs::canonicalize(folder.path(short)) else {
+        return;
+    };
+    if alias != std::fs::canonicalize(folder.path(long)).unwrap() {
+        return;
+    }
+    let root = folder.path("");
+    let contents = |dir: &str| {
+        let mut names: Vec<_> = folder
+            .root
+            .list(&folder.inside(dir), 100)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        names
+    };
+    let directory = if parent { long } else { "" };
+    let before = contents(directory);
+    let targets = if parent {
+        vec![format!("{short}/inside.rs"), format!("{short}/missing.rs")]
+    } else {
+        vec![short.to_owned()]
+    };
+    for target in &targets {
+        let path = folder.inside(target);
+        let denied = |fault: Fault| assert_ne!(fault.kind, Kind::Missing, "{target}");
+        denied(folder.root.stat(&path).err().unwrap());
+        let mut bytes = Vec::new();
+        denied(folder.root.read(&path, 1024, &mut bytes).err().unwrap());
+        assert!(bytes.is_empty());
+        denied(folder.root.pin(&path).err().unwrap());
+        denied(folder.root.stage(&path, b"changed", 0o644).err().unwrap());
+        let found = project::open(&root).unwrap();
+        assert!(found.prepare("parcel", &[target]).is_err());
+        assert!(found.editable(&[target]).is_err());
+    }
+    assert_eq!(contents(directory), before);
+    let mut bytes = Vec::new();
+    folder
+        .root
+        .read(&folder.inside(&original), 1024, &mut bytes)
+        .unwrap();
+    assert_eq!(bytes, STRONG);
+
+    // Even an absent leaf cannot make an aliased declaration trustworthy.
+    let declaration = targets.last().unwrap();
+    let rules = format!(r#"{{"protected":["{declaration}"]}}"#);
+    folder.write("zodchi.rules.json", rules.as_bytes());
+    assert!(project::open(&root).is_err());
+}
+
 /// A patch of this path is refused.
 fn barred(start: &Path, path: &str) {
     let found = project::open(start).unwrap();
@@ -456,10 +572,54 @@ fn excludes() {
     barred(&root, "Build/a.rs");
     for path in ["bad.rs", "zero.rs"] {
         bad(&root, "src/safe.rs", path, "binary");
-        assert!(patched(&root, &[path]).is_empty());
     }
-    // A file that a folder would give but that does not exist has no text to patch.
-    assert!(patched(&root, &["src/new.rs"]).is_empty());
+    let found = project::open(&root).unwrap();
+    for (path, reason) in [
+        ("bad.rs", "not UTF-8"),
+        ("zero.rs", "NUL"),
+        ("src/new.rs", "does not exist"),
+    ] {
+        let refusal = found.editable(&[path]).err().unwrap();
+        assert_eq!(refusal.place, path);
+        assert!(refusal.reason.contains(reason), "{refusal:?}");
+        assert!(refusal.next.contains("send the whole patch again"));
+    }
+
+    for parent in [".", "src"] {
+        let mut scope = Folder::new();
+        scope.scoped(&format!(r#""folders":["{parent}"]"#));
+        scope.write("src/safe.rs", b"parcel\n");
+        scope.write("bin/a.rs", STRONG);
+        scope.write("src/bin/a.rs", STRONG);
+        let start = scope.path("");
+        assert_eq!(ask(&start, &[]).1, ["src/safe.rs"]);
+        barred(&start, "bin/a.rs");
+        barred(&start, "src/bin/a.rs");
+    }
+    let mut scope = Folder::new();
+    scope.scoped(r#""folders":["bin","src/bin","src/.hidden/bin"]"#);
+    let allowed = ["bin/a.rs", "src/bin/deep/b.rs"];
+    let excluded = [
+        "bin/target/a.rs",
+        "src/bin/deep/build/a.rs",
+        "src/bin/bin/a.rs",
+        "src/bin/.hidden/a.rs",
+        "src/.hidden/bin/a.rs",
+        "binary/a.rs",
+        "src/binary/a.rs",
+    ];
+    for path in allowed {
+        scope.write(path, b"parcel\n");
+    }
+    for path in excluded {
+        scope.write(path, STRONG);
+    }
+    let start = scope.path("");
+    assert_eq!(ask(&start, &[]).1, allowed);
+    assert_eq!(ask(&start, &allowed).1, allowed);
+    for path in excluded {
+        barred(&start, path);
+    }
 
     // No link fixture: the mapping of the disk error is checked itself.
     let fault = Fault {
