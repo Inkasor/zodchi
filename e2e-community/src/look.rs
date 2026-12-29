@@ -29,6 +29,7 @@ pub const CASES: &[Case] = &[
     ("community-look-hook", hook),
     ("community-look-quoted-browser", quoted_browser),
     ("community-look-settings", settings),
+    ("community-look-bins", bins),
 ];
 
 const PROFILE: &str = ".zodchi/profiles/project.json";
@@ -471,6 +472,44 @@ fn writes() {
     );
     assert!(asked.is_empty());
     assert_eq!(site.read(PROFILE), text);
+}
+
+/// `src/bin` of a Cargo package holds sources: init counts them and names the folder in the
+/// profile. The same name anywhere else stays skipped.
+fn bins() {
+    let site = Site::new("eof");
+    site.drop("project/.zodchi/profiles/site.json");
+    for folder in ["src", "src/bin", "bin", "web", "web/src", "web/src/bin"] {
+        site.folder(&format!("project/{folder}"));
+    }
+    let manifest = "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n";
+    site.put("project/Cargo.toml", manifest);
+    site.put("project/src/bin/tool.rs", "fn main() {}\n");
+    site.put("project/bin/made.rs", "");
+    site.put("project/web/src/bin/made.rs", "");
+    let project = site.task(Mode::Do).project;
+    let steps = Steps {
+        browser: None,
+        write: true,
+    };
+    let (answer, _) = ran(&project, steps, "");
+    let answer = answer.unwrap();
+    assert!(answer.contains(r#""editable_files":1"#), "{answer}");
+    assert!(answer.contains(r#""folders":[".","src/bin"]"#), "{answer}");
+    let skipped = r#""skipped_folders":["bin","web/src/bin"]"#;
+    assert!(answer.contains(skipped), "{answer}");
+    let opened = zodchi_community::project::open(&project).unwrap();
+    assert!(opened.editable(&["src/bin/tool.rs"]).is_ok());
+    assert!(opened.editable(&["bin/made.rs"]).is_err());
+    assert!(opened.editable(&["web/src/bin/made.rs"]).is_err());
+    for file in [
+        PROFILE,
+        "src/bin/tool.rs",
+        "bin/made.rs",
+        "web/src/bin/made.rs",
+    ] {
+        site.drop(&format!("project/{file}"));
+    }
 }
 
 /// A linter is offered in simple words only where nothing finds slips, and never installed.
