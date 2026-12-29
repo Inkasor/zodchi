@@ -17,7 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest, macos-15-intel]
+        # Intel macOS runs on main, tags and manual starts; pull requests do not wait for it.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-latest", "macos-latest", "ubuntu-latest"]' || '["windows-latest", "macos-latest", "ubuntu-latest", "macos-15-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
