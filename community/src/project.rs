@@ -156,11 +156,27 @@ pub(crate) fn readable(text: &str) -> Result<Profile, String> {
     Member::parse(text).map(|member| member.profile)
 }
 
+/// The shared format lets a check name `paths` and take `{changed}`, which needs them.
+/// Community does neither: such a check would run after every edit with a literal `{changed}`.
+fn applied(profile: &Profile) -> Result<(), String> {
+    let mut checks = profile.checks().iter();
+    let Some(check) = checks.find(|check| !check.paths.is_empty()) else {
+        return Ok(());
+    };
+    Err(format!(
+        "check {}: Community does not apply \"paths\" and {{changed}}; remove them and check the whole project",
+        check.name
+    ))
+}
+
 impl Member {
     /// Reads `folders` itself and leaves everything else to the strict shared parser.
     fn parse(text: &str) -> Result<Self, String> {
         let digest = Digest::of(text.as_bytes());
-        let shared = |text: &str| Profile::parse(text).map_err(|error| error.to_string());
+        let shared = |text: &str| {
+            let profile = Profile::parse(text).map_err(|error| error.to_string())?;
+            applied(&profile).map(|()| profile)
+        };
         let mut value = zodchi_json::parse(text, TEXT).unwrap_or_default();
         let found = value.as_object_mut().and_then(|object| {
             let raw = object.remove("folders")?;
