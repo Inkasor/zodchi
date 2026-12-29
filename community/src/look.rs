@@ -13,7 +13,7 @@ use std::hash::BuildHasher;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use zodchi_disk::{Fault, Root, Sort};
-use zodchi_patch::Digest;
+use zodchi_patch::{Digest, RelPath};
 use zodchi_profile::Profile;
 
 const PROFILES: &str = ".zodchi/profiles";
@@ -46,6 +46,10 @@ const SKIPPED: &[&str] = &[
     "__pycache__",
     "venv",
 ];
+/// Those of them that never hold sources of the project; init does not mention them.
+const FOREIGN: &[&str] = &["node_modules", "__pycache__", "venv"];
+/// The most skipped folders that init names.
+const TOLD: usize = 20;
 /// Files whose texts prove commands, beside the scripts.
 const READ: &[&str] = &[
     "json", "toml", "cfg", "txt", "sln", "csproj", "js", "mjs", "cjs",
@@ -95,7 +99,19 @@ pub struct Place<'a> {
 struct Seen {
     files: Vec<(String, String)>,
     profiles: Vec<String>,
+    /// The `src/bin` folders of Cargo packages: sources under a name that builds use.
+    bins: Vec<String>,
+    /// The first folders passed over for a name of builds, which may still hold sources.
+    skipped: Vec<String>,
     cut: bool,
+}
+
+impl Seen {
+    /// The folders of the profile: the whole project, and by name what it would skip.
+    fn folders(&self) -> Vec<&str> {
+        let bins = self.bins.iter().map(String::as_str);
+        std::iter::once(".").chain(bins).collect()
+    }
 }
 
 fn refused(fault: &Fault) -> Refusal {
@@ -125,8 +141,11 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
     let mut seen = Seen {
         files: Vec::new(),
         profiles: profiles(root)?,
+        bins: Vec::new(),
+        skipped: Vec::new(),
         cut: false,
     };
+    let mut packages = BTreeSet::new();
     let mut folders = vec![String::new()];
     let mut bytes = 0_usize;
     while let Some(folder) = folders.pop() {
@@ -138,6 +157,18 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
                 continue;
             }
         };
+        if entries
+            .iter()
+            .any(|entry| entry.name == "Cargo.toml" && entry.sort == Sort::File)
+        {
+            packages.insert(folder.clone());
+        }
+        // A package is read before its `src`, so it is known by now.
+        let package = match folder.as_str() {
+            "src" => Some(""),
+            folder => folder.strip_suffix("/src"),
+        };
+        let sources = package.is_some_and(|package| packages.contains(package));
         for entry in entries {
             let Some(name) = entry.name.to_str() else {
                 continue;
@@ -149,6 +180,20 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
             match entry.sort {
                 Sort::Folder if !name.starts_with('.') && !SKIPPED.contains(&name) => {
                     folders.push(path);
+                }
+                Sort::Folder if sources && name == "bin" && RelPath::parse(&path).is_ok() => {
+                    // A profile takes 64 folders, the project itself among them.
+                    if seen.bins.len() < 63 {
+                        seen.bins.push(path.clone());
+                        folders.push(path);
+                    } else {
+                        seen.cut = true;
+                    }
+                }
+                Sort::Folder if SKIPPED.contains(&name) && !FOREIGN.contains(&name) => {
+                    if seen.skipped.len() < TOLD && !crate::definitions::sensitive(&path) {
+                        seen.skipped.push(path);
+                    }
                 }
                 Sort::File if seen.files.len() >= SEEN => seen.cut = true,
                 Sort::File if !crate::definitions::sensitive(&path) => {
@@ -169,6 +214,8 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
         }
     }
     seen.files.sort_unstable();
+    seen.bins.sort_unstable();
+    seen.skipped.sort_unstable();
     Ok(seen)
 }
 
@@ -549,7 +596,16 @@ fn plan(
         .map(|(path, text)| (path, Digest::of(text.as_bytes()).to_string()))
         .collect();
     let project = crate::consent::identity(root, isolation)?;
-    let review = json!(["init", project, browser, pages, seen.cut, inputs, commands]);
+    let review = json!([
+        "init",
+        project,
+        browser,
+        pages,
+        seen.cut,
+        seen.folders(),
+        inputs,
+        commands
+    ]);
     Ok(Digest::of(review.to_string().as_bytes()).to_string())
 }
 
@@ -730,6 +786,7 @@ pub(crate) fn init_at(
         Some(write(
             root,
             &results.good,
+            &seen.folders(),
             pages && wish.browser == Some(false),
             isolation,
         )?)
@@ -798,6 +855,8 @@ pub(crate) fn init_at(
         "broken": broken,
         "profiles": seen.profiles,
         "editable_files": files.len(),
+        "folders": seen.folders(),
+        "skipped_folders": seen.skipped,
         "cut": seen.cut,
     });
     if let (Some(approval), Some(data)) = (approval, data) {
@@ -898,6 +957,7 @@ fn writable(seen: &Seen, nothing: bool) -> Result<(), Refusal> {
 fn write<'a>(
     root: &'a Root,
     checks: &[Value],
+    folders: &[&str],
     declined: bool,
     isolation: &Isolation,
 ) -> Result<crate::consent::Review<'a>, Refusal> {
@@ -907,7 +967,7 @@ fn write<'a>(
     }
     // The whole project, so that its size does not matter and new files need no new profile.
     let mut value = profile(checks, declined);
-    set(&mut value, "folders", json!(["."]));
+    set(&mut value, "folders", json!(folders));
     let text = format!("{value:#}\n");
     let place = format!("{PROFILES}/{NAME}.json");
     let profile = crate::project::readable(&text)
