@@ -18,6 +18,8 @@ pub const CASES: &[Case] = &[
     ("community-hunks-refused", forms),
     ("community-hunks-atomic", atomic),
     ("community-hunks-command", command),
+    ("community-hunks-unread", unread),
+    ("community-hunks-letters", letters),
     ("community-hunks-rollback", rollback),
     ("community-hunks-draft", drafting),
     ("community-hunks-draft-limits", limits),
@@ -323,6 +325,92 @@ fn command() {
         .get("draft")
         .or(answer.get("draft_omitted"))
         .is_none());
+}
+
+/// The place, the reason and the next step of a patch that is refused before any setup.
+fn turned_down(site: &Site, input: &str) -> [String; 3] {
+    let task = site.task(Mode::Patch);
+    let cancel = AtomicBool::new(false);
+    let (answer, code) = execute(&task, &mut input.as_bytes(), &cancel, |_| {
+        unreachable!("a refused patch needs no setup")
+    });
+    assert_eq!(code, 1, "{answer}");
+    assert!(answer["state"] == "unchanged", "{answer}");
+    ["place", "reason", "next"].map(|key| answer[key].as_str().unwrap().to_owned())
+}
+
+/// A file that the profile allows but that cannot be read is refused with its own reason.
+fn unread() {
+    let long = format!("{}.txt", "a".repeat(240));
+    let site = Site::new("eof");
+    let program = crate::host::runner().0;
+    let check = crate::host::check("test", &[&program, "--child", "eof"], 60_000, &[]);
+    site.put(
+        "project/big.txt",
+        &format!("old\n{}", "x\n".repeat(600_000)),
+    );
+    site.put("project/zero.txt", "old\n\0\n");
+    for allowed in [
+        r#""files":["big.txt","zero.txt","gone.txt"]"#,
+        r#""folders":["."]"#,
+    ] {
+        site.put(
+            "project/.zodchi/profiles/site.json",
+            &format!(r#"{{"version":1,"name":"site",{allowed},"checks":[{check}]}}"#),
+        );
+        for (path, reason) in [
+            ("big.txt", "the file is larger than 1 MiB"),
+            ("zero.txt", "the file is binary: not UTF-8 or with NUL"),
+            ("gone.txt", "the file does not exist"),
+            (long.as_str(), "the path exceeds 240 UTF-16 units"),
+        ] {
+            let patch = format!("*** Update File: {path}\n-old\n+new\n");
+            let [place, told, next] = turned_down(&site, &patch);
+            assert_eq!((place.as_str(), told.as_str()), (path, reason));
+            assert!(next.contains("send the whole patch again"), "{next}");
+            assert!(!next.contains("--files"), "{next}");
+        }
+    }
+}
+
+/// Windows PowerShell 5.1 turns letters into question marks also in paths and old lines; one
+/// letter that came through proves that none was lost.
+fn letters() {
+    let site = Site::new("eof");
+    let old = "А = 1;\nx = y ? 1 : 2;\n";
+    site.put("project/a.txt", old);
+    let lost = [
+        (
+            "*** Update File: ??????/???.bsl\n-a\n+b\n",
+            "??????/???.bsl",
+        ),
+        ("*** Update File: a.txt\n-? = 1;\n+? = 2;\n", "-? = 1;"),
+        (
+            "*** Update File: a.txt\n ? = 1;\n-x = y ? 1 : 2;\n+x = 3;\n",
+            " ? = 1;",
+        ),
+    ];
+    for (patch, line) in lost {
+        let [place, told, next] = turned_down(&site, patch);
+        assert_eq!(place, "input");
+        assert!(told.contains(line), "{told}");
+        assert!(next.contains("$OutputEncoding to UTF-8"), "{next}");
+    }
+    // A question mark of the code itself is no lost letter.
+    let [_, told, _] = turned_down(&site, "*** Update File: a.txt\n-x = z ? 1 : 2;\n+x = 3;\n");
+    assert_eq!(told, "the place is not found");
+    let [place, _, _] = turned_down(&site, "*** Update File: b.txt\n-x ? y\n+x\n");
+    assert_eq!(place, "b.txt");
+    assert_eq!(site.text(), old);
+
+    let task = site.task(Mode::Patch);
+    let (asked, cancel) = (Cell::new(0), AtomicBool::new(false));
+    let patch = "*** Update File: a.txt\n-А = 1;\n+А = \"Готово???\";\n+Б = \"???\";\n";
+    let setup = scripted(&site, &[], &asked);
+    let (answer, code) = execute(&task, &mut patch.as_bytes(), &cancel, setup);
+    assert_eq!(code, 0, "{answer}");
+    let new = "А = \"Готово???\";\nБ = \"???\";\nx = y ? 1 : 2;\n";
+    assert_eq!(site.text(), new);
 }
 
 fn rollback() {

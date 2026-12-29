@@ -1785,11 +1785,30 @@ fn patched<'a>(
     let patch = answered(input, "patch", "send the whole patch on standard input")?;
     let paths = patch.lines().filter_map(|line| line.strip_prefix(UPDATE));
     let paths: Vec<&str> = paths.map(str::trim).collect();
-    let (profile, files) = project.editable(&paths)?;
+    // One letter outside ASCII proves that the pipe kept them all.
+    let kept = patch
+        .chars()
+        .any(|sign| !sign.is_ascii() && sign != '\u{feff}');
+    // No file of a project has a question mark in its name.
+    let named = |refusal: Refusal| match !kept && refusal.place.contains('?') {
+        true if paths.contains(&refusal.place.as_str()) => encoding(&refusal.place),
+        _ => refusal,
+    };
+    let (profile, files) = project.editable(&paths).map_err(named)?;
     // From here on a refusal can name the checks that did not run.
     let direct = || -> Result<Value, Refusal> {
-        whole(&patch, &files)?;
-        let changed = hunks::apply(&patch, &files)?;
+        let read = |path: &&&str| files.iter().any(|file| file.0 == **path);
+        let mut absent = paths.iter().filter(|path| !read(path));
+        if let Some(refusal) = absent.find_map(|path| project.unread(path)) {
+            return Err(refusal);
+        }
+        if !kept {
+            whole(&patch, &files)?;
+        }
+        let changed = hunks::apply(&patch, &files).map_err(|refusal| {
+            let lost = (!kept).then(|| faded(&patch, &files)).flatten();
+            lost.map_or(refusal, |line| encoding(&line))
+        })?;
         let setup = setup(None)?;
         worked(project.root(), profile, setup, cancel, |ground, _| {
             let none = |_: &str| Err("a direct edit asks no model".to_owned());
@@ -1874,6 +1893,35 @@ fn whole(patch: &str, files: &[(&str, String)]) -> Result<(), Refusal> {
         return Ok(());
     }
     Err(encoding("??? is not in the file"))
+}
+
+/// An old or context line of the patch that is a line of its file with a question mark for
+/// each letter outside ASCII, when the patch has one.
+fn faded(patch: &str, files: &[(&str, String)]) -> Option<String> {
+    let mut text = None;
+    patch.lines().find_map(|line| {
+        if let Some(path) = line.strip_prefix(UPDATE) {
+            let found = files.iter().find(|file| file.0 == path.trim());
+            text = found.map(|file| file.1.as_str());
+            return None;
+        }
+        let old = line.strip_prefix(['-', ' '])?;
+        let known = old.contains('?') && text?.lines().any(|line| blurred(old, line));
+        known.then(|| line.to_owned())
+    })
+}
+
+/// Whether `lost` is `line` whose letters outside ASCII became question marks.
+fn blurred(lost: &str, line: &str) -> bool {
+    let line = line.trim_start_matches('\u{feff}');
+    if line.is_ascii() {
+        return false;
+    }
+    let shown = line.chars().map(|sign| match sign.is_ascii() {
+        true => sign,
+        false => '?',
+    });
+    shown.eq(lost.chars())
 }
 
 /// A run of three or more question marks that is not known from the original.

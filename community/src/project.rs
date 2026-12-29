@@ -25,6 +25,9 @@ const CREATE: &str = "run init and do what its answer says; when nothing can be 
 /// Names whose paths are never shown, wherever they stand.
 const OWN: [&str; 3] = [".git", ".zodchi", RULES];
 const DROP: &str = "remove this name from --files";
+/// What to do when a file that the patch may edit cannot be read.
+const REPAIR: &str =
+    "correct this path or leave the file out, then send the whole patch again; the profile is not the cause";
 /// Why a file that defines the checks is not edited.
 const DEFINES: &str =
     "the file defines the checks, and the lead changes it itself with the consent of the user";
@@ -616,6 +619,12 @@ impl Project {
     /// files; of a profile with folders only the named ones are read.
     pub fn editable<'a>(&'a self, paths: &[&'a str]) -> Result<Editable<'a>, Refusal> {
         let member = self.allowing(paths).map_err(|strange| {
+            // The path itself is wrong, so correcting the profile would not help.
+            if let Some((path, error)) =
+                strange.and_then(|path| Some((path, RelPath::parse(path).err()?)))
+            {
+                return Refusal::new(path, &error.reason, REPAIR);
+            }
             let checks = |path: &&str| self.seen(path) && self.defines(path);
             if let Some(path) = strange.filter(checks) {
                 let next = "send the whole patch again without this file";
@@ -641,6 +650,16 @@ impl Project {
             own.extend(text.map(|text| (path, text)));
         }
         Ok((&member.profile, own))
+    }
+
+    /// Why an allowed file of a patch has no text: the reason that `--files` would give.
+    pub(crate) fn unread(&self, path: &str) -> Option<Refusal> {
+        let refusal = self.read_named(path).err()?;
+        let own = refusal.next == DROP;
+        Some(match own {
+            true => Refusal::new(&refusal.place, &refusal.reason, REPAIR),
+            false => refusal,
+        })
     }
 
     /// The first profile by name that allows all these paths, or the path that none allows.
