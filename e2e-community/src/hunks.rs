@@ -97,6 +97,16 @@ fn endings() {
         ("one\ntwo", " two\n+three\n", "one\ntwo\nthree"),
         ("one\r\ntwo", "-two\n", "one"),
         ("\u{feff}one\ntwo\n", "-one\n+1\n", "\u{feff}1\ntwo\n"),
+        // Mixed endings: a replaced line keeps its own, an added one takes that above.
+        ("a\nb\nc\r\nd\n", "-a\n+A\n", "A\nb\nc\r\nd\n"),
+        ("a\r\nb\nc\r\n", "-b\n+B\n", "a\r\nB\nc\r\n"),
+        ("a\r\nb\nc\r\n", " a\n+x\n", "a\r\nx\r\nb\nc\r\n"),
+        ("a\r\nb\nc\r\n", " b\n+x\n+y\n", "a\r\nb\nx\ny\nc\r\n"),
+        ("a\r\nb\nc\r\n", "+x\n a\n", "x\r\na\r\nb\nc\r\n"),
+        ("a\nb\r\nc\n", "-a\n-b\n+x\n+y\n+z\n", "x\ny\r\nz\r\nc\n"),
+        ("a\r\nb\nc", "-c\n+x\n+y\n", "a\r\nb\nx\ny"),
+        ("a\r\nb\nc", " c\n+x\n", "a\r\nb\nc\nx"),
+        ("a", " a\n+x\n", "a\nx"),
     ];
     for (old, body, new) in cases {
         let file = only(&format!("{HEAD}{body}"), old);

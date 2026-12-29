@@ -1,7 +1,7 @@
 use crate::Case;
 use std::collections::{BTreeMap, VecDeque};
 use zodchi_community::ask::{large_modules, parted, prepare, Prepared, Refusal};
-use zodchi_community::edits::Changed;
+use zodchi_community::edits::{apply, Changed};
 use zodchi_community::run::{
     delegate, diff, patch, Calls, Limits, Outcome, Reply, Report, Route, World,
 };
@@ -15,6 +15,7 @@ pub const CASES: &[Case] = &[
     ("community-unavailable", unavailable),
     ("community-stop", stops),
     ("community-secret", secret),
+    ("community-edit-endings", endings),
     ("community-files", files),
     ("community-files-stop", files_stop),
     ("community-draft-last", draft_last),
@@ -553,6 +554,21 @@ fn draft_last() {
 
 const MODULE: &str = "m/Module.bsl";
 
+/// Lines that an edit repeats keep their own endings, also when others appear between them.
+fn endings() {
+    let old = "a\nb\r\nc\nd\r\n";
+    let prepared = prepare("retry", &[], &[(MODULE, old)]).unwrap();
+    for (lines, new) in [
+        (r#"["a","B","c","d"]"#, "a\nB\r\nc\nd\r\n"),
+        (r#"["a","b","x","c","d"]"#, "a\nb\r\nx\r\nc\nd\r\n"),
+        (r#"["a","d"]"#, "a\nd\r\n"),
+        (r#"["x","a","b","c","d"]"#, "x\na\nb\r\nc\nd\r\n"),
+    ] {
+        let changed = apply(&prepared, &answer_of(&edit(1, 4, lines))).unwrap();
+        assert_eq!(changed[0].new, new, "{lines}");
+    }
+}
+
 /// The lines of a large module with a BOM and mixed line ends; its first routine is shown,
 /// so that lines 1 to 5, 14 and 15 are whole.
 fn module_lines() -> Vec<String> {
@@ -608,7 +624,7 @@ fn routine_edit() {
     lines.push("// конец\r\n".to_owned());
     lines.insert(13, "// перед хвостом\r\n".to_owned());
     lines.insert(5, "// после\r\n".to_owned());
-    lines[3] = "    Х = 2;\r\n".to_owned();
+    lines[3] = "    Х = 2;\n".to_owned();
     lines[0] = "\u{feff}// Новое\r\n// Шапка\r\n".to_owned();
     let expected = lines.concat();
     for (start, end, new, reason) in [

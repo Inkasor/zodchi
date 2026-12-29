@@ -190,10 +190,16 @@ fn names(list: &Node<'_>, files: &[Shown], alone: bool) -> Read<Vec<String>> {
     Ok(wanted)
 }
 
-/// Rebuilds a file by its original line numbers; untouched lines keep their own endings.
+/// The ending of the last terminated line of a text.
+fn ending(text: &str) -> Option<&'static str> {
+    let before = text.get(..text.rfind('\n')?)?;
+    Some(if before.ends_with('\r') { "\r\n" } else { "\n" })
+}
+
+/// Rebuilds a file by its original line numbers; untouched lines keep their own endings, a
+/// replaced line keeps that of the old one and an added line takes that of the line above.
 /// An edit that ends one line before its start inserts lines and replaces none.
 pub(crate) fn splice(path: &str, old: &str, edits: &[(usize, usize, Vec<String>)]) -> Changed {
-    let eol = if old.contains("\r\n") { "\r\n" } else { "\n" };
     let mut rest = old.split_inclusive('\n');
     let (mut new, mut next, mut changes) = (String::new(), 1, Vec::new());
     // The lines of the earlier edits: they shift the new numbers.
@@ -210,11 +216,24 @@ pub(crate) fn splice(path: &str, old: &str, edits: &[(usize, usize, Vec<String>)
         if head == was.len() && head == lines.len() {
             new.extend(cut);
         } else {
+            // Only the first line of a file has none above and looks below.
+            let below = cut.first().copied().or_else(|| rest.clone().next());
+            let below = below.and_then(ending).unwrap_or("\n");
             // Lines added after an unterminated last line start on their own line.
             if !new.is_empty() && !new.ends_with('\n') {
-                new.push_str(eol);
+                new.push_str(ending(&new).unwrap_or(below));
             }
-            for line in lines {
+            // The equal lines at the end stand opposite their own old ones.
+            let shift = |at: usize| at.saturating_add(cut.len()).checked_sub(lines.len());
+            let from = lines.len().saturating_sub(tail);
+            let until = cut.len().saturating_sub(tail);
+            for (at, line) in lines.iter().enumerate() {
+                let own = match at >= from {
+                    true => shift(at),
+                    false => Some(at).filter(|at| *at < until),
+                };
+                let own = own.and_then(|at| cut.get(at)).copied().and_then(ending);
+                let eol = own.or_else(|| ending(&new)).unwrap_or(below);
                 new.extend([line.as_str(), eol]);
             }
         }
