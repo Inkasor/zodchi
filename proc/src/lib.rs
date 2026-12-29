@@ -390,6 +390,19 @@ pub fn available_memory() -> Option<u64> {
     system::available_memory()
 }
 
+/// The text in the ANSI or OEM code page of Windows, whichever gives the more plausible letters.
+/// None on other systems and when the system cannot decode it.
+pub fn local_text(bytes: &[u8]) -> Option<String> {
+    system::local_text(bytes)
+}
+
+/// `local_text` with these code pages instead of those of the system.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn text_in(bytes: &[u8], pages: [u32; 2]) -> Option<String> {
+    system::text_in(bytes, pages)
+}
+
 /// The system-wide memory pressure level reported by macOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPressure {

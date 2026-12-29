@@ -86,6 +86,7 @@ pub fn child(arguments: &[String]) -> Option<ExitCode> {
         ["build" | "clippy" | "fmt" | "test", ..] if recovery::tool("cargo") => recovery::trial(),
         // A failing program with more output than the report of a check keeps.
         ["--child", "loud"] => loud(),
+        ["--child", "foreign"] => foreign(),
         // The program stands in for the Codex client, only for the witness behind `--`.
         ["sandbox", .., "--", _, "--witness", line, code] => witness(line, code),
         ["sandbox", .., "--", _, "--raw-witness", text] => io::stdout()
@@ -116,6 +117,13 @@ fn stage_runner(name: &str) -> io::Result<ExitCode> {
     root.stage(Path::new(&file), &program, 0o755)
         .map_err(std::io::Error::other)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// A failing program that writes UTF-8 to one stream and a legacy code page to the other.
+fn foreign() -> io::Result<ExitCode> {
+    writeln!(io::stdout(), "Ошибка")?;
+    io::stderr().write_all(host::LEGACY)?;
+    Ok(ExitCode::from(3))
 }
 
 fn loud() -> io::Result<ExitCode> {

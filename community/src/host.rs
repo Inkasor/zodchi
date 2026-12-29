@@ -677,9 +677,24 @@ fn witnessed(
     Ok(added)
 }
 
+/// The text of one stream. On Windows many programs write a pipe in a code page of the system;
+/// the stream is taken for UTF-8 while it has more whole letters than broken ones, because its
+/// first and last letter may be cut.
+fn readable(bytes: &[u8]) -> String {
+    let (mut whole, mut broken) = (0_usize, 0_usize);
+    for chunk in bytes.utf8_chunks() {
+        let letters = chunk.valid().chars().filter(|sign| !sign.is_ascii());
+        whole = whole.saturating_add(letters.count());
+        broken = broken.saturating_add(usize::from(!chunk.invalid().is_empty()));
+    }
+    let local = (broken > 0 && whole <= broken).then(|| zodchi_proc::local_text(bytes));
+    let lossy = || String::from_utf8_lossy(bytes).into_owned();
+    local.flatten().unwrap_or_else(lossy)
+}
+
 fn tail(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut text = String::from_utf8_lossy(stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(stderr));
+    let mut text = readable(stdout);
+    text.push_str(&readable(stderr));
     let last = text.char_indices().rev().nth(REPORTED.saturating_sub(1));
     text.split_off(last.map_or(0, |(at, _)| at))
 }

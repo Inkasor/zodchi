@@ -19,6 +19,7 @@ pub const CASES: &[Case] = &[
     ("community-host-line", arguments),
     ("community-host-order", order),
     ("community-host-failure", failure),
+    ("community-host-foreign", foreign),
     ("community-host-unstarted", unstarted),
     ("community-host-timeout", timeout),
 ];
@@ -260,6 +261,44 @@ fn failure() {
     assert!(output.ends_with("err-end\n"));
     assert!(ran.is_empty());
     rust_checks(true);
+}
+
+/// `Ошибка: нет файла` in the code page 1251, which Python writes on a Russian Windows.
+pub(crate) const LEGACY: &[u8] = b"\xce\xf8\xe8\xe1\xea\xe0: \xed\xe5\xf2 \xf4\xe0\xe9\xeb\xe0\r\n";
+
+/// Each stream is read by itself: UTF-8 stays, a code page of Windows is recognized there.
+fn foreign() {
+    let (name, _) = runner();
+    let items = [check("first", &[&name, "--child", "foreign"], 60_000, &[])];
+    let (outcome, _) = run(&items, false);
+    let Outcome::Failed { output, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    let read = zodchi_proc::local_text(LEGACY);
+    assert_eq!(read.is_some(), cfg!(windows));
+    let read = read.unwrap_or_else(|| String::from_utf8_lossy(LEGACY).into_owned());
+    assert_eq!(output, format!("Ошибка\n{read}"));
+    #[cfg(windows)]
+    code_pages();
+}
+
+/// The pages of a Russian Windows, whatever the system of the scenarios has.
+#[cfg(windows)]
+fn code_pages() {
+    let russian = |bytes: &[u8]| zodchi_proc::text_in(bytes, [1251, 866]).unwrap();
+    let text = "Ошибка: нет файла\r\n";
+    assert_eq!(russian(LEGACY), text);
+    let oem = b"\x8e\xe8\xa8\xa1\xaa\xa0: \xad\xa5\xe2 \xe4\xa0\xa9\xab\xa0\r\n";
+    assert_eq!(russian(oem), text);
+    // Capitals alone, and a word too short to tell more than its page.
+    assert_eq!(russian(b"\xce\xd8\xc8\xc1\xca\xc0"), "ОШИБКА");
+    assert_eq!(russian(b"\x8e\x98\x88\x81\x8a\x80"), "ОШИБКА");
+    assert_eq!(russian(b"\xa4\xa0"), "да");
+    assert_eq!(russian(b"\xe4\xe0"), "да");
+    assert_eq!(zodchi_proc::text_in(b"", [1251, 866]), None);
+    assert_eq!(zodchi_proc::text_in(b"x", [65_535, 65_534]), None);
+    let western = zodchi_proc::text_in(b"d\xe9j\xe0 vu", [1252, 850]);
+    assert_eq!(western.as_deref(), Some("déjà vu"));
 }
 
 /// The host must not restore and rerun Rust diagnostics as a BSL comparison.

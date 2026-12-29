@@ -60,6 +60,10 @@ extern "C" fn handle(number: c_int) {
     }
 }
 
+pub(super) fn local_text(_: &[u8]) -> Option<String> {
+    None
+}
+
 pub(super) fn install_handlers() -> Result<(), Fault> {
     for number in [1, 2, 15] {
         // SAFETY: The C handler has static lifetime and the required ABI.

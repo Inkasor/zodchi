@@ -85,6 +85,16 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
     fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
     fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    fn GetACP() -> u32;
+    fn GetOEMCP() -> u32;
+    fn MultiByteToWideChar(
+        page: u32,
+        flags: u32,
+        bytes: *const u8,
+        length: i32,
+        wide: *mut u16,
+        room: i32,
+    ) -> i32;
     fn GetCurrentProcess() -> RawHandle;
     fn GetProcessIoCounters(process: RawHandle, counters: *mut IoCounters) -> i32;
     fn QueryInformationJobObject(
@@ -303,6 +313,44 @@ pub(super) fn written(measure: crate::WriteMeasure) -> Option<u64> {
     } else {
         Some(counters.written_bytes)
     }
+}
+
+pub(super) fn local_text(bytes: &[u8]) -> Option<String> {
+    // SAFETY: Both calls take no arguments and only read settings of the system.
+    let pages = unsafe { [GetACP(), GetOEMCP()] };
+    text_in(bytes, pages)
+}
+
+/// Programs write either page into a pipe and never tell which: Python the ANSI one, `cmd` the
+/// OEM one. Text read in the wrong page has fewer small letters, more capitals and signs.
+pub(super) fn text_in(bytes: &[u8], pages: [u32; 2]) -> Option<String> {
+    let [ansi, oem] = pages.map(|page| decoded(bytes, page));
+    let score = |text: &String| {
+        let letters = text.chars().filter(|sign| !sign.is_ascii());
+        letters.fold(0_usize, |sum, sign| {
+            let worth = match (sign.is_lowercase(), sign.is_alphabetic()) {
+                (true, _) => 2,
+                (false, true) => 1,
+                (false, false) => 0,
+            };
+            sum.saturating_add(worth)
+        })
+    };
+    match (ansi, oem) {
+        (Some(ansi), Some(oem)) if score(&oem) > score(&ansi) => Some(oem),
+        (ansi, oem) => ansi.or(oem),
+    }
+}
+
+fn decoded(bytes: &[u8], page: u32) -> Option<String> {
+    let length = i32::try_from(bytes.len()).ok().filter(|size| *size > 0)?;
+    let source = bytes.as_ptr();
+    // SAFETY: The source is live for its whole length; without room the call only counts.
+    let room = unsafe { MultiByteToWideChar(page, 0, source, length, std::ptr::null_mut(), 0) };
+    let mut wide = vec![0_u16; usize::try_from(room).ok().filter(|size| *size > 0)?];
+    // SAFETY: The source is live for its whole length and the buffer has exactly `room` units.
+    let written = unsafe { MultiByteToWideChar(page, 0, source, length, wide.as_mut_ptr(), room) };
+    (written == room).then(|| String::from_utf16_lossy(&wide))
 }
 
 pub(super) fn install_handlers() -> Result<(), Fault> {
