@@ -15,7 +15,8 @@ use zodchi_proc::{End, Limits, Program, Talk};
 pub const KEPT: usize = 16 * 1024 * 1024;
 /// Faults reported at most.
 const REPORTED: usize = 20;
-/// The only codes that count: the others are style or need the full configuration.
+/// The codes that always count: the others are style or need the full configuration. A profile
+/// can add those of `zodchi_profile::CODES`.
 const CODES: [&str; 2] = ["ParseError", "DuplicateMethodDeclaration"];
 /// The file of Community that keeps bsl-analyzer from reading the help of the 1C platform:
 /// its cache lies where a sandbox forbids writing, and the counted codes do not need it.
@@ -166,8 +167,14 @@ pub fn narrowed<'a>(changed: impl IntoIterator<Item = &'a str>) -> Option<Vec<St
 }
 
 /// Every counted fault of a complete report; an error says why the report proves nothing.
-/// `succeeded` tells that the exit code was 0, `root` is the canonical folder of the project.
-pub fn faults(succeeded: bool, output: &[u8], root: &str) -> Result<Vec<Fault>, &'static str> {
+/// `succeeded` tells that the exit code was 0, `root` is the canonical folder of the project,
+/// `more` holds the codes that the profile adds.
+pub fn faults(
+    succeeded: bool,
+    output: &[u8],
+    root: &str,
+    more: &[&'static str],
+) -> Result<Vec<Fault>, &'static str> {
     if !succeeded {
         return Err("it did not end with exit code 0");
     }
@@ -182,7 +189,7 @@ pub fn faults(succeeded: bool, output: &[u8], root: &str) -> Result<Vec<Fault>, 
     while let Some(line) = lines.next() {
         let event = event(line)?;
         match kind(&event) {
-            Some("file") => file(&event, root, &mut found)?,
+            Some("file") => file(&event, root, more, &mut found)?,
             Some("done") => {
                 if lines.next().is_some() {
                     return Err("its output goes on after the done event");
@@ -247,13 +254,19 @@ fn kind(event: &Value) -> Option<&str> {
 }
 
 /// Adds the counted faults of one file event.
-fn file(event: &Value, root: &str, found: &mut Vec<Fault>) -> Result<(), &'static str> {
+fn file(
+    event: &Value,
+    root: &str,
+    more: &[&'static str],
+    found: &mut Vec<Fault>,
+) -> Result<(), &'static str> {
     const BROKEN: &str = "a file event of its output is incomplete";
     let path = event.get("path").and_then(Value::as_str).ok_or(BROKEN)?;
     let all = event.get("diagnostics").and_then(Value::as_array);
     for one in all.ok_or(BROKEN)? {
         let code = one.get("code").and_then(Value::as_str).ok_or(BROKEN)?;
-        let Some(code) = CODES.into_iter().find(|counted| *counted == code) else {
+        let mut counted = CODES.iter().chain(more).copied();
+        let Some(code) = counted.find(|counted| *counted == code) else {
             continue;
         };
         let line = one

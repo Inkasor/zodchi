@@ -3,7 +3,7 @@
 mod checks;
 mod tests;
 
-pub use checks::{Check, Command, Formatter, Slot};
+pub use checks::{Check, Command, Formatter, Slot, CODES};
 pub use tests::{Level, Limits, Required};
 
 use std::{collections::HashSet, fmt};

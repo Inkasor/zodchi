@@ -21,6 +21,7 @@ use zodchi_disk::{open_fleeting, Root};
 pub const CASES: &[Case] = &[
     ("community-lint-verdict", verdict),
     ("community-lint-scope", scope),
+    ("community-lint-codes", codes),
     ("community-lint-config", config),
     ("community-lint-application", application_first),
 ];
@@ -286,6 +287,8 @@ fn marked(listed: Option<&str>, root: &str) -> Result<Answer, String> {
                 let marks = [
                     ("!parse", "ParseError"),
                     ("!twice", "DuplicateMethodDeclaration"),
+                    ("!bare", "UnresolvedBareCall"),
+                    ("!method", "UnresolvedMethodCall"),
                 ];
                 let (_, code) = marks.into_iter().find(|(mark, _)| text.contains(mark))?;
                 Some(diagnostic(code, code, line))
@@ -607,7 +610,7 @@ fn verdict() {
     // Paths as Windows names them, on every platform.
     let file = r#"{"type":"file","path":"\\\\?\\E:\\dir\\src\\a.bsl","diagnostics":[{"code":"ParseError","message":"broken","start_line":0}]}"#;
     let report = [START, file, &done(1, 0)].join("\n");
-    let found = faults(true, report.as_bytes(), r"E:\Dir").unwrap();
+    let found = faults(true, report.as_bytes(), r"E:\Dir", &[]).unwrap();
     assert_eq!((found[0].path.as_str(), found[0].line), ("src/a.bsl", 1));
     pull_verdict(&analyzer, &project);
 }
@@ -636,6 +639,50 @@ fn scope() {
     let (outcome, ran) = run(&analyzer, &project, &items, Some(&["notes.txt"]));
     assert!(failed(outcome).contains("err-end"));
     assert!(ran.is_empty(), "neither check ran successfully");
+}
+
+/// A further code counts only for the check whose profile names it.
+fn codes() {
+    let (analyzer, project) = (Analyzer::new(), Project::new());
+    let plain = Analyzer::command();
+    let extend = |check: &str, codes: &str| {
+        let open = check.strip_suffix('}').unwrap();
+        format!(r#"{open},"codes":{codes}}}"#)
+    };
+    let more = extend(&plain, r#"["UnresolvedBareCall"]"#);
+    project.put("a.bsl", "!method\n!bare\n");
+    passed(run(&analyzer, &project, std::slice::from_ref(&plain), None));
+    let found = failed(run(&analyzer, &project, std::slice::from_ref(&more), None).0);
+    assert_eq!(found, "a.bsl:2 UnresolvedBareCall");
+    project.put("a.bsl", "!parse\n");
+    let found = failed(run(&analyzer, &project, std::slice::from_ref(&more), None).0);
+    assert_eq!(found, "a.bsl:1 ParseError");
+    remove(&project.root, "a.bsl");
+
+    let read = |check: &str| {
+        let text =
+            format!(r#"{{"version":1,"name":"host","files":["src/lib.rs"],"checks":[{check}]}}"#);
+        zodchi_profile::Profile::parse(&text)
+    };
+    assert!(read(&more).is_ok());
+    for wrong in [
+        "[]",
+        "null",
+        r#"["ParseError"]"#,
+        r#"["UnresolvedMethodCall"]"#,
+        r#"["UnresolvedBareCall","UnresolvedBareCall"]"#,
+    ] {
+        assert!(read(&extend(&plain, wrong)).is_err(), "{wrong}");
+    }
+    let (name, _) = runner();
+    let other = check("other", &[&name, "--child", "eof"], 60_000, &[]);
+    let other = extend(&other, r#"["UnresolvedBareCall"]"#);
+    let (outcome, ran) = run(&analyzer, &project, &[other], None);
+    assert!(
+        matches!(&outcome, Outcome::Unstarted(said) if said.contains("codes")),
+        "{outcome:?}"
+    );
+    assert!(ran.is_empty());
 }
 
 /// The application behind the launcher is started when it is there, by the home folder or by

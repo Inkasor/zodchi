@@ -106,7 +106,7 @@ With 374 instead of 375 compilation fails and `retry.rs` is restored byte for by
 
 ## What a passing check means
 
-- A **build** catches incompatible code. **Linters and analyzers** flag suspicious patterns. They don't know the author's intent.
+- A **build** catches incompatible code. **Linters and analyzers** flag suspicious patterns. They don't know the author's intent. The 1C analyzer counts syntax errors and duplicate method declarations. The check field `"codes": ["UnresolvedBareCall"]` adds calls of missing procedures in common modules.
 - A **test** can verify a calculation. A **browser scenario** can press Reset and read both actual controls. Finding `37` in the source proves neither. [Compare defaults](DEFAULTS.md).
 - Check `checks` and `not_run`: for example, the 1C analyzer skips edits with no changed modules. If nothing applies, the edit rolls back. After interruption or conflict inspect recovery before retrying.
 

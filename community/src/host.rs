@@ -260,6 +260,10 @@ fn prepare<'a>(
             if (judged || rust_analyzer) && check.compare_defaults {
                 return Err(other("an analyzer cannot also observe defaults".to_owned()));
             }
+            if !judged && !check.codes.is_empty() {
+                let reason = "\"codes\" belongs only to bsl-analyzer analyze with jsonl. Correct the profile.";
+                return Err(other(reason.to_owned()));
+            }
             let mut arguments = arguments.to_vec();
             let mut idle = false;
             if let Some(files) = changed.filter(|_| judged) {
@@ -647,6 +651,7 @@ fn analyze(
             end == End::Code(0),
             &report.stdout.bytes,
             &root.to_string_lossy(),
+            &launch.check.codes,
         ),
     };
     verdict.map_err(|reason| {

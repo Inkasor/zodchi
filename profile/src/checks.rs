@@ -13,6 +13,10 @@ pub enum Slot {
     Test,
 }
 
+/// The further codes of an analyzer that a check may count: only those that a correct edit
+/// does not meet when the analyzer knows nothing of the platform.
+pub const CODES: [&str; 1] = ["UnresolvedBareCall"];
+
 #[derive(Debug, Clone)]
 pub struct Command {
     pub argv: Vec<String>,
@@ -36,6 +40,8 @@ pub struct Check {
     pub inputs: Vec<RelPath>,
     pub artifacts: Vec<RelPath>,
     pub paths: Vec<RelPath>,
+    /// Codes of an analyzer that count beside the ones that always do.
+    pub codes: Vec<&'static str>,
 }
 
 impl fmt::Debug for Check {
@@ -49,6 +55,7 @@ impl fmt::Debug for Check {
             .field("inputs", &path_names(&self.inputs))
             .field("artifacts", &path_names(&self.artifacts))
             .field("paths", &path_names(&self.paths))
+            .field("codes", &self.codes)
             .finish()
     }
 }
@@ -184,13 +191,27 @@ fn dependencies(node: &Node<'_>, earlier: &HashSet<String>) -> Result<Vec<String
     Ok(needs)
 }
 
+fn codes(node: &Node<'_>) -> Result<Vec<&'static str>> {
+    if !node.has("codes") {
+        return Ok(Vec::new());
+    }
+    let mut codes = Vec::new();
+    for item in items(&node.key("codes"), 1, CODES.len())? {
+        let text = item.text()?;
+        let known = CODES.into_iter().find(|code| *code == text);
+        let code = known.filter(|code| !codes.contains(code));
+        codes.push(code.ok_or_else(|| item.bad(&format!("one of {}", CODES.join(", "))))?);
+    }
+    Ok(codes)
+}
+
 pub(super) fn parse(node: &Node<'_>) -> Result<Vec<Check>> {
     let mut checks = Vec::new();
     let mut earlier = HashSet::new();
     for item in items(node, 1, 16)? {
         item.fields(
             "name argv timeoutMs",
-            "slot needs inputs artifacts paths compare",
+            "slot needs inputs artifacts paths compare codes",
         )?;
         let name = name(&item.key("name"))?;
         if earlier.contains(&name) {
@@ -213,6 +234,7 @@ pub(super) fn parse(node: &Node<'_>) -> Result<Vec<Check>> {
         let inputs = paths(&item, "inputs")?;
         let artifacts = paths(&item, "artifacts")?;
         let paths = paths(&item, "paths")?;
+        let codes = codes(&item)?;
         earlier.insert(name.clone());
         checks.push(Check {
             name,
@@ -223,6 +245,7 @@ pub(super) fn parse(node: &Node<'_>) -> Result<Vec<Check>> {
             inputs,
             artifacts,
             paths,
+            codes,
         });
     }
     Ok(checks)
