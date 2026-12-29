@@ -17,6 +17,7 @@ pub const CASES: &[crate::Case] = &[
     ("community-folders", gives),
     ("community-folder-errors", rejects),
     ("community-folder-exclusions", excludes),
+    ("community-folder-builds", builds),
     ("community-folder-limits", bounds),
     ("community-routines-external", calls_outside),
     ("community-routines-external-limit", calls_bounded),
@@ -470,6 +471,63 @@ fn excludes() {
     };
     let link = project::unreadable("src/link.rs", fault);
     assert!(link.reason.contains("link"), "{}", link.reason);
+}
+
+/// A folder that the profile names is given even with a name of builds; below it, and below any
+/// other folder, such names are skipped, and the refusal says so.
+fn builds() {
+    let mut folder = Folder::new();
+    folder.scoped(r#""folders":["src/bin",".hidden","lib"]"#);
+    for file in [
+        "src/bin/tool.rs",
+        "src/bin/more/a.rs",
+        "src/bin/target/b.rs",
+        "src/bin/.cache/c.rs",
+        "src/binary.rs",
+        "lib/build/d.rs",
+        "lib/e.rs",
+        ".hidden/f.rs",
+    ] {
+        folder.write(file, b"parcel\n");
+    }
+    let root = folder.path("");
+    let given = ["lib/e.rs", "src/bin/more/a.rs", "src/bin/tool.rs"];
+    assert_eq!(ask(&root, &[]).1, given);
+    assert_eq!(ask(&root, &["src/bin/tool.rs"]).1, ["src/bin/tool.rs"]);
+    assert_eq!(patched(&root, &given), given);
+    let opened = project::open(&root).unwrap();
+    for (path, skipped) in [
+        ("lib/build/d.rs", Some("lib/build has")),
+        ("src/binary.rs", None),
+        (".hidden/f.rs", None),
+        ("src/bin/.cache/c.rs", None),
+    ] {
+        barred(&root, path);
+        let refusal = opened.editable(&[path]).err().unwrap();
+        let reason = skipped.unwrap_or("the profile does not allow to edit this file");
+        assert!(refusal.reason.starts_with(reason), "{refusal:?}");
+        assert_eq!(refusal.next.contains("ask the user"), skipped.is_some());
+    }
+    // Below a named folder the reason names what is not named yet, also beside the project.
+    for folders in [r#""folders":["src/bin"]"#, r#""folders":[".","src/bin"]"#] {
+        let mut folder = Folder::new();
+        folder.scoped(folders);
+        folder.write("src/bin/target/b.rs", b"parcel\n");
+        let root = folder.path("");
+        let path = "src/bin/target/b.rs";
+        barred(&root, path);
+        let opened = project::open(&root).unwrap();
+        let direct = opened.editable(&[path]).err().unwrap();
+        let delegated = opened.prepare("edit", &[path]).err().unwrap();
+        for (refusal, again) in [(direct, "whole patch again"), (delegated, "run do again")] {
+            assert_eq!(refusal.place, path);
+            assert!(
+                refusal.reason.starts_with("src/bin/target has"),
+                "{refusal:?}"
+            );
+            assert!(refusal.next.ends_with(again), "{refusal:?}");
+        }
+    }
 }
 
 fn bounds() {

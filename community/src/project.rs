@@ -30,6 +30,8 @@ const DEFINES: &str =
     "the file defines the checks, and the lead changes it itself with the consent of the user";
 /// Why any other file outside the profile is only read.
 const OUTSIDE: &str = "the profile does not allow to edit it";
+/// A folder like `bin` may hold sources, but only the user can tell.
+const BUILT: &str = "ask the user whether this folder holds sources; only with their consent name it in \"folders\" of the profile, then";
 /// What stands in `files` for the shared parser when a profile names only folders.
 const PARSER_ONLY: &str = "zodchi-folders-only";
 const FOLDERS: &str =
@@ -128,6 +130,12 @@ pub(crate) fn from_root(root: Root) -> Result<Project, Refusal> {
         }
         Err(fault) => Err(refused(fault)),
     }
+}
+
+/// The refusal of a file in a skipped folder; `again` repeats the command.
+fn built(path: &str, folder: &str, again: &str) -> Refusal {
+    let reason = format!("{folder} has a name of build output, which the profile skips");
+    Refusal::new(path, &reason, &format!("{BUILT} {again}"))
 }
 
 /// A file that nobody named is left out of the search when it holds a secret, often a made-up
@@ -537,6 +545,13 @@ impl Project {
         Refusal::new(path, DEFINES, next)
     }
 
+    /// The path and its folder that only the names of builds keep from the profiles.
+    fn built<'p>(&self, path: &'p str) -> Option<(&'p str, &'p str)> {
+        let mut members = self.profiles.iter().filter(|_| self.candidate(path));
+        let folder = members.find_map(|member| look::skipped(&member.folders, path))?;
+        Some((path, folder))
+    }
+
     /// The first named file that a profile may edit decides; what it may not edit is only read.
     fn mixed(&self, request: &str, paths: &[&str]) -> Result<(&Profile, Prepared), Refusal> {
         let mut named: Vec<(&str, String)> = Vec::new();
@@ -560,6 +575,9 @@ impl Project {
         let Some(member) = chosen else {
             if let Some((path, _)) = named.iter().find(|(path, _)| self.defines(path)) {
                 return Err(self.blocked_check(path, "name a file to change, not just the checks"));
+            }
+            if let Some((path, folder)) = named.iter().find_map(|(path, _)| self.built(path)) {
+                return Err(built(path, folder, "run do again"));
             }
             let why = "at least one file of a profile must be named; profiles";
             let next = "run do again with --files and a file to change";
@@ -620,6 +638,9 @@ impl Project {
             if let Some(path) = strange.filter(checks) {
                 let next = "send the whole patch again without this file";
                 return self.blocked_check(path, next);
+            }
+            if let Some((path, folder)) = strange.and_then(|path| self.built(path)) {
+                return built(path, folder, "send the whole patch again");
             }
             let (place, reason) = match strange {
                 Some(path) => (path, "the profile does not allow to edit this file"),

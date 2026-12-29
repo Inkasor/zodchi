@@ -13,7 +13,7 @@ use std::hash::BuildHasher;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use zodchi_disk::{Fault, Root, Sort};
-use zodchi_patch::{closed, Digest};
+use zodchi_patch::{closed, Digest, RelPath};
 use zodchi_profile::Profile;
 
 const PROFILES: &str = ".zodchi/profiles";
@@ -46,6 +46,10 @@ const SKIPPED: &[&str] = &[
     "__pycache__",
     "venv",
 ];
+/// Those of them that never hold sources of the project; init does not mention them.
+const FOREIGN: &[&str] = &["node_modules", "__pycache__", "venv"];
+/// The most skipped folders that init names.
+const TOLD: usize = 20;
 /// Files whose texts prove commands, beside the scripts.
 const READ: &[&str] = &[
     "json", "toml", "cfg", "txt", "sln", "csproj", "js", "mjs", "cjs",
@@ -95,7 +99,19 @@ pub struct Place<'a> {
 struct Seen {
     files: Vec<(String, String)>,
     profiles: Vec<String>,
+    /// The `src/bin` folders of Cargo packages: sources under a name that builds use.
+    bins: Vec<String>,
+    /// The first folders passed over for a name of builds, which may still hold sources.
+    skipped: Vec<String>,
     cut: bool,
+}
+
+impl Seen {
+    /// The folders of the profile: the whole project, and by name what it would skip.
+    fn folders(&self) -> Vec<&str> {
+        let bins = self.bins.iter().map(String::as_str);
+        std::iter::once(".").chain(bins).collect()
+    }
 }
 
 fn refused(fault: &Fault) -> Refusal {
@@ -125,8 +141,11 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
     let mut seen = Seen {
         files: Vec::new(),
         profiles: profiles(root)?,
+        bins: Vec::new(),
+        skipped: Vec::new(),
         cut: false,
     };
+    let mut packages = BTreeSet::new();
     let mut folders = vec![String::new()];
     let mut bytes = 0_usize;
     while let Some(folder) = folders.pop() {
@@ -138,6 +157,15 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
                 continue;
             }
         };
+        if entries.iter().any(|entry| entry.name == "Cargo.toml") {
+            packages.insert(folder.clone());
+        }
+        // A package is read before its `src`, so it is known by now.
+        let package = match folder.as_str() {
+            "src" => Some(""),
+            folder => folder.strip_suffix("/src"),
+        };
+        let sources = package.is_some_and(|package| packages.contains(package));
         for entry in entries {
             let Some(name) = entry.name.to_str() else {
                 continue;
@@ -149,6 +177,20 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
             match entry.sort {
                 Sort::Folder if !name.starts_with('.') && !SKIPPED.contains(&name) => {
                     folders.push(path);
+                }
+                Sort::Folder if sources && name == "bin" && RelPath::parse(&path).is_ok() => {
+                    // A profile takes 64 folders, the project itself among them.
+                    if seen.bins.len() < 63 {
+                        seen.bins.push(path.clone());
+                        folders.push(path);
+                    } else {
+                        seen.cut = true;
+                    }
+                }
+                Sort::Folder if SKIPPED.contains(&name) && !FOREIGN.contains(&name) => {
+                    if seen.skipped.len() < TOLD {
+                        seen.skipped.push(path);
+                    }
                 }
                 Sort::File if seen.files.len() >= SEEN => seen.cut = true,
                 Sort::File if !closed(&path) => {
@@ -169,6 +211,8 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
         }
     }
     seen.files.sort_unstable();
+    seen.bins.sort_unstable();
+    seen.skipped.sort_unstable();
     Ok(seen)
 }
 
@@ -178,15 +222,50 @@ fn entered(name: &str) -> bool {
     !name.starts_with('.') && !SKIPPED.iter().any(skipped)
 }
 
-/// Whether a folder of a profile gives the file of this name; nothing is looked up.
+/// Whether a profile may name this folder: a hidden one stays closed, one of builds does not.
+fn named(folder: &str) -> bool {
+    folder == "." || !folder.split('/').any(|part| part.starts_with('.'))
+}
+
+/// The path of a file below a folder of a profile.
+fn below<'a>(folder: &str, path: &'a str) -> Option<&'a str> {
+    match folder {
+        "." => Some(path),
+        folder => path.strip_prefix(folder)?.strip_prefix('/'),
+    }
+}
+
+/// Whether a folder of a profile gives the file of this name; nothing is looked up. A folder
+/// that the profile names is given whatever its name; the names of builds count below it.
 pub(crate) fn through(folders: &[String], path: &str) -> bool {
-    let holds = |folder: &String| {
-        let rest = path.strip_prefix(folder.as_str());
-        folder == "." || rest.is_some_and(|rest| rest.starts_with('/'))
+    let given = |folder: &String| {
+        let rest = below(folder, path).filter(|_| named(folder));
+        rest.is_some_and(|rest| {
+            let (above, name) = rest.rsplit_once('/').unwrap_or(("", rest));
+            (above.is_empty() || above.split('/').all(entered)) && !name.starts_with('.')
+        })
     };
-    let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let reached = above.is_empty() || above.split('/').all(entered);
-    reached && !name.starts_with('.') && folders.iter().any(holds)
+    folders.iter().any(given)
+}
+
+/// The folder of builds that alone keeps this file from the folders of a profile.
+pub(crate) fn skipped<'a>(folders: &[String], path: &'a str) -> Option<&'a str> {
+    if path.split('/').any(|part| part.starts_with('.')) {
+        return None;
+    }
+    // The nearest named folder tells what is still to be named.
+    let rest = folders.iter().filter_map(|folder| below(folder, path));
+    let rest = rest.min_by_key(|rest| rest.len())?;
+    let mut end = path.len().saturating_sub(rest.len());
+    let (above, _) = rest.rsplit_once('/')?;
+    for part in above.split('/') {
+        end = end.saturating_add(part.len());
+        if !entered(part) {
+            return path.get(..end);
+        }
+        end = end.saturating_add(1);
+    }
+    None
 }
 
 fn crowded() -> Refusal {
@@ -211,11 +290,11 @@ pub(crate) fn inventory(
         let size = root.pin(Path::new(path)).map_or(0, |pin| pin.stamp().size);
         bytes = bytes.saturating_add(size);
     }
-    let starts = folders.iter().map(|folder| match folder.as_str() {
+    let starts = folders.iter().filter(|folder| named(folder));
+    let starts = starts.map(|folder| match folder.as_str() {
         "." => "",
         folder => folder,
     });
-    let starts = starts.filter(|folder| folder.is_empty() || folder.split('/').all(entered));
     let mut ahead: Vec<String> = starts.map(str::to_owned).collect();
     let mut walked = BTreeSet::new();
     let mut left = NAMES;
@@ -536,7 +615,16 @@ fn plan(
         .map(|(path, text)| (path, Digest::of(text.as_bytes()).to_string()))
         .collect();
     let project = crate::consent::identity(root, isolation)?;
-    let review = json!(["init", project, browser, pages, seen.cut, inputs, commands]);
+    let review = json!([
+        "init",
+        project,
+        browser,
+        pages,
+        seen.cut,
+        seen.folders(),
+        inputs,
+        commands
+    ]);
     Ok(Digest::of(review.to_string().as_bytes()).to_string())
 }
 
@@ -717,6 +805,7 @@ pub(crate) fn init_at(
         Some(write(
             root,
             &results.good,
+            &seen.folders(),
             pages && wish.browser == Some(false),
             isolation,
         )?)
@@ -785,6 +874,8 @@ pub(crate) fn init_at(
         "broken": broken,
         "profiles": seen.profiles,
         "editable_files": files.len(),
+        "folders": seen.folders(),
+        "skipped_folders": seen.skipped,
         "cut": seen.cut,
     });
     if let (Some(approval), Some(data)) = (approval, data) {
@@ -885,6 +976,7 @@ fn writable(seen: &Seen, nothing: bool) -> Result<(), Refusal> {
 fn write<'a>(
     root: &'a Root,
     checks: &[Value],
+    folders: &[&str],
     declined: bool,
     isolation: &Isolation,
 ) -> Result<crate::consent::Review<'a>, Refusal> {
@@ -894,7 +986,7 @@ fn write<'a>(
     }
     // The whole project, so that its size does not matter and new files need no new profile.
     let mut value = profile(checks, declined);
-    set(&mut value, "folders", json!(["."]));
+    set(&mut value, "folders", json!(folders));
     let text = format!("{value:#}\n");
     let place = format!("{PROFILES}/{NAME}.json");
     let profile = crate::project::readable(&text)
