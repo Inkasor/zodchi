@@ -1,7 +1,7 @@
 use crate::Case;
 use std::collections::{BTreeMap, VecDeque};
 use zodchi_community::ask::{large_modules, parted, prepare, Prepared, Refusal};
-use zodchi_community::edits::Changed;
+use zodchi_community::edits::{apply, Changed};
 use zodchi_community::run::{
     delegate, diff, patch, Calls, Limits, Outcome, Reply, Report, Route, World,
 };
@@ -19,6 +19,7 @@ pub const CASES: &[Case] = &[
     ("community-files-stop", files_stop),
     ("community-draft-last", draft_last),
     ("community-routines-edit", routine_edit),
+    ("community-edit-endings", endings),
 ];
 
 const ATTEMPTS: Limits = Limits { attempts: 3 };
@@ -632,6 +633,21 @@ fn routine_edit() {
         assert_eq!(report.changed[0].old, module);
         assert_eq!(report.changed[0].new, expected);
         assert_eq!(world.disk[MODULE], expected);
+    }
+}
+
+/// Lines that an edit repeats keep their own endings, also when others appear between them.
+fn endings() {
+    let old = "a\nb\r\nc\nd\r\n";
+    let prepared = prepare("retry", &[], &[(MODULE, old)]).unwrap();
+    for (lines, new) in [
+        (r#"["a","B","c","d"]"#, "a\nB\r\nc\nd\r\n"),
+        (r#"["a","b","x","c","d"]"#, "a\nb\r\nx\r\nc\nd\r\n"),
+        (r#"["a","d"]"#, "a\nd\r\n"),
+        (r#"["x","a","b","c","d"]"#, "x\na\nb\r\nc\nd\r\n"),
+    ] {
+        let changed = apply(&prepared, &answer_of(&edit(1, 4, lines))).unwrap();
+        assert_eq!(changed[0].new, new, "{lines}");
     }
 }
 
