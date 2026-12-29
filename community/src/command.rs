@@ -1963,13 +1963,28 @@ fn section_failure(patch: &str, files: &[(&str, String)], refusal: Refusal) -> R
         section = section.max(1);
         if section == wanted {
             if let Some(old) = line.strip_prefix(['-', ' ']) {
-                if garbled(old, |run| text.contains(run)) {
+                if garbled(old, |run| text.contains(run))
+                    || (old.contains('?') && text.lines().any(|line| blurred(old, line)))
+                {
                     return retry_original(refusal);
                 }
             }
         }
     }
     refusal
+}
+
+/// Whether `lost` is `line` whose letters outside ASCII became question marks.
+fn blurred(lost: &str, line: &str) -> bool {
+    let line = line.trim_start_matches('\u{feff}');
+    if line.is_ascii() {
+        return false;
+    }
+    let shown = line.chars().map(|sign| match sign.is_ascii() {
+        true => sign,
+        false => '?',
+    });
+    shown.eq(lost.chars())
 }
 
 #[test]
