@@ -157,6 +157,7 @@ fn changes() -> [Changed; 2] {
 
 /// A real world over the site with the analyzer and one ordinary check after it.
 fn analyzed<T>(
+    extra: bool,
     site: &Site,
     analyzer: &Analyzer,
     model: Model<'_>,
@@ -164,7 +165,11 @@ fn analyzed<T>(
 ) -> T {
     let (name, folder) = runner();
     let after = check("after", &[&name, "--child", "eof"], 60_000, &[]);
-    let items = [Analyzer::command(), after];
+    let mut lint = Analyzer::command();
+    if extra {
+        lint.insert_str(1, r#""codes":["UnresolvedBareCall"],"#);
+    }
+    let items = [lint, after];
     let (profile, folders) = (profile(&items), [analyzer.folder(), folder]);
     let (host, cancel) = (Isolation::Host, AtomicBool::new(false));
     let dirs = Dirs {
@@ -436,7 +441,7 @@ fn bsl_return() {
         })
     });
     let prepared = prepare("retry", &[], &[("m.bsl", original)]).unwrap();
-    let report = analyzed(&site, &analyzer, model, |world| {
+    let report = analyzed(false, &site, &analyzer, model, |world| {
         delegate(world, &prepared, Limits { attempts: 2 })
     });
     assert_eq!(report.failure, None);
@@ -458,6 +463,13 @@ fn judged(
     analyzer: &Analyzer,
     files: &[(&str, &str, &str)],
 ) -> (Outcome, Vec<String>, Vec<String>) {
+    judged_codes(analyzer, files, false)
+}
+fn judged_codes(
+    analyzer: &Analyzer,
+    files: &[(&str, &str, &str)],
+    extra: bool,
+) -> (Outcome, Vec<String>, Vec<String>) {
     let site = Site::new();
     let changed: Vec<Changed> = files
         .iter()
@@ -467,7 +479,7 @@ fn judged(
         })
         .collect();
     let model: Model<'_> = Box::new(|_| unreachable!("no model is asked"));
-    analyzed(&site, analyzer, model, |world| {
+    analyzed(extra, &site, analyzer, model, |world| {
         world.write(&changed).unwrap();
         let mut ran = Vec::new();
         let outcome = world.check(&mut ran);
@@ -518,6 +530,53 @@ fn bsl_witness() {
         };
         assert_eq!(texts, expected);
     }
+    let added = [(
+        "Тест.bsl",
+        "A
+",
+        "A
+!missing
+",
+    )];
+    assert!(matches!(judged(&analyzer, &added).0, Outcome::Passed));
+    let (outcome, _, texts) = judged_codes(&analyzer, &added, true);
+    assert!(
+        matches!(outcome,Outcome::Failed {output,..} if output=="Тест.bsl:2 UnresolvedBareCall")
+    );
+    assert_eq!(
+        texts,
+        ["A
+"]
+    );
+    assert!(matches!(
+        judged_codes(
+            &analyzer,
+            &[(
+                "m.bsl",
+                "!missing
+",
+                "B
+!missing
+"
+            )],
+            true
+        )
+        .0,
+        Outcome::Passed
+    ));
+    assert!(matches!(
+        judged_codes(
+            &analyzer,
+            &[(
+                "m.bsl", "A
+", "!parse
+"
+            )],
+            true
+        )
+        .0,
+        Outcome::Failed { .. }
+    ));
     // The report of this original text is over the limit, so it can be no witness.
     let many = "!twice\n".repeat(170_000);
     // A clean edit never asks for it.
@@ -556,6 +615,31 @@ fn rollback() {
     assert!(report.checks.is_empty());
     assert_eq!(report.failed.as_deref(), Some("test"));
     assert_eq!(site.texts(), [A, B, OTHER]);
+
+    let locks = Site::new();
+    let (name, folder) = runner();
+    let scoped = profile(&[format!(
+        r#"{{"name":"scoped","argv":[{name:?},"--child","eof"],"timeoutMs":60000,"paths":["other.txt"]}}"#
+    )]);
+    let dirs = Dirs {
+        locks: &locks.root,
+        programs: &[folder],
+    };
+    let cancel = AtomicBool::new(false);
+    let mut world = Real::new(
+        &site.root,
+        &scoped,
+        &Isolation::Host,
+        dirs,
+        &cancel,
+        Box::new(|_| unreachable!()),
+    );
+    let report = zodchi_community::run::patch(&mut world, changes().to_vec());
+    assert!(report.failure.is_some());
+    assert!(report.checks.is_empty());
+    assert!(report.changed.is_empty());
+    assert_eq!(site.texts(), [A, B, OTHER]);
+    assert!(notes(&locks.root).is_empty());
 }
 
 fn stale() {

@@ -110,6 +110,8 @@ With 374 instead of 375 compilation fails and `retry.rs` is restored byte for by
 - A **test** can verify a calculation. A **browser scenario** can press Reset and read both actual controls. Finding `37` in the source proves neither. [Compare defaults](DEFAULTS.md).
 - Check `checks` and `not_run`: for example, the 1C analyzer skips edits with no changed modules. If nothing applies, the edit rolls back. After interruption or conflict inspect recovery before retrying.
 
+For 1C projects, a `bsl-analyzer analyze` check with JSONL output can include `"codes": ["UnresolvedBareCall"]`. Review the extra codes before approving the profile. Community compares the result with the original modules. Try this on your configuration first: the analyzer may lack project metadata.
+
 ## Safety
 
 Checks run project code, including scripts and plugins. Under `isolation: none` they run with your rights. `do` sends selected content to the provider. Filters cannot guarantee that secrets are absent. Review the profile and protect additional paths. Community never commits or pushes. [Approval and limits](SAFETY.md).
@@ -125,6 +127,10 @@ For feedback check `gh --version`, look for duplicates, preview the text and ope
 Before removal check for pending recovery. Show the list and ask first. Remove only installed `skills/zodchi-community` under `~/.codex`, `~/.claude`, `~/.freehand`, optional `~/.codex/rules/zodchi-community.rules` and `ZodchiCommunity` under `%LOCALAPPDATA%`, `~/Library/Application Support` or `${XDG_DATA_HOME:-~/.local/share}`. Do not automatically remove project profiles.
 
 </details>
+
+## Thanks
+
+[Meet the people behind the reports, tests and proposed fixes](THANKS.md) that helped improve Community.
 
 ## Build it yourself
 

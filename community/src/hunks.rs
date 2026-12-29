@@ -35,7 +35,7 @@ pub fn apply(input: &str, files: &[(&str, String)]) -> Result<Vec<Changed>, Refu
     for update in parse(input)? {
         let refused = |reason: &str| Refusal::new(update.path, reason, RESEND);
         let Some((path, text)) = files.iter().find(|file| file.0 == update.path) else {
-            return Err(refused("the profile does not allow to edit this file"));
+            return Err(refused("the original file text is unavailable"));
         };
         if update.sections.is_empty() {
             return Err(refused("the file has no section with changes"));
@@ -250,12 +250,7 @@ fn place(path: &str, text: &str, sections: &[Section<'_>]) -> Result<Changed, Re
             }
         }
     }
-    let mut file = splice(path, plain, &edits);
-    if plain.len() != text.len() {
-        file.old.insert(0, BOM);
-        file.new.insert(0, BOM);
-    }
-    Ok(file)
+    Ok(splice(path, text, &edits))
 }
 
 /// The zero-based first line and the length of the old lines of a section, from `floor` on.

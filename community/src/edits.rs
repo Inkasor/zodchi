@@ -64,11 +64,7 @@ pub fn apply(prepared: &Prepared, answer: &str) -> Result<Vec<Changed>, Rejected
         .iter()
         .filter_map(|(at, own)| {
             let file = prepared.files.get(*at)?;
-            let mut changed = splice(&file.path, &file.text, own);
-            if file.ranges.is_some() {
-                keep_mark(&mut changed);
-            }
-            Some(changed)
+            Some(splice(&file.path, &file.text, own))
         })
         .filter(|file| file.new != file.old)
         .collect();
@@ -78,14 +74,6 @@ pub fn apply(prepared: &Prepared, answer: &str) -> Result<Vec<Changed>, Rejected
         return Err(Rejected::Wrong(same));
     }
     Ok(changed)
-}
-
-/// The byte order mark stays first in the file, whatever an edit of its first line holds.
-fn keep_mark(file: &mut Changed) {
-    const MARK: char = '\u{feff}';
-    if file.old.starts_with(MARK) && !file.new.starts_with(MARK) {
-        file.new = format!("{MARK}{}", file.new.replacen(MARK, "", 1));
-    }
 }
 
 /// Why an edit of a module shown in part touches what was not shown, if it does. The `ranges`
@@ -190,11 +178,18 @@ fn names(list: &Node<'_>, files: &[Shown], alone: bool) -> Read<Vec<String>> {
     Ok(wanted)
 }
 
+/// The last separator, also when the final line is unterminated.
+fn ending(text: &str) -> Option<&'static str> {
+    let (before, _) = text.rsplit_once('\n')?;
+    Some(if before.ends_with('\r') { "\r\n" } else { "\n" })
+}
+
 /// Rebuilds a file by its original line numbers; untouched lines keep their own endings.
 /// An edit that ends one line before its start inserts lines and replaces none.
 pub(crate) fn splice(path: &str, old: &str, edits: &[(usize, usize, Vec<String>)]) -> Changed {
-    let eol = if old.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut rest = old.split_inclusive('\n');
+    const BOM: char = '\u{feff}';
+    let plain = old.strip_prefix(BOM).unwrap_or(old);
+    let mut rest = plain.split_inclusive('\n').peekable();
     let (mut new, mut next, mut changes) = (String::new(), 1, Vec::new());
     // The lines of the earlier edits: they shift the new numbers.
     let (mut added, mut removed) = (0_usize, 0_usize);
@@ -203,26 +198,40 @@ pub(crate) fn splice(path: &str, old: &str, edits: &[(usize, usize, Vec<String>)
         let count = last.saturating_add(1).saturating_sub(*first);
         let cut: Vec<&str> = rest.by_ref().take(count).collect();
         let was: Vec<&str> = cut.iter().flat_map(|piece| piece.lines()).collect();
-        let head = was.iter().zip(lines).take_while(|(a, b)| a == b).count();
+        let mut lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        if new.is_empty() {
+            if let Some(line) = lines.first_mut() {
+                *line = line.trim_start_matches(BOM);
+            }
+        }
+        let head = was.iter().zip(&lines).take_while(|(a, b)| a == b).count();
         let ends = was.iter().skip(head).rev();
         let pairs = ends.zip(lines.iter().skip(head).rev());
         let tail = pairs.take_while(|(a, b)| a == b).count();
-        if head == was.len() && head == lines.len() {
-            new.extend(cut);
-        } else {
-            // Lines added after an unterminated last line start on their own line.
-            if !new.is_empty() && !new.ends_with('\n') {
-                new.push_str(eol);
-            }
-            for line in lines {
-                new.extend([line.as_str(), eol]);
-            }
-        }
         let same = head.saturating_add(tail);
         let (gone, come) = (
             was.len().saturating_sub(same),
             lines.len().saturating_sub(same),
         );
+        new.extend(cut.iter().take(head).copied());
+        let after = head.saturating_add(gone);
+        let following = cut
+            .get(after)
+            .or_else(|| rest.peek())
+            .and_then(|s| ending(s));
+        let mut local = ending(&new).or(following).unwrap_or("\n");
+        // An append needs a separator before the first added line as well.
+        if come > 0 && !new.is_empty() && !new.ends_with('\n') {
+            new.push_str(local);
+        }
+        let mut replaced = cut.iter().skip(head).take(gone);
+        for &line in lines.iter().skip(head).take(come) {
+            if let Some(eol) = replaced.next().and_then(|s| ending(s)) {
+                local = eol;
+            }
+            new.extend([line, local]);
+        }
+        new.extend(cut.iter().skip(after).copied());
         if gone > 0 || come > 0 {
             let old_start = first.saturating_add(head);
             let own = was.iter().skip(head).take(gone);
@@ -230,7 +239,12 @@ pub(crate) fn splice(path: &str, old: &str, edits: &[(usize, usize, Vec<String>)
                 old_start,
                 new_start: old_start.saturating_add(added).saturating_sub(removed),
                 removed: own.map(|&line| line.to_owned()).collect(),
-                added: lines.iter().skip(head).take(come).cloned().collect(),
+                added: lines
+                    .iter()
+                    .skip(head)
+                    .take(come)
+                    .map(|&line| line.to_owned())
+                    .collect(),
             };
             join(&mut changes, change);
         }
@@ -244,6 +258,12 @@ pub(crate) fn splice(path: &str, old: &str, edits: &[(usize, usize, Vec<String>)
         let cut = new.strip_suffix("\r\n").or_else(|| new.strip_suffix('\n'));
         let kept = cut.map_or(new.len(), str::len);
         new.truncate(kept);
+    }
+    // A deletion can also expose a leading mark on the next original line.
+    let marks = new.len().saturating_sub(new.trim_start_matches(BOM).len());
+    new.drain(..marks);
+    if old.starts_with(BOM) {
+        new.insert(0, BOM);
     }
     Changed {
         path: path.to_owned(),

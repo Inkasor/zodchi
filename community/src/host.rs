@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zodchi_disk::{Kind, Root, Sort};
+use zodchi_patch::RelPath;
 use zodchi_proc::{End, Limits, Program};
 use zodchi_profile::{Check, Profile};
 
@@ -214,6 +215,7 @@ pub fn secrets(names: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 /// One check that is ready to start.
 struct Launch<'a> {
     check: &'a Check,
+    files: Vec<&'a Changed>,
     path: PathBuf,
     arguments: Vec<String>,
     /// An analyzer whose verdict is read from its output.
@@ -224,17 +226,74 @@ struct Launch<'a> {
     idle: bool,
 }
 
-/// Every check once, in the order of the profile with needs first, ready to start.
+enum Stage<'a> {
+    Preflight,
+    Run(Option<&'a [Changed]>),
+}
+
+fn matches_path(check: &Check, path: &RelPath) -> bool {
+    check.paths.is_empty()
+        || check.paths.iter().any(|scope| {
+            path.key()
+                .strip_prefix(scope.key())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
+/// Every applicable check once, in profile order with needs first.
 fn prepare<'a>(
     profile: &'a Profile,
     project: &Path,
     isolation: &Isolation,
     dirs: Dirs<'_>,
-    changed: Option<&[Changed]>,
+    stage: Stage<'a>,
 ) -> Result<Vec<Launch<'a>>, Readiness> {
+    let mut distinct = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Stage::Run(Some(files)) = stage {
+        for file in files {
+            let path = RelPath::parse(&file.path).map_err(|error| {
+                Readiness::Other(format!(
+                    "invalid changed path {:?}: {}",
+                    file.path, error.reason
+                ))
+            })?;
+            if seen.insert(path.key().to_owned()) {
+                distinct.push((path, file));
+            }
+        }
+    }
+    let applies = |check: &Check| {
+        matches!(stage, Stage::Preflight)
+            || check.paths.is_empty()
+            || distinct.iter().any(|(path, _)| matches_path(check, path))
+    };
     let mut ready: Vec<Launch<'a>> = Vec::new();
     for wanted in profile.checks() {
+        if !wanted.paths.is_empty() {
+            if wanted.compare_defaults {
+                return Err(Readiness::Other(format!(
+                    "check {}: scoped defaults have no known pre-edit scope",
+                    wanted.name
+                )));
+            }
+            if matches!(stage, Stage::Run(None)) {
+                return Err(Readiness::Other(format!(
+                    "check {} requires changed files for its approved paths",
+                    wanted.name
+                )));
+            }
+        }
+        if !applies(wanted) {
+            continue;
+        }
         for check in profile.with_needs(&wanted.name) {
+            if !applies(check) {
+                return Err(Readiness::Other(format!(
+                    "check {} needs {} outside its approved paths",
+                    wanted.name, check.name
+                )));
+            }
             if ready.iter().any(|known| known.check.name == check.name) {
                 continue;
             }
@@ -260,10 +319,50 @@ fn prepare<'a>(
             if (judged || rust_analyzer) && check.compare_defaults {
                 return Err(other("an analyzer cannot also observe defaults".to_owned()));
             }
-            let mut arguments = arguments.to_vec();
+            let files: Vec<_> = distinct
+                .iter()
+                .filter(|(path, _)| matches_path(check, path))
+                .map(|(_, file)| *file)
+                .collect();
+            let mut expanded = Vec::new();
+            for argument in arguments {
+                if argument != "{changed}" {
+                    expanded.push(argument.clone());
+                    continue;
+                }
+                if check.paths.is_empty() || check.compare_defaults {
+                    return Err(other(
+                        "{changed} requires approved paths and an edit".to_owned(),
+                    ));
+                }
+                if cfg!(windows)
+                    && found.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                    })
+                {
+                    return Err(other(
+                        "{changed} cannot be passed through a batch shell".to_owned(),
+                    ));
+                }
+                for file in &files {
+                    if file.path.starts_with('@') {
+                        return Err(other(format!(
+                            "unsafe response-file argument: {}",
+                            file.path
+                        )));
+                    }
+                    expanded.push(file.path.clone());
+                }
+            }
+            let mut arguments = expanded;
             let mut idle = false;
-            if let Some(files) = changed.filter(|_| judged) {
+            if judged && matches!(stage, Stage::Run(Some(_))) {
                 match lint::narrowed(files.iter().map(|file| file.path.as_str())) {
+                    Some(scope) if scope.is_empty() && !check.paths.is_empty() => {
+                        return Err(other(
+                            "cannot narrow the analyzer to approved paths".to_owned(),
+                        ));
+                    }
                     Some(scope) => arguments.extend(scope),
                     None => idle = true,
                 }
@@ -275,6 +374,7 @@ fn prepare<'a>(
             let (path, arguments) = line(isolation, &found, &arguments).map_err(other)?;
             ready.push(Launch {
                 check,
+                files,
                 path,
                 arguments,
                 judged,
@@ -285,7 +385,7 @@ fn prepare<'a>(
     }
     if ready.is_empty() {
         return Err(Readiness::Other(
-            "The profile has no checks to prove the edit. Add a check.".to_owned(),
+            "no check applies to the changed files".to_owned(),
         ));
     }
     Ok(ready)
@@ -317,7 +417,7 @@ pub(crate) fn preflight<'a>(
     witness: (&Path, &[String]),
     cancel: &AtomicBool,
 ) -> Result<Plan<'a>, Readiness> {
-    let ready = prepare(profile, project, isolation, dirs, None)?;
+    let ready = prepare(profile, project, isolation, dirs, Stage::Preflight)?;
     prove(project, isolation, witness, cancel).map_err(Readiness::Other)?;
     Ok(Plan(ready))
 }
@@ -440,8 +540,16 @@ pub fn edited(
     ran: &mut Vec<String>,
     edit: Option<Edit<'_>>,
 ) -> Outcome {
-    compared(profile, project, isolation, dirs, cancel, (ran, None), edit)
+    // Standalone trials of unscoped analyzers treat an irrelevant edit as a no-op.
+    // Real::check calls compared directly and requires proof from this invocation.
+    let trial = edit.is_some() && profile.checks().iter().all(|check| check.paths.is_empty());
+    match compared(profile, project, isolation, dirs, cancel, (ran, None), edit) {
+        Outcome::Unstarted(reason) if trial && reason == IDLE => Outcome::Passed,
+        outcome => outcome,
+    }
 }
+
+const IDLE: &str = "no check applies to the changed files: all checks were idle";
 
 pub(crate) fn compared(
     profile: &Profile,
@@ -453,7 +561,8 @@ pub(crate) fn compared(
     mut edit: Option<Edit<'_>>,
 ) -> Outcome {
     let files = edit.as_ref().map(|edit| edit.files);
-    let ready = match prepare(profile, project, isolation, dirs, files) {
+    let initial = ran.len();
+    let ready = match prepare(profile, project, isolation, dirs, Stage::Run(files)) {
         Ok(ready) => ready,
         Err(failure) => return Outcome::Unstarted(failure.reason()),
     };
@@ -468,9 +577,20 @@ pub(crate) fn compared(
         if launch.idle {
             continue;
         }
+        if let Some(need) = check.needs.iter().find(|need| {
+            ready.iter().any(|prior| {
+                prior.check.name == **need
+                    && !prior.check.paths.is_empty()
+                    && !ran.iter().skip(initial).any(|done| done == *need)
+            })
+        }) {
+            return Outcome::Unstarted(format!(
+                "check {name} needs {need}, which was idle within its approved paths"
+            ));
+        }
         if launch.judged || launch.rust_analyzer {
             let found = if launch.rust_analyzer {
-                match rust_documents(launch, project, files.unwrap_or_default(), cancel) {
+                match rust_documents(launch, project, cancel) {
                     Ok(None) => continue,
                     Ok(Some(faults)) => Ok(faults),
                     Err(reason) => Err(format!("check {name}: {reason}")),
@@ -538,6 +658,9 @@ pub(crate) fn compared(
             }
         }
     }
+    if ran.len() == initial {
+        return Outcome::Unstarted(IDLE.to_owned());
+    }
     Outcome::Passed
 }
 
@@ -545,18 +668,14 @@ pub(crate) fn compared(
 fn rust_documents(
     launch: &Launch<'_>,
     project: &Path,
-    files: &[Changed],
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<Fault>>, String> {
     let started = Instant::now();
     let limit = Duration::from_millis(launch.check.command.timeout_ms);
-    let mut seen = BTreeSet::new();
-    let mut documents = files
+    let mut documents = launch
+        .files
         .iter()
-        .filter(|file| {
-            Path::new(&file.path).extension() == Some(OsStr::new("rs"))
-                && seen.insert(file.path.as_str())
-        })
+        .filter(|file| Path::new(&file.path).extension() == Some(OsStr::new("rs")))
         .peekable();
     if documents.peek().is_none() {
         return Ok(None);
@@ -647,6 +766,7 @@ fn analyze(
             end == End::Code(0),
             &report.stdout.bytes,
             &root.to_string_lossy(),
+            &launch.check.codes,
         ),
     };
     verdict.map_err(|reason| {
@@ -678,8 +798,75 @@ fn witnessed(
 }
 
 fn tail(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut text = String::from_utf8_lossy(stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(stderr));
+    let mut text = String::new();
+    let mut warnings = String::new();
+    for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => text.push_str(valid),
+            Err(_) => warnings.push_str(&format!(
+                "{stream} is not valid UTF-8. The tool may use a Windows OEM or ANSI code page. \
+                 Configure the tool to emit UTF-8 or transcode from its known code page.\n"
+            )),
+        }
+    }
+    // Keep the guidance even when the readable stream fills the entire tail.
+    if !warnings.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&warnings);
+    }
     let last = text.char_indices().rev().nth(REPORTED.saturating_sub(1));
     text.split_off(last.map_or(0, |(at, _)| at))
+}
+
+#[test]
+fn check_output_utf8() {
+    let stdout = "Проверка ???\n";
+    let stderr = "Ошибка: файл не найден 🦀\n";
+    assert_eq!(
+        tail(stdout.as_bytes(), stderr.as_bytes()),
+        format!("{stdout}{stderr}")
+    );
+    let long = "Я".repeat(REPORTED);
+    let output = tail(long.as_bytes(), "🦀".as_bytes());
+    assert_eq!(output.chars().count(), REPORTED);
+    assert_eq!(
+        output,
+        format!("{}🦀", "Я".repeat(REPORTED.saturating_sub(1)))
+    );
+}
+
+#[test]
+fn check_output_oem() {
+    // Привет in CP866.
+    let oem = [0x8f, 0xe0, 0xa8, 0xa2, 0xa5, 0xe2];
+    let readable = format!("{}Ошибка ???", "Ж".repeat(REPORTED));
+    let output = tail(&oem, readable.as_bytes());
+    assert_eq!(output.chars().count(), REPORTED);
+    assert!(output.contains("Ошибка ???"));
+    assert!(output.contains("stdout is not valid UTF-8"));
+    assert!(!output.contains("stderr"));
+    assert!(output.contains("Windows OEM or ANSI"));
+    assert!(output.contains("emit UTF-8"));
+    assert!(output.contains("transcode from its known code page"));
+    assert!(!output.contains('\u{fffd}'));
+}
+
+#[test]
+fn check_output_ansi() {
+    // Привет in Windows-1251.
+    let ansi = [0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2];
+    let output = tail("Готово ???\n".as_bytes(), &ansi);
+    assert!(output.starts_with("Готово ???\n"));
+    assert!(output.contains("stderr is not valid UTF-8"));
+    assert!(!output.contains("stdout"));
+    assert!(output.contains("Windows OEM or ANSI"));
+    assert!(output.contains("emit UTF-8"));
+    assert!(output.contains("transcode from its known code page"));
+    assert!(!output.contains('\u{fffd}'));
+    let both = tail(&ansi, &ansi);
+    assert!(both.contains("stdout is not valid UTF-8"));
+    assert!(both.contains("stderr is not valid UTF-8"));
+    assert!(both.chars().count() <= REPORTED);
 }

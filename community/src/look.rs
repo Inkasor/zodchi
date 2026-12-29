@@ -13,7 +13,7 @@ use std::hash::BuildHasher;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use zodchi_disk::{Fault, Root, Sort};
-use zodchi_patch::{closed, Digest};
+use zodchi_patch::Digest;
 use zodchi_profile::Profile;
 
 const PROFILES: &str = ".zodchi/profiles";
@@ -151,7 +151,7 @@ fn walk(root: &Root) -> Result<Seen, Refusal> {
                     folders.push(path);
                 }
                 Sort::File if seen.files.len() >= SEEN => seen.cut = true,
-                Sort::File if !closed(&path) => {
+                Sort::File if !crate::definitions::sensitive(&path) => {
                     let mut text = Vec::new();
                     let wanted = evidence(name) || name.starts_with('.');
                     if wanted && bytes >= ALL {
@@ -178,15 +178,28 @@ fn entered(name: &str) -> bool {
     !name.starts_with('.') && !SKIPPED.iter().any(skipped)
 }
 
+/// Profile folders are validated relative paths. Only explicit roots may bypass
+/// the build-directory exclusions, and never a hidden component.
+fn starting(folder: &str) -> bool {
+    folder == "." || folder.split('/').all(|part| !part.starts_with('.'))
+}
+
 /// Whether a folder of a profile gives the file of this name; nothing is looked up.
 pub(crate) fn through(folders: &[String], path: &str) -> bool {
-    let holds = |folder: &String| {
-        let rest = path.strip_prefix(folder.as_str());
-        folder == "." || rest.is_some_and(|rest| rest.starts_with('/'))
-    };
-    let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let reached = above.is_empty() || above.split('/').all(entered);
-    reached && !name.starts_with('.') && folders.iter().any(holds)
+    folders.iter().any(|folder| {
+        if !starting(folder) {
+            return false;
+        }
+        let below = match folder.as_str() {
+            "." => path,
+            root => match path.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
+                Some(rest) => rest,
+                None => return false,
+            },
+        };
+        let mut parts = below.rsplit('/');
+        parts.next().is_some_and(|name| !name.starts_with('.')) && parts.all(entered)
+    })
 }
 
 fn crowded() -> Refusal {
@@ -211,11 +224,11 @@ pub(crate) fn inventory(
         let size = root.pin(Path::new(path)).map_or(0, |pin| pin.stamp().size);
         bytes = bytes.saturating_add(size);
     }
-    let starts = folders.iter().map(|folder| match folder.as_str() {
+    let starts = folders.iter().filter(|folder| starting(folder));
+    let starts = starts.map(|folder| match folder.as_str() {
         "." => "",
         folder => folder,
     });
-    let starts = starts.filter(|folder| folder.is_empty() || folder.split('/').all(entered));
     let mut ahead: Vec<String> = starts.map(str::to_owned).collect();
     let mut walked = BTreeSet::new();
     let mut left = NAMES;

@@ -166,6 +166,9 @@ fn bind<'a, 'p>(
                     json!("before the edit and after each applied attempt"),
                 );
             }
+            if let Some(item) = command.as_object_mut().filter(|_| !check.codes.is_empty()) {
+                item.insert("codes".into(), json!(check.codes));
+            }
             checks.push(command);
         }
     }

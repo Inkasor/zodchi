@@ -232,7 +232,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zodchi-community"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde_json",
  "zodchi-contract",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-contract"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde_json",
  "sha2",
@@ -257,11 +257,11 @@ dependencies = [
 
 [[package]]
 name = "zodchi-disk"
-version = "2.0.0"
+version = "2.0.1"
 
 [[package]]
 name = "zodchi-e2e-community"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "zodchi-community",
  "zodchi-contract",
@@ -271,14 +271,14 @@ dependencies = [
 
 [[package]]
 name = "zodchi-json"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "zodchi-patch"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "sha2",
  "unicode-normalization",
@@ -286,11 +286,11 @@ dependencies = [
 
 [[package]]
 name = "zodchi-proc"
-version = "2.0.0"
+version = "2.0.1"
 
 [[package]]
 name = "zodchi-profile"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde_json",
  "zodchi-json",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-provider-claude"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64",
  "serde_json",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-provider-codex"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64",
  "serde_json",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "zodchi-request-env"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "zodchi-contract",
 ]

@@ -15,7 +15,7 @@ use zodchi_proc::{End, Limits, Program, Talk};
 pub const KEPT: usize = 16 * 1024 * 1024;
 /// Faults reported at most.
 const REPORTED: usize = 20;
-/// The only codes that count: the others are style or need the full configuration.
+/// Mandatory diagnostics. Additional profile codes may need the full configuration.
 const CODES: [&str; 2] = ["ParseError", "DuplicateMethodDeclaration"];
 /// The file of Community that keeps bsl-analyzer from reading the help of the 1C platform:
 /// its cache lies where a sandbox forbids writing, and the counted codes do not need it.
@@ -27,14 +27,14 @@ const SETTINGS: &[u8] = b"[platform_help]\nsource = \"none\"\n";
 pub struct Fault {
     /// Relative to the project, with forward slashes.
     pub path: String,
-    pub code: &'static str,
+    pub code: String,
     /// Counted from 1.
     pub line: u64,
     pub message: String,
 }
 
 /// How many faults of each code every module has.
-pub type Counts = BTreeMap<(String, &'static str), usize>;
+pub type Counts = BTreeMap<(String, String), usize>;
 
 /// Only this exact profile command opts into document pull diagnostics.
 pub fn rust_analyzer(program: &str, arguments: &[String]) -> bool {
@@ -167,7 +167,12 @@ pub fn narrowed<'a>(changed: impl IntoIterator<Item = &'a str>) -> Option<Vec<St
 
 /// Every counted fault of a complete report; an error says why the report proves nothing.
 /// `succeeded` tells that the exit code was 0, `root` is the canonical folder of the project.
-pub fn faults(succeeded: bool, output: &[u8], root: &str) -> Result<Vec<Fault>, &'static str> {
+pub fn faults(
+    succeeded: bool,
+    output: &[u8],
+    root: &str,
+    codes: &[String],
+) -> Result<Vec<Fault>, &'static str> {
     if !succeeded {
         return Err("it did not end with exit code 0");
     }
@@ -182,7 +187,7 @@ pub fn faults(succeeded: bool, output: &[u8], root: &str) -> Result<Vec<Fault>, 
     while let Some(line) = lines.next() {
         let event = event(line)?;
         match kind(&event) {
-            Some("file") => file(&event, root, &mut found)?,
+            Some("file") => file(&event, root, &mut found, codes)?,
             Some("done") => {
                 if lines.next().is_some() {
                     return Err("its output goes on after the done event");
@@ -207,7 +212,9 @@ pub fn faults(succeeded: bool, output: &[u8], root: &str) -> Result<Vec<Fault>, 
 pub fn counts(faults: &[Fault]) -> Counts {
     let mut counts = Counts::new();
     for fault in faults {
-        let count = counts.entry((fault.path.clone(), fault.code)).or_default();
+        let count = counts
+            .entry((fault.path.clone(), fault.code.clone()))
+            .or_default();
         *count = usize::saturating_add(*count, 1);
     }
     counts
@@ -219,7 +226,7 @@ pub fn added(faults: Vec<Fault>, before: &Counts) -> Vec<Fault> {
     faults
         .into_iter()
         .filter(|fault| {
-            let key = (fault.path.clone(), fault.code);
+            let key = (fault.path.clone(), fault.code.clone());
             now.get(&key) > before.get(&key)
         })
         .collect()
@@ -247,13 +254,18 @@ fn kind(event: &Value) -> Option<&str> {
 }
 
 /// Adds the counted faults of one file event.
-fn file(event: &Value, root: &str, found: &mut Vec<Fault>) -> Result<(), &'static str> {
+fn file(
+    event: &Value,
+    root: &str,
+    found: &mut Vec<Fault>,
+    codes: &[String],
+) -> Result<(), &'static str> {
     const BROKEN: &str = "a file event of its output is incomplete";
     let path = event.get("path").and_then(Value::as_str).ok_or(BROKEN)?;
     let all = event.get("diagnostics").and_then(Value::as_array);
     for one in all.ok_or(BROKEN)? {
         let code = one.get("code").and_then(Value::as_str).ok_or(BROKEN)?;
-        let Some(code) = CODES.into_iter().find(|counted| *counted == code) else {
+        if !CODES.contains(&code) && !codes.iter().any(|extra| extra == code) {
             continue;
         };
         let line = one
@@ -263,7 +275,7 @@ fn file(event: &Value, root: &str, found: &mut Vec<Fault>) -> Result<(), &'stati
         let message = one.get("message").and_then(Value::as_str).ok_or(BROKEN)?;
         found.push(Fault {
             path: relative(path, root),
-            code,
+            code: code.to_owned(),
             line: line.saturating_add(1),
             message: message.to_owned(),
         });
@@ -516,7 +528,7 @@ fn diagnostics(result: &Value, path: &str, uri: &str, text: &str) -> Result<Vec<
         if severity == 1 {
             found.push(Fault {
                 path: path.to_owned(),
-                code: "LSP",
+                code: "LSP".into(),
                 line: start.0.saturating_add(1),
                 message: message.to_owned(),
             });

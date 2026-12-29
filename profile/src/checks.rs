@@ -32,6 +32,8 @@ pub struct Check {
     pub slot: Option<Slot>,
     /// Run this independent check before the edit too and compare observed defaults.
     pub compare_defaults: bool,
+    /// Additional BSL diagnostics, never a replacement for the mandatory pair.
+    pub codes: Vec<String>,
     pub needs: Vec<String>,
     pub inputs: Vec<RelPath>,
     pub artifacts: Vec<RelPath>,
@@ -190,13 +192,42 @@ pub(super) fn parse(node: &Node<'_>) -> Result<Vec<Check>> {
     for item in items(node, 1, 16)? {
         item.fields(
             "name argv timeoutMs",
-            "slot needs inputs artifacts paths compare",
+            "slot needs inputs artifacts paths compare codes",
         )?;
         let name = name(&item.key("name"))?;
         if earlier.contains(&name) {
             return Err(item.key("name").bad("a distinct check name"));
         }
         let command = command(&item)?;
+        let mut codes = Vec::new();
+        if item.has("codes") {
+            let field = item.key("codes");
+            let Some((tool, args)) = command.argv.split_first() else {
+                return Err(field.bad("a BSL analyzer command"));
+            };
+            let analyzer = std::path::Path::new(tool)
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str);
+            if !analyzer.is_some_and(|name| name.eq_ignore_ascii_case("bsl-analyzer"))
+                || !args.iter().any(|arg| arg == "analyze")
+                || !args.iter().any(|arg| arg == "jsonl")
+                || item.has("compare")
+            {
+                return Err(
+                    field.bad("additional codes only for bsl-analyzer analyze with JSONL output")
+                );
+            }
+            for entry in items(&field, 1, 64)? {
+                let code = entry.text()?;
+                if !code.starts_with(|c: char| c.is_ascii_alphabetic())
+                    || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || codes.iter().any(|other| other == code)
+                {
+                    return Err(entry.bad("a distinct BSL diagnostic identifier"));
+                }
+                codes.push(code.to_owned());
+            }
+        }
         let slot = if item.has("slot") {
             let field = item.key("slot");
             Some(slot(&field, field.text()?)?)
@@ -219,6 +250,7 @@ pub(super) fn parse(node: &Node<'_>) -> Result<Vec<Check>> {
             command,
             slot,
             compare_defaults,
+            codes,
             needs,
             inputs,
             artifacts,

@@ -1,5 +1,5 @@
-//! Files that govern the checks of any profile in this project. Compare the
-//! same case-folded, Unicode-normalized keys used by the profile reader.
+//! Files that govern the checks of any profile in this project. Denials use
+//! portable profile keys and, on Windows, the original ordinal spellings.
 
 use crate::ask::Refusal;
 use crate::scripts::{Packages, Scripts};
@@ -9,9 +9,78 @@ use zodchi_disk::Root;
 use zodchi_patch::RelPath;
 use zodchi_profile::Profile;
 
+/// Only for denials: an uncertain comparison must never grant access.
+#[cfg(windows)]
+pub(crate) fn ordinal(a: &str, b: &str) -> bool {
+    zodchi_disk::ordinal_equal(a, b).unwrap_or(true)
+}
+
+pub(crate) fn sensitive(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        zodchi_patch::closed(path)
+            || path.split('/').any(|part| {
+                [".env", "id_rsa", "id_ed25519"]
+                    .iter()
+                    .any(|name| ordinal(part, name))
+                    || part
+                        .strip_prefix('.')
+                        .and_then(|rest| rest.split_once('.'))
+                        .is_some_and(|(stem, _)| ordinal(stem, "env"))
+                    || part
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ordinal(ext, "key") || ordinal(ext, "pem"))
+            })
+    }
+    #[cfg(not(windows))]
+    zodchi_patch::closed(path)
+}
+
+/// Keep distinct Windows spellings even when they share a portable key.
+#[derive(Default)]
+pub(crate) struct Denials {
+    keys: BTreeSet<String>,
+    #[cfg(windows)]
+    spellings: BTreeSet<String>,
+}
+
+impl Denials {
+    pub(crate) fn insert(&mut self, path: &RelPath) {
+        self.keys.insert(path.key().to_owned());
+        #[cfg(windows)]
+        self.spellings.insert(path.as_str().to_owned());
+    }
+
+    fn exact(&self, key: &str, raw: &str) -> bool {
+        #[cfg(windows)]
+        if self.spellings.iter().any(|name| ordinal(raw, name)) {
+            return true;
+        }
+        #[cfg(not(windows))]
+        let _ = raw;
+        self.keys.contains(key)
+    }
+
+    pub(crate) fn under(&self, mut key: &str, mut raw: &str) -> bool {
+        while !self.keys.is_empty() {
+            if self.exact(key, raw) {
+                return true;
+            }
+            let (Some((parent, _)), Some((original, _))) =
+                (key.rsplit_once('/'), raw.rsplit_once('/'))
+            else {
+                break;
+            };
+            key = parent;
+            raw = original;
+        }
+        false
+    }
+}
+
 pub(crate) struct Definitions {
-    named: BTreeSet<String>,
-    inputs: BTreeSet<String>,
+    named: Denials,
+    inputs: Denials,
     pub(crate) scripts: Scripts,
 }
 
@@ -21,14 +90,16 @@ impl Definitions {
         profiles: impl Iterator<Item = &'a Profile>,
     ) -> Result<Self, Refusal> {
         let mut packages = Packages::default();
-        let mut named = BTreeSet::new();
-        let mut inputs = BTreeSet::new();
+        let mut named = Denials::default();
+        let mut inputs = Denials::default();
         for check in profiles.flat_map(Profile::checks) {
             packages.add(root, &check.command.argv)?;
-            inputs.extend(check.inputs.iter().map(|path| path.key().to_owned()));
+            for path in &check.inputs {
+                inputs.insert(path);
+            }
             for argument in &check.command.argv {
                 if let Some(path) = local(root, "", argument) {
-                    named.insert(path.key().to_owned());
+                    named.insert(&path);
                 }
             }
         }
@@ -41,26 +112,13 @@ impl Definitions {
 
     pub(crate) fn contains(&self, path: &RelPath) -> bool {
         let key = path.key();
-        self.referenced(path) || conventional(key) || self.input(key)
+        // Only declared inputs also protect descendants, not arguments like `npm --prefix web`.
+        self.referenced(path) || conventional(key) || self.inputs.under(key, path.as_str())
     }
 
     pub(crate) fn referenced(&self, path: &RelPath) -> bool {
-        self.named.contains(path.key()) || self.scripts.named.contains(path.key())
-    }
-
-    /// A declared input may be a file or the root of a fixture tree. Do
-    /// not apply this rule to command arguments like `npm --prefix web`.
-    fn input(&self, mut key: &str) -> bool {
-        while !self.inputs.is_empty() {
-            if self.inputs.contains(key) {
-                return true;
-            }
-            let Some((parent, _)) = key.rsplit_once('/') else {
-                break;
-            };
-            key = parent;
-        }
-        false
+        self.named.exact(path.key(), path.as_str())
+            || self.scripts.named.exact(path.key(), path.as_str())
     }
 }
 
