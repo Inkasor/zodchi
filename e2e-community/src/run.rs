@@ -1,7 +1,7 @@
 use crate::Case;
 use std::collections::{BTreeMap, VecDeque};
 use zodchi_community::ask::{large_modules, parted, prepare, Prepared, Refusal};
-use zodchi_community::edits::Changed;
+use zodchi_community::edits::{apply, Changed};
 use zodchi_community::run::{
     delegate, diff, patch, Calls, Limits, Outcome, Reply, Report, Route, World,
 };
@@ -19,6 +19,7 @@ pub const CASES: &[Case] = &[
     ("community-files-stop", files_stop),
     ("community-draft-last", draft_last),
     ("community-routines-edit", routine_edit),
+    ("community-edit-mark", mark),
 ];
 
 const ATTEMPTS: Limits = Limits { attempts: 3 };
@@ -632,6 +633,45 @@ fn routine_edit() {
         assert_eq!(report.changed[0].old, module);
         assert_eq!(report.changed[0].new, expected);
         assert_eq!(world.disk[MODULE], expected);
+    }
+}
+
+/// The byte order mark of a module shown whole stays first, whatever replaces its first line.
+fn mark() {
+    let old = "\u{feff}// Шапка\r\nА = 1;\r\n";
+    let prepared = prepare("retry", &[], &[(MODULE, old)]).unwrap();
+    for (start, end, lines, new, drafted) in [
+        (1, 1, r#"["// Новая"]"#, "// Новая\r\nА = 1;\r\n", true),
+        (
+            1,
+            1,
+            r#"["// Новая","// Шапка"]"#,
+            "// Новая\r\n// Шапка\r\nА = 1;\r\n",
+            true,
+        ),
+        (
+            1,
+            1,
+            r#"["// Новая","\ufeff// Шапка"]"#,
+            "// Новая\r\n// Шапка\r\nА = 1;\r\n",
+            true,
+        ),
+        // The model may copy the mark into the replacement; it is still written once.
+        (
+            1,
+            1,
+            r#"["\ufeff// Новая"]"#,
+            "// Новая\r\nА = 1;\r\n",
+            false,
+        ),
+        (1, 1, "[]", "А = 1;\r\n", true),
+        (2, 2, r#"["А = 2;"]"#, "// Шапка\r\nА = 2;\r\n", true),
+    ] {
+        let changed = apply(&prepared, &answer_of(&edit(start, end, lines))).unwrap();
+        assert_eq!(changed[0].old, old);
+        assert_eq!(changed[0].new, format!("\u{feff}{new}"), "{lines}");
+        let draft = zodchi_community::hunks::draft(&changed);
+        assert_eq!(draft.is_ok(), drafted, "{lines}");
     }
 }
 

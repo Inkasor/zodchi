@@ -65,9 +65,7 @@ pub fn apply(prepared: &Prepared, answer: &str) -> Result<Vec<Changed>, Rejected
         .filter_map(|(at, own)| {
             let file = prepared.files.get(*at)?;
             let mut changed = splice(&file.path, &file.text, own);
-            if file.ranges.is_some() {
-                keep_mark(&mut changed);
-            }
+            keep_mark(&mut changed);
             Some(changed)
         })
         .filter(|file| file.new != file.old)
