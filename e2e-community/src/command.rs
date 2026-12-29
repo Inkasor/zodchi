@@ -31,6 +31,7 @@ pub const CASES: &[Case] = &[
     ("community-command-model-settings", model_settings),
     ("community-command-do", does),
     ("community-command-files", limited),
+    ("community-command-files-spaces", spaces),
     ("community-command-size", oversized),
     ("community-command-window", windows),
     ("community-command-profiles", profiles),
@@ -1759,6 +1760,36 @@ fn drafts() {
 pub(crate) fn applied(raw: &str) {
     let head = format!(r#"{{"next":"{APPLIED}","ok":true,"state":"changed","#);
     assert!(raw.starts_with(&head), "{raw}");
+}
+
+/// One argument that is an existing path is one file; otherwise whitespace separates names.
+fn spaces() {
+    let site = foldered();
+    for name in ["my file.js", "my", "file.js"] {
+        site.put(&format!("project/src/{name}"), OLD);
+    }
+    let project = site.task(Mode::Do).project;
+    let project = project.to_str().unwrap();
+    let files = |list: &[&str]| {
+        // The project stands last, as a caller may write it.
+        let mut given = vec!["do", "retry", "--files"];
+        given.extend(list);
+        given.extend(["--project", project]);
+        let Ok(Command::Run(task)) = parse(&arguments(&given)) else {
+            panic!("do is a command: {list:?}");
+        };
+        task.files
+    };
+    assert_eq!(files(&["src/my file.js"]), ["src/my file.js"]);
+    assert_eq!(files(&[".\\src\\my file.js "]), ["src/my file.js"]);
+    assert_eq!(files(&["src/my src/file.js"]), ["src/my", "src/file.js"]);
+    assert_eq!(
+        files(&["a.txt", "src/my file.js", "src/my  src/b.txt"]),
+        ["a.txt", "src/my file.js", "src/my", "src/b.txt"]
+    );
+    assert_eq!(files(&["no such.js"]), ["no", "such.js"]);
+    assert_eq!(files(&["../out side.js"]), ["../out", "side.js"]);
+    cleared(&site, &["my file.js", "my", "file.js", "b.txt"]);
 }
 
 /// Without --files the only profile sends all its files whole, whatever the request says.

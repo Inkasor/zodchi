@@ -558,7 +558,7 @@ pub fn parse(arguments: &[OsString]) -> Result<Command, Refusal> {
         "do" | "patch" | "isolated" => {}
         _ => return Err(wrong("unknown command")),
     }
-    let (mut values, mut files, mut project) = (Vec::new(), Vec::new(), PathBuf::from("."));
+    let (mut values, mut named, mut project) = (Vec::new(), Vec::new(), PathBuf::from("."));
     let mut literal = false;
     let mut before = None;
     while let Some(argument) = rest.next() {
@@ -579,9 +579,9 @@ pub fn parse(arguments: &[OsString]) -> Result<Command, Refusal> {
                 } else {
                     // At the first --files: how many arguments stood before the list.
                     before = before.or(Some(values.len()));
-                    files.extend(names(value)?);
+                    named.push(names(value)?);
                     while let Some(value) = rest.next_if(|value| !option(value)) {
-                        files.extend(names(value)?);
+                        named.push(names(value)?);
                     }
                 }
             }
@@ -601,11 +601,13 @@ pub fn parse(arguments: &[OsString]) -> Result<Command, Refusal> {
         return Ok(Command::Run(Task {
             mode: Mode::Patch,
             request: String::new(),
-            files,
+            files: Vec::new(),
             project,
         }));
     }
     let request = only(values, before)?;
+    // --project may stand after --files, so the names are looked up last.
+    let files = listed(named, &project);
     Ok(Command::Run(Task {
         mode: Mode::Do,
         request,
@@ -676,14 +678,40 @@ fn option(value: &OsString) -> bool {
     value.to_str().is_some_and(|text| text.starts_with('-'))
 }
 
-/// The names in one argument of --files; whitespace separates them.
-fn names(value: &OsString) -> Result<Vec<String>, Refusal> {
+/// One argument of --files: as a whole and as names that whitespace separates.
+struct Named {
+    whole: String,
+    parts: Vec<String>,
+}
+
+fn names(value: &OsString) -> Result<Named, Refusal> {
     let value = utf8(value)?;
-    let named: Vec<String> = value.split_whitespace().map(normalized).collect();
-    if named.is_empty() || named.iter().any(String::is_empty) {
+    let parts: Vec<String> = value.split_whitespace().map(normalized).collect();
+    if parts.is_empty() || parts.iter().any(String::is_empty) {
         return Err(wrong("--files needs a value"));
     }
-    Ok(named)
+    let whole = normalized(value.trim());
+    Ok(Named { whole, parts })
+}
+
+/// The files that the arguments name. An argument with whitespace is one name when the project
+/// has such a file; whether it may be read or changed is decided later, as for any name.
+fn listed(named: Vec<Named>, project: &Path) -> Vec<String> {
+    let spaced = named.iter().any(|one| one.parts.len() > 1);
+    let root = spaced
+        .then(|| crate::project::locate(project).ok())
+        .flatten();
+    let exists = |name: &str| {
+        let found = root.as_ref().map(|root| root.stat(Path::new(name)));
+        matches!(found, Some(Ok((zodchi_disk::Sort::File, _))))
+    };
+    named
+        .into_iter()
+        .flat_map(|one| match one.parts.len() > 1 && exists(&one.whole) {
+            true => vec![one.whole],
+            false => one.parts,
+        })
+        .collect()
 }
 
 /// The one REQUEST of do; with --files it stands before the first of them.
