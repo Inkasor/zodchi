@@ -148,6 +148,15 @@ fn read(files: &[Shown], answer: &str) -> Read<(Edits, Vec<String>)> {
             };
             lines.push(one.to_owned());
         }
+        // The model can move the original first line below a new header, mark included.
+        // Strip only that verbatim copy, never a mark in arbitrary content or a patch.
+        if first == 1 && last >= first && file.text.starts_with('\u{feff}') {
+            if let Some(header) = file.text.lines().next() {
+                if let Some(copy) = lines.iter_mut().skip(1).find(|s| s.as_str() == header) {
+                    copy.remove(0);
+                }
+            }
+        }
         own.push((first, last, lines));
     }
     let wanted = if root.has("files") {
