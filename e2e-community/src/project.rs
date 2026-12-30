@@ -14,6 +14,7 @@ pub const CASES: &[crate::Case] = &[
     ("community-project-literal-operands", literal_operands),
     ("community-binary", skips),
     ("community-profile-errors", refuses),
+    ("community-profile-scoped-checks", scoped_checks),
     ("community-folders", gives),
     ("community-folder-errors", rejects),
     ("community-folder-exclusions", excludes),
@@ -323,6 +324,21 @@ fn refuses() {
     let refusal = project::open(&folder.path("")).err().unwrap();
     assert_eq!(refusal.place, ".zodchi/profiles/b.json");
     assert!(refusal.next.starts_with("fix this profile"));
+}
+
+fn scoped_checks() {
+    for (argv, extra) in [
+        (r#""node","show.mjs","{changed}""#, r#","paths":["src"]"#),
+        (r#""node","show.mjs""#, r#","paths":["src"]"#),
+    ] {
+        for scope in [r#""folders":["."]"#, r#""files":["a.js"]"#] {
+            let mut folder = Folder::new();
+            let check = format!(r#"{{"name":"show","argv":[{argv}],"timeoutMs":60000{extra}}}"#);
+            let text = format!(r#"{{"version":1,"name":"work",{scope},"checks":[{check}]}}"#);
+            folder.write(".zodchi/profiles/work.json", text.as_bytes());
+            project::open(&folder.path("")).unwrap();
+        }
+    }
 }
 
 /// The names whose texts a patch of these paths works with.
