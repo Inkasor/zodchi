@@ -803,10 +803,21 @@ fn tail(stdout: &[u8], stderr: &[u8]) -> String {
     for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
         match std::str::from_utf8(bytes) {
             Ok(valid) => text.push_str(valid),
-            Err(_) => warnings.push_str(&format!(
+            Err(error) => {
+                // A bounded stream can end in the middle of a UTF-8 character.
+                // Keep its verified prefix, without guessing a legacy encoding.
+                if error.error_len().is_none() {
+                    if let Some(prefix) = bytes.get(..error.valid_up_to()) {
+                        if let Ok(valid) = std::str::from_utf8(prefix) {
+                            text.push_str(valid);
+                        }
+                    }
+                }
+                warnings.push_str(&format!(
                 "{stream} is not valid UTF-8. The tool may use a Windows OEM or ANSI code page. \
                  Configure the tool to emit UTF-8 or transcode from its known code page.\n"
-            )),
+            ));
+            }
         }
     }
     // Keep the guidance even when the readable stream fills the entire tail.
@@ -835,6 +846,18 @@ fn check_output_utf8() {
         output,
         format!("{}🦀", "Я".repeat(REPORTED.saturating_sub(1)))
     );
+}
+
+#[test]
+fn check_output_truncated() {
+    let mut bytes = "Ошибка: нет файла".as_bytes().to_vec();
+    bytes.extend([0xf0, 0x9f]);
+    let message = tail(&[], &bytes);
+    assert!(message.starts_with(
+        "Ошибка: нет файла
+"
+    ));
+    assert!(message.contains("stderr is not valid UTF-8"));
 }
 
 #[test]
