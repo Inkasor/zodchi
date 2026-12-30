@@ -289,6 +289,7 @@ fn marked(listed: Option<&str>, root: &str) -> Result<Answer, String> {
                 let marks = [
                     ("!parse", "ParseError"),
                     ("!missing", "UnresolvedBareCall"),
+                    ("!method", "UnresolvedMethodCall"),
                     ("!twice", "DuplicateMethodDeclaration"),
                 ];
                 let (_, code) = marks.into_iter().find(|(mark, _)| text.contains(mark))?;

@@ -539,6 +539,19 @@ fn bsl_witness() {
 ",
     )];
     assert!(matches!(judged(&analyzer, &added).0, Outcome::Passed));
+    // Opting into bare calls must not turn on unrelated method diagnostics.
+    let method = [(
+        "Тест.bsl",
+        "A
+",
+        "A
+!method
+",
+    )];
+    assert!(matches!(
+        judged_codes(&analyzer, &method, true).0,
+        Outcome::Passed
+    ));
     let (outcome, _, texts) = judged_codes(&analyzer, &added, true);
     assert!(
         matches!(outcome,Outcome::Failed {output,..} if output=="Тест.bsl:2 UnresolvedBareCall")
